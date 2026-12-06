@@ -65,6 +65,27 @@ def covered(candidate, gold):
     return span[0] <= hi and lo <= span[1]
 
 
+PREDICTION_MEMBERS = ("candidates", "total", "candidates_truncated", "completeness", "causes", "query_terms")
+
+
+def prediction(body):
+    """The prediction members, which must not depend on a clock.
+
+    The result envelope also carries `generated_at` and the freshness age, which are
+    observability timestamps every indexed answer has; the prediction itself is
+    byte-identical for the same request, so the determinism check compares these members
+    only. The freshness `status` and `dirty_paths_touching_result` ARE compared: a stage
+    that scanned the tree would show up here as a changed dirty-path list.
+    """
+    freshness = body.get("freshness") or {}
+    return json.dumps(
+        {k: body.get(k) for k in PREDICTION_MEMBERS}
+        | {"freshness_status": freshness.get("status"),
+           "dirty_paths": freshness.get("dirty_paths_touching_result")},
+        sort_keys=True,
+    )
+
+
 def score(case, body, k):
     top = (body.get("candidates") or [])[:k]
     hits = sum(1 for c in top if covered(c, case["gold"]))
@@ -141,7 +162,8 @@ def main():
 
         first = predict(core, root, cases[0]["issue_text"], max(TOP_K))
         second = predict(core, root, cases[0]["issue_text"], max(TOP_K))
-        check("the same input is byte-identical without a model", first == second, f"equal={first == second}")
+        same = prediction(first) == prediction(second)
+        check("the same input is byte-identical without a model", same, f"equal={same}")
         results["summary"] = {"coverage_min": coverage_min, "coverage@1": round(coverage_at_1, 4)}
     except Exception as e:  # noqa: BLE001 - the report records the harness failure
         check("harness completed without exception", False, repr(e))
