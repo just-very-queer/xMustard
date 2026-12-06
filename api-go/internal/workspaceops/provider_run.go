@@ -32,8 +32,16 @@ func isProviderRuntime(runtime string) (provider string, ok bool) {
 
 // StartProviderRun executes a prompt against an OpenAI-compatible provider and
 // records a completed runRecord. The verified shared context is injected into the
-// prompt, just like the CLI run paths.
+// prompt, just like the CLI run paths; with no caller identity it reads as open mode,
+// which carries workspace-visible memory only (see StartProviderRunForCaller).
 func StartProviderRun(dataDir, workspaceID, providerName, model, prompt string) (*runRecord, error) {
+	return StartProviderRunForCaller(dataDir, workspaceID, providerName, model, prompt, "")
+}
+
+// StartProviderRunForCaller is StartProviderRun for a run started by caller, which
+// scopes the shared context prepended to the prompt so the run carries only memory
+// that principal could recall (WS-29b's reader rule).
+func StartProviderRunForCaller(dataDir, workspaceID, providerName, model, prompt, caller string) (*runRecord, error) {
 	snapshot, err := loadSnapshot(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
@@ -42,7 +50,7 @@ func StartProviderRun(dataDir, workspaceID, providerName, model, prompt string) 
 	if prompt == "" {
 		return nil, Invalid("prompt is required")
 	}
-	grounded := applyActiveContextToPrompt(dataDir, workspaceID, prompt)
+	grounded := applyActiveContextToPrompt(dataDir, workspaceID, prompt, caller)
 
 	// Resolve provider + model: explicit name, or task-typed routing.
 	chosenProvider, chosenModel := providerName, model

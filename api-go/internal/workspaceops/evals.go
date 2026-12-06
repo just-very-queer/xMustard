@@ -243,6 +243,10 @@ type EvalScenarioReplayRequest struct {
 	Instruction *string  `json:"instruction"`
 	RunbookID   *string  `json:"runbook_id"`
 	Planning    bool     `json:"planning"`
+	// Caller is the principal the replay's fresh runs are started for, set by the
+	// HTTP layer and never decoded from a client; it scopes the shared context each
+	// run's prompt carries (see RunRequest.Caller).
+	Caller string `json:"-"`
 }
 
 type EvalScenarioReplayResult struct {
@@ -424,6 +428,7 @@ func ReplayEvalScenarios(
 			EvalScenarioID:    &scenario.ScenarioID,
 			EvalReplayBatchID: ptr(batchID),
 			Planning:          request.Planning,
+			Caller:            request.Caller,
 		})
 		if err != nil {
 			return nil, err

@@ -208,6 +208,15 @@ peer invariant, so the API and the store agree on who is a peer.
   workspace-scoped write is never affected, so citing a run as provenance stays free.
   The principals are compared case-insensitively, and the key is read on every
   run-scoped write rather than cached.
+- The shared context prepended to a run prompt is read through the STARTING
+  principal's reader view (WS-29b), the same scope rule recall applies:
+  `applyActiveContextToPrompt` lists promoted entries with the starter as the reader,
+  so another principal's `private`, `dir`, `run` or `session` memory never appears in
+  a run's prompt, while the starter's own memory and workspace memory do. The routes
+  that start a run (`StartIssueRun`, `StartAgentQuery` and its provider path, an
+  eval-scenario replay) set the starter from the authenticated token; it is never
+  decoded from the request body. A path with no principal (open mode) carries
+  workspace-visible memory only.
 - Every memory write records its principal, owner and kind, the session and tool-call
   ids the transport sent (`X-Xmustard-Session-Id`, `X-Xmustard-Call-Id`: printable
   text, else 400; an id over 128 bytes is recorded as its prefix plus a digest, not
