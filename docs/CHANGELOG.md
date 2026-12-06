@@ -158,6 +158,15 @@ review are listed in [Status](STATUS.md#in-progress).
   reaches the operator on macOS now: it was filed under the canonical path on one side
   of a slot and the given path on the other, and a temporary directory is a symlink
   there.
+- Confined memory no longer reaches the wrong agent's run prompt. `applyActiveContextToPrompt`
+  now lists promoted context through the starting principal's reader view
+  (`ListContextEntries(..., reader)`), the same WS-29b scope rule recall applies, so a
+  run's prompt carries that principal's own private memory and workspace memory but
+  never another principal's `private`, `dir`, `run` or `session` memory. The starter is
+  bound from the authenticated token by the run routes (`request.Caller`), never from
+  the request body; a path with no principal (open mode) carries workspace-visible
+  memory only. `StartIssueRun`, `StartAgentQuery` (its CLI and provider paths) and an
+  eval-scenario replay all thread the caller.
 
 ## [0.1.1] - 2026-09-28
 
