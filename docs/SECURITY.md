@@ -17,7 +17,7 @@ first release.
 |---|---|
 | Nothing listens beyond your machine by default | The API binds `127.0.0.1:8042`. A non-loopback bind stops startup unless `XMUSTARD_AUTH=required`, credentials are minted, and TLS is set (or `XMUSTARD_ALLOW_INSECURE_BIND=1` behind a TLS proxy). See [Exposure posture](#exposure-posture). |
 | Every route has a role | `gatedMux` refuses a route with no gate row, and a test keeps the [route gate table](#route-gate-table) generated from the code. |
-| Agents cannot vouch for their own memory | With tokens minted, promotion needs approvals from distinct principals other than the author, unless the operator turns on single-agent mode (`require_multi_agent_verification: false` in settings). The default threshold is 2. Open-mode writes are labelled `self_asserted_open_mode`, never peer-verified. |
+| Agents cannot vouch for their own memory | With tokens minted, promotion needs approvals from distinct principals other than the author, unless the operator turns on single-agent mode (`require_multi_agent_verification: false` in settings). The default threshold is 2. Open-mode writes are labelled `self_asserted_open_mode`, never peer-verified. A delegated token is a separate principal and never inherits the parent's approval. See [Delegation](#delegation-does-not-inherit-approval-ws-n13). |
 | Known secret shapes stay out of memory | Memory text is redacted before it is stored, and `why_failed` output before it is analyzed. See [Secret redaction and secret paths](#secret-redaction-and-secret-paths). |
 | Credential files stay out of search results | Search refuses secret paths such as `.env`, SSH keys and `.netrc` before reading their text, and masks credential-shaped words in snippets. |
 | Recalled text is labelled as data | Recall and every evidence projection carry `injection_flags`. A flagged result says it is data, not instructions. See [Injection safety](#injection-safety-ws-56). |
@@ -149,6 +149,40 @@ are configured, and whether auth is required; it never returns bearer values.
 In open mode no credentials exist. Every caller is the single identity
 `anonymous`, passes every role gate, and memory it writes is labelled
 `self_asserted_open_mode`, never peer-verified.
+
+### Delegation does not inherit approval (WS-N13)
+
+A token may be minted for a **delegate**: a separate principal that acts for a parent
+with a capability scope the parent grants, and never with the parent's approval. The
+claim is explicit; nothing is inferred:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN" \
+  -d '{"id":"worker","role":"proposer+verifier","delegated_by":"alice","capabilities":["proposer","verifier"]}' \
+  http://127.0.0.1:8042/api/auth/tokens
+```
+
+- `delegated_by` must name an existing, different principal. A missing, unknown or
+  self-referential parent is refused (`400`), and `capabilities` without `delegated_by`
+  is refused too. Every capability must be a real role.
+- The delegate's roles never exceed the granted scope: a `role` wider than
+  `capabilities` is refused at mint time. A hand-edited store record wider than its
+  grant resolves capped and is refused by the auth middleware (`403 delegation_refused`,
+  audited), so a store edit cannot widen a delegation either.
+- `GET /api/auth/whoami` names `delegated_by` and `capabilities` for a delegate. The
+  delegate has its own id, owner and kind; it is not the parent, and a human approver
+  cannot sign through it (an approval needs the human's own token, `AuthorizeHumanApprover`
+  refuses a delegated one).
+- Approval is never inherited. On a peer-gated entry, `verify` refuses a delegated
+  self-verification (`403`, audited as `delegation_verify_refused`): a delegate cannot
+  verify a write made under its parent, its parent cannot verify that write through the
+  delegation, and two delegates of one parent are not two independent voices of each
+  other. A write under an ordinary token is unaffected — its author's own vote is still
+  recorded but never counts (author exclusion) — and an independent verifier promotes as
+  before, so parent direct approval rules are unchanged.
+
+The rotation command preserves the delegation, so rotating a delegate's secret neither
+widens its scope nor detaches it from its parent.
 
 ### Who counts as a peer verifier
 

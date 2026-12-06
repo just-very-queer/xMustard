@@ -384,6 +384,7 @@ func (c memoryCaller) actor() workspaceops.ContextActor {
 	}
 	if c.principal != nil {
 		a.Owner, a.Kind = c.principal.Owner, c.principal.Kind
+		a.DelegatedBy = c.principal.DelegatedBy
 	}
 	return a
 }
@@ -661,6 +662,20 @@ func authMiddleware(dataDir, mode string, next http.Handler) http.Handler {
 		}
 		if principal == nil {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// A delegated principal is a separate identity holding only the capability scope
+		// its parent granted (WS-N13). A stored record wider than the grant resolves
+		// capped and marked, and is refused here rather than served with widened access;
+		// approval is never inherited from the parent either way.
+		if principal.DelegationExceeded {
+			workspaceops.RecordAuthAudit(dataDir, workspaceops.AuthAuditEvent{
+				Action: workspaceops.ActionDelegationRefused, Actor: principal.ID,
+				Detail: "delegated by " + principal.DelegatedBy + ": stored role exceeds the granted capability scope",
+				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
+			})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "delegated token is wider than the capability scope its parent granted",
+				"reason": "delegation_refused"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey, principal)))

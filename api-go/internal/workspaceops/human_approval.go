@@ -123,6 +123,13 @@ func AuthorizeHumanApprover(dataDir, workspaceID, raw, source string) (HumanAppr
 	if p.PresenceOnly {
 		assurance = AssuranceUserPresence
 	}
+	// A delegated token is never the human approver whose presence the approval needs
+	// (WS-N13): the human signs, and a delegate of their token is a separate principal
+	// acting from wherever it runs. It resolves like any delegate, but not as an approver.
+	if p.DelegatedBy != "" {
+		return deny(p.ID, fmt.Sprintf("principal %q is delegated by %s; an approval needs the human's own token, not a delegate's",
+			p.ID, p.DelegatedBy))
+	}
 	return HumanApprover{Principal: *p, Assurance: assurance}, nil
 }
 
@@ -134,7 +141,8 @@ func (h HumanApprover) Label() string { return HumanApprovalLabel(ApprovalSurfac
 // reached from here.
 func (h HumanApprover) actor() ContextActor {
 	p := h.Principal
-	return ContextActor{ID: p.ID, Owner: p.Owner, Kind: p.Kind, SessionID: "xmustard-ops", Approval: h.Label()}
+	return ContextActor{ID: p.ID, Owner: p.Owner, Kind: p.Kind, SessionID: "xmustard-ops", Approval: h.Label(),
+		DelegatedBy: p.DelegatedBy}
 }
 
 // HumanVerdict casts the approver's outcome, approve or reject, on an entry's served
@@ -282,7 +290,7 @@ func HumanApprovalQueue(dataDir, workspaceID string, h HumanApprover, limit, bas
 			}
 			for i := range candidates {
 				c := candidates[i]
-				ok, err := q.consider(ctx, r, h, &c, distinct[i])
+				ok, err := q.consider(ctx, r, dataDir, h, &c, distinct[i])
 				if err != nil {
 					return err
 				}
@@ -352,7 +360,7 @@ func pendingRevisions(e govstore.Entry) []queueCandidate {
 // consider reports whether h may vote on c, filling its revision and votes, or counts
 // why not. distinct is the candidate's already-batched owner-distinct verdict
 // (WS-FIX-22b), so this reads nothing for it.
-func (q *ApprovalQueue) consider(ctx context.Context, r govstore.Reader, h HumanApprover,
+func (q *ApprovalQueue) consider(ctx context.Context, r govstore.Reader, dataDir string, h HumanApprover,
 	c *queueCandidate, distinct error) (bool, error) {
 	e, me := c.entry, h.Principal.ID
 	// An approver is deliberately a principal OTHER than the author, so the scope rule
@@ -383,6 +391,16 @@ func (q *ApprovalQueue) consider(ctx context.Context, r govstore.Reader, h Human
 		skip = skipSameOwner
 	case distinct != nil:
 		return false, distinct
+	}
+	if skip == "" && h.Principal.DelegatedBy != "" {
+		// A delegate of an approver token cannot sign (AuthorizeHumanApprover refuses it),
+		// but a direct caller can build such an approver: offer no vote the per-vote guard
+		// would refuse (WS-N13).
+		if err := checkDelegationDistinct(ctx, r, dataDir, e.WorkspaceID, e,
+			govstore.VoteInput{EntryID: e.ID, Revision: c.revision, Verdict: govstore.VerdictApprove},
+			ContextActor{ID: me, DelegatedBy: h.Principal.DelegatedBy}); err != nil {
+			skip = skipSameOwner
+		}
 	}
 	if skip != "" {
 		q.Skipped[skip]++
