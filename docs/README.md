@@ -36,6 +36,7 @@ Read these in order.
 | Release history | [Changelog](CHANGELOG.md) |
 | Tool-output reduction and assurance design, dated 2026-09-24; its status lines predate the release | [Context layer](CONTEXT_LAYER.md) |
 | Competitor comparison, dated 2026-09-24 | [Competitor parity](research/COMPETITOR_PARITY_2026-09-24.md); refresh first-party evidence before relying on it |
+| Lessons from t3code (how it drives Codex, Claude Code and other CLIs; startup, reconnection and edge-case testing), dated 2026-12-07 | [t3code lessons](research/T3CODE_LESSONS_2026-12-07.md) |
 
 ## History
 

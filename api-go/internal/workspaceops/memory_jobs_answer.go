@@ -78,6 +78,18 @@ func AnswerJob(ctx context.Context, dataDir, workspaceID string, in JobRequest) 
 	if len(decision) > maxJobDecisionLen {
 		return nil, fmt.Errorf("remember(op=job) decision is %d bytes, at most %d: %w", len(decision), maxJobDecisionLen, ErrInvalidInput)
 	}
+	// An answer is always a proposal, so it may only name a proposal op. The request
+	// reached here carrying op=job (that is what routed it), and Remember refuses "job"
+	// because job is not an op it can run; the op is rewritten to the proposal op below,
+	// so an explicit op here is either the same intent or something a job answer cannot
+	// do (an edit, a retire, a tier move), which is refused rather than run as a proposal.
+	if !in.Skip && in.Proposal != nil {
+		switch op := strings.ToLower(strings.TrimSpace(in.Proposal.Op)); op {
+		case "", RememberOpJob, "propose", "supersede":
+		default:
+			return nil, fmt.Errorf("remember(op=job) with a proposal proposes memory; op %q is not a proposal: %w", in.Proposal.Op, ErrInvalidInput)
+		}
+	}
 
 	var job govstore.Job
 	var lease govstore.Lease
@@ -116,6 +128,15 @@ func AnswerJob(ctx context.Context, dataDir, workspaceID string, in JobRequest) 
 	// and left pending for a distinct verifier.
 	if !in.Skip && in.Proposal != nil {
 		proposal := *in.Proposal
+		// The answer arrives as op=job (the route hands the request through as it read
+		// it), and Remember only runs propose, supersede, edit, retire, restore and tier.
+		// The answer is a proposal, so it is rewritten to the proposal op: supersede when
+		// it names entries to replace, propose otherwise. Removing this is what made every
+		// answer that carried a proposal fail with "op job is not ..." (WS-32a follow-up).
+		proposal.Op = "propose"
+		if len(proposal.Supersedes) > 0 {
+			proposal.Op = "supersede"
+		}
 		// A consolidation answer always waits for a distinct principal. The store would
 		// otherwise promote it on the agent's own word in single-agent mode, and the whole
 		// point of the queue is that the reasoning is the agent's while the decision to

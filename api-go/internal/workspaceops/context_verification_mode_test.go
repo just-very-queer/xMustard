@@ -67,7 +67,7 @@ func TestOpenModeProposalPromotesSelfAsserted(t *testing.T) {
 		t.Fatalf("active context mode counts = %v", m)
 	}
 	// run prompts inject promoted memory; a self-asserted fact must say so there too
-	if p := applyActiveContextToPrompt(dir, ws, "BASE"); !strings.Contains(p, "api base (self-asserted in open mode, not peer-verified): the api base is /api") {
+	if p := applyActiveContextToPrompt(dir, ws, "BASE", ""); !strings.Contains(p, "api base (self-asserted in open mode, not peer-verified): the api base is /api") {
 		t.Fatalf("prompt must tag the self-asserted entry, got %q", p)
 	}
 }
