@@ -93,8 +93,11 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./server/]
     reference:
       patch: references/service-port.patch
-    ground_truth_mode: reference
-    gold_reference: "ContextBench (EuniAI, arxiv 2602.05892) issue-to-edit-location methodology; this row's gold was written here and checked against the reference patch, so the citation is a reference, not proof"
+    # Own gold (OQ-N30): the gold is written and versioned here; ContextBench
+    # (arxiv 2602.05892) is the methodology this lane cites as a reference, not proof.
+    # A reference-mode row (mode: reference, gold_reference:) exists for external sets
+    # and is validated by the schema tests; none of the seed tasks adopts one.
+    ground_truth_mode: own
     granularity: symbol
     gold_files: [server/config.go]
     gold_symbols:
