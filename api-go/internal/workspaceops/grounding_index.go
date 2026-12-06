@@ -3,6 +3,7 @@ package workspaceops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"xmustard/api-go/internal/budget"
@@ -52,33 +53,62 @@ type GroundBaseline struct {
 	Held      string  `json:"held,omitempty"`
 }
 
+// build fills the index section. A workspace that does not resolve is an error — ground
+// cannot answer for it, and the route answers 404 — but past that point a failure is
+// the section's, not the call's: a core or git error on the drift or the working
+// changes leaves those members null and listed unknown with the reason, so an agent
+// still gets the runs, memory and session it asked for and can tell that the change
+// picture is missing rather than reading it as "nothing changed". Two failures stay
+// the call's own: the caller going away (the answer reaches nobody) and a refusal by
+// the memory governor (503 overloaded is the backpressure signal, and degrading it to
+// unknown would hide it).
 func (s *groundingIndex) build(ctx context.Context, dataDir, workspaceID string) ([]GroundingUnknown, error) {
+	if _, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID); err != nil {
+		return nil, err
+	}
 	awaitRegistrationBaseline(ctx, dataDir, workspaceID)
-	drift, err := WorkspaceDriftCtx(ctx, dataDir, workspaceID)
-	if err != nil {
-		return nil, err
+	indexFailure := func(err error) bool {
+		return err != nil && !errors.Is(err, budget.ErrOverloaded) && ctx.Err() == nil
 	}
-	// ground never waits for the heavy slot or another build: either holds the rebuild
-	// to a later call
-	drift, held := maintainBaseline(budget.WithoutHeavyWait(ctx), dataDir, workspaceID, drift, groundTrigger)
-	changesRaw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	s.changesRaw = changesRaw
 	var unknown []GroundingUnknown
+	drift, err := WorkspaceDriftCtx(ctx, dataDir, workspaceID)
+	switch {
+	case err == nil:
+		// ground never waits for the heavy slot or another build: either holds the rebuild
+		// to a later call
+		drift, held := maintainBaseline(budget.WithoutHeavyWait(ctx), dataDir, workspaceID, drift, groundTrigger)
+		if json.Valid(drift) {
+			s.Drift = drift
+		} else {
+			unknown = append(unknown, GroundingUnknown{Field: "drift", Reason: "drift result is not valid JSON"})
+		}
+		if u := s.fillBaseline(drift, held); u != nil {
+			unknown = append(unknown, *u)
+		}
+	case indexFailure(err):
+		reason := "drift failed: " + err.Error()
+		unknown = append(unknown, GroundingUnknown{Field: "drift", Reason: reason},
+			GroundingUnknown{Field: "baseline", Reason: reason})
+	default:
+		return nil, err
+	}
 	if u := s.buildCoverage(ctx, dataDir, workspaceID); u != nil {
 		unknown = append(unknown, *u)
 	}
-	if json.Valid(drift) {
-		s.Drift = drift
-	} else {
-		unknown = append(unknown, GroundingUnknown{Field: "drift", Reason: "drift result is not valid JSON"})
+	changesRaw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
+	switch {
+	case err == nil:
+		s.changesRaw = changesRaw
+		return append(unknown, s.buildChanges(changesRaw)...), nil
+	case indexFailure(err):
+		reason := "working changes failed: " + err.Error()
+		for _, f := range []string{"changed_files", "dirty_symbols", "contract_breaks"} {
+			unknown = append(unknown, GroundingUnknown{Field: f, Reason: reason})
+		}
+		return unknown, nil
+	default:
+		return nil, err
 	}
-	if u := s.fillBaseline(drift, held); u != nil {
-		unknown = append(unknown, *u)
-	}
-	return append(unknown, s.buildChanges(changesRaw)...), nil
 }
 
 // fillBaseline fills Baseline from drift; without a baseline it stays null and is

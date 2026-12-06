@@ -426,3 +426,36 @@ func fillNonZero(v reflect.Value) {
 		v.SetInt(1)
 	}
 }
+
+// A core failure in ground's index section answers 200 with the section in `unknown`,
+// not 500: the agent still gets the runs, memory and session, and a 500 made every
+// reconnect with a broken core useless instead of telling it what was missing.
+func TestGroundRouteDegradesAFailedCoreToUnknown(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XMUSTARD_DATA_DIR", dir)
+	seedCoreWorkspace(t, dir, "ws")
+	t.Setenv("XMUSTARD_CORE_BIN", writeScript(t, `echo "$1 $2: core unavailable" >&2
+exit 1
+`))
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
+	t.Cleanup(srv.Close)
+	code, body, ground := getGround(t, srv.URL+"/api/workspaces/ws/session-grounding")
+	if code != http.StatusOK {
+		t.Fatalf("ground answered %d, want 200 with the index section unknown: %s", code, body)
+	}
+	if ground["drift"] != nil || ground["baseline"] != nil || ground["changed_files"] != nil || ground["dirty_symbols"] != nil || ground["contract_breaks"] != nil {
+		t.Fatalf("a failed index section must wire null: %s", body)
+	}
+	var fields []string
+	for _, u := range ground["unknown"].([]any) {
+		fields = append(fields, u.(map[string]any)["field"].(string))
+	}
+	for _, f := range []string{"drift", "baseline", "changed_files", "dirty_symbols", "contract_breaks"} {
+		if !slices.Contains(fields, f) {
+			t.Fatalf("%s not listed unknown: %s", f, body)
+		}
+	}
+	if ground["summary"] == "" || ground["generated_at"] == "" {
+		t.Fatalf("the answer's other sections must survive: %s", body)
+	}
+}
