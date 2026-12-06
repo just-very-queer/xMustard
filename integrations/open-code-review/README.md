@@ -28,6 +28,13 @@ if auth is enabled); never give that credential to OCR. This imports evidence, n
 approval or a verified memory. Keep the OCR run and its model/provider accounting on the external
 line; xMustard receives only the permitted read-only MCP calls.
 
+For a large change, `xmustard-ops review plan <workspace_id> --base <base-ref>` (same
+`review` build) seals the change and partitions it at whole-file boundaries into
+deterministic chunks. It exists for a caller that wants the chunk plan, and runs no
+model itself: a chunk that fails transiently is retried once under a bounded backoff,
+a chunk that cannot fit is terminal and never retried, and the plan's verdict is
+complete only when every chunk succeeds.
+
 The authenticated MCP e2e in `scripts/e2e/mcp_concurrency.py` exercises eight independent
 Streamable HTTP clients against one API, verifies that a reader token can use the
 allowlisted read tools but cannot call `remember` or `verify`, and records the API's

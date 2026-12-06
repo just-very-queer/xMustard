@@ -66,6 +66,12 @@ option. It ships no NOTICE file and is a dependency of signal-hook, not a transl
 
 Design references (ideas only; no code, text or tests are copied from them):
 
+  pr-agent (https://github.com/qodo-ai/pr-agent), licensed under the MIT License.
+  Its FallbackEligibleError — separating a chunk that "won't fit" from one that
+  failed — informed the proposed deterministic chunk retry (WS-N11). The design is
+  expressed independently in api-go/internal/review/run.go; no code, text, prompts
+  or fixtures are copied, and pr-agent is not an xMustard runtime dependency.
+
   Jevgrep (https://github.com/dzhng/jevgrep), licensed under the MIT License;
   jegrep (https://github.com/can1357/jegrep), licensed under the MIT License; and
   jgrep (https://github.com/keltokhy/jgrep), licensed under the MIT License.
