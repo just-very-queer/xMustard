@@ -293,11 +293,13 @@ first-parent merge commit on `feat/parity-v2`.
   says what it did not scan, so a partial answer never reads as a complete one.
 - **WS-RT18** (`582bb797`): the Git index reader. The source identity, change tracking
   and the index scan read `.git/index` in-process and start no Git child that loads it;
-  their answers equal the Git path's. **WS-RT18b** (`a3ba7d2d`, then the scoped-listing
-  fix in this branch) reads a repository whose `core.ignorecase` is true — the
-  setting macOS reports — with Git's own path comparison, scoped listings and
-  `git diff HEAD` included, and refuses an index whose order does not match that
-  comparison by name.
+  their answers equal the Git path's. **WS-RT18b** (`a3ba7d2d`, then `2b76a8b1`) reads a
+  repository whose `core.ignorecase` is true — the setting macOS reports — with Git's
+  own path comparison, and refuses an index whose order does not match that comparison
+  by name. Its scoped listings and its changes against HEAD fold directory case, equal
+  to `git ls-files` and `git diff HEAD` asked with `:(icase)<dir>/`; plain `git ls-files`
+  and `git diff --raw --relative HEAD`, the forms the `git` source runs, answer empty
+  from a case-differing directory and so differ from it.
 - **WS-FIX-20c** (`fe1d74db`): the run wrapper's signal relay. SIGHUP and SIGTERM are
   relayed whatever their origin. SIGINT and SIGQUIT are relayed when a process sent them
   or when the child is outside the wrapper's process group, so a terminal Ctrl-C, which

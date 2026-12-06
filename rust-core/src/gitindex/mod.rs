@@ -164,7 +164,12 @@ pub fn falls_back(setting: Setting, git_dir: &Path) -> bool {
         && loaded_entries(git_dir).is_some_and(|n| predicted_git_bytes(n) <= GIT_LINE_BYTES)
 }
 
-/// A listing of the opened directory, as `git ls-files` run there gives it.
+/// A listing of the opened directory.
+///
+/// With `core.ignorecase` set, a scoped listing matches the directory case-insensitively,
+/// as `git ls-files` asked with `:(icase)<dir>/` lists it. Plain `git ls-files` run from
+/// a directory whose spelling differs from the index's compares that prefix byte-wise
+/// and lists nothing, so the `git` source differs from the reader for that shape.
 #[derive(Debug, Clone, Copy)]
 pub enum Listing<'a> {
     /// `ls-files -s`: every index entry (an unmerged path once per stage) with its mode.
@@ -315,6 +320,11 @@ fn list_git(
 /// `git diff --raw --no-renames --relative HEAD` for the directory `root` from
 /// `setting`'s source: every tracked path whose worktree differs from HEAD, with
 /// HEAD's mode and id. None when HEAD is unborn.
+///
+/// With `core.ignorecase` set, the directory scope is matched case-insensitively, as
+/// the same query asked with `:(icase)<dir>/` reports it. The plain form run from a
+/// directory whose spelling differs from the index's answers empty, so the `git` source
+/// differs from the reader there.
 pub fn head_changes_using(
     root: &Path,
     setting: Setting,

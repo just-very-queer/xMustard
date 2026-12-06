@@ -255,6 +255,11 @@ fn ignorecase_scoped_listings_fold_the_directory_case_like_git() {
     })
     .collect();
     assert_eq!(
+        want_tracked,
+        vec![(b"lib.rs".to_vec(), 0o100644)],
+        "the oracle must list the tracked path, not answer empty"
+    );
+    assert_eq!(
         reader_list(&scoped, Listing::Tracked),
         want_tracked,
         "scoped tracked listing through a case-differing directory"
@@ -275,6 +280,11 @@ fn ignorecase_scoped_listings_fold_the_directory_case_like_git() {
     .into_iter()
     .map(|path| under(&path))
     .collect();
+    assert_eq!(
+        want_untracked,
+        vec![b"new.rs".to_vec()],
+        "the oracle must list the untracked path, not answer empty"
+    );
     let got_untracked: Vec<Vec<u8>> = reader_list(&scoped, Listing::Untracked)
         .into_iter()
         .map(|(path, _)| path)
@@ -313,6 +323,13 @@ fn ignorecase_scoped_listings_fold_the_directory_case_like_git() {
         )
     })
     .collect();
+    assert_eq!(
+        want_changes.len(),
+        1,
+        "the oracle must report the change, not answer empty: {want_changes:?}"
+    );
+    assert_eq!(want_changes[0].0, b"lib.rs".to_vec());
+    assert_eq!(want_changes[0].1, 0o100644);
     let got_changes: Vec<(Vec<u8>, u32, String)> =
         gitindex::head_changes_using(&scoped, Setting::Reader)
             .unwrap()
