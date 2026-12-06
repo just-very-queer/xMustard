@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Edit-location coverage and precision over a versioned gold set (WS-N18, OQ-N30).
+
+Given issue text and the indexed repository, xMustard's ``symbolgraph edit-location``
+ranks candidate edit locations. This measures that stage at the EditLoc rung: a gold
+patch's changed lines are the gold span, and a candidate is *covered* when its
+``line_span`` intersects the gold path's gold lines and *precise* when it comes from a
+file the change touches. It reports coverage and precision at the top-k ladder and each
+answer's own `exact | lower_bound` marker, so a ``lower_bound`` that finds the change is
+reported as such rather than as proof.
+
+ContextBench (EuniAI/ContextBench, Apache-2.0, arXiv 2602.05892) is cited as the metric
+ladder this follows, **not** as the gold set. OQ-N30's default is a vendor-neutral,
+own/versioned gold; this file's ``editloc-gold/cases.json`` is that gold, checked in over
+the retrieval gate's fixture repository, so a regression is reproducible with no network
+fetch. No ContextBench code, data or fixture is read or copied. A larger ContextBench run
+stays an operator step, outside the measured tree, and is never a product claim.
+
+The stage is deterministic and model-free: the script runs the core twice on the first
+case and fails if the prediction differs.
+
+Internal measurement only: not competitor parity and not proof of task success. No model
+or provider calls.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+GOLD = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(GOLD, "..", ".."))
+CASES = os.path.join(GOLD, "editloc-gold", "cases.json")
+FIXTURE = os.path.join(GOLD, "gold", "repo")
+TOP_K = (1, 3, 5, 10)
+
+
+def run(cmd, cwd=None):
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def core_bin():
+    core = os.environ.get("XMUSTARD_CORE_BIN")
+    if not core:
+        rust = os.path.join(REPO_ROOT, "rust-core")
+        run(["cargo", "build", "--release", "--quiet", "--bin", "xmustard-core"], cwd=rust)
+        core = os.path.join(rust, "target", "release", "xmustard-core")
+    return core
+
+
+def predict(core, root, issue_text, limit):
+    out = run([core, "symbolgraph", "edit-location", f"--limit={limit}", root, "gold", issue_text]).stdout
+    return json.loads(out)
+
+
+def covered(candidate, gold):
+    """Whether one candidate lands on the gold change: same path, intersecting span."""
+    if candidate.get("path") != gold["path"]:
+        return False
+    span = candidate.get("line_span") or [0, 0]
+    lo, hi = gold["lines"]
+    return span[0] <= hi and lo <= span[1]
+
+
+def score(case, body, k):
+    top = (body.get("candidates") or [])[:k]
+    hits = sum(1 for c in top if covered(c, case["gold"]))
+    touched = set(case.get("touched_files") or [case["gold"]["path"]])
+    precise = sum(1 for c in top if c.get("path") in touched)
+    return hits, precise, len(top)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--report")
+    ap.add_argument("--keep", action="store_true")
+    args = ap.parse_args()
+    spec = json.load(open(CASES))
+    cases = spec["cases"]
+    coverage_min = spec["coverage_min"]
+    checks = []
+    results = {"ladder": {}, "cases": []}
+
+    def check(label, ok, detail=""):
+        checks.append({"check": label, "ok": bool(ok), "detail": detail})
+        print(f"[{'PASS' if ok else 'FAIL'}] {label}" + (f" — {detail}" if detail else ""), flush=True)
+
+    tmp = tempfile.mkdtemp(prefix="xm-editloc-")
+    try:
+        core = core_bin()
+        results["core"] = core
+        results["oracle"] = spec["oracle"]
+        root = os.path.join(tmp, "repo")
+        shutil.copytree(FIXTURE, root)
+        run(["git", "init", "-q"], cwd=root)
+        run(["git", "add", "-A"], cwd=root)
+        run(["git", "-c", "user.email=e2e@xmustard.invalid", "-c", "user.name=xmustard-e2e",
+             "commit", "-qm", "fixture"], cwd=root)
+        run([core, "index", "build", root])
+        check("the fixture repository indexes", os.path.exists(root), root)
+
+        for case in cases:
+            body = predict(core, root, case["issue_text"], max(TOP_K))
+            row = {
+                "id": case["id"],
+                "completeness": body.get("completeness"),
+                "total": body.get("total"),
+                "marker_lower_bound_expected": case.get("expect_lower_bound", False),
+            }
+            for k in TOP_K:
+                hits, precise, listed = score(case, body, k)
+                row[f"coverage@{k}"] = hits > 0
+                row[f"precision@{k}"] = round(precise / listed, 4) if listed else 1.0
+                ladder = results["ladder"].setdefault(str(k), {"cases": 0, "covered": 0, "precise": 0, "listed": 0})
+                ladder["cases"] += 1
+                ladder["covered"] += 1 if hits > 0 else 0
+                ladder["precise"] += precise
+                ladder["listed"] += listed
+            first = (body.get("candidates") or [{}])[0]
+            row["first_candidate"] = first.get("path")
+            row["first_candidate_hit"] = covered(first, case["gold"])
+            results["cases"].append(row)
+            if case.get("expect_lower_bound"):
+                check(f"{case['id']}: a region with no symbol reports lower_bound",
+                      body.get("completeness") == "lower_bound", f"{body.get('completeness')}")
+            # a page that cuts the candidate list is a lower bound, never an exact page
+            if body.get("completeness") == "exact" and (body.get("total") or 0) > len(body.get("candidates") or []):
+                check(f"{case['id']}: an exact answer is not silently capped", False, "total > listed")
+
+        top1 = results["ladder"].get("1", {"covered": 0, "cases": 0})
+        coverage_at_1 = top1["covered"] / max(top1["cases"], 1)
+        check(f"coverage@1 >= {coverage_min}", coverage_at_1 >= coverage_min,
+              f"{top1['covered']}/{top1['cases']} = {coverage_at_1:.3f}")
+        for k in TOP_K:
+            ladder = results["ladder"][str(k)]
+            ladder["coverage"] = round(ladder["covered"] / max(ladder["cases"], 1), 4)
+            ladder["precision"] = round(ladder["precise"] / max(ladder["listed"], 1), 4)
+
+        first = predict(core, root, cases[0]["issue_text"], max(TOP_K))
+        second = predict(core, root, cases[0]["issue_text"], max(TOP_K))
+        check("the same input is byte-identical without a model", first == second, f"equal={first == second}")
+        results["summary"] = {"coverage_min": coverage_min, "coverage@1": round(coverage_at_1, 4)}
+    except Exception as e:  # noqa: BLE001 - the report records the harness failure
+        check("harness completed without exception", False, repr(e))
+    finally:
+        if not args.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    passed = sum(1 for c in checks if c["ok"])
+    summary = {"suite": "editloc-gold", "passed": passed, "failed": len(checks) - passed, "checks": checks, **results}
+    if args.report:
+        with open(args.report, "w") as f:
+            json.dump(summary, f, indent=1)
+    print(json.dumps({k: summary[k] for k in ("suite", "passed", "failed")}))
+    return 1 if summary["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

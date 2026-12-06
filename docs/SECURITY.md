@@ -879,6 +879,10 @@ shows their text: the index lists a secret doc with the `secret_path` loss and n
 reads it, and a snippet read refuses a secret path before it opens the file. Snippet
 lines also mask credential-shaped words. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
+Edit-location prediction (`symbolgraph edit-location`, WS-N18) reads only `index.db` and
+never the working tree, so it cannot read a secret path's text: the index already lists
+a secret doc with the `secret_path` loss and holds no facts for it, and a candidate's
+path is the path the index recorded.
 
 ## Client hooks (WS-23)
 

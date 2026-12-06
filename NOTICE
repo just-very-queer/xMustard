@@ -66,6 +66,22 @@ option. It ships no NOTICE file and is a dependency of signal-hook, not a transl
 
 Design references (ideas only; no code, text or tests are copied from them):
 
+  ContextBench (https://github.com/EuniAI/ContextBench), licensed under the Apache
+  License, Version 2.0. Its published metric ladder — file, symbol, span (byte-interval
+  intersection) and EditLoc (gold-patch lines), with coverage and precision at a top-k
+  — informed the design of `symbolgraph edit-location` (WS-N18) and the internal
+  measurement in `scripts/bench/editloc_gold.py`. xMustard's own gold set
+  (`scripts/bench/editloc-gold/cases.json`) is vendor-neutral and checked in; no
+  ContextBench code, data, dataset or fixture is copied or read, and ContextBench is
+  not an xMustard runtime dependency. The report this row comes from cites it as the
+  metric ladder only, never as proof (OQ-N30).
+
+  Agentless (https://github.com/OpenAutoCoder/Agentless), licensed under the MIT
+  License. Its file→symbol→edit-location localization ladder informed the same
+  `symbolgraph edit-location` design: a candidate is a file, an owning symbol when the
+  index has one, and a line span. No Agentless code, prompts, fixtures or data are
+  copied, and Agentless is not an xMustard runtime dependency.
+
   Jevgrep (https://github.com/dzhng/jevgrep), licensed under the MIT License;
   jegrep (https://github.com/can1357/jegrep), licensed under the MIT License; and
   jgrep (https://github.com/keltokhy/jgrep), licensed under the MIT License.

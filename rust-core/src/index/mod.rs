@@ -47,6 +47,7 @@ pub mod cycles;
 pub mod detect_changes;
 pub mod docs;
 pub mod edges;
+pub mod editloc;
 pub mod envelope;
 pub mod extract;
 pub mod facts;

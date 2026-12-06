@@ -1,0 +1,646 @@
+//! Issue-to-edit-location prediction over the code index (WS-N18, PAR-RET-10).
+//!
+//! Given issue text and the indexed repository, rank candidate edit locations: for each
+//! one a path, the symbol that owns the region (when the index has one), its line span,
+//! a deterministic score and the reason it ranked. The stage reads **only** `index.db`
+//! (the chunk postings, the chunk rows and the symbol table): it never lists, stats or
+//! reads the working tree to discover a candidate, so an edit made after the index was
+//! written cannot be found here and the answer says so instead of pretending.
+//!
+//! Completeness is `exact` only when nothing in the answer could be hiding a candidate:
+//! the code index answered this read, it is at HEAD, its coverage is complete (no loss
+//! reasons and no envelope cut), no query term was dropped, every listed region has an
+//! indexed declaration, and the candidate cap did not fire. Every other state is
+//! `lower_bound` with a machine-readable `causes` list. That is OQ-N18's default:
+//! opt-in, and `lower_bound` unless completeness is proven; a partial list is a lower
+//! bound on the set of edit locations even when every region it lists is complete.
+//!
+//! The prediction is deterministic and model-free. Every order is a total order over
+//! values the index assigns (path, line, symbol name), the score is an integer, and no
+//! clock, hash seed or provider enters the prediction. The result envelope's
+//! `generated_at` and freshness age are the same observability timestamps every other
+//! indexed answer carries; the prediction members (`candidates`, `total`,
+//! `candidates_truncated`, `completeness`, `causes`, `query_terms`) are byte-identical
+//! for the same request.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use super::chunks;
+use super::fts;
+use super::namepath;
+use crate::symbolgraph::QuerySource;
+
+/// Candidates one answer lists (the cap the plan row pins).
+pub const MAX_CANDIDATES: usize = 20;
+/// Chunks the BM25 lane reads about before the candidates are deduplicated and capped.
+pub const LANE_POOL: usize = 60;
+/// Weight of one query term found in the candidate's symbol name.
+const NAME_TERM_WEIGHT: i64 = 30;
+/// Weight of one query term found in the candidate's path.
+const PATH_TERM_WEIGHT: i64 = 10;
+/// Bonus when the region's own text carries every query term (the FTS AND hit).
+const ALL_TERMS_BONUS: i64 = 25;
+
+/// One ranked edit location.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Candidate {
+    pub path: String,
+    /// The owning declaration's name path (`Container.name`), when the region has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// The declaration's kind (`Function`, `Method`, ...), when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// First and last line of the declaration, or of the chunk when it holds no
+    /// declaration.
+    pub line_span: [u32; 2],
+    /// Deterministic rank score; higher is better.
+    pub score: i64,
+    /// Why the candidate ranked: the strongest evidence first.
+    pub reasons: Vec<String>,
+    /// `symbol` when an indexed declaration covers the region, `chunk` otherwise.
+    pub granularity: &'static str,
+}
+
+/// The facts that decide [`classify`]. Every field is part of the answer, so the marker
+/// is a pure function of the answer it describes.
+#[derive(Debug, Clone, Copy)]
+pub struct Inputs {
+    /// The code index answered this read (not the legacy graph).
+    pub index_answered: bool,
+    /// The index's commit relation is current (it holds the tree at HEAD).
+    pub index_at_head: bool,
+    /// The index's coverage reports no loss reason and no envelope cut.
+    pub coverage_complete: bool,
+    /// Query terms past [`fts::MAX_TERMS`] that were not searched.
+    pub terms_dropped: usize,
+    /// The best-ranked region has no indexed declaration: the answer located a place to
+    /// edit but not the symbol that owns it, which is a lower bound on the location.
+    pub top_without_symbol: bool,
+    /// The BM25 pool itself was cut at [`LANE_POOL`], so chunks past it were never
+    /// ranked: more candidates may exist than the pool looked at.
+    pub pool_cut: bool,
+    /// More candidates existed than the page and the cap list.
+    pub truncated: bool,
+}
+
+impl Inputs {
+    /// The facts of a read that has not reached the index yet: every cause but the
+    /// ones only an index can have.
+    pub fn without_index() -> Inputs {
+        Inputs {
+            index_answered: false,
+            index_at_head: false,
+            coverage_complete: false,
+            terms_dropped: 0,
+            top_without_symbol: false,
+            pool_cut: false,
+            truncated: false,
+        }
+    }
+}
+
+/// `exact | lower_bound` for one answer, with the causes that made it a lower bound.
+/// Pure and total: the same inputs always give the same marker and the same ordered
+/// causes, so the marker cannot drift from the answer it describes.
+pub fn classify(inputs: &Inputs) -> (&'static str, Vec<String>) {
+    let mut causes = Vec::new();
+    if !inputs.index_answered {
+        causes.push(namepath::NEEDS_INDEX.to_string());
+    }
+    if inputs.index_answered && !inputs.index_at_head {
+        causes.push(
+            "the index is not at HEAD, so a region changed since it was written is not \
+             searched as it reads now"
+                .to_string(),
+        );
+    }
+    if inputs.index_answered && !inputs.coverage_complete {
+        causes.push(
+            "the index reports coverage losses, so a region it could not read is not searched"
+                .to_string(),
+        );
+    }
+    if inputs.terms_dropped > 0 {
+        causes.push(format!(
+            "{} query term(s) past the first {} were not searched",
+            inputs.terms_dropped,
+            fts::MAX_TERMS
+        ));
+    }
+    if inputs.top_without_symbol {
+        causes.push(
+            "the best-ranked region has no indexed declaration: the answer is a lower bound \
+             on the edit location, not a located symbol"
+                .to_string(),
+        );
+    }
+    if inputs.pool_cut {
+        causes.push(format!(
+            "the ranked pool is bounded at {LANE_POOL} chunks, so a matching region past it              was never ranked"
+        ));
+    }
+    if inputs.truncated {
+        causes.push(format!(
+            "more candidates exist than the cap of {MAX_CANDIDATES} lists"
+        ));
+    }
+    (
+        if causes.is_empty() {
+            "exact"
+        } else {
+            "lower_bound"
+        },
+        causes,
+    )
+}
+
+/// Issue text as the lane tokenizes it: every alphanumeric run lowercased, plus its
+/// camelCase/snake_case subtokens, without repeats, in sorted order (one total order,
+/// not the query's own).
+fn query_tokens(issue_text: &str) -> Vec<String> {
+    let mut out: Vec<String> = fts::query_terms(issue_text);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The token set of one short string, as FTS indexes it.
+fn token_set(text: &str) -> BTreeSet<String> {
+    let mut raw = String::new();
+    chunks::tokenize_into(text, &mut raw);
+    raw.split_whitespace().map(str::to_string).collect()
+}
+
+/// One candidate as it accumulates over the chunks that share its key.
+struct Ranked {
+    path: String,
+    decl: Option<fts::Decl>,
+    qualified: String,
+    span: [u32; 2],
+    score: i64,
+    reasons: Vec<String>,
+    rank: usize,
+}
+
+/// One answer's ranked candidates and the facts that decide its completeness marker:
+/// how many candidates were ranked, whether the top-ranked one has an indexed
+/// declaration, and whether the BM25 pool itself was cut.
+struct RankedAnswer {
+    candidates: Vec<Candidate>,
+    total: usize,
+    top_without_symbol: bool,
+    pool_cut: bool,
+}
+
+/// The ordered candidates of `issue_text` over `conn`'s index, with the pool facts.
+fn rank(conn: &rusqlite::Connection, issue_text: &str) -> rusqlite::Result<RankedAnswer> {
+    let terms = query_tokens(issue_text);
+    if terms.is_empty() {
+        return Ok(RankedAnswer {
+            candidates: Vec::new(),
+            total: 0,
+            top_without_symbol: false,
+            pool_cut: false,
+        });
+    }
+    let lanes = fts::lanes(conn, &terms, None, LANE_POOL, 0, None, false)?;
+    // The lane returns at most LANE_POOL rows; a full pool means the lanes may have had
+    // more, so the pool is a sample and never a complete census of matching chunks.
+    let pool_cut = lanes.code.len() >= LANE_POOL;
+    let mut by_key: BTreeMap<String, Ranked> = BTreeMap::new();
+    for (rank, hit) in lanes.code.iter().enumerate() {
+        let key = match &hit.decl {
+            Some(decl) => format!("uid:{}", decl.uid),
+            None => format!(
+                "chunk:{}:{}:{}",
+                hit.loc.path, hit.loc.start_line, hit.loc.end_line
+            ),
+        };
+        let name_tokens = match &hit.decl {
+            Some(decl) => token_set(&decl.name),
+            None => BTreeSet::new(),
+        };
+        let path_tokens = token_set(&hit.loc.path);
+        let name_hits = terms.iter().filter(|t| name_tokens.contains(*t)).count();
+        let path_hits = terms.iter().filter(|t| path_tokens.contains(*t)).count();
+        let bonus = if hit.all_terms { ALL_TERMS_BONUS } else { 0 };
+        let score = (name_hits as i64) * NAME_TERM_WEIGHT
+            + (path_hits as i64) * PATH_TERM_WEIGHT
+            + bonus
+            + (LANE_POOL - rank) as i64;
+        let mut reasons = Vec::new();
+        if name_hits > 0 {
+            reasons.push(format!("the symbol name matches {name_hits} query term(s)"));
+        }
+        if path_hits > 0 {
+            reasons.push(format!("the path matches {path_hits} query term(s)"));
+        }
+        if hit.all_terms {
+            reasons.push("the region's text carries every query term".to_string());
+        }
+        if reasons.is_empty() {
+            reasons.push("the region's text matches a query term".to_string());
+        }
+        if hit.decl.is_none() {
+            reasons.push("no indexed declaration covers this region".to_string());
+        }
+        let span = match &hit.decl {
+            Some(decl) => [decl.start_line, decl.end_line],
+            None => [hit.loc.start_line, hit.loc.end_line],
+        };
+        match by_key.get_mut(&key) {
+            Some(existing) if score <= existing.score => {}
+            Some(existing) => {
+                existing.score = score;
+                existing.reasons = reasons;
+                existing.rank = rank;
+                existing.span = span;
+            }
+            None => {
+                by_key.insert(
+                    key,
+                    Ranked {
+                        path: hit.loc.path.clone(),
+                        decl: hit.decl.clone(),
+                        qualified: String::new(),
+                        span,
+                        score,
+                        reasons,
+                        rank,
+                    },
+                );
+            }
+        }
+    }
+    // Resolve each declaration's name path from the symbol table, keyed by UID.
+    let mut resolved: Vec<Ranked> = Vec::with_capacity(by_key.len());
+    {
+        let mut stmt = conn.prepare_cached("SELECT qualified_name FROM symbols WHERE uid = ?1")?;
+        for mut row in by_key.into_values() {
+            if let Some(decl) = &row.decl {
+                row.qualified = stmt
+                    .query_row([&decl.uid], |r| r.get::<_, String>(0))
+                    .unwrap_or_else(|_| decl.name.clone());
+            }
+            resolved.push(row);
+        }
+    }
+    resolved.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.span[0].cmp(&b.span[0]))
+            .then_with(|| a.span[1].cmp(&b.span[1]))
+            .then_with(|| a.qualified.cmp(&b.qualified))
+            .then_with(|| a.rank.cmp(&b.rank))
+    });
+    let total = resolved.len();
+    let top_without_symbol = resolved.first().is_some_and(|row| row.decl.is_none());
+    resolved.truncate(MAX_CANDIDATES);
+    let candidates: Vec<Candidate> = resolved
+        .into_iter()
+        .map(|row| {
+            let granularity = if row.decl.is_some() {
+                "symbol"
+            } else {
+                "chunk"
+            };
+            Candidate {
+                path: row.path,
+                symbol: row
+                    .decl
+                    .as_ref()
+                    .map(|_| row.qualified.clone())
+                    .filter(|q| !q.is_empty()),
+                kind: row.decl.as_ref().map(|d| d.kind.clone()),
+                line_span: row.span,
+                score: row.score,
+                reasons: row.reasons,
+                granularity,
+            }
+        })
+        .collect();
+    Ok(RankedAnswer {
+        candidates,
+        total,
+        top_without_symbol,
+        pool_cut,
+    })
+}
+
+/// `edit-location`: the ranked, capped, deterministic edit-location answer for one
+/// issue text over the code index that answers `src`.
+///
+/// `limit` is the page size, clamped to `1..=MAX_CANDIDATES`. A limit below the number
+/// of candidates reports `candidates_truncated` and a `lower_bound`, because the list
+/// is then a page of the set rather than the set.
+pub fn answer(
+    src: &QuerySource,
+    workspace_id: &str,
+    issue_text: &str,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let limit = limit.clamp(1, MAX_CANDIDATES);
+    let terms = query_tokens(issue_text);
+    let mut out = serde_json::json!({
+        "workspace_id": workspace_id,
+        "query": issue_text,
+        "query_terms": terms,
+    });
+    let Some(opened) = src.index() else {
+        let (completeness, causes) = classify(&Inputs::without_index());
+        out["candidates"] = serde_json::json!([]);
+        out["total"] = 0.into();
+        out["candidates_truncated"] = false.into();
+        out["completeness"] = completeness.into();
+        out["causes"] = serde_json::json!(causes);
+        out["degradations"] = serde_json::json!([namepath::NEEDS_INDEX]);
+        namepath::envelope(&mut out, src, workspace_id, []);
+        return Ok(out);
+    };
+    let snap = &opened.snapshot;
+    let ranked = snap
+        .with_text(|conn| rank(conn, issue_text))
+        .map_err(|e| format!("edit-location: {e}"))?;
+    let coverage = opened.coverage();
+    let (completeness, causes) = if terms.is_empty() {
+        (
+            "lower_bound",
+            vec!["the issue text names no searchable term, so nothing was searched".to_string()],
+        )
+    } else {
+        classify(&Inputs {
+            index_answered: true,
+            index_at_head: opened.relation.status == super::envelope::Status::Current,
+            coverage_complete: coverage.complete && !coverage.truncated,
+            terms_dropped: fts::terms_dropped(issue_text),
+            top_without_symbol: ranked.top_without_symbol,
+            pool_cut: ranked.pool_cut,
+            truncated: ranked.total > limit,
+        })
+    };
+    let shown = &ranked.candidates[..ranked.candidates.len().min(limit)];
+    let paths: Vec<&str> = shown.iter().map(|c| c.path.as_str()).collect();
+    out["candidates"] = serde_json::to_value(shown).map_err(|e| e.to_string())?;
+    out["total"] = ranked.total.into();
+    out["candidates_truncated"] = (ranked.total > limit).into();
+    out["completeness"] = completeness.into();
+    out["causes"] = serde_json::json!(causes);
+    namepath::envelope(&mut out, src, workspace_id, paths);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::config::IndexConfig;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repo(files: &[(&str, &str)]) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        for (rel, content) in files {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, content).unwrap();
+        }
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "user.email", "t@t"]);
+        git(dir.path(), &["config", "user.name", "t"]);
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "c"]);
+        dir
+    }
+
+    fn indexed(files: &[(&str, &str)]) -> TempDir {
+        let dir = repo(files);
+        let cfg = IndexConfig::load(dir.path()).unwrap();
+        crate::index::build(dir.path(), &cfg).unwrap();
+        dir
+    }
+
+    fn run(dir: &TempDir, text: &str, limit: usize) -> serde_json::Value {
+        let src = crate::symbolgraph::query_source_for(dir.path(), "ws", None);
+        answer(&src, "ws", text, limit).unwrap()
+    }
+
+    /// The prediction members, which must not depend on a clock.
+    fn prediction(v: &serde_json::Value) -> String {
+        serde_json::json!({
+            "candidates": v["candidates"],
+            "total": v["total"],
+            "candidates_truncated": v["candidates_truncated"],
+            "completeness": v["completeness"],
+            "causes": v["causes"],
+            "query_terms": v["query_terms"],
+        })
+        .to_string()
+    }
+
+    const RETRY: &str = "package store\n\nimport \"time\"\n\n// RetryWithBackoff calls fn until it succeeds.\nfunc RetryWithBackoff(attempts int, base time.Duration, fn func() error) error {\n\tvar err error\n\tdelay := base\n\tfor i := 0; i < attempts; i++ {\n\t\tif err = fn(); err == nil {\n\t\t\treturn nil\n\t\t}\n\t\ttime.Sleep(delay)\n\t\tdelay *= 2\n\t}\n\treturn err\n}\n";
+
+    #[test]
+    fn the_same_request_has_a_byte_identical_prediction() {
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let first = prediction(&run(&dir, "RetryWithBackoff exponential backoff", 10));
+        let second = prediction(&run(&dir, "RetryWithBackoff exponential backoff", 10));
+        assert_eq!(first, second, "the no-model path must be byte-identical");
+    }
+
+    #[test]
+    fn a_listed_region_without_a_symbol_is_a_lower_bound() {
+        // A file with no declaration at all: its only chunk is a gap chunk.
+        let dir = indexed(&[("scripts/run.py", "import os\nimport sys\n")]);
+        let out = run(&dir, "import os sys", 10);
+        let candidates = out["candidates"].as_array().unwrap();
+        assert!(
+            !candidates.is_empty(),
+            "the gap chunk is still a location: {out}"
+        );
+        assert_eq!(candidates[0]["granularity"], "chunk");
+        assert_eq!(out["completeness"], "lower_bound", "{out}");
+        let causes = out["causes"].as_array().unwrap();
+        assert!(
+            causes
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("has no indexed declaration")),
+            "a cause must name the unsymboled region: {out}"
+        );
+    }
+
+    #[test]
+    fn a_complete_index_at_head_with_a_covering_symbol_is_exact() {
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let out = run(&dir, "RetryWithBackoff", 10);
+        assert_eq!(out["completeness"], "exact", "{out}");
+        assert_eq!(out["causes"], serde_json::json!([]));
+        let first = &out["candidates"][0];
+        assert_eq!(first["path"], "store/retry.go");
+        assert_eq!(first["granularity"], "symbol");
+        assert_eq!(first["line_span"], serde_json::json!([5, 17]));
+    }
+
+    #[test]
+    fn the_candidate_cap_is_pinned_and_a_page_that_cuts_says_so() {
+        let files: Vec<(String, String)> = (0..(MAX_CANDIDATES + 5))
+            .map(|i| {
+                (
+                    format!("pkg/f{i:02}.go"),
+                    format!("package pkg\n\nfunc reconcile{i:02}() error {{ return nil }}\n"),
+                )
+            })
+            .collect();
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let dir = indexed(&borrowed);
+        let out = run(&dir, "reconcile", 10);
+        assert_eq!(out["candidates"].as_array().unwrap().len(), 10);
+        assert_eq!(out["candidates_truncated"], true, "{out}");
+        assert_eq!(out["completeness"], "lower_bound");
+        let full = run(&dir, "reconcile", MAX_CANDIDATES);
+        assert_eq!(full["candidates"].as_array().unwrap().len(), MAX_CANDIDATES);
+        assert_eq!(full["total"], MAX_CANDIDATES + 5, "{full}");
+        assert!(full["candidates_truncated"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn candidates_are_never_discovered_from_the_working_tree() {
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let before = prediction(&run(&dir, "RetryWithBackoff backoff", 10));
+        // Delete the source file: the index still holds the facts, so the prediction is
+        // unchanged. A stage that scanned the tree would lose its candidate here.
+        fs::remove_file(dir.path().join("store/retry.go")).unwrap();
+        let after = prediction(&run(&dir, "RetryWithBackoff backoff", 10));
+        assert_eq!(before, after, "the stage may not read the working tree");
+    }
+
+    #[test]
+    fn a_repository_without_an_index_never_claims_zero_exact() {
+        let dir = repo(&[("store/retry.go", RETRY)]);
+        let src = crate::symbolgraph::query_source_for(dir.path(), "ws", None);
+        let out = answer(&src, "ws", "RetryWithBackoff", 10).unwrap();
+        assert_eq!(out["completeness"], "lower_bound", "{out}");
+        assert!(
+            out["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("needs the code index")),
+            "{out}"
+        );
+        assert!(out.get("degradations").is_some(), "{out}");
+    }
+
+    #[test]
+    fn an_empty_issue_text_is_not_a_complete_search() {
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let out = run(&dir, "   ", 10);
+        assert_eq!(out["candidates"].as_array().unwrap().len(), 0);
+        assert_eq!(out["completeness"], "lower_bound", "{out}");
+    }
+
+    #[test]
+    fn completeness_is_lower_bound_for_every_incomplete_input() {
+        let complete = Inputs {
+            index_answered: true,
+            index_at_head: true,
+            coverage_complete: true,
+            terms_dropped: 0,
+            top_without_symbol: false,
+            pool_cut: false,
+            truncated: false,
+        };
+        assert_eq!(classify(&complete).0, "exact");
+        for (label, inputs) in [
+            ("no index", Inputs::without_index()),
+            (
+                "behind HEAD",
+                Inputs {
+                    index_at_head: false,
+                    ..complete
+                },
+            ),
+            (
+                "coverage losses",
+                Inputs {
+                    coverage_complete: false,
+                    ..complete
+                },
+            ),
+            (
+                "dropped terms",
+                Inputs {
+                    terms_dropped: 3,
+                    ..complete
+                },
+            ),
+            (
+                "unsymboled top region",
+                Inputs {
+                    top_without_symbol: true,
+                    ..complete
+                },
+            ),
+            (
+                "cut pool",
+                Inputs {
+                    pool_cut: true,
+                    ..complete
+                },
+            ),
+            (
+                "truncated page",
+                Inputs {
+                    truncated: true,
+                    ..complete
+                },
+            ),
+        ] {
+            let (marker, causes) = classify(&inputs);
+            assert_eq!(marker, "lower_bound", "{label}");
+            assert!(!causes.is_empty(), "{label} must name its cause");
+        }
+    }
+
+    #[test]
+    fn a_cause_set_is_ordered_and_never_repeats() {
+        let (_, causes) = classify(&Inputs {
+            index_answered: true,
+            index_at_head: false,
+            coverage_complete: false,
+            terms_dropped: 2,
+            top_without_symbol: true,
+            pool_cut: true,
+            truncated: true,
+        });
+        assert_eq!(causes.len(), 6, "{causes:?}");
+        let mut seen = BTreeSet::new();
+        for cause in &causes {
+            assert!(seen.insert(cause), "duplicate cause {cause}");
+        }
+        assert!(causes[0].contains("not at HEAD"));
+        assert!(causes[4].contains("bounded at"));
+        assert!(causes[5].contains("cap of 20"));
+    }
+}

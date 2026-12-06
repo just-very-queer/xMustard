@@ -52,6 +52,7 @@ called symbolgraph cluster-of
 called symbolgraph clusters
 called symbolgraph context
 called symbolgraph coverage
+called symbolgraph edit-location
 called symbolgraph find-symbol
 called symbolgraph hotspots
 called symbolgraph impact

@@ -1011,16 +1011,17 @@ fn run_changetrack_command(mut args: Args) -> CmdResult {
 /// `symbolgraph <build|hotspots|blast-radius|...> ...` — the semantic symbol graph.
 /// The read-only queries run on the code index's snapshot when the root has an index
 /// (resident when serving) and on the legacy graph otherwise (see
-/// `symbolgraph::query_source`); impact, impact-file, trace, changes and cluster-of carry
-/// freshness and coverage. `--name=value` flags lead the positional arguments (after
-/// `--identity-key`), so a symbol that looks like a flag is never read as one.
+/// `symbolgraph::query_source`); impact, impact-file, trace, changes, cluster-of and
+/// edit-location carry freshness and coverage. `--name=value` flags lead the positional
+/// arguments (after `--identity-key`), so a symbol that looks like a flag is never read
+/// as one.
 fn run_symbolgraph_command(mut args: Args) -> CmdResult {
     use xmustard_core::index::{detect_changes, impact, trace};
     use xmustard_core::symbolgraph as sg;
 
     let sub = need(
         &mut args,
-        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|trace|changes|resolve|blast-radius|find-symbol|overview|context> [--identity-key=K] [--name=value ...] ...",
+        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|trace|changes|resolve|blast-radius|find-symbol|overview|context|edit-location> [--identity-key=K] [--name=value ...] ...",
     )?;
     let (key, args) = identity_flag(args);
     let mut rest: Vec<String> = args.collect();
@@ -1037,7 +1038,14 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
     let bad_flag = |e: String| CmdError::new(2, format!("symbolgraph {sub}: {e}"));
     let takes_flags = matches!(
         sub.as_str(),
-        "impact" | "trace" | "changes" | "find-symbol" | "overview" | "context" | "occurrences"
+        "impact"
+            | "trace"
+            | "changes"
+            | "find-symbol"
+            | "overview"
+            | "context"
+            | "occurrences"
+            | "edit-location"
     );
     if !takes_flags && !flags.is_empty() {
         return Err(bad_flag(format!(
@@ -1259,6 +1267,19 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                 .map_err(|e| CmdError::new(2, e))?,
             )
         }
+        "edit-location" => {
+            // issue-to-edit-location prediction (WS-N18, PAR-RET-10): the ranked,
+            // capped, deterministic candidates over the code index for one issue text
+            use xmustard_core::index::editloc;
+            let u = usage(" <issue_text> (flag: limit)");
+            let parsed = NavFlags::parse(&flags, &["limit"], &u)?;
+            let root = need(&mut args, &u)?;
+            let ws = need(&mut args, &u)?;
+            let issue_text = need(&mut args, &u)?;
+            let limit = parsed.num("limit", editloc::MAX_CANDIDATES as u32, &u)? as usize;
+            let src = source(&root, &ws);
+            json(&editloc::answer(&src, &ws, &issue_text, limit).map_err(|e| CmdError::new(2, e))?)
+        }
         "occurrences" => {
             // impact op= (WS-59d, PAR-IMP-03): the symbol-level occurrences of a name
             use xmustard_core::index::occurrences;
@@ -1396,6 +1417,7 @@ mod tests {
         ("symbolgraph", &["find-symbol"]),
         ("symbolgraph", &["overview"]),
         ("symbolgraph", &["context"]),
+        ("symbolgraph", &["edit-location"]),
         ("symbolgraph", &["resolve"]),
         ("changetrack", &["fingerprint"]),
         ("changetrack", &["drift"]),
