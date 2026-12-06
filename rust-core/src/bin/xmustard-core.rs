@@ -790,7 +790,7 @@ fn run_goal_command(mut args: Args) -> CmdResult {
 
     let sub = need(
         &mut args,
-        "xmustard-core goal <list|get|create|iterate|status|ledger|context|lint> ...",
+        "xmustard-core goal <list|get|create|iterate|status|approve|ledger|context|lint> ...",
     )?;
     match sub.as_str() {
         "list" => {
@@ -836,6 +836,33 @@ fn run_goal_command(mut args: Args) -> CmdResult {
                 "iteration": record,
                 "slop": report,
             }))
+        }
+        "approve" => {
+            let usage = "xmustard-core goal approve <data_dir> <workspace_id> <goal_id> <approval_json_path>";
+            let data_dir = need(&mut args, usage)?;
+            let workspace_id = need(&mut args, usage)?;
+            let goal_id = need(&mut args, usage)?;
+            let approval_path = need(&mut args, usage)?;
+            let request: serde_json::Value = read_json_request(&approval_path)?;
+            let approval: goal::GoalApproval =
+                serde_json::from_value(request.get("approval").cloned().unwrap_or_default())
+                    .map_err(|err| {
+                        CmdError::failed(format!("goal: failed to decode approval: {err}"))
+                    })?;
+            let note = request
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let record = goal::approve_goal(
+                Path::new(&data_dir),
+                &workspace_id,
+                &goal_id,
+                &approval,
+                &note,
+            )
+            .map_err(goal_fail)?;
+            json(&record)
         }
         "status" => {
             let usage = "xmustard-core goal status <data_dir> <workspace_id> <goal_id> <status> [skip_reason]";

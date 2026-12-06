@@ -27,7 +27,9 @@ function goalSummary(goal: GoalRecord | null) {
   if (!goal) return 'No goal selected.'
   const criteria = goal.acceptance_criteria?.length ?? 0
   const evidence = goal.evidence?.length ?? 0
-  return `${goal.status} · ${criteria} criteria · ${evidence} evidence records`
+  // A skipped or timed-out verification is unverified and never a pass (WS-N27).
+  const verification = goal.verification_status ? ` · ${goal.verification_status}` : ''
+  return `${goal.status}${verification} · ${criteria} criteria · ${evidence} evidence records`
 }
 
 export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }: Props) {

@@ -179,4 +179,87 @@ func TestReadVerificationOutcomesReturnsObservedAndDeclaredOnlyTruth(t *testing.
 	if declaredOnlyItem.Observed.CommandExecuted != nil || declaredOnlyItem.Observed.RunID != nil {
 		t.Fatalf("declared-only target should not invent execution truth: %#v", declaredOnlyItem.Observed)
 	}
+	if declaredOnlyItem.Observed.Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a never-observed target must be unverified, got %q", declaredOnlyItem.Observed.Outcome)
+	}
+	if profileItem.Observed.Outcome != rustcore.VerificationOutcomePass {
+		t.Fatalf("a passed profile must report pass, got %q", profileItem.Observed.Outcome)
+	}
+}
+
+// WS-N27: a timed-out verification execution is unverified, never a pass, and
+// an older record with no outcome is unverified too (OQ-N27 default).
+func TestVerificationOutcomeTimedOutIsUnverified(t *testing.T) {
+	dataDir, workspaceID, repoRoot := writeSemanticIndexFixture(t)
+	profileID := "backend-pytest"
+	issueID := "P0_25M03_001"
+	createdAt := "2026-05-07T12:34:56Z"
+
+	if err := saveVerificationProfiles(dataDir, workspaceID, []verificationProfileRecord{{
+		ProfileID:         profileID,
+		WorkspaceID:       workspaceID,
+		Name:              "Backend pytest",
+		TestCommand:       "pytest -q",
+		MaxRuntimeSeconds: 120,
+		CreatedAt:         createdAt,
+		UpdatedAt:         createdAt,
+	}}); err != nil {
+		t.Fatalf("save verification profiles: %v", err)
+	}
+	history := []rustcore.VerificationProfileResult{{
+		ProfileID:   profileID,
+		WorkspaceID: workspaceID,
+		ExecutionID: "vpr_timeout0001",
+		IssueID:     stringPtr(issueID),
+		Attempts: []rustcore.VerificationCommandResult{{
+			Command:   "pytest -q",
+			Cwd:       repoRoot,
+			Success:   false,
+			TimedOut:  true,
+			Outcome:   rustcore.VerificationOutcomeUnverified,
+			CreatedAt: createdAt,
+		}},
+		AttemptCount: 1,
+		Success:      false,
+		Outcome:      rustcore.VerificationOutcomeUnverified,
+		CreatedAt:    createdAt,
+	}}
+	if err := saveVerificationProfileHistory(dataDir, workspaceID, history); err != nil {
+		t.Fatalf("save verification profile history: %v", err)
+	}
+
+	registry, err := ReadVerificationOutcomes(dataDir, workspaceID)
+	if err != nil {
+		t.Fatalf("read verification outcomes: %v", err)
+	}
+	var item *VerificationOutcomeRecord
+	for idx := range registry.Items {
+		if registry.Items[idx].Target.ProfileID != nil && *registry.Items[idx].Target.ProfileID == profileID {
+			item = &registry.Items[idx]
+		}
+	}
+	if item == nil {
+		t.Fatalf("missing profile-backed outcome: %#v", registry.Items)
+	}
+	if item.Observed.Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a timed-out execution must be unverified, got %q", item.Observed.Outcome)
+	}
+	if item.Observed.TimedOut == nil || !*item.Observed.TimedOut {
+		t.Fatalf("the timed-out flag should be preserved: %#v", item.Observed)
+	}
+
+	// An older record with no outcome field derives unverified from its flags:
+	// never a pass, and a timeout reads unverified even if success was recorded.
+	if got := rustcore.NormalizeVerificationOutcome("", false, true); got != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("empty outcome with a timeout should be unverified, got %q", got)
+	}
+	if got := rustcore.NormalizeVerificationOutcome("", true, false); got != rustcore.VerificationOutcomePass {
+		t.Fatalf("empty outcome with success should derive pass, got %q", got)
+	}
+	if got := rustcore.NormalizeVerificationOutcome("bogus", true, false); got != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("an unknown outcome must never read as pass, got %q", got)
+	}
+	if got := rustcore.NormalizeVerificationOutcome("pass", true, true); got != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a timed-out pass must read unverified, got %q", got)
+	}
 }

@@ -71,6 +71,9 @@ func TestGoalLifecycleEvidenceGateAndContext(t *testing.T) {
 	if completed.Status != GoalStatusComplete || completed.CompletedAt == nil {
 		t.Fatalf("goal not completed: %#v", completed)
 	}
+	if completed.VerificationStatus != GoalVerificationPass {
+		t.Fatalf("a passing verification should report pass, got %q", completed.VerificationStatus)
+	}
 
 	ledger, err := ReadGoalLedger(dataDir, workspaceID, created.GoalID)
 	if err != nil {
@@ -89,7 +92,47 @@ func TestGoalLifecycleEvidenceGateAndContext(t *testing.T) {
 	}
 }
 
-func TestGoalCompletionWithExplicitSkipReason(t *testing.T) {
+// WS-N27: a failed verification step blocks completion outright, even with a
+// skip reason, and no approval path can wave a real failure through.
+func TestGoalFailedVerificationBlocksCompletion(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, true)
+	created, err := CreateGoal(dataDir, workspaceID, GoalCreateRequest{
+		Title:     "Red suite goal",
+		Objective: "A failing verification step must block completion.",
+	})
+	if err != nil {
+		t.Fatalf("create goal: %v", err)
+	}
+	if _, err := AppendGoalIteration(dataDir, workspaceID, created.GoalID, GoalIterationAppendRequest{
+		Role:    "verifier",
+		Summary: "The suite failed on a regression.",
+		Evidence: []GoalEvidence{{
+			Kind:    "test",
+			Command: "go test ./...",
+			Outcome: "failed",
+		}},
+	}); err != nil {
+		t.Fatalf("append iteration: %v", err)
+	}
+	if _, err := UpdateGoalStatus(dataDir, workspaceID, created.GoalID, GoalStatusUpdateRequest{
+		Status:                    GoalStatusComplete,
+		VerificationSkippedReason: "we know it is red",
+	}); err == nil {
+		t.Fatalf("a failed verification step must block completion")
+	}
+	goal, err := GetGoal(dataDir, workspaceID, created.GoalID)
+	if err != nil {
+		t.Fatalf("get goal: %v", err)
+	}
+	if goal.VerificationStatus != GoalVerificationFail {
+		t.Fatalf("a failed step should report fail, got %q", goal.VerificationStatus)
+	}
+}
+
+// WS-N27: a skip reason is not an approval. It is recorded as audit evidence,
+// the goal stays blocked and unverified, and it never reaches complete on the
+// skip alone.
+func TestGoalSkipReasonDoesNotCompleteTheGoal(t *testing.T) {
 	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, true)
 
 	created, err := CreateGoal(dataDir, workspaceID, GoalCreateRequest{
@@ -100,17 +143,49 @@ func TestGoalCompletionWithExplicitSkipReason(t *testing.T) {
 		t.Fatalf("create goal: %v", err)
 	}
 
-	completed, err := UpdateGoalStatus(dataDir, workspaceID, created.GoalID, GoalStatusUpdateRequest{
+	blocked, err := UpdateGoalStatus(dataDir, workspaceID, created.GoalID, GoalStatusUpdateRequest{
 		Status:                    GoalStatusComplete,
 		VerificationSkippedReason: "Demo-only documentation slice; no runtime command applies.",
 	})
 	if err != nil {
-		t.Fatalf("complete with skip reason: %v", err)
+		t.Fatalf("skip reason: %v", err)
 	}
-	if completed.Status != GoalStatusComplete || len(completed.Evidence) != 1 {
-		t.Fatalf("skip evidence not preserved: %#v", completed)
+	if blocked.Status != GoalStatusBlocked {
+		t.Fatalf("a skip reason must leave the goal blocked, got %q", blocked.Status)
 	}
-	if completed.Evidence[0].Kind != "verification-skip" || !strings.Contains(completed.Evidence[0].Notes, "Demo-only") {
-		t.Fatalf("unexpected skip evidence: %#v", completed.Evidence[0])
+	if blocked.CompletedAt != nil {
+		t.Fatalf("a skipped goal must not carry completed_at: %#v", blocked)
+	}
+	if blocked.VerificationStatus != GoalVerificationUnverified {
+		t.Fatalf("a skipped goal must stay unverified, got %q", blocked.VerificationStatus)
+	}
+	var sawSkip, sawAudit bool
+	for _, e := range blocked.Evidence {
+		if e.Kind == "verification-skip" && strings.Contains(e.Notes, "Demo-only") {
+			sawSkip = true
+		}
+		if e.Kind == "goal-audit" {
+			sawAudit = true
+		}
+	}
+	if !sawSkip || !sawAudit {
+		t.Fatalf("skip and audit evidence not recorded: %#v", blocked.Evidence)
+	}
+
+	// Only a human approver's approval completes it, and it stays unverified.
+	approved, err := ApproveGoal(dataDir, workspaceID, created.GoalID, GoalApproval{
+		Approver:  "alice",
+		Owner:     "alice",
+		Assurance: "user_presence",
+		Note:      "reviewed the docs slice",
+	}, "docs-only")
+	if err != nil {
+		t.Fatalf("approve goal: %v", err)
+	}
+	if approved.Status != GoalStatusComplete || approved.CompletedAt == nil {
+		t.Fatalf("a human approval should complete the goal: %#v", approved)
+	}
+	if approved.VerificationStatus != GoalVerificationUnverified {
+		t.Fatalf("approval must not manufacture a pass: %q", approved.VerificationStatus)
 	}
 }

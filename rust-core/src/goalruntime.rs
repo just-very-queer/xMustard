@@ -10,8 +10,9 @@
 //! * Memory safe: no `unsafe`, atomic file writes.
 //! * Type safe: status is a closed enum, every operation returns `Result`.
 //! * Anti-AI-slop guardrails: create/iterate refuse blocking slop, and
-//!   completion is gated on verification evidence or an explicit skip reason
-//!   (see [`slop`]).
+//!   completion is gated on *passing* verification evidence, or on an explicit
+//!   skip reason that leaves the goal `unverified` with an audit event until a
+//!   human approver approves it (skip is not approve; see [`slop`]).
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -114,23 +115,206 @@ pub struct GoalEvidence {
     pub created_at: String,
 }
 
-impl GoalEvidence {
-    /// True when this evidence counts as verification for the completion gate.
-    /// Either an explicit verification kind (whatever its outcome), or a
-    /// command paired with a passing outcome.
-    pub fn is_verification(&self) -> bool {
-        let kind = self.kind.trim().to_ascii_lowercase();
-        let outcome = self.outcome.trim().to_ascii_lowercase();
-        if matches!(kind.as_str(), "verification" | "test" | "build" | "lint") {
-            return true;
+/// One verification step's closed verdict (WS-N27). Only `Pass` is a
+/// promotion/approval basis; `Fail` is decisive and blocks; `Unverified`
+/// (skipped, timed out, missing or unknown) never counts as a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationVerdict {
+    Pass,
+    Fail,
+    Unverified,
+    /// The evidence is not verification evidence at all.
+    None,
+}
+
+impl VerificationVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationVerdict::Pass => "pass",
+            VerificationVerdict::Fail => "fail",
+            VerificationVerdict::Unverified => "unverified",
+            VerificationVerdict::None => "none",
         }
-        if !self.command.trim().is_empty()
-            && matches!(outcome.as_str(), "pass" | "passed" | "success" | "ok")
-        {
-            return true;
-        }
-        false
     }
+}
+
+/// Outcomes that count as a passing verification step.
+const PASS_OUTCOMES: &[&str] = &[
+    "pass",
+    "passed",
+    "success",
+    "succeeded",
+    "ok",
+    "green",
+    "clean",
+];
+/// Outcomes that count as a decisive failure. A failure cannot be overridden.
+const FAIL_OUTCOMES: &[&str] = &[
+    "fail", "failed", "failure", "error", "errored", "broken", "nonzero", "red",
+];
+
+impl GoalEvidence {
+    /// Classify this evidence for the completion gate. Verification evidence is
+    /// an explicit verification kind (test, build, lint, verification) or a
+    /// command paired with a pass-like outcome; its verdict then comes from the
+    /// outcome. A skip/timeout/missing outcome is `Unverified`, never a pass.
+    pub fn verification_verdict(&self) -> VerificationVerdict {
+        let kind = self.kind.trim().to_ascii_lowercase();
+        // A recorded skip is explicitly not a verification and never counts.
+        if kind == GOAL_SKIP_KIND || kind == GOAL_AUDIT_KIND || kind == GOAL_APPROVAL_KIND {
+            // Skip, gate-audit and approval records are bookkeeping, not steps.
+            return VerificationVerdict::None;
+        }
+        let outcome = self.outcome.trim().to_ascii_lowercase();
+        let is_verification_kind =
+            matches!(kind.as_str(), "verification" | "test" | "build" | "lint");
+        let is_passing_command =
+            !self.command.trim().is_empty() && PASS_OUTCOMES.contains(&outcome.as_str());
+        if !is_verification_kind && !is_passing_command {
+            // A non-verification item with a failure outcome still records a
+            // failure so a reported broken step is never silently ignored.
+            if !self.command.trim().is_empty() && FAIL_OUTCOMES.contains(&outcome.as_str()) {
+                return VerificationVerdict::Fail;
+            }
+            return VerificationVerdict::None;
+        }
+        if PASS_OUTCOMES.contains(&outcome.as_str()) {
+            VerificationVerdict::Pass
+        } else if FAIL_OUTCOMES.contains(&outcome.as_str()) {
+            VerificationVerdict::Fail
+        } else {
+            // Empty, "skip", "skipped", "timeout", "timed_out", "unknown", ...
+            VerificationVerdict::Unverified
+        }
+    }
+
+    /// True when this evidence asserts something about verification, whatever
+    /// its verdict. Presence alone is never a pass; see
+    /// [`GoalEvidence::verification_verdict`].
+    pub fn is_verification(&self) -> bool {
+        self.verification_verdict() != VerificationVerdict::None
+    }
+
+    /// The stable key a step's latest verdict is kept under: its command when it
+    /// names one, else its kind and label, so a later passing attempt replaces an
+    /// earlier failed one instead of tainting the goal forever.
+    fn verification_key(&self) -> String {
+        let command = self.command.trim().to_ascii_lowercase();
+        if !command.is_empty() {
+            return command;
+        }
+        format!(
+            "{}:{}",
+            self.kind.trim().to_ascii_lowercase(),
+            self.label.trim().to_ascii_lowercase()
+        )
+    }
+}
+
+/// A human approver's decision that a goal may complete while verification is
+/// unverified (WS-N27). Skip is not approve: only this record, written through the
+/// authenticated human-approval path, lets a skipped/unverified goal promote.
+/// The Rust runtime trusts the record; the Go layer enforces that the caller holds
+/// a human approver's token (kind human, human-approver role, never open mode).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalApproval {
+    #[serde(default)]
+    pub approver: String,
+    #[serde(default)]
+    pub owner: String,
+    /// `user_presence` for a token typed at the terminal, else `advisory`.
+    #[serde(default)]
+    pub assurance: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub at: String,
+}
+
+/// Evidence kind of a recorded human approval.
+pub const GOAL_APPROVAL_KIND: &str = "goal-approval";
+/// Evidence kind of a completion-gate audit record kept in the goal itself.
+pub const GOAL_AUDIT_KIND: &str = "goal-audit";
+/// Evidence kind of an operator's recorded verification skip.
+pub const GOAL_SKIP_KIND: &str = "verification-skip";
+
+/// What a goal's evidence proves about verification: the latest verdict per
+/// verification step, and whether a human approver recorded a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub unverified: usize,
+    /// The newest step's verdict, `pass`/`fail`/`unverified`; `unverified` when
+    /// no step is recorded.
+    pub latest: VerificationVerdict,
+    /// A human approver's approval is recorded on the goal.
+    pub has_human_approval: bool,
+}
+
+impl Default for VerificationSummary {
+    fn default() -> Self {
+        VerificationSummary {
+            passed: 0,
+            failed: 0,
+            unverified: 0,
+            latest: VerificationVerdict::Unverified,
+            has_human_approval: false,
+        }
+    }
+}
+
+/// Fold every recorded step into one summary. A later step with the same key
+/// (its command, or its kind and label) replaces an earlier verdict, so a rerun
+/// that passes clears an earlier failure; a skip or timeout stays unverified and
+/// never counts as a pass.
+pub fn summarize_verification(
+    goal: &GoalRecord,
+    iteration_evidence: &[&GoalEvidence],
+) -> VerificationSummary {
+    let mut steps: Vec<(String, VerificationVerdict)> = Vec::new();
+    let mut summary = VerificationSummary {
+        latest: VerificationVerdict::Unverified,
+        ..VerificationSummary::default()
+    };
+    let mut push = |evidence: &GoalEvidence| {
+        if evidence
+            .kind
+            .trim()
+            .eq_ignore_ascii_case(GOAL_APPROVAL_KIND)
+        {
+            if evidence.outcome.trim().eq_ignore_ascii_case("approve") {
+                summary.has_human_approval = true;
+            }
+            return;
+        }
+        let verdict = evidence.verification_verdict();
+        if verdict == VerificationVerdict::None {
+            return;
+        }
+        summary.latest = verdict;
+        let key = evidence.verification_key();
+        if let Some(slot) = steps.iter_mut().find(|(existing, _)| *existing == key) {
+            slot.1 = verdict;
+        } else {
+            steps.push((key, verdict));
+        }
+    };
+    for evidence in &goal.evidence {
+        push(evidence);
+    }
+    for evidence in iteration_evidence {
+        push(evidence);
+    }
+    for (_, verdict) in &steps {
+        match verdict {
+            VerificationVerdict::Pass => summary.passed += 1,
+            VerificationVerdict::Fail => summary.failed += 1,
+            VerificationVerdict::Unverified => summary.unverified += 1,
+            VerificationVerdict::None => {}
+        }
+    }
+    summary
 }
 
 /// One recorded worker turn against a goal.
@@ -178,6 +362,11 @@ pub struct GoalRecord {
     pub preferred_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resumption_notes: String,
+    /// The latest verification verdict over the goal's evidence: `pass`, `fail`
+    /// or `unverified`, recomputed on every write. A skipped or timed-out step is
+    /// `unverified` and never promotes the goal (WS-N27).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verification_status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<GoalEvidence>,
     pub created_at: String,
@@ -473,28 +662,42 @@ pub mod slop {
     }
 
     /// The completion gate, expressed as a lint so the reasons are inspectable.
-    /// Marking complete requires at least one verification evidence item across
-    /// the goal record and its iterations, or a non-empty skip reason.
+    /// Marking complete requires a *passing* verification step across the goal
+    /// record and its iterations. A skip reason alone does not complete the goal:
+    /// it leaves the goal `unverified` pending a human approver (skip is not
+    /// approve, WS-N27). A failed or timed-out step blocks outright.
     pub fn lint_completion(
         goal: &GoalRecord,
         iteration_evidence: &[&GoalEvidence],
         skip_reason: &str,
     ) -> SlopReport {
         let mut findings = Vec::new();
-        let has_verification = goal.evidence.iter().any(GoalEvidence::is_verification)
-            || iteration_evidence.iter().any(|e| e.is_verification());
         if goal.status == GoalStatus::Complete {
             // Already complete; nothing to gate.
             return SlopReport::from_findings(findings);
         }
-        if !has_verification && skip_reason.trim().is_empty() {
+        let summary = super::summarize_verification(goal, iteration_evidence);
+        if summary.failed > 0 {
             findings.push(SlopFinding {
-                code: "complete-without-evidence",
+                code: "complete-with-failed-verification",
                 severity: SlopSeverity::Blocking,
                 field: "status".to_string(),
-                message: "cannot complete without verification evidence or a skip reason"
+                message: "cannot complete: a verification step failed; fix it and re-run"
                     .to_string(),
             });
+        } else if summary.passed == 0 || summary.unverified > 0 {
+            // No decisive pass, or a step that timed out/skipped alongside it. A
+            // skip reason may be recorded, but only a human approval can promote
+            // the goal from unverified to complete.
+            if skip_reason.trim().is_empty() && !summary.has_human_approval {
+                findings.push(SlopFinding {
+                    code: "complete-without-evidence",
+                    severity: SlopSeverity::Blocking,
+                    field: "status".to_string(),
+                    message: "cannot complete without a decisive passing verification step, a recorded skip reason, or a human approval"
+                        .to_string(),
+                });
+            }
         }
         SlopReport::from_findings(findings)
     }
@@ -764,6 +967,7 @@ pub fn create_goal(
         runtime_preference: normalize_runtime(&request.runtime_preference),
         preferred_model: request.preferred_model.trim().to_string(),
         resumption_notes: request.resumption_notes.trim().to_string(),
+        verification_status: VerificationVerdict::Unverified.as_str().to_string(),
         evidence: Vec::new(),
         created_at: now.clone(),
         updated_at: now,
@@ -816,14 +1020,18 @@ pub fn append_iteration(
     let goal = &mut goals[index];
     goal.updated_at = now;
     goal.evidence.extend(evidence);
+    recompute_verification_status(goal, data_dir, workspace_id, goal_id)?;
     let goal_snapshot = goal.clone();
     save_goals(data_dir, workspace_id, &goals)?;
     write_ledger(data_dir, workspace_id, &goal_snapshot)?;
     Ok((iteration, report))
 }
 
-/// Update goal status. A `complete` transition runs the completion gate: it
-/// requires verification evidence or an explicit, recorded skip reason.
+/// Update goal status. A `complete` transition runs the completion gate: a
+/// passing verification step completes it; a failed or timed-out step blocks; a
+/// skip reason alone leaves the goal `blocked` with `verification_status`
+/// `unverified` and an audit event, until a human approver approves it
+/// (WS-N27, skip is not approve). The goal never reaches `complete` on a skip.
 pub fn update_status(
     data_dir: &Path,
     workspace_id: &str,
@@ -838,7 +1046,9 @@ pub fn update_status(
         .ok_or_else(|| GoalError::NotFound(goal_id.to_string()))?;
 
     let now = now_utc();
-    if status == GoalStatus::Complete {
+    // A goal already complete is not re-gated: a redundant `complete` request
+    // must not demote it, and the gate's job is the transition, not a re-check.
+    if status == GoalStatus::Complete && goals[index].status != GoalStatus::Complete {
         let iterations = load_iterations(data_dir, workspace_id, goal_id)?;
         let iteration_evidence: Vec<&GoalEvidence> =
             iterations.iter().flat_map(|i| i.evidence.iter()).collect();
@@ -846,32 +1056,150 @@ pub fn update_status(
         if !report.ok {
             return Err(GoalError::CompletionBlocked(report.blocking_summary()));
         }
-        let has_verification = goals[index]
-            .evidence
-            .iter()
-            .any(GoalEvidence::is_verification)
-            || iteration_evidence.iter().any(|e| e.is_verification());
-        if !has_verification {
-            // Skip reason was supplied; persist it as audit evidence.
-            goals[index].evidence.push(GoalEvidence {
-                kind: "verification-skip".to_string(),
-                label: "Verification skipped by operator".to_string(),
-                outcome: "skipped".to_string(),
-                notes: skip_reason.trim().to_string(),
+        let summary = summarize_verification(&goals[index], &iteration_evidence);
+        if (summary.passed == 0 || summary.unverified > 0) && !summary.has_human_approval {
+            // Only a skip reason can reach here (a failed step blocks above).
+            // Record it for the audit trail, keep the goal unverified and stop
+            // short of complete: the operator must not mark verified work.
+            let mut goal = goals[index].clone();
+            let reason = skip_reason.trim();
+            if !reason.is_empty()
+                && !goal
+                    .evidence
+                    .iter()
+                    .any(|e| e.kind.eq_ignore_ascii_case(GOAL_SKIP_KIND) && e.notes == reason)
+            {
+                goal.evidence.push(GoalEvidence {
+                    kind: GOAL_SKIP_KIND.to_string(),
+                    label: "Verification skipped by operator".to_string(),
+                    outcome: "skipped".to_string(),
+                    notes: reason.to_string(),
+                    created_at: now.clone(),
+                    ..GoalEvidence::default()
+                });
+            }
+            goal.evidence.push(GoalEvidence {
+                kind: GOAL_AUDIT_KIND.to_string(),
+                label: "Completion withheld: verification unverified".to_string(),
+                outcome: "unverified".to_string(),
+                notes:
+                    "skip is not approve: the goal stays unverified until a human approver records an approval"
+                        .to_string(),
                 created_at: now.clone(),
                 ..GoalEvidence::default()
             });
+            goal.verification_status = VerificationVerdict::Unverified.as_str().to_string();
+            goal.status = GoalStatus::Blocked;
+            goal.updated_at = now.clone();
+            goal.completed_at = None;
+            goals[index] = goal.clone();
+            save_goals(data_dir, workspace_id, &goals)?;
+            write_ledger(data_dir, workspace_id, &goal)?;
+            return Ok(goal);
         }
     }
 
     let goal = &mut goals[index];
+    let was_complete_at = goal.completed_at.clone();
     goal.status = status;
     goal.updated_at = now.clone();
     goal.completed_at = if status == GoalStatus::Complete {
-        Some(now)
+        // Keep the original completion instant on a redundant complete.
+        was_complete_at.or(Some(now))
     } else {
         None
     };
+    recompute_verification_status(goal, data_dir, workspace_id, goal_id)?;
+    let snapshot = goal.clone();
+    save_goals(data_dir, workspace_id, &goals)?;
+    write_ledger(data_dir, workspace_id, &snapshot)?;
+    Ok(snapshot)
+}
+
+/// Set a goal's persisted `verification_status` from its recorded evidence.
+fn recompute_verification_status(
+    goal: &mut GoalRecord,
+    data_dir: &Path,
+    workspace_id: &str,
+    goal_id: &str,
+) -> Result<()> {
+    let iterations = load_iterations(data_dir, workspace_id, goal_id)?;
+    let iteration_evidence: Vec<&GoalEvidence> =
+        iterations.iter().flat_map(|i| i.evidence.iter()).collect();
+    goal.verification_status = summarize_verification(goal, &iteration_evidence)
+        .latest
+        .as_str()
+        .to_string();
+    Ok(())
+}
+
+/// Record a human approver's approval on a goal and, when the goal was pending on
+/// a skip (blocked, unverified), promote it to `complete`. This is the one path
+/// from a skipped/unverified goal to complete (WS-N27); the callers enforce that
+/// the approver is authenticated (Go refuses anything but a human approver's
+/// token). An approval is audit evidence like any other.
+pub fn approve_goal(
+    data_dir: &Path,
+    workspace_id: &str,
+    goal_id: &str,
+    approval: &GoalApproval,
+    note: &str,
+) -> Result<GoalRecord> {
+    if approval.approver.trim().is_empty() {
+        return Err(GoalError::Validation(
+            "a goal approval needs the approver's principal id".into(),
+        ));
+    }
+    let mut goals = load_goals(data_dir, workspace_id)?;
+    let index = goals
+        .iter()
+        .position(|g| g.goal_id == goal_id)
+        .ok_or_else(|| GoalError::NotFound(goal_id.to_string()))?;
+    // A completed goal takes no second approval: approvals stack only on a goal
+    // that is still pending on a skip, and a re-approval would double the record.
+    if goals[index].status == GoalStatus::Complete {
+        return Ok(goals[index].clone());
+    }
+    let now = now_utc();
+    let goal = &mut goals[index];
+    // The approval carries the approver's decision time when the caller stamped
+    // one; otherwise the runtime's own now.
+    let approved_at = fallback(approval.at.trim(), &now).to_string();
+    goal.evidence.push(GoalEvidence {
+        kind: GOAL_APPROVAL_KIND.to_string(),
+        label: format!("Human approval by {}", approval.approver.trim()),
+        created_at: approved_at.clone(),
+        outcome: "approve".to_string(),
+        notes: format!(
+            "{} (assurance: {}){}",
+            note.trim(),
+            fallback(&approval.assurance, "unknown"),
+            if approval.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!("; {}", approval.note.trim())
+            }
+        ),
+        ..GoalEvidence::default()
+    });
+    let iterations = load_iterations(data_dir, workspace_id, goal_id)?;
+    let iteration_evidence: Vec<&GoalEvidence> =
+        iterations.iter().flat_map(|i| i.evidence.iter()).collect();
+    let summary = summarize_verification(goal, &iteration_evidence);
+    if summary.passed == 0 || summary.unverified > 0 {
+        // A skip-only or partly-unverified goal: the human decision is what
+        // completes it, and it stays labelled unverified rather than pretending
+        // a pass.
+        goal.status = GoalStatus::Complete;
+        goal.completed_at = Some(now.clone());
+        goal.verification_status = VerificationVerdict::Unverified.as_str().to_string();
+    } else {
+        goal.verification_status = summary.latest.as_str().to_string();
+        if goal.status == GoalStatus::Blocked {
+            goal.status = GoalStatus::Active;
+        }
+    }
+    goal.updated_at = now.clone();
     let snapshot = goal.clone();
     save_goals(data_dir, workspace_id, &goals)?;
     write_ledger(data_dir, workspace_id, &snapshot)?;
@@ -1022,13 +1350,19 @@ pub fn write_ledger(data_dir: &Path, workspace_id: &str, goal: &GoalRecord) -> R
         &goal.verification_profile_ids,
     );
     write_field(&mut out, "Resumption Notes", &goal.resumption_notes);
+    write_field(
+        &mut out,
+        "Verification Status",
+        fallback(&goal.verification_status, "unverified"),
+    );
     out.push_str("## Completion Gate\n\n");
-    if goal.status == GoalStatus::Complete {
-        out.push_str("- Complete: verification evidence or explicit skip reason is recorded.\n\n");
-    } else {
-        out.push_str(
-            "- Not complete until verification evidence or an explicit skip reason is recorded.\n\n",
-        );
+    match goal.status {
+        GoalStatus::Complete => {
+            out.push_str("- Complete: passing verification evidence is recorded.\n\n")
+        }
+        _ => out.push_str(
+            "- Not complete until a passing verification step is recorded. A skip or timeout is unverified and stays blocked until a human approver approves it (skip is not approve).\n\n",
+        ),
     }
     out.push_str("## Evidence\n\n");
     if goal.evidence.is_empty() {
@@ -1098,6 +1432,11 @@ pub fn build_context_packet(data_dir: &Path, workspace_id: &str, goal_id: &str) 
     );
     write_field(&mut out, "Goal ID", &goal.goal_id);
     write_field(&mut out, "Status", goal.status.as_str());
+    write_field(
+        &mut out,
+        "Verification Status",
+        fallback(&goal.verification_status, "unverified"),
+    );
     write_field(&mut out, "Title", &goal.title);
     write_field(&mut out, "Objective", &goal.objective);
     write_field(&mut out, "Current tranche", &goal.current_tranche);
@@ -1267,7 +1606,15 @@ mod tests {
         // No evidence, no skip reason -> blocked.
         let err = update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap_err();
         assert!(matches!(err, GoalError::CompletionBlocked(_)));
-        // Skip reason -> allowed, recorded as audit evidence.
+    }
+
+    // WS-N27: a skip reason is not an approval. It is recorded as audit
+    // evidence, the goal stays unverified and blocked, and it never reaches
+    // complete on the skip alone.
+    #[test]
+    fn skip_reason_alone_does_not_complete_the_goal() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
         let goal = update_status(
             dir.path(),
             "ws1",
@@ -1276,9 +1623,137 @@ mod tests {
             "demo run, verification skipped intentionally",
         )
         .unwrap();
+        assert_eq!(goal.status, GoalStatus::Blocked);
+        assert!(goal.completed_at.is_none());
+        assert_eq!(goal.verification_status, "unverified");
+        assert!(goal.evidence.iter().any(|e| e.kind == GOAL_SKIP_KIND));
+        assert!(goal.evidence.iter().any(|e| e.kind == GOAL_AUDIT_KIND));
+        // The audit event is durable in the record and survives a reload.
+        let reloaded = get_goal(dir.path(), "ws1", "goal").unwrap();
+        assert_eq!(reloaded.status, GoalStatus::Blocked);
+        assert!(reloaded.evidence.iter().any(|e| e.kind == GOAL_AUDIT_KIND));
+        // The ledger records the withheld completion and the unverified state.
+        let ledger = read_ledger(dir.path(), "ws1", "goal").unwrap();
+        assert!(ledger.contains("skip is not approve"));
+        assert!(ledger.contains("Verification Status"));
+    }
+
+    // WS-N27: a human approver's approval is the one path from a skipped goal
+    // to complete, and the goal stays labelled unverified (never a fake pass).
+    // A redundant `complete` on an already complete goal is not re-gated and
+    // does not demote it.
+    #[test]
+    fn recompleting_a_complete_goal_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        let req = GoalIterationAppendRequest {
+            role: "verifier".to_string(),
+            summary: "Ran the suite to a pass".to_string(),
+            evidence: vec![GoalEvidence {
+                kind: "test".to_string(),
+                command: "cargo test".to_string(),
+                outcome: "pass".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        append_iteration(dir.path(), "ws1", "goal", &req).unwrap();
+        let first = update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap();
+        assert_eq!(first.status, GoalStatus::Complete);
+        let again = update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap();
+        assert_eq!(again.status, GoalStatus::Complete);
+        assert_eq!(again.completed_at, first.completed_at);
+    }
+
+    #[test]
+    fn human_approval_completes_a_skipped_goal_but_stays_unverified() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        update_status(
+            dir.path(),
+            "ws1",
+            "goal",
+            GoalStatus::Complete,
+            "no command applies",
+        )
+        .unwrap();
+        let approval = GoalApproval {
+            approver: "alice".to_string(),
+            owner: "alice".to_string(),
+            assurance: "user_presence".to_string(),
+            note: "read the diff myself".to_string(),
+            at: String::new(),
+        };
+        let goal = approve_goal(dir.path(), "ws1", "goal", &approval, "docs-only slice").unwrap();
         assert_eq!(goal.status, GoalStatus::Complete);
         assert!(goal.completed_at.is_some());
-        assert!(goal.evidence.iter().any(|e| e.kind == "verification-skip"));
+        // The approval never manufactures a pass.
+        assert_eq!(goal.verification_status, "unverified");
+        assert!(goal.evidence.iter().any(|e| e.kind == GOAL_APPROVAL_KIND));
+    }
+
+    // WS-N27: a failed verification step blocks completion outright, even with
+    // a skip reason; and a timed-out step is unverified, never a pass.
+    #[test]
+    fn failed_verification_blocks_completion() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        let req = GoalIterationAppendRequest {
+            role: "verifier".to_string(),
+            summary: "The suite failed on a regression".to_string(),
+            evidence: vec![GoalEvidence {
+                kind: "test".to_string(),
+                command: "cargo test".to_string(),
+                outcome: "failed".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        append_iteration(dir.path(), "ws1", "goal", &req).unwrap();
+        let err = update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap_err();
+        assert!(matches!(err, GoalError::CompletionBlocked(_)));
+        // A skip reason cannot wave a real failure through.
+        let err = update_status(
+            dir.path(),
+            "ws1",
+            "goal",
+            GoalStatus::Complete,
+            "we know it is red",
+        )
+        .unwrap_err();
+        assert!(matches!(err, GoalError::CompletionBlocked(_)));
+    }
+
+    #[test]
+    fn timed_out_verification_is_unverified_and_blocks_completion() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        let req = GoalIterationAppendRequest {
+            role: "verifier".to_string(),
+            summary: "The suite timed out before completing".to_string(),
+            evidence: vec![GoalEvidence {
+                kind: "test".to_string(),
+                command: "cargo test".to_string(),
+                outcome: "timed_out".to_string(),
+                notes: "killed at the 5m budget".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        append_iteration(dir.path(), "ws1", "goal", &req).unwrap();
+        let goal = get_goal(dir.path(), "ws1", "goal").unwrap();
+        assert_eq!(goal.verification_status, "unverified");
+        // A skip alone leaves it blocked; only a human approval completes it.
+        let goal = update_status(
+            dir.path(),
+            "ws1",
+            "goal",
+            GoalStatus::Complete,
+            "ran out of time",
+        )
+        .unwrap();
+        assert_eq!(goal.status, GoalStatus::Blocked);
+        assert_eq!(goal.verification_status, "unverified");
     }
 
     #[test]
@@ -1299,7 +1774,34 @@ mod tests {
         append_iteration(dir.path(), "ws1", "goal", &req).unwrap();
         let goal = update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap();
         assert_eq!(goal.status, GoalStatus::Complete);
-        assert!(!goal.evidence.iter().any(|e| e.kind == "verification-skip"));
+        assert_eq!(goal.verification_status, "pass");
+        assert!(!goal.evidence.iter().any(|e| e.kind == GOAL_SKIP_KIND));
+    }
+
+    // A later passing rerun of the same command replaces its earlier failure;
+    // an unverified step never counts as a pass (the distinct-principal memory
+    // quorum and human merge authority are separate and untouched).
+    #[test]
+    fn verification_verdicts_fold_by_step() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        for (outcome, when) in [("failed", "first"), ("passed", "second")] {
+            let req = GoalIterationAppendRequest {
+                role: "verifier".to_string(),
+                summary: format!("{when} run of the suite"),
+                evidence: vec![GoalEvidence {
+                    kind: "test".to_string(),
+                    command: "cargo test".to_string(),
+                    outcome: outcome.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            append_iteration(dir.path(), "ws1", "goal", &req).unwrap();
+        }
+        let goal = update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap();
+        assert_eq!(goal.status, GoalStatus::Complete);
+        assert_eq!(goal.verification_status, "pass");
     }
 
     #[test]

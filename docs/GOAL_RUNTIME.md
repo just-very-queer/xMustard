@@ -15,7 +15,10 @@ The feature is intentionally small. It does not try to become a second chat thre
 - Appends iteration records and evidence.
 - Generates a markdown ledger as a readable projection.
 - Exports a bounded context packet for Codex, OpenCode, Claude, or manual work.
-- Blocks `complete` unless verification evidence exists or an explicit skip reason is recorded.
+- Blocks `complete` unless a *passing* verification step is recorded. A skip
+  reason alone does not complete a goal: it is recorded for audit, the goal
+  stays `blocked` and `unverified`, and only a human approver can complete it
+  (skip is not approve, WS-N27).
 - Shows the flow in the execution drawer through a compact goal panel.
 
 The source of truth is structured data. Markdown is generated for humans and report screenshots.
@@ -52,12 +55,22 @@ Python does not receive duplicate route ownership for this slice. That keeps `/g
 
 A goal cannot be marked complete only because a model or worker says it is done.
 
-Completion requires one of:
+Completion requires a *passing* verification step: a test, build, lint, or
+review command that ran and exited zero. A failed step blocks completion
+outright. A step that timed out, could not start, or skipped is `unverified`
+and never counts as a pass.
 
-- verification evidence, such as a test, build, lint, or review command with a successful outcome
-- an explicit verification skip reason entered by the operator
-
-Skip reasons are persisted as audit evidence so the ledger can distinguish "verified complete" from "human-skipped verification."
+A skip reason is not an approval. When an operator supplies only a skip reason,
+the goal records a `verification-skip` item and a `goal-audit` item, stays
+`blocked` with `verification_status` `unverified`, and is reported back as such
+rather than completed. The one way a skipped/unverified goal reaches `complete`
+is a human approver's approval (`xmustard-core goal approve`, or PATCH
+`…/status` with `human_approved`), refused unless the caller is an authenticated
+human approver (kind human, human-approver role, not open mode). An approval
+completes the goal but keeps it labelled `unverified`; it never manufactures a
+pass. The ledger and context packet render the verification status, and the
+goal record's `verification_status` distinguishes `pass`, `fail` and
+`unverified`.
 
 ## Context Packet
 
@@ -83,8 +96,10 @@ It intentionally does not dump whole source files or secrets.
 4. Copy the generated context packet into a worker runtime.
 5. Append the worker result as an iteration.
 6. Add verification evidence.
-7. Mark the goal complete.
-8. Attempting completion without evidence should fail unless a skip reason is provided.
+7. Mark the goal complete (only a passing verification step completes it).
+8. Attempting completion without passing evidence fails. A skip reason records
+   the skip and leaves the goal blocked and unverified; a human approver must
+   approve it, and the goal stays labelled unverified.
 
 The best demo proof is the blocked completion path because it shows xMustard treats generated code as a proposal until checked.
 

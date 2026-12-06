@@ -23,10 +23,14 @@ type VerificationOutcomeRecord struct {
 }
 
 type ObservedVerificationOutcome struct {
-	ObservationKind     string                           `json:"observation_kind"`
-	MatchBasis          string                           `json:"match_basis"`
-	State               string                           `json:"state"`
-	LastStatus          string                           `json:"last_status"`
+	ObservationKind string `json:"observation_kind"`
+	MatchBasis      string `json:"match_basis"`
+	State           string `json:"state"`
+	LastStatus      string `json:"last_status"`
+	// Outcome is the closed pass|fail|unverified verdict of the latest observed
+	// execution (WS-N27). `unverified` (skipped, timed out, missing or unknown
+	// evidence) never counts as a pass. Legacy State/LastStatus stay as-is.
+	Outcome             string                           `json:"outcome,omitempty"`
 	LastRunAt           *string                          `json:"last_run_at,omitempty"`
 	CommandExecuted     *string                          `json:"command_executed,omitempty"`
 	Cwd                 *string                          `json:"cwd,omitempty"`
@@ -140,6 +144,7 @@ func newUnobservedVerificationOutcome(target RepoTargetRecord) ObservedVerificat
 		MatchBasis:          "none",
 		State:               "unknown",
 		LastStatus:          "never_observed",
+		Outcome:             rustcore.VerificationOutcomeUnverified,
 		ObservedTruthSource: "none",
 		EvidenceRefs:        []VerificationOutcomeEvidenceRef{},
 		Reason:              &reason,
@@ -159,6 +164,7 @@ func buildObservedVerificationOutcome(
 		MatchBasis:          "profile_id_exact",
 		State:               map[bool]string{true: "success", false: "failure"}[result.Success],
 		LastStatus:          map[bool]string{true: "passed", false: "failed"}[result.Success],
+		Outcome:             rustcore.NormalizeVerificationOutcome(result.Outcome, result.Success, profileTimedOut(result)),
 		LastRunAt:           optionalString(result.CreatedAt),
 		RunID:               result.RunID,
 		IssueID:             result.IssueID,
@@ -249,6 +255,15 @@ func buildObservedVerificationOutcome(
 	}
 
 	return outcome
+}
+
+// profileTimedOut reports whether the profile's decisive (latest) attempt timed
+// out, so the closed outcome reads unverified rather than a pass or a fail.
+func profileTimedOut(result rustcore.VerificationProfileResult) bool {
+	if latest := lastVerificationAttempt(result); latest != nil {
+		return latest.TimedOut
+	}
+	return false
 }
 
 func lastVerificationAttempt(result rustcore.VerificationProfileResult) *rustcore.VerificationCommandResult {

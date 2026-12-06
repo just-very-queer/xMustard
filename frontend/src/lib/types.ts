@@ -1530,6 +1530,8 @@ export type GoalRecord = {
   runtime_preference?: 'manual' | 'codex' | 'opencode' | string
   preferred_model?: string
   resumption_notes?: string
+  /** pass | fail | unverified (WS-N27); unverified never counts as a pass. */
+  verification_status?: string
   evidence?: GoalEvidence[]
   created_at: string
   updated_at: string
@@ -1562,4 +1564,7 @@ export type GoalIterationAppendRequest = {
 export type GoalStatusUpdateRequest = {
   status: GoalStatus
   verification_skipped_reason?: string
+  /** Honoured only for an authenticated human approver; completes a skipped goal. */
+  human_approved?: boolean
+  approval_note?: string
 }

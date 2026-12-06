@@ -64,11 +64,20 @@ type GoalRecord struct {
 	RuntimePreference      string         `json:"runtime_preference,omitempty"`
 	PreferredModel         string         `json:"preferred_model,omitempty"`
 	ResumptionNotes        string         `json:"resumption_notes,omitempty"`
+	VerificationStatus     string         `json:"verification_status,omitempty"`
 	Evidence               []GoalEvidence `json:"evidence,omitempty"`
 	CreatedAt              string         `json:"created_at"`
 	UpdatedAt              string         `json:"updated_at"`
 	CompletedAt            *string        `json:"completed_at,omitempty"`
 }
+
+// The closed goal verification statuses (WS-N27). Only "pass" lets a goal
+// complete on verification evidence; a skip or timeout leaves "unverified".
+const (
+	GoalVerificationPass       = "pass"
+	GoalVerificationFail       = "fail"
+	GoalVerificationUnverified = "unverified"
+)
 
 type GoalCreateRequest struct {
 	Title                  string   `json:"title"`
@@ -86,6 +95,14 @@ type GoalCreateRequest struct {
 type GoalStatusUpdateRequest struct {
 	Status                    string `json:"status"`
 	VerificationSkippedReason string `json:"verification_skipped_reason,omitempty"`
+	// HumanApproved attests that the caller is acting as a human approver for a
+	// skipped/unverified goal (WS-N27). It is honoured only when the request's
+	// principal is a human approver (kind human, human-approver role, not open
+	// mode); otherwise it is refused. An approval is what lets a skipped goal
+	// reach complete; a skip reason alone never does.
+	HumanApproved bool `json:"human_approved,omitempty"`
+	// ApprovalNote is free text recorded with the human approval.
+	ApprovalNote string `json:"approval_note,omitempty"`
 }
 
 type GoalIterationAppendRequest struct {
@@ -158,6 +175,48 @@ func GetGoal(dataDir string, workspaceID string, goalID string) (*GoalRecord, er
 	var goal GoalRecord
 	if err := json.Unmarshal(out, &goal); err != nil {
 		return nil, fmt.Errorf("decode goal: %w", err)
+	}
+	return &goal, nil
+}
+
+// GoalApproval is a human approver's decision recorded against a goal (WS-N27).
+// Skip is not approve: only this record lets a skipped/unverified goal complete.
+type GoalApproval struct {
+	Approver  string `json:"approver"`
+	Owner     string `json:"owner,omitempty"`
+	Assurance string `json:"assurance,omitempty"`
+	Note      string `json:"note,omitempty"`
+	At        string `json:"at,omitempty"`
+}
+
+// ApproveGoal records a human approver's approval and completes a goal that was
+// pending on a skip. The caller must have authenticated the approver; this layer
+// does not re-check the token, so callers must refuse an unauthenticated request
+// before it reaches here.
+func ApproveGoal(dataDir string, workspaceID string, goalID string, approval GoalApproval, note string) (*GoalRecord, error) {
+	if _, err := loadSnapshot(dataDir, workspaceID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(approval.Approver) == "" {
+		return nil, fmt.Errorf("a goal approval needs the approver's principal id: %w", ErrInvalidInput)
+	}
+	root, err := goalDataRoot(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	approval.At = nowUTC()
+	reqPath, cleanup, err := writeGoalRequest(map[string]any{"approval": approval, "note": note})
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	out, err := rustcore.RunGoalCommand("approve", root, workspaceID, goalID, reqPath)
+	if err != nil {
+		return nil, mapGoalError(err)
+	}
+	var goal GoalRecord
+	if err := json.Unmarshal(out, &goal); err != nil {
+		return nil, fmt.Errorf("decode approved goal: %w", err)
 	}
 	return &goal, nil
 }
