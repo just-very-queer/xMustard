@@ -23,10 +23,11 @@
 //!   checkpoint, so the live heap just before it is known.
 //!
 //! The hooks are inert unless a test turns them on with [`begin`]; with them off each
-//! hook is one relaxed atomic load. With them on, the index entry points ([`super::build`],
-//! [`super::update`]) and the symbol-graph build hold a [`RunScope`], which opens a run
-//! at the start and records it on drop (wherever the scope returns). A run reports, in
-//! bytes:
+//! hook is a couple of relaxed atomic loads with no allocation and no syscall, and the
+//! segment-size `stat` is skipped entirely.
+//! With them on, the index entry points ([`super::build`], [`super::update`]) and the
+//! symbol-graph build hold a [`RunScope`], which opens a run at the start and records it
+//! on drop (wherever the scope returns). A run reports, in bytes:
 //!
 //! - `baseline`: the live Rust heap at the start of the file loop (the scan and the
 //!   fixture state that legitimately outlive the build), so per-file retention is what
@@ -35,6 +36,11 @@
 //!   text, the Rust-side part of the build's own peak;
 //! - `retained_before_serialize`: the live heap just before the graph segment is
 //!   written, after the file loop, the edge phase and the connection's close;
+//! - `retained_after_scan_release`: the live heap just after the file loop's writer and
+//!   the scan's candidates were freed. This is the honest comparison point for the
+//!   pre-serialize reading: the baseline is read at the start of the parse phase, when
+//!   the scan's candidates are still live, so a bound against the baseline would allow
+//!   their bytes back as retention;
 //! - `serialize_peak`: the high-water mark while the segment was written;
 //! - `segment_bytes`: the segment's size on disk (it streams, so it is never held whole);
 //! - `graph_cache_retained` / `trees_live_at_graph_cache`: the same two readings just
@@ -43,8 +49,8 @@
 //! - `trees_live_at_checkpoint`: trees still registered at `BeforeSerialize` -- the
 //!   direct reachability answer, and it must be 0.
 //!
-//! `retained_before_serialize` back at `baseline`, `trees_live_at_checkpoint` 0 and
-//! `tree_drops == tree_parses` together are the proof: the serialized store exists
+//! `retained_before_serialize` back at `retained_after_scan_release`, `trees_live_at_checkpoint`
+//! 0 and `tree_drops == tree_parses` together are the proof: the serialized store exists
 //! while no parsed tree or per-file fact set does.
 //!
 //! Only the Rust allocator is counted. SQLite's own `malloc` (bundled C) is not, so the
@@ -75,6 +81,11 @@ pub enum Phase {
 pub enum Checkpoint {
     /// The build's parse state is gone and the graph segment is about to be written.
     BeforeSerialize,
+    /// The file loop's writer and the scan's candidates have just been freed, before
+    /// the edge/FTS phases allocate. This is the honest comparison point for the
+    /// per-file state a build could retain: the scan's own candidates are gone here, so
+    /// the later serialization reading is measured against a heap without them.
+    AfterScanRelease,
     /// The per-file features are stored and the graph snapshot is about to be stored
     /// (the shared graph cache, `indexcache::store_graph`).
     BeforeGraphCacheStore,
@@ -89,6 +100,10 @@ pub struct RetainedProbe {
     pub parse_peak: u64,
     /// Live Rust heap just before the graph segment was written.
     pub retained_before_serialize: u64,
+    /// Live Rust heap just after the file loop's writer and the scan's candidates were
+    /// freed, before the edge/FTS phases allocate. `retained_before_serialize` minus
+    /// this reading is the edge phase's own residual state, not per-file retention.
+    pub retained_after_scan_release: u64,
     /// High-water mark of the segment write.
     pub serialize_peak: u64,
     /// The written segment's size on disk.
@@ -115,6 +130,7 @@ struct Run {
     parse_peak: u64,
     serialize_peak: u64,
     retained_before_serialize: u64,
+    retained_after_scan_release: u64,
     segment_bytes: u64,
     graph_cache_retained: u64,
     trees_live_at_graph_cache: u64,
@@ -148,6 +164,12 @@ pub fn begin() {
     ACTIVE.store(true, Ordering::SeqCst);
 }
 
+/// Whether the hooks are on in this process. A shipped build can test this before doing
+/// work that only feeds a reading (for example the segment size's `stat`).
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 fn busy() -> bool {
     !ACTIVE.load(Ordering::Relaxed) || IN_HOOK.load(Ordering::Relaxed) > 0
 }
@@ -177,6 +199,7 @@ impl Run {
             parse_peak: live,
             serialize_peak: 0,
             retained_before_serialize: 0,
+            retained_after_scan_release: 0,
             segment_bytes: 0,
             graph_cache_retained: 0,
             trees_live_at_graph_cache: 0,
@@ -264,20 +287,29 @@ pub(crate) fn note_tree_dropped(addr: usize) {
 }
 
 /// Counts a tree as parsed now and as dropped when it goes out of scope, so an early
-/// `return` in the extraction sites does not leave the counts skewed.
-pub(crate) struct TreeGuard(usize);
+/// `return` in the extraction sites does not leave the counts skewed. `None` is the
+/// no-op guard a shipped build gets, so its `Drop` does nothing.
+pub(crate) struct TreeGuard(Option<usize>);
 
 impl TreeGuard {
-    /// Register the tree whose root node is at `addr`.
-    pub(crate) fn new(addr: usize) -> Self {
+    /// Bracket a parsed tree for the probe. When the probe is off this returns a no-op
+    /// guard without reading the root node, so the shipped parse path pays only the
+    /// [`active`] load.
+    pub(crate) fn for_parse(tree: &tree_sitter::Tree) -> Self {
+        if !active() {
+            return TreeGuard(None);
+        }
+        let addr = tree.root_node().id();
         note_tree_parsed(addr);
-        TreeGuard(addr)
+        TreeGuard(Some(addr))
     }
 }
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        note_tree_dropped(self.0);
+        if let Some(addr) = self.0 {
+            note_tree_dropped(addr);
+        }
     }
 }
 
@@ -328,6 +360,7 @@ pub(crate) fn note_checkpoint(checkpoint: Checkpoint) {
                 run.retained_before_serialize = live;
                 run.trees_live_at_checkpoint = trees;
             }
+            Checkpoint::AfterScanRelease => run.retained_after_scan_release = live,
             Checkpoint::BeforeGraphCacheStore => {
                 run.graph_cache_retained = live;
                 run.trees_live_at_graph_cache = trees;
@@ -361,6 +394,7 @@ pub(crate) fn record_build() -> Option<RetainedProbe> {
         baseline: run.baseline.unwrap_or(0),
         parse_peak: run.parse_peak,
         retained_before_serialize: run.retained_before_serialize,
+        retained_after_scan_release: run.retained_after_scan_release,
         serialize_peak: run.serialize_peak,
         segment_bytes: run.segment_bytes,
         graph_cache_retained: run.graph_cache_retained,

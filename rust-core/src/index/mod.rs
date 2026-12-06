@@ -796,6 +796,10 @@ fn full_build(
         drop(old);
         drop(w);
         scan.candidates = Vec::new();
+        // WS-N17: the file loop's writer and the scan's candidates are gone here; read
+        // the heap now so the pre-serialize assertion is measured against a heap that
+        // never held them, not against the parse-phase start.
+        retained::note_checkpoint(retained::Checkpoint::AfterScanRelease);
         counters.docs = docs::sync(&conn, &scan, cfg.content_retention).map_err(sql_err)?;
         schema::create_indexes(&conn).map_err(sql_err)?;
         let te = Instant::now();
@@ -905,8 +909,13 @@ fn write_graph_segment(conn: &Connection, dir: &Path) -> Result<(String, u64), S
     Ok((name, t.elapsed().as_millis() as u64))
 }
 
-/// The on-disk size of a just-written segment (0 when it cannot be read).
+/// The on-disk size of a just-written segment (0 when it cannot be read, or when the
+/// retained-heap probe is off, which is every shipped build; the `stat` is only the
+/// probe's reading).
 fn segment_bytes(dir: &Path, name: &str) -> u64 {
+    if !retained::active() {
+        return 0;
+    }
     fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0)
 }
 

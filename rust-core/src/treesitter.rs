@@ -61,7 +61,7 @@ pub fn extract_symbols_limited(
         return Some((Vec::new(), false));
     };
     // Retained-heap hooks (WS-N17), as in the index's extraction sites.
-    let _trees = crate::index::retained::TreeGuard::new(tree.root_node().id());
+    let _trees = crate::index::retained::TreeGuard::for_parse(&tree);
     let Some(query) = lang::tag_query(lang) else {
         return Some((Vec::new(), false));
     };
