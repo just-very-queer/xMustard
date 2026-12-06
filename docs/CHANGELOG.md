@@ -10,6 +10,14 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Operator-configurable hook matchers (WS-N16). `XMUSTARD_HOOK_MATCHERS` takes a JSON
+  array of `{"client","event","matcher"}` objects, compiled at startup into an
+  immutable set (`api-go/internal/hooks/matcher.go`); the syntax is Codex's own
+  (empty or `*` matches every call, a `|`-joined list of tool names is exact, anything
+  else is a Go RE2 regexp). An invalid pattern refuses startup instead of matching
+  every call; a call the matcher declines answers empty, so the client keeps its native
+  output. Unset means every event acts on every call as before, and the built-in
+  client matchers are unchanged.
 - The Cursor adapter (WS-40c, PAR-ADP-10, PAR-HAR-12). The daemon answers Cursor's
   four events — `sessionStart`, `preToolUse`, `postToolUse` and `preCompact` — in
   Cursor's own schema on `/api/hooks/cursor/<event>`, one gate row each. The command

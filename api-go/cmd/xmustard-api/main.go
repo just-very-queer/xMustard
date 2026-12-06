@@ -20,6 +20,7 @@ import (
 
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/evidence"
+	"xmustard/api-go/internal/hooks"
 	"xmustard/api-go/internal/rustcore"
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -123,7 +124,7 @@ func main() {
 	workspaceops.ObserveIndexedPaths(workspaceops.InvalidateWatchedRoot(baseCtx, dataDir()))
 	srv := &http.Server{
 		Addr:        cfg.addr(),
-		Handler:     buildHandler(cfg, newAPIHandlerFor(cfg.posture)),
+		Handler:     buildHandler(cfg, newAPIHandlerForWithMatchers(cfg.posture, cfg.matchers)),
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 		// Bound slow/oversized clients so a few connections can't pin goroutines/FDs
 		// (XM-NEW-019). Read/Write are generous because agent runs can be long, but
@@ -213,6 +214,11 @@ type serverConfig struct {
 	posture           exposurePosture // profile, read-only, tool/workspace/host/origin allowlists
 	postureErr        error
 	dataDir           string
+	// matchers is XMUSTARD_HOOK_MATCHERS compiled once by loadServerConfig (WS-N16) and
+	// handed to the hook routes, so the daemon parses the variable once at startup and
+	// never on the event path.
+	matchers    *hooks.MatcherSet
+	matchersErr error
 }
 
 func loadServerConfig(dataDir string) serverConfig {
@@ -232,6 +238,7 @@ func loadServerConfig(dataDir string) serverConfig {
 		postureErr:        postureErr,
 		dataDir:           dataDir,
 	}
+	c.matchers, c.matchersErr = hooks.CompileMatcherSet(os.Getenv(hooks.MatcherEnv))
 	c.posture.Loopback = c.loopback()
 	return c
 }
@@ -257,10 +264,16 @@ func isLoopbackHost(host string) bool {
 //     reject every caller, or tempt an operator to weaken it);
 //   - a non-loopback bind requires XMUSTARD_AUTH=required AND configured credentials
 //     (off is always fatal there, whatever tokens or overrides exist) AND transport
-//     security (TLS, or the explicit insecure-bind override for a TLS-terminating proxy).
+//     security (TLS, or the explicit insecure-bind override for a TLS-terminating proxy);
+//   - XMUSTARD_HOOK_MATCHERS holds only patterns that compile (WS-N16), so an invalid
+//     matcher is a startup error rather than a route that has to match every call. The
+//     set loadServerConfig compiled is the one newAPIHandlerForWithMatchers serves.
 func validateStartup(c serverConfig) error {
 	if c.postureErr != nil {
 		return c.postureErr
+	}
+	if c.matchersErr != nil {
+		return c.matchersErr
 	}
 	switch c.authMode {
 	case "auto", "required", "off":

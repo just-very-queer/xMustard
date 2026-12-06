@@ -922,7 +922,18 @@ below.
 - **What a hook may do.** An answer adds context, replaces a native output with its
   shape-matched reduction (PostToolUse only), sets the FileChanged watch list
   (SessionStart and CwdChanged), or says nothing. It never
-  allows, denies or rewrites a tool call. A timeout past the ~200 ms budget, a body the
+  allows, denies or rewrites a tool call.
+- **The operator may narrow which calls an event acts on** (`XMUSTARD_HOOK_MATCHERS`,
+  WS-N16): a JSON array of `{"client","event","matcher"}` objects, compiled at startup
+  into an immutable set, using Codex's own matcher syntax (empty or `*` matches every
+  call, a `|`-joined list of tool names is exact, anything else is a Go RE2 regexp).
+  An invalid pattern, an empty alternative, an unknown client or event, or a matcher
+  on an event whose body carries no `tool_name` refuses startup rather than matching
+  every call; a call the compiled matcher declines answers empty, so the client keeps
+  its native output and `hook_usage.matcher_rejected` counts it. The built-in matchers
+  the shipped client files carry (`cursorMatchers`, `codexMatchers`, the plugin's
+  `hooks.json`) are the clients' own and are unchanged.
+- **A failure is empty, never a refusal.** A timeout past the ~200 ms budget, a body the
   service cannot read and a workspace out of scope are empty 200s, so Claude Code's own
   behavior is unchanged. Authentication stays fail-closed: a missing, expired, revoked
   or reader-only token gets 401 or 403, which Claude Code shows as a non-blocking hook
