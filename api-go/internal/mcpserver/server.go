@@ -221,6 +221,7 @@ type Session struct {
 	listedAt    time.Time
 	byPath      map[string]Workspace // resolved roots and working directories (bounded)
 	echoed      map[string]bool      // workspace+source pairs already echoed in text
+	bytes       sessionBytes         // delivered/removed output accounting (WS-N1, internal)
 
 	resolving chan struct{} // serializes path-based resolution (it may register)
 }

@@ -53,6 +53,10 @@ func (s *Session) callTool(ctx context.Context, params json.RawMessage) (any, *R
 	if rerr != nil {
 		return nil, rerr
 	}
+	// The result is final here (finish has added the wrapper), so this is where its
+	// wire bytes and the source bytes it withheld are accounted (WS-N1). A protocol
+	// error above delivered no result and is not counted.
+	s.recordResult(res)
 	return res, nil
 }
 
