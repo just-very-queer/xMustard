@@ -103,6 +103,15 @@ review are listed in [Status](STATUS.md#in-progress).
   printed the generic `mcpServers` entry.
 
 ### Changed
+- The read freshness envelope compares every result path, not just the first 50
+  (grounding-map follow-up, 2026-12-07). `dirty_paths_touching_result` used to be
+  built from a 50-path prefix, so a dependency or scored candidate past it could shape
+  `index flows` (and any envelope-carrying read) and never be reported as changed; an
+  edit to it left the answer claiming `current`. The list is still bounded at 50
+  names, and the envelope now reports `dirty_paths_checked`, `dirty_paths_omitted` and
+  `dirty_paths_complete` so a shortened list is never read as the whole dirty set.
+  `dirty_paths_truncated` keeps its meaning and agrees with `complete`. Callers that
+  only read `dirty_paths_touching_result` are unchanged.
 - Budget gate v2 gates summed PSS of the xMustard-owned tree, owner decision G5.10
   (2026-10-23). It used to gate summed ps-RSS, which counts a page that N processes
   share N times. On a THP-always `ubuntu-latest` runner, one v1-workload run read

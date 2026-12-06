@@ -286,7 +286,10 @@ first-parent merge commit on `feat/parity-v2`.
 
 - **WS-38c-b** (`c9c5a498`): execution flows. `index flows` lists a repository's entry
   points, scores them by callers over callees, and walks the retained reachability set
-  from each seed, with every bound published in the answer.
+  from each seed, with every bound published in the answer. Its freshness envelope
+  compares every result path, not only the first 50, and reports `dirty_paths_checked`,
+  `dirty_paths_omitted` and `dirty_paths_complete` so a dependency past the named list's
+  bound still marks the answer stale (grounding-map follow-up, 2026-12-07).
 - **WS-59c** (`8fb929c8`): `search mode=exact|regex`. The two modes read the working
   tree's bytes through the existing pread primitive and match them against the query,
   under three independent caps (reported lines, scanned bytes, elapsed time). The answer
