@@ -106,6 +106,22 @@ index baseline. Give automation that rebaselines a dedicated `indexer` token. Ke
 `admin` and `human-approver` tokens with people. An approval route never authorizes
 a Git merge; merges stay a human action.
 
+**Run-plan approval and run acceptance are gated by the role alone, not by kind.**
+`POST .../runs/{run_id}/plan/approve`, `POST .../runs/{run_id}/plan/reject` and
+`POST .../runs/{run_id}/accept` need the `human-approver` role and nothing else
+(`api-go/cmd/xmustard-api/route_gates.go:299-304`). An `admin` token holds every
+role, and `xmustard-api mint-token` mints tokens of kind `agent` unless the admin API
+is given `"kind":"human"` (`api-go/internal/workspaceops/auth.go:107`), so an
+**agent-kind admin token can approve and reject run plans and accept runs**. This is
+the owner's decision of 2026-12-06, recorded here as the behaviour that ships. The
+stricter kind check is not applied to these three routes: only the role is.
+**Memory approval is stricter.** A human approval of memory, and the `xmustard-ops`
+approval commands, need a principal of kind `human` with the `human-approver` role
+(`workspaceops.IsHumanApprover`, `api-go/internal/workspaceops/human_approval.go:69-70`;
+`AuthorizeHumanApprover` refuses a token of any other kind). So an agent-kind admin
+token can approve run plans and accept runs, but it cannot approve memory or use the
+ops approval CLI.
+
 Mint with the CLI or the admin API:
 
 ```bash
