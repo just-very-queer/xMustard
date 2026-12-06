@@ -447,10 +447,14 @@ subjects differ.
   their answers equal the Git path's. A repository whose `core.ignorecase` is true is
   refused, which is what a case-insensitive volume (macOS) reports. **WS-RT18b** below
   removes that refusal by comparing paths the way Git does there.
-- **WS-RT18b** (`a3ba7d2d`): the Git index reader on a case-insensitive volume. With
-  `core.ignorecase=true` the reader compares paths the way Git's `cache_name_compare`
-  does, so the gitindex tests run and pass on macOS; an index whose order does not match
-  the repository's comparator is a named refusal.
+- **WS-RT18b** (`a3ba7d2d`, then `2b76a8b1`): the Git index reader on a case-insensitive
+  volume. With `core.ignorecase=true` the reader compares paths the way Git's
+  `cache_name_compare` does, so the gitindex tests run and pass on macOS; an index whose
+  order does not match the repository's comparator is a named refusal. Its scoped
+  listings and its changes against HEAD fold directory case, equal to `git ls-files` and
+  `git diff HEAD` asked with `:(icase)<dir>/`; plain `git ls-files` and
+  `git diff --raw --relative HEAD`, the forms the `git` source runs, answer empty from a
+  case-differing directory and so differ from it.
 - **WS-44a** (`88a1894f`): the Cursor hook client's install step. `xmustard-ops
   cursor-hooks config` prints a `hooks.json` that runs `xmustard-cursor` for each routed
   Cursor event, `install` writes it to `.cursor/hooks.json` (or `~/.cursor/hooks.json`)
