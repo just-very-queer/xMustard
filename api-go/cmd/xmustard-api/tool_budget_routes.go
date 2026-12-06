@@ -157,7 +157,7 @@ func budgetPage(spec *toolbudget.Spec, ws string, q url.Values, req toolbudget.R
 			// advance the next page: issue none (has_more/recover_uri still report the cut).
 			return toolbudget.Page{}, nil
 		}
-		return toolbudget.Page{Cursor: workspaceops.SearchCursor(ws, q)}, nil
+		return toolbudget.Page{Cursor: workspaceops.SearchCursor(ws, q, workspaceops.SemanticRankingToken(dataDir(), q.Get("mode")))}, nil
 	}
 	return toolbudget.Page{}, nil
 }

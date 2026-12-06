@@ -360,13 +360,39 @@ Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -cou
 
 ## WS-N34 — indexed Jev intent lane
 
-**Source:** `docs/plans/2026-10-23-jev-semantic-lane.md` §3, “WS-N34 — indexed Jev intent lane” (source row explicitly defines N34+; implementation is on `jev-n34` branch). **Status:** Not implemented in this branch’s current source; design document only. N34 is opt-in typed intent lane with recorded fixture provider, indexed candidate funnel and RRF K=60, strictly off by default.
+**Source:** `docs/plans/2026-10-23-jev-semantic-lane.md` §3, “WS-N34 — indexed Jev intent lane” (source row explicitly defines N34+; implementation is on `jev-n34` branch). **Status:** Implemented (2026-12-07, OQ-N34 default off): the Rust lane (seven-lane RRF at weight 0.5, indexed candidate funnel, bounded/masked excerpts, source-hash and generation invalidation, stable ties, `semantic_stale`/`semantic_unavailable`/`semantic_budget`) is reachable in the shipped binary through an operator-selected recorded fixture (`--intent-fixture`/`--intent-question`), a wall-clock provider bound, and the Go-owned switch, egress notice, credential and fixture guard; the retrieval gate passed over this change. No network transport ships. See the implementation record below.
 
 **Contract:** Existing `search` only; typed query/config, bounded index-backed area/file/symbol candidates, validated bounded excerpts, semantic probability/provenance and degradation; never discover candidates by walking live tree or send secrets. Go owns config/auth/redaction/notice; Rust owns index/candidates/rank. Provider timeout/invalid output/missing key/stale index fall back to deterministic hits with explicit degradation and zero network where disabled. Follow N34 doc §3 for full request/fixture/cursor/cache policy.
 
 **Compatibility:** **OWNER DECISION** for any default enablement or lane weighting. Proposed default is off; keep current search results/schema unless opt-in, no key/notice => no remote call.
 
 **Acceptance:** recorded fixture finds paraphrase absent identifiers only when enabled; offline/missing-key/stale/timeout/invalid probability preserve deterministic hits; hash invalidation, secret-path exclusion, stable RRF/cursor/ties, candidate caps, no tree enumeration, no test network; retrieval gold has no regressions. Rust and Go gates; retrieval gate required; budget gate owed for network/process/memory changes, with Linux RSS/process tree and per-call cost measured before claims.
+
+**Implementation record (2026-12-07).** Go: `workspaceops/semantic_intent.go` resolves the
+switch (`XMUSTARD_ENGINE_SEMANTIC_ENABLED`), provider (`fixture`/`typesafe`), fixture path,
+question id and key (`TYPESAFE_API_KEY`) from the environment only, refuses a fixture inside
+the workspace or a recording that does not answer the question or carries an out-of-range
+probability, records/reads the versioned egress notice (`semantic-notice.json`, 0600), signs
+the semantic settings into the cursor's ranking key, and adds `semantic_unavailable` to a held
+intent answer; `cmd/xmustard-ops/semantic.go` is the `status|enable|disable` operator command.
+Rust: `intent::DeadlineProvider` bounds a query's provider calls and reports `Timeout`; the
+CLI builds the fixture provider from `--intent-fixture`/`--intent-question` (the question text
+is the query) and no longer passes `intent_provider: None` unconditionally. Every disabled/
+error path preserves the deterministic hits with `semantic_unavailable` and makes no call; a
+`typesafe` provider never calls even with a key (no transport ships). Tests: Rust
+`tests/intent_cli.rs` (paraphrase found only when enabled, missing/invalid fixture and a
+non-matching recording held, unconfigured `mode=intent` equals hybrid) plus the
+`DeadlineProvider` unit tests; Go `semantic_intent_test.go` (every held path, in-repo fixture,
+cursor binding, notice), route tests (`TestSearchIntentIsHeldByDefault`,
+`TestSearchIntentSendsTheOperatorFixture`) and the ops command test. `make bench-retrieval`
+passed with the baseline gold unchanged (no regressions; see the run in the session record).
+Budget: the lane adds no resident process, model or vector allocation and sends nothing over
+the network in this build, so per-call cost is one bounded fixture read (<= 4 MiB, parsed
+once per search) and no new child; the Linux release RSS lines (`make check-rss-lines`: the
+5,000-file build's 25 MiB and the 100k-symbol resident's 15 MiB) passed unchanged over this
+change, and `bench-gate` is not owed (no new resident or child process). No paid provider is
+called, so there is no per-call provider cost to report in this build; a future transport
+must record reported usage before any cost claim.
 
 ## Respect the reports’ constraints
 
