@@ -293,9 +293,13 @@ first-parent merge commit on `feat/parity-v2`.
   says what it did not scan, so a partial answer never reads as a complete one.
 - **WS-RT18** (`582bb797`): the Git index reader. The source identity, change tracking
   and the index scan read `.git/index` in-process and start no Git child that loads it;
-  their answers equal the Git path's. A repository whose `core.ignorecase` is true is
-  refused, which is what a case-insensitive volume (macOS) reports: **WS-RT18b** is the
-  follow-up, and the gitindex tests cannot pass on a Mac until it lands.
+  their answers equal the Git path's. **WS-RT18b** (`a3ba7d2d`, then `2b76a8b1`) reads a
+  repository whose `core.ignorecase` is true — the setting macOS reports — with Git's
+  own path comparison, and refuses an index whose order does not match that comparison
+  by name. Its scoped listings and its changes against HEAD fold directory case, equal
+  to `git ls-files` and `git diff HEAD` asked with `:(icase)<dir>/`; plain `git ls-files`
+  and `git diff --raw --relative HEAD`, the forms the `git` source runs, answer empty
+  from a case-differing directory and so differ from it.
 - **WS-FIX-20c** (`fe1d74db`): the run wrapper's signal relay. SIGHUP and SIGTERM are
   relayed whatever their origin. SIGINT and SIGQUIT are relayed when a process sent them
   or when the child is outside the wrapper's process group, so a terminal Ctrl-C, which
@@ -316,8 +320,6 @@ first-parent merge commit on `feat/parity-v2`.
 **Planned**
 
 - WS-21B: hardening for `why_failed` command mode.
-- WS-RT18b: the Git index reader on a case-insensitive volume (`core.ignorecase=true`),
-  which is what keeps the gitindex tests red on macOS.
 - A large-result fixture for the Pi adapter e2e (WS-24 follow-up; WS-41 removed the
   `run --` dependency, the fixture itself is still missing).
 - Wave 3, including WS-50 (the parity evaluation suite and final parity-scale gate).
