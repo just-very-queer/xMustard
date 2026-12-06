@@ -253,6 +253,8 @@ pub fn extract(lang: Lang, text_src: &str) -> Option<FileFacts> {
     parser.set_language(&lang.grammar()?).ok()?;
     let tree = parser.parse(text_src, None)?;
     drop(parser);
+    // Retained-heap hooks (WS-N17), as in the walker path.
+    let _trees = super::super::retained::TreeGuard::new(tree.root_node().id());
     let src = text_src.as_bytes();
     let root = tree.root_node();
     let tagged = run_query(lang, root, src)?;

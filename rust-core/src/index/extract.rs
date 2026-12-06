@@ -236,6 +236,9 @@ fn walk_file(lang: Lang, text: &str) -> Option<FileFacts> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()?).ok()?;
     let tree = parser.parse(text, None)?;
+    // Retained-heap hooks (WS-N17): the one parse per file is bracketed so the probe
+    // can tell a dropped tree from a retained one.
+    let _trees = super::retained::TreeGuard::new(tree.root_node().id());
     drop(parser);
     let root = tree.root_node();
     let mut w = Walker::new(lang, text.as_bytes());

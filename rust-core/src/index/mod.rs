@@ -66,6 +66,7 @@ pub mod reader;
 pub mod refresh_queue;
 pub mod rerank;
 pub mod resolve;
+pub mod retained;
 pub mod scan;
 pub mod schema;
 pub mod trace;
@@ -685,6 +686,9 @@ fn locked_scan(root: &Path, cfg: &IndexConfig) -> Result<(Scan, PathBuf, IndexLo
 
 /// `index build`: a full rebuild into a fresh file, swapped in atomically.
 pub fn build(root: &Path, cfg: &IndexConfig) -> Result<IndexReport, String> {
+    // Retained-heap probe (WS-N17): inert outside a test. The guard records the run
+    // however this function returns; `full_build` opens nothing of its own.
+    let _probe = retained::RunScope::open();
     let t0 = Instant::now();
     let (scan, dir, _lock, scan_ms) = locked_scan(root, cfg)?;
     full_build(
@@ -757,6 +761,7 @@ fn full_build(
         let mut w = Writer::new(&conn, cfg.content_retention).map_err(sql_err)?;
         // the symbol budget in path order (the same rule as `plan_symbol_budget`).
         let mut symbols = 0usize;
+        retained::note_phase(retained::Phase::Parse);
         conn.execute_batch("BEGIN").map_err(sql_err)?;
         for (i, cand) in scan.candidates.iter().enumerate() {
             counters.files_scanned += 1;
@@ -787,6 +792,7 @@ fn full_build(
         conn.execute_batch("COMMIT").map_err(sql_err)?;
         // the edge and FTS merge phases set the build's peak: free what the file loop
         // no longer needs first.
+        retained::note_phase(retained::Phase::Edges);
         drop(old);
         drop(w);
         scan.candidates = Vec::new();
@@ -836,6 +842,11 @@ fn full_build(
     }
     // The graph segment goes in before the file is published, from a fresh connection:
     // the build's connection memory is free by then, so the two phases do not stack.
+    // WS-N17: this is the measured hot serialization path. The file loop's parsed trees
+    // and facts are gone by now (per-file drop, then the connection's close); the probe
+    // checkpoints the live heap here so a test can prove it.
+    retained::note_phase(retained::Phase::Serialize);
+    retained::note_checkpoint(retained::Checkpoint::BeforeSerialize);
     let (segment, segment_ms) = {
         let conn = Connection::open(&tmp_path).map_err(sql_err)?;
         schema::configure_bulk(&conn).map_err(sql_err)?;
@@ -846,6 +857,7 @@ fn full_build(
         conn.close().map_err(|(_, e)| sql_err(e))?;
         written
     };
+    retained::note_segment_written(segment_bytes(dir, &segment));
     // The bulk load ran without journal or fsync: make the file durable before the
     // rename can publish it (sync_all is F_FULLFSYNC on macOS).
     fs::File::open(&tmp_path)
@@ -891,6 +903,11 @@ fn write_graph_segment(conn: &Connection, dir: &Path) -> Result<(String, u64), S
     let name = csr::write_segment(conn, dir)?;
     meta::set(conn, meta::GRAPH_SEGMENT, &name).map_err(sql_err)?;
     Ok((name, t.elapsed().as_millis() as u64))
+}
+
+/// The on-disk size of a just-written segment (0 when it cannot be read).
+fn segment_bytes(dir: &Path, name: &str) -> u64 {
+    fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0)
 }
 
 /// Write the stored generation's segment when meta names none or it no longer opens (a
@@ -1014,6 +1031,10 @@ pub fn update(
     let dir = index_dir(&layout.root, layout.git_dir.as_deref(), cfg);
     // a writer that waited for the lock reads the tree as the previous writer left it
     let _lock = lock(&dir, cfg.index_dir.is_some())?;
+    // Retained-heap probe (WS-N17): inert outside a test. The guard records the run on
+    // every return; a full rebuild this update escalates to keeps this run open rather
+    // than opening its own (see `retained::mark`).
+    let _probe = retained::RunScope::open();
     let list = || -> Result<(Scan, u64), String> {
         let t = Instant::now();
         let scan = scan::scan(&layout, cfg)?;
@@ -1462,6 +1483,7 @@ fn incremental(
     writes.sort_by(|a, b| a.path.cmp(&b.path));
     {
         let mut w = Writer::new(conn, cfg.content_retention).map_err(sql_err)?;
+        retained::note_phase(retained::Phase::Parse);
         conn.execute_batch("BEGIN").map_err(sql_err)?;
         let mut into_file = conn
             .prepare_cached(
@@ -1594,8 +1616,12 @@ fn incremental(
     )
     .map_err(sql_err)?;
     meta::set(conn, meta::DIRTY_FLAG, "0").map_err(sql_err)?;
-    // the new generation's segment exists before the generation commits
+    // the new generation's segment exists before the generation commits. WS-N17: this
+    // is the update's hot serialization path; the probe reads the live heap here.
+    retained::note_phase(retained::Phase::Serialize);
+    retained::note_checkpoint(retained::Checkpoint::BeforeSerialize);
     let (segment, segment_ms) = write_graph_segment(conn, dir)?;
+    retained::note_segment_written(segment_bytes(dir, &segment));
     conn.execute_batch("COMMIT").map_err(sql_err)?;
     csr::sweep_segments(dir, &segment);
     gc_fact_cache(conn).map_err(sql_err)?;

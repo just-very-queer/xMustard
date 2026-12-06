@@ -1,0 +1,407 @@
+//! Retained-heap proof for the index's serialization path (WS-N17).
+//!
+//! The build streams one file at a time: read, parse, extract, write the rows, drop the
+//! tree and the facts, and only then write the graph segment (see [`super::process`]
+//! and [`super::full_build`]). That drop discipline predates this row; what was missing
+//! was evidence that the parsed, tree-heavy structures are truly unreachable once the
+//! store's serialized output is published. This module is that evidence.
+//!
+//! # How it measures
+//!
+//! The library cannot own a `#[global_allocator]` (the crate is
+//! `#![forbid(unsafe_code)]`), so the counting allocator lives in the test
+//! (`tests/retained_heap.rs`), exactly as `tests/exactscan_memory.rs` does for the exact
+//! scan. It forwards every request to the system allocator and calls [`note_alloc`] and
+//! [`note_dealloc`], so this module knows which bytes are live. Two further hooks cover
+//! what the Rust allocator cannot see:
+//!
+//! - the tree-sitter parse sites wrap each tree in a [`TreeGuard`], so the probe holds
+//!   the set of live parse trees (registered by root-node id) and can say that none is
+//!   alive at the serialization checkpoint. tree-sitter allocates trees through C
+//!   `malloc`, which is why liveness rather than bytes is what the guard records.
+//! - the segment write ([`super::write_graph_segment`]) is bracketed by a phase and a
+//!   checkpoint, so the live heap just before it is known.
+//!
+//! The hooks are inert unless a test turns them on with [`begin`]; with them off each
+//! hook is one relaxed atomic load. With them on, the index entry points ([`super::build`],
+//! [`super::update`]) and the symbol-graph build hold a [`RunScope`], which opens a run
+//! at the start and records it on drop (wherever the scope returns). A run reports, in
+//! bytes:
+//!
+//! - `baseline`: the live Rust heap at the start of the file loop (the scan and the
+//!   fixture state that legitimately outlive the build), so per-file retention is what
+//!   the reading above it measures;
+//! - `parse_peak`: the high-water mark while files were parsed -- one file's facts and
+//!   text, the Rust-side part of the build's own peak;
+//! - `retained_before_serialize`: the live heap just before the graph segment is
+//!   written, after the file loop, the edge phase and the connection's close;
+//! - `serialize_peak`: the high-water mark while the segment was written;
+//! - `segment_bytes`: the segment's size on disk (it streams, so it is never held whole);
+//! - `graph_cache_retained` / `trees_live_at_graph_cache`: the same two readings just
+//!   before the shared symbol-graph cache stores its snapshot (`store_graph`);
+//! - `tree_parses` / `tree_drops`: parse trees registered and released by the hooks;
+//! - `trees_live_at_checkpoint`: trees still registered at `BeforeSerialize` -- the
+//!   direct reachability answer, and it must be 0.
+//!
+//! `retained_before_serialize` back at `baseline`, `trees_live_at_checkpoint` 0 and
+//! `tree_drops == tree_parses` together are the proof: the serialized store exists
+//! while no parsed tree or per-file fact set does.
+//!
+//! Only the Rust allocator is counted. SQLite's own `malloc` (bundled C) is not, so the
+//! numbers describe the Rust-side structures this row is about; the registry's own
+//! bookkeeping is deliberately untracked (see [`note_alloc`]).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use serde::Serialize;
+
+/// Where a build is, for the per-phase high-water marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Before the file loop.
+    Setup,
+    /// The per-file read/parse/extract/write loop.
+    Parse,
+    /// The edge and FTS phases between the file loop and the segment write.
+    Edges,
+    /// Writing the graph segment.
+    Serialize,
+}
+
+/// A point in the build whose live-heap reading is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkpoint {
+    /// The build's parse state is gone and the graph segment is about to be written.
+    BeforeSerialize,
+    /// The per-file features are stored and the graph snapshot is about to be stored
+    /// (the shared graph cache, `indexcache::store_graph`).
+    BeforeGraphCacheStore,
+}
+
+/// One build's retained-heap record, in bytes.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RetainedProbe {
+    /// Live Rust heap when the build started.
+    pub baseline: u64,
+    /// High-water mark of the parse phase.
+    pub parse_peak: u64,
+    /// Live Rust heap just before the graph segment was written.
+    pub retained_before_serialize: u64,
+    /// High-water mark of the segment write.
+    pub serialize_peak: u64,
+    /// The written segment's size on disk.
+    pub segment_bytes: u64,
+    /// Live Rust heap just before the graph snapshot was stored to the shared cache.
+    pub graph_cache_retained: u64,
+    /// Live parse trees at that same point.
+    pub trees_live_at_graph_cache: u64,
+    /// Parse trees registered by the extraction sites.
+    pub tree_parses: u64,
+    /// Parse trees released by them.
+    pub tree_drops: u64,
+    /// Trees still registered at the `BeforeSerialize` checkpoint.
+    pub trees_live_at_checkpoint: u64,
+}
+
+struct Run {
+    /// Live heap at the start of the file loop; set when the phase first becomes
+    /// `Parse`, so the scan and setup that legitimately outlive the build are included
+    /// and only per-file state is measured against it.
+    baseline: Option<u64>,
+    phase: Phase,
+    live: u64,
+    parse_peak: u64,
+    serialize_peak: u64,
+    retained_before_serialize: u64,
+    segment_bytes: u64,
+    graph_cache_retained: u64,
+    trees_live_at_graph_cache: u64,
+    tree_parses: u64,
+    tree_drops: u64,
+    trees_live_at_checkpoint: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    live: HashMap<usize, u64>,
+    /// Live trees, with whether the run that opened when they were parsed is theirs to
+    /// count. A tree parsed before [`mark`] is not.
+    trees: HashMap<usize, bool>,
+    run: Option<Run>,
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Depth of `note_*` calls on this thread; a nested allocation (the registry's own
+/// growth) is ignored rather than re-entering the registry lock.
+static IN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+fn registry() -> &'static Mutex<Inner> {
+    static REGISTRY: std::sync::LazyLock<Mutex<Inner>> =
+        std::sync::LazyLock::new(|| Mutex::new(Inner::default()));
+    &REGISTRY
+}
+
+/// Turn the hooks on for this process (an integration test's first act).
+pub fn begin() {
+    ACTIVE.store(true, Ordering::SeqCst);
+}
+
+fn busy() -> bool {
+    !ACTIVE.load(Ordering::Relaxed) || IN_HOOK.load(Ordering::Relaxed) > 0
+}
+
+fn enter() -> std::sync::MutexGuard<'static, Inner> {
+    IN_HOOK.fetch_add(1, Ordering::Relaxed);
+    match registry().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    }
+}
+
+fn leave() {
+    IN_HOOK.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn live_bytes(live: &HashMap<usize, u64>) -> u64 {
+    live.values().copied().sum()
+}
+
+impl Run {
+    fn new(live: u64) -> Self {
+        Run {
+            baseline: None,
+            phase: Phase::Setup,
+            live,
+            parse_peak: live,
+            serialize_peak: 0,
+            retained_before_serialize: 0,
+            segment_bytes: 0,
+            graph_cache_retained: 0,
+            trees_live_at_graph_cache: 0,
+            tree_parses: 0,
+            tree_drops: 0,
+            trees_live_at_checkpoint: 0,
+        }
+    }
+
+    fn observe(&mut self, phase: Phase) {
+        match phase {
+            Phase::Parse => {
+                self.parse_peak = self.parse_peak.max(self.live);
+            }
+            Phase::Serialize => self.serialize_peak = self.serialize_peak.max(self.live),
+            Phase::Setup | Phase::Edges => {}
+        }
+    }
+}
+
+/// A successfully returned allocation became live.
+pub fn note_alloc(addr: usize, size: u64) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    // Liveness is tracked from [`begin`] on, not only inside a run: the run's baseline
+    // is the heap that already exists when it opens.
+    let prior = inner.live.insert(addr, size).unwrap_or(0);
+    if let Some(run) = inner.run.as_mut() {
+        // replace any prior size at this address; a saturating subtract keeps a missed
+        // free from making the live reading wrap (it only overstates, never underflows).
+        run.live = run.live.saturating_sub(prior).saturating_add(size);
+        let phase = run.phase;
+        run.observe(phase);
+    }
+    leave();
+}
+
+/// A live allocation was returned to the allocator.
+///
+/// An address this module never saw allocated (an allocation made before [`begin`], or
+/// by the C side) is ignored: subtracting it would push the live reading below the
+/// baseline and make the retained-heap assertion easier to satisfy, so the reading is
+/// deliberately allowed only to overstate what is live.
+pub fn note_dealloc(addr: usize, _size: u64) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    if let Some(freed) = inner.live.remove(&addr)
+        && let Some(run) = inner.run.as_mut()
+    {
+        run.live = run.live.saturating_sub(freed);
+    }
+    leave();
+}
+
+/// A parse tree was registered at `addr`; `in_run` says a run was open, so its drop is
+/// counted in this run (a tree parsed before [`mark`] is not).
+pub(crate) fn note_tree_parsed(addr: usize) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    let in_run = inner.run.is_some();
+    inner.trees.insert(addr, in_run);
+    if let Some(run) = inner.run.as_mut() {
+        run.tree_parses += 1;
+    }
+    leave();
+}
+
+/// The tree registered by [`note_tree_parsed`] was released.
+pub(crate) fn note_tree_dropped(addr: usize) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    let counted = inner.trees.remove(&addr).unwrap_or(false);
+    if counted && let Some(run) = inner.run.as_mut() {
+        run.tree_drops += 1;
+    }
+    leave();
+}
+
+/// Counts a tree as parsed now and as dropped when it goes out of scope, so an early
+/// `return` in the extraction sites does not leave the counts skewed.
+pub(crate) struct TreeGuard(usize);
+
+impl TreeGuard {
+    /// Register the tree whose root node is at `addr`.
+    pub(crate) fn new(addr: usize) -> Self {
+        note_tree_parsed(addr);
+        TreeGuard(addr)
+    }
+}
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        note_tree_dropped(self.0);
+    }
+}
+
+/// Open a run for a build about to start. No-op unless the hooks are on, and a no-op
+/// when a run is already open (a full rebuild reached through `update` must not reset
+/// the baseline of the run `update` opened).
+pub(crate) fn mark() {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut inner = enter();
+    if inner.run.is_none() {
+        let live = live_bytes(&inner.live);
+        inner.run = Some(Run::new(live));
+    }
+    leave();
+}
+
+/// Move the run to `phase` (no-op outside a run).
+pub(crate) fn note_phase(phase: Phase) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    let live = live_bytes(&inner.live);
+    if let Some(run) = inner.run.as_mut() {
+        if phase == Phase::Parse && run.baseline.is_none() {
+            run.baseline = Some(live);
+            run.live = live;
+        }
+        run.phase = phase;
+        run.observe(phase);
+    }
+    leave();
+}
+
+/// Record the live heap at `checkpoint` (no-op outside a run).
+pub(crate) fn note_checkpoint(checkpoint: Checkpoint) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    let live = live_bytes(&inner.live);
+    let trees = inner.trees.len() as u64;
+    if let Some(run) = inner.run.as_mut() {
+        match checkpoint {
+            Checkpoint::BeforeSerialize => {
+                run.retained_before_serialize = live;
+                run.trees_live_at_checkpoint = trees;
+            }
+            Checkpoint::BeforeGraphCacheStore => {
+                run.graph_cache_retained = live;
+                run.trees_live_at_graph_cache = trees;
+            }
+        }
+    }
+    leave();
+}
+
+/// Record the written segment's size (no-op outside a run).
+pub(crate) fn note_segment_written(size: u64) {
+    if busy() {
+        return;
+    }
+    let mut inner = enter();
+    if let Some(run) = inner.run.as_mut() {
+        run.segment_bytes = size;
+    }
+    leave();
+}
+
+/// Close the run and return its record; None when the hooks are off or no run is open.
+/// The record is also kept as [`last_probe`], so a build called through the library
+/// leaves its reading where a test can read it.
+pub(crate) fn record_build() -> Option<RetainedProbe> {
+    if busy() {
+        return None;
+    }
+    let mut inner = enter();
+    let record = inner.run.take().map(|run| RetainedProbe {
+        baseline: run.baseline.unwrap_or(0),
+        parse_peak: run.parse_peak,
+        retained_before_serialize: run.retained_before_serialize,
+        serialize_peak: run.serialize_peak,
+        segment_bytes: run.segment_bytes,
+        graph_cache_retained: run.graph_cache_retained,
+        trees_live_at_graph_cache: run.trees_live_at_graph_cache,
+        tree_parses: run.tree_parses,
+        tree_drops: run.tree_drops,
+        trees_live_at_checkpoint: run.trees_live_at_checkpoint,
+    });
+    leave();
+    if let Some(record) = &record {
+        *last().lock().unwrap_or_else(|e| e.into_inner()) = Some(record.clone());
+    }
+    record
+}
+
+fn last() -> &'static Mutex<Option<RetainedProbe>> {
+    static LAST: Mutex<Option<RetainedProbe>> = Mutex::new(None);
+    &LAST
+}
+
+/// The most recent build's record (`record_build` keeps it), if any.
+pub fn last_probe() -> Option<RetainedProbe> {
+    last().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Opens a run for a scope and records it when the scope ends, whatever path the scope
+/// takes out (an early error return records the run it did). Every build entry point
+/// (`index::build`, `index::update`, `symbolgraph::build_graph`) opens one; `mark` is a
+/// no-op while a run is open, so a full rebuild an update escalates to shares the run
+/// the update opened.
+pub(crate) struct RunScope;
+
+impl RunScope {
+    pub(crate) fn open() -> Self {
+        mark();
+        RunScope
+    }
+}
+
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        record_build();
+    }
+}
