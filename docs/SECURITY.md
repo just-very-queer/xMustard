@@ -596,6 +596,15 @@ flagged stale when the file changed. The walk now tracks whether it opened a
 component (`TestConfinedReadOfEveryDepth`;
 [Architecture](ARCHITECTURE.md#fixed-since-v010)).
 
+The diagnostics run route (`POST .../diagnostics/run`, platform and proposer) is
+confined the same way. `input_path` is a caller-supplied workspace-relative path and
+goes through `ConfineWorkspacePath`: an absolute path, a `..` escape, or a symlink
+that leaves the root is refused and becomes a plan blocker, and the stat requires a
+regular file, so the route cannot be used to read an arbitrary host file. The
+authority is a Go-side option (`workspaceops.DiagnosticsOptions`), never a request
+field, so the HTTP caller cannot promote itself; only the local operator CLI
+(`xmustard-ops diagnostics run --input-path`) sets it to read its own filesystem.
+
 ## Commands why_failed runs (WS-21)
 
 **Command mode is off by default.** `why_failed` with `command` (`POST

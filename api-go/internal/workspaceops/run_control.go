@@ -211,90 +211,157 @@ func CancelRun(dataDir string, workspaceID string, runID string) (*runRecord, er
 }
 
 func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, error) {
-	run, err := ReadRun(dataDir, workspaceID, runID)
+	// The retry's new record is created under the origin run's transaction lock and
+	// carries the origin's run id in Details, so two concurrent retries cannot both
+	// pass the terminal-state check and both start a worker against the same worktree:
+	// each looks for an existing retry of this origin (a record whose Details name it)
+	// while holding the lock, and the second finds the first's record and refuses. The
+	// marker lives on the new record, so a crash mid-retry leaves the origin terminal
+	// and retryable — nothing has to be put back.
+	var retried runRecord
+	rootPath := ""
+	_, err := mutateRun(dataDir, workspaceID, runID, func(current *runRecord) (bool, error) {
+		// Only retry a run that has reached a terminal state. Retrying a queued/
+		// planning/running run would start a second worker against the same worktree,
+		// spend tokens twice, and race on files/verification records (XM-NEW-007).
+		if !isTerminalRunStatus(current.Status) {
+			return false, fmt.Errorf("cannot retry a run in status %q; cancel it first", current.Status)
+		}
+		if existing, err := existingRetryOf(dataDir, workspaceID, runID); err != nil {
+			return false, err
+		} else if existing != nil {
+			return false, Conflict(fmt.Sprintf("run %s already has a retry (%s)", runID, existing.RunID))
+		}
+		snapshot, err := loadSnapshot(dataDir, workspaceID)
+		if err != nil {
+			return false, err
+		}
+		rootPath = snapshot.Workspace.RootPath
+		if err := validateRuntimeModel(dataDir, current.Runtime, current.Model); err != nil {
+			return false, err
+		}
+		command, err := buildRuntimeCommand(dataDir, current.Runtime, current.Model, snapshot.Workspace.RootPath, current.Prompt)
+		if err != nil {
+			return false, err
+		}
+		newRunID := "run_" + hashID(workspaceID, current.IssueID, nowUTC())[:12]
+		worktree := current.Worktree
+		if worktree == nil {
+			worktree = readWorktreeStatus(snapshot.Workspace.RootPath)
+		}
+		originRunID := current.RunID
+		retried = runRecord{
+			RunID:          newRunID,
+			WorkspaceID:    workspaceID,
+			IssueID:        current.IssueID,
+			Runtime:        current.Runtime,
+			Model:          current.Model,
+			Status:         "queued",
+			Title:          fmt.Sprintf("%s:%s", current.Runtime, current.IssueID),
+			Prompt:         current.Prompt,
+			Command:        command,
+			CommandPreview: shellPreview(command),
+			LogPath:        filepath.Join(dataDir, "workspaces", workspaceID, "runs", newRunID+".log"),
+			OutputPath:     filepath.Join(dataDir, "workspaces", workspaceID, "runs", newRunID+".out.json"),
+			CreatedAt:      nowUTC(),
+			RunbookID:      current.RunbookID,
+			Worktree:       worktree,
+			GuidancePaths:  append([]string{}, current.GuidancePaths...),
+			RetryOf:        &originRunID,
+		}
+		// Save the retried record inside the origin's lock, so the origin cannot be
+		// retried a second time before this record is visible to existingRetryOf.
+		if err := saveRunRecord(dataDir, retried); err != nil {
+			return false, err
+		}
+		return false, nil // the origin itself does not change; only the new record is written
+	})
 	if err != nil {
 		return nil, err
 	}
-	// Only retry a run that has reached a terminal state. Retrying a queued/
-	// planning/running run would start a second worker against the same worktree,
-	// spend tokens twice, and race on files/verification records (XM-NEW-007).
-	if !isTerminalRunStatus(run.Status) {
-		return nil, fmt.Errorf("cannot retry a run in status %q; cancel it first", run.Status)
+	if retried.RunID == "" {
+		return nil, Conflict(fmt.Sprintf("run %s is already being retried", runID))
 	}
-	snapshot, err := loadSnapshot(dataDir, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateRuntimeModel(dataDir, run.Runtime, run.Model); err != nil {
-		return nil, err
-	}
-	command, err := buildRuntimeCommand(dataDir, run.Runtime, run.Model, snapshot.Workspace.RootPath, run.Prompt)
-	if err != nil {
-		return nil, err
-	}
-	newRunID := "run_" + hashID(workspaceID, run.IssueID, nowUTC())[:12]
-	worktree := run.Worktree
-	if worktree == nil {
-		worktree = readWorktreeStatus(snapshot.Workspace.RootPath)
-	}
-	retried := runRecord{
-		RunID:          newRunID,
-		WorkspaceID:    workspaceID,
-		IssueID:        run.IssueID,
-		Runtime:        run.Runtime,
-		Model:          run.Model,
-		Status:         "queued",
-		Title:          fmt.Sprintf("%s:%s", run.Runtime, run.IssueID),
-		Prompt:         run.Prompt,
-		Command:        command,
-		CommandPreview: shellPreview(command),
-		LogPath:        filepath.Join(dataDir, "workspaces", workspaceID, "runs", newRunID+".log"),
-		OutputPath:     filepath.Join(dataDir, "workspaces", workspaceID, "runs", newRunID+".out.json"),
-		CreatedAt:      nowUTC(),
-		RunbookID:      run.RunbookID,
-		Worktree:       worktree,
-		GuidancePaths:  append([]string{}, run.GuidancePaths...),
-	}
-	if err := saveRunRecord(dataDir, retried); err != nil {
-		return nil, err
-	}
-	startManagedRun(dataDir, retried, snapshot.Workspace.RootPath)
+	startManagedRun(dataDir, retried, rootPath)
 	if err := appendRunActivityWithActor(
 		dataDir,
 		workspaceID,
 		retried.IssueID,
 		retried.RunID,
 		"run.retried",
-		fmt.Sprintf("Retried %s run for %s", run.Runtime, run.IssueID),
+		fmt.Sprintf("Retried %s run for %s", retried.Runtime, retried.IssueID),
 		activityActor{
 			Kind:    "agent",
-			Name:    run.Runtime,
-			Runtime: ptr(run.Runtime),
-			Model:   ptr(run.Model),
-			Key:     "agent:" + run.Runtime + ":" + run.Model,
-			Label:   run.Runtime + ":" + run.Model,
+			Name:    retried.Runtime,
+			Runtime: ptr(retried.Runtime),
+			Model:   ptr(retried.Model),
+			Key:     "agent:" + retried.Runtime + ":" + retried.Model,
+			Label:   retried.Runtime + ":" + retried.Model,
 		},
-		map[string]any{"previous_run_id": run.RunID, "runtime": run.Runtime, "model": run.Model},
+		map[string]any{"previous_run_id": runID, "runtime": retried.Runtime, "model": retried.Model},
 	); err != nil {
 		return nil, err
 	}
 	return &retried, nil
 }
 
-func GenerateRunPlan(dataDir string, workspaceID string, runID string) (*RunPlan, error) {
-	run, err := ReadRun(dataDir, workspaceID, runID)
+// existingRetryOf returns the run record already created as a retry of originID, or
+// nil. A retry's record carries the origin's run id in RetryOf.
+func existingRetryOf(dataDir, workspaceID, originID string) (*runRecord, error) {
+	runs, err := listRuns(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
 	}
-	if run.Status != "queued" && run.Status != "planning" {
-		return nil, Conflict(fmt.Sprintf("cannot generate plan for run in status %s", run.Status))
+	for idx := range runs {
+		if runs[idx].RetryOf != nil && *runs[idx].RetryOf == originID {
+			return &runs[idx], nil
+		}
+	}
+	return nil, nil
+}
+
+// restoreRunStatus puts a run record back to a status already decided under its lock
+// (the origin of a retry, once the retry's own record is saved).
+func restoreRunStatus(dataDir, workspaceID, runID, status string) error {
+	_, err := mutateRun(dataDir, workspaceID, runID, func(current *runRecord) (bool, error) {
+		if current.Status == status {
+			return false, nil
+		}
+		current.Status = status
+		return true, nil
+	})
+	return err
+}
+
+// planAgentCall is the agent call GenerateRunPlan makes. It is a var so a test can
+// interleave a state change (a cancel) with the call and prove the plan is not
+// written back over it.
+var planAgentCall = callAgentForPlan
+
+func GenerateRunPlan(dataDir string, workspaceID string, runID string) (*RunPlan, error) {
+	// Plan generation calls an agent and can take a while; the status it reads must be
+	// the status it writes back. Decide under the run lock that the run is still
+	// plannable, then release it for the call, then re-check under the lock before
+	// writing the plan, so a cancel or launch that lands during the call is not
+	// clobbered back to "planning".
+	run, err := mutateRun(dataDir, workspaceID, runID, func(current *runRecord) (bool, error) {
+		if current.Status != "queued" && current.Status != "planning" {
+			return false, Conflict(fmt.Sprintf("cannot generate plan for run in status %s", current.Status))
+		}
+		return false, nil // decision only; the write happens after the agent call
+	})
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, os.ErrNotExist
 	}
 	runbookID := firstNonEmptyPtr(run.RunbookID)
 	packet, err := BuildIssueWorkPacket(dataDir, workspaceID, run.IssueID, runbookID)
 	if err != nil {
 		return nil, err
 	}
-	result, err := callAgentForPlan(dataDir, run.Runtime, run.Model, packet.Workspace.RootPath, buildPlanningPrompt(packet))
+	result, err := planAgentCall(dataDir, run.Runtime, run.Model, packet.Workspace.RootPath, buildPlanningPrompt(packet))
 	if err != nil {
 		return nil, err
 	}
@@ -307,9 +374,15 @@ func GenerateRunPlan(dataDir string, workspaceID string, runID string) (*RunPlan
 		Reasoning: result.Reasoning,
 		CreatedAt: nowUTC(),
 	}
-	run.Status = "planning"
-	run.Plan = plan
-	if err := saveRunRecord(dataDir, *run); err != nil {
+	run, err = mutateRun(dataDir, workspaceID, runID, func(current *runRecord) (bool, error) {
+		if current.Status != "queued" && current.Status != "planning" {
+			return false, Conflict(fmt.Sprintf("run left the plannable state during plan generation (status %s); the plan was not saved", current.Status))
+		}
+		current.Status = "planning"
+		current.Plan = plan
+		return true, nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	if err := appendRunActivityWithActor(

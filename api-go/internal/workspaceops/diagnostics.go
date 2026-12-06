@@ -37,6 +37,24 @@ type DiagnosticsRequest struct {
 	DryRun     bool    `json:"dry_run"`
 }
 
+// DiagnosticsOptions is the authority a diagnostics run reads its input file under.
+// It is a Go-side argument, never decoded from the request body, so a caller cannot
+// promote itself: the HTTP route passes the zero value (workspace confinement) and
+// only the local operator CLI sets InputAuthority to local_operator.
+type DiagnosticsOptions struct {
+	InputAuthority string
+}
+
+const (
+	// DiagnosticsInputWorkspace confines input_path to the workspace root, the way
+	// every other caller-supplied path is confined (safepath.go): absolute paths and
+	// ".." escapes are refused, and so is a symlink that leaves the root.
+	DiagnosticsInputWorkspace = "workspace"
+	// DiagnosticsInputLocalOperator leaves the read to the operator's own filesystem
+	// authority. Only the CLI sets it; the HTTP route never does.
+	DiagnosticsInputLocalOperator = "local_operator"
+)
+
 type DiagnosticsPlan struct {
 	WorkspaceID        string                   `json:"workspace_id"`
 	RootPath           string                   `json:"root_path"`
@@ -206,7 +224,16 @@ func ReadLiveDiagnostics(dataDir string, workspaceID string, relativePath string
 	return rustcore.NormalizeDiagnosticsPayload(ctx, workspaceID, workspace.RootPath, payload, "lsp", config.ServerID)
 }
 
+// PlanDiagnostics plans a run under workspace authority: the input path is confined
+// to the workspace, which is what the HTTP route and every non-CLI caller get.
 func PlanDiagnostics(dataDir string, workspaceID string, request DiagnosticsRequest) (*DiagnosticsPlan, error) {
+	return PlanDiagnosticsWithOptions(dataDir, workspaceID, request, DiagnosticsOptions{})
+}
+
+// PlanDiagnosticsWithOptions plans a run under the authority the caller names. Only
+// the local operator CLI passes DiagnosticsInputLocalOperator; the HTTP route leaves
+// it empty. The option is a Go argument so the request body can never set it.
+func PlanDiagnosticsWithOptions(dataDir string, workspaceID string, request DiagnosticsRequest, options DiagnosticsOptions) (*DiagnosticsPlan, error) {
 	workspace, err := getWorkspaceRecord(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
@@ -234,7 +261,7 @@ func PlanDiagnostics(dataDir string, workspaceID string, request DiagnosticsRequ
 	if runLinkErr != nil {
 		blockers = append(blockers, runLinkErr.Error())
 	}
-	inputPath, inputErr := resolveDiagnosticsInputPath(workspace.RootPath, request.InputPath)
+	inputPath, inputErr := resolveDiagnosticsInputPath(workspace.RootPath, request.InputPath, options)
 	if inputErr != nil {
 		blockers = append(blockers, inputErr.Error())
 	}
@@ -304,8 +331,15 @@ func PlanDiagnostics(dataDir string, workspaceID string, request DiagnosticsRequ
 	}, nil
 }
 
+// RunDiagnostics runs under workspace authority, as PlanDiagnostics does.
 func RunDiagnostics(dataDir string, workspaceID string, request DiagnosticsRequest) (*DiagnosticsRunResult, error) {
-	plan, err := PlanDiagnostics(dataDir, workspaceID, request)
+	return RunDiagnosticsWithOptions(dataDir, workspaceID, request, DiagnosticsOptions{})
+}
+
+// RunDiagnosticsWithOptions runs under the authority the caller names. Only the
+// local operator CLI sets DiagnosticsInputLocalOperator.
+func RunDiagnosticsWithOptions(dataDir string, workspaceID string, request DiagnosticsRequest, options DiagnosticsOptions) (*DiagnosticsRunResult, error) {
+	plan, err := PlanDiagnosticsWithOptions(dataDir, workspaceID, request, options)
 	if err != nil {
 		return nil, err
 	}
@@ -485,6 +519,28 @@ func persistDiagnosticsBaseline(dataDir string, dsn string, schema string, plan 
 		return nil, 0, fmt.Errorf("connect Postgres: %w", err)
 	}
 	defer connection.Close(context.Background())
+	// The whole baseline — the workspace upsert, the linked run row, the run row and
+	// every finding — is one transaction. A failure partway would otherwise leave a
+	// diagnostic_runs row whose diagnostics never landed, or a set of findings whose
+	// run row is missing, both of which read back as a clean-but-wrong baseline.
+	var (
+		baseline *DiagnosticRun
+		inserted int
+	)
+	err = runSemanticTransaction(ctx, connection, func(tx semanticMaterializationConn) error {
+		var txErr error
+		baseline, inserted, txErr = persistDiagnosticsBaselineTx(ctx, dataDir, schema, plan, tx)
+		return txErr
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return baseline, inserted, nil
+}
+
+// persistDiagnosticsBaselineTx is persistDiagnosticsBaseline's body, run inside the
+// transaction the caller opened.
+func persistDiagnosticsBaselineTx(ctx context.Context, dataDir string, schema string, plan *DiagnosticsPlan, connection semanticMaterializationConn) (*DiagnosticRun, int, error) {
 	if err := upsertSemanticWorkspace(ctx, connection, schema, plan.WorkspaceID, filepath.Base(plan.RootPath), plan.RootPath); err != nil {
 		return nil, 0, err
 	}
@@ -819,21 +875,42 @@ func readDiagnosticRows(ctx context.Context, dsn string, schema string, workspac
 	return rows, nil
 }
 
-func resolveDiagnosticsInputPath(rootPath string, inputPath string) (string, error) {
+func resolveDiagnosticsInputPath(rootPath string, inputPath string, options DiagnosticsOptions) (string, error) {
 	trimmed := strings.TrimSpace(inputPath)
 	if trimmed == "" {
 		return "", fmt.Errorf("%w: input_path is required", ErrInvalidDiagnosticsRequest)
 	}
-	path := trimmed
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(rootPath, filepath.FromSlash(path))
+	if options.InputAuthority == DiagnosticsInputLocalOperator {
+		// The local operator CLI reads its own filesystem. A relative path still lands
+		// under the workspace root, as it always has.
+		path := trimmed
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(rootPath, filepath.FromSlash(path))
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return path, fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, trimmed)
+		}
+		if info.IsDir() {
+			return path, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, trimmed)
+		}
+		return path, nil
 	}
+	// Workspace authority (the HTTP route's only mode): the path is a caller-supplied
+	// relative path and goes through the same confinement every other such path does.
+	// An absolute path, a ".." escape, or a symlink that leaves the root is refused
+	// with path escapes workspace, so the surface is not a host-file read oracle.
+	rel, err := ConfineWorkspacePath(rootPath, trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: diagnostics input_path must stay inside the workspace: %v", ErrInvalidDiagnosticsRequest, err)
+	}
+	path := filepath.Join(rootPath, filepath.FromSlash(rel))
 	info, err := os.Stat(path)
 	if err != nil {
-		return path, fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, trimmed)
+		return path, fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, rel)
 	}
-	if info.IsDir() {
-		return path, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, trimmed)
+	if !info.Mode().IsRegular() {
+		return path, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, rel)
 	}
 	return path, nil
 }

@@ -114,15 +114,20 @@ func runDiagnostics(args []string) {
 		request.SchemaName = &value
 	}
 
+	// The CLI is the local operator's own tool: it reads input-path under local
+	// filesystem authority, which the HTTP route never grants (see
+	// workspaceops.DiagnosticsOptions).
+	localOperator := workspaceops.DiagnosticsOptions{InputAuthority: workspaceops.DiagnosticsInputLocalOperator}
+
 	var (
 		payload any
 		err     error
 	)
 	switch action {
 	case "plan":
-		payload, err = workspaceops.PlanDiagnostics(*dataDir, workspaceID, request)
+		payload, err = workspaceops.PlanDiagnosticsWithOptions(*dataDir, workspaceID, request, localOperator)
 	case "run":
-		payload, err = workspaceops.RunDiagnostics(*dataDir, workspaceID, request)
+		payload, err = workspaceops.RunDiagnosticsWithOptions(*dataDir, workspaceID, request, localOperator)
 	case "status":
 		payload, err = workspaceops.ReadDiagnosticsStatus(*dataDir, workspaceID)
 	case "read":

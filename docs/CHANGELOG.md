@@ -139,6 +139,28 @@ review are listed in [Status](STATUS.md#in-progress).
   and execute bits are still left as the operator chose them; only the group- and
   other-write bits (WS-FIX-11).
 
+### Fixed
+- The HTTP diagnostics run route confined nothing: `POST .../diagnostics/run` accepted
+  any absolute host path for `input_path` with only an `os.Stat`, so it could read any
+  file the API could. The input path is now confined to the workspace root (an absolute
+  path, `..`, or a symlink that leaves the root is refused with `path escapes
+  workspace`); the authority is a Go-side option the CLI sets to local operator, never
+  a request field, so the route can never be promoted. The operator's
+  `xmustard-ops diagnostics run --input-path` still reads a host path.
+- `impact` no longer fails the whole read when the second core call that fills
+  `unmapped_files` errors: the changed files and symbols still answer and the two
+  unmapped fields are withheld with a warning naming the cause.
+- Path-symbol materialization and the diagnostics baseline are written in one Postgres
+  transaction each, so a failure partway cannot leave a path with its symbols deleted,
+  a summary pointing past missing symbols, or a `diagnostic_runs` row whose findings
+  never landed.
+- Rendering a run plan or retrying a run is serialized through the per-run lock that
+  every other run state change uses, so two concurrent retries cannot start two
+  workers against one worktree (a retry is one new record per origin, tagged
+  `retry_of`) and a plan generated across a cancel is not written back over it.
+  Accepting a run that has not finished is refused (only a `completed` run has a
+  result to accept), where it used to record a fix for a queued, running or failed run.
+
 ## [0.1.1] - 2026-09-28
 
 Fixes v0.1.0's two release-affecting bugs and adds the Claude Code plugin, the index

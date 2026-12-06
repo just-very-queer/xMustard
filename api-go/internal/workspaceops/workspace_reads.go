@@ -306,6 +306,10 @@ type runRecord struct {
 	GuidancePaths     []string        `json:"guidance_paths"`
 	Summary           map[string]any  `json:"summary,omitempty"`
 	Plan              *RunPlan        `json:"plan,omitempty"`
+	// RetryOf is the run id this record was retried from, when it was. It is how a
+	// second retry of the same origin is found and refused (a retry is one new record
+	// per origin, created under that origin's lock).
+	RetryOf *string `json:"retry_of,omitempty"`
 	// MirrorRevision is a durable, per-run monotonic counter bumped on every
 	// saveRunRecord and carried into the Postgres mirror's ordering guard. Persisting
 	// it (rather than a process-local sequence) keeps the mirror advancing after an
@@ -329,21 +333,9 @@ func ReadImpact(dataDir string, workspaceID string, baseRef string) (*ImpactRepo
 		return nil, err
 	}
 	warnings = append(warnings, semanticWarnings...)
-	var unmappedFiles *[]string
-	var unmappedFilesTotal *int
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	if raw, err := DetectChangesCtx(ctx, dataDir, workspaceID, map[string]string{"scope": "compare", "base": baseRef}); err != nil {
-		return nil, err
-	} else {
-		var report struct {
-			Files *[]string `json:"unmapped_files"`
-			Total *int      `json:"unmapped_files_total"`
-		}
-		if err := json.Unmarshal(raw, &report); err != nil {
-			return nil, fmt.Errorf("decode unmapped impact files: %w", err)
-		}
-		unmappedFiles, unmappedFilesTotal = report.Files, report.Total
+	unmappedFiles, unmappedFilesTotal, unmappedWarning := readUnmappedImpactFiles(dataDir, workspaceID, baseRef)
+	if unmappedWarning != "" {
+		warnings = append(warnings, unmappedWarning)
 	}
 	confidence := "low"
 	if len(semanticImpact.ChangedSymbols) > 0 && (len(semanticImpact.LikelyAffectedFiles) > 0 || len(semanticImpact.LikelyAffectedTests) > 0) {
@@ -370,6 +362,33 @@ func ReadImpact(dataDir string, workspaceID string, baseRef string) (*ImpactRepo
 		Warnings:            dedupeStrings(warnings, 24),
 		GeneratedAt:         nowUTC(),
 	}, nil
+}
+
+// UnmappedImpactFilesCtx reads changed source files without mapped symbols for an
+// impact read. It is a var so a test can make the second core call fail.
+var UnmappedImpactFilesCtx = func(ctx context.Context, dataDir, workspaceID, baseRef string) (json.RawMessage, error) {
+	return DetectChangesCtx(ctx, dataDir, workspaceID, map[string]string{"scope": "compare", "base": baseRef})
+}
+
+// readUnmappedImpactFiles fills impact's unmapped_files. It is a separate core call
+// (scope=compare), so it is the part of the read with the least to lose: a failure
+// here drops the two unmapped fields and records why in warnings, rather than failing
+// the whole read whose changed files and symbols are already in hand.
+func readUnmappedImpactFiles(dataDir, workspaceID, baseRef string) (*[]string, *int, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	raw, err := UnmappedImpactFilesCtx(ctx, dataDir, workspaceID, baseRef)
+	if err != nil {
+		return nil, nil, "Unmapped-file detection failed; unmapped_files is withheld for this read: " + err.Error()
+	}
+	var report struct {
+		Files *[]string `json:"unmapped_files"`
+		Total *int      `json:"unmapped_files_total"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		return nil, nil, "Unmapped-file detection returned an unreadable report; unmapped_files is withheld for this read: " + err.Error()
+	}
+	return report.Files, report.Total, ""
 }
 
 func ReadChangedSymbols(dataDir string, workspaceID string, baseRef string) ([]ChangedSymbolRecord, error) {

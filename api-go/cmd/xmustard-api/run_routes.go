@@ -48,8 +48,11 @@ var runRoutes = []routeSpec{
 var (
 	runReviewFailure = notFoundElse("Missing resource",
 		invalidOnPhrase(withStatus(http.StatusInternalServerError), "workspace query", "only completed", "invalid disposition"))
+	// Accepting a run that has not finished is a conflict with its state, not missing
+	// input or a server fault; accepting a workspace-query run's result, or one that
+	// already has a fix, is bad input. Both stay 400, as before.
 	runAcceptFailure = notFoundElse("Missing resource",
-		invalidOnPhrase(withStatus(http.StatusInternalServerError), "workspace query", "already has a recorded fix"))
+		invalidOnPhrase(withStatus(http.StatusBadRequest), "workspace query", "only completed", "already has a recorded fix"))
 )
 
 // startIssueRun launches an agent run on an issue: an agent action, never a reader's.
