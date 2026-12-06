@@ -559,8 +559,8 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 }
 
 // goldWarnings names the retrieval-lane problems a headline can carry: a delivery that
-// leaked a planted secret, and the unavoidable fact that a lane's coverage rests on
-// gold that the corpus declares rather than on a reference implementation.
+// leaked a fixture-planted secret verbatim. Coverage and redundancy are not warnings;
+// they are the lane's own headlines, and their gold is the corpus's declared gold.
 func goldWarnings(hs []GoldHeadline) []string {
 	var out []string
 	for _, h := range hs {
