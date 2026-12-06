@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import difflib
 import json
 import sys
@@ -15,6 +16,7 @@ from typing import Any
 
 USER_AGENT = "xmustard-peer-registry-check"
 DEFAULT_REGISTRY = Path(__file__).resolve().parents[1] / "docs/research/PEER_REGISTRY.json"
+UNVERIFIED = "unverified"
 
 
 def get_json(url: str, timeout: float = 20.0) -> tuple[Any, str]:
@@ -82,6 +84,29 @@ def registry_check_view(registry: dict[str, Any]) -> dict[str, Any]:
     return {"peers": peers}
 
 
+def verification_errors(registry: dict[str, Any]) -> list[str]:
+    errors = []
+    for peer in registry["peers"]:
+        name = peer.get("name") or peer.get("repository") or "<unnamed peer>"
+        method = peer.get("verification_method")
+        verified_at = peer.get("verified_at")
+        if not isinstance(method, str) or not method:
+            errors.append(f"{name}: missing verification_method")
+            continue
+        if method == UNVERIFIED:
+            if verified_at is not None:
+                errors.append(f"{name}: unverified entry must have verified_at null")
+            continue
+        if not isinstance(verified_at, str):
+            errors.append(f"{name}: {method} entry needs a verified_at date")
+            continue
+        try:
+            datetime.date.fromisoformat(verified_at)
+        except ValueError:
+            errors.append(f"{name}: verified_at {verified_at!r} is not an ISO date")
+    return errors
+
+
 def date_drift_messages(current: dict[str, Any], updated: dict[str, Any]) -> list[str]:
     return [
         f"commit date drift for {before.get('repository')}: "
@@ -101,6 +126,11 @@ def main() -> int:
     args = parser.parse_args()
 
     current = json.loads(args.registry.read_text(encoding="utf-8"))
+    errors = verification_errors(current)
+    if errors:
+        sys.stderr.writelines(f"{message}\n" for message in errors)
+        print("every peer entry needs a verification_method and, unless unverified, an ISO verified_at", file=sys.stderr)
+        return 1
     updated = refreshed_registry(current, args.api_root)
     output = render(updated)
     if args.write:

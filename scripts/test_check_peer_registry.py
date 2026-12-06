@@ -4,7 +4,13 @@ import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from check_peer_registry import date_drift_messages, refresh_peer, refreshed_registry, registry_check_view
+from check_peer_registry import (
+    date_drift_messages,
+    refresh_peer,
+    refreshed_registry,
+    registry_check_view,
+    verification_errors,
+)
 
 
 class RegistryHandler(BaseHTTPRequestHandler):
@@ -112,6 +118,63 @@ class PeerRegistryTest(unittest.TestCase):
     def test_peer_without_a_public_repository_is_unchanged(self):
         peer = {"name": "hosted", "repository": None, "canonical_url": "https://example.com", "source_present": False}
         self.assertEqual(refresh_peer(peer, self.api_root), peer)
+
+    def test_refresh_preserves_verification_fields(self):
+        peer = {
+            "name": "Letta (retired server)",
+            "repository": "letta-ai/letta",
+            "canonical_url": "https://github.com/letta-ai/letta",
+            "source_present": False,
+            "superseded_by": "letta-code",
+            "last_commit_date": "2026-08-15",
+            "verification_method": "github-api",
+            "verified_at": "2026-09-24",
+        }
+        got = refresh_peer(peer, self.api_root)
+        self.assertEqual(got["verification_method"], "github-api")
+        self.assertEqual(got["verified_at"], "2026-09-24")
+
+        registry = {"schema_version": 1, "as_of": "2026-10-03", "peers": [peer]}
+        refreshed = refreshed_registry(registry, self.api_root)
+        self.assertEqual(refreshed["peers"][0]["verification_method"], "github-api")
+        self.assertEqual(refreshed["peers"][0]["verified_at"], "2026-09-24")
+        self.assertNotIn("verification_method", registry_check_view(refreshed)["peers"][0])
+
+    def test_verification_errors_accepts_dated_and_unverified_entries(self):
+        registry = {
+            "peers": [
+                {"name": "checked", "verification_method": "github-api", "verified_at": "2026-09-24"},
+                {"name": "unchecked", "verification_method": "unverified", "verified_at": None},
+            ]
+        }
+        self.assertEqual(verification_errors(registry), [])
+
+    def test_verification_errors_rejects_missing_or_backdated_fields(self):
+        registry = {
+            "peers": [
+                {"name": "missing"},
+                {"name": "no date", "verification_method": "github-api", "verified_at": None},
+                {"name": "bad date", "verification_method": "official-docs", "verified_at": "2026-13-40"},
+                {"name": "unverified with date", "verification_method": "unverified", "verified_at": "2026-09-24"},
+            ]
+        }
+        self.assertEqual(
+            verification_errors(registry),
+            [
+                "missing: missing verification_method",
+                "no date: github-api entry needs a verified_at date",
+                "bad date: verified_at '2026-13-40' is not an ISO date",
+                "unverified with date: unverified entry must have verified_at null",
+            ],
+        )
+
+    def test_checked_in_registry_verifies_every_entry(self):
+        registry_path = Path(__file__).parents[1] / "docs/research/PEER_REGISTRY.json"
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        self.assertEqual(verification_errors(registry), [])
+        for peer in registry["peers"]:
+            self.assertIn("verification_method", peer)
+            self.assertIn("verified_at", peer)
 
 
 if __name__ == "__main__":

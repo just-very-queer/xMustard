@@ -8,7 +8,9 @@
       "canonical_url": "https://github.com/abhigyanpatwari/GitNexus",
       "source_present": true,
       "superseded_by": null,
-      "last_commit_date": "2026-09-24"
+      "last_commit_date": "2026-09-24",
+      "verification_method": "github-api",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Serena",
@@ -16,7 +18,9 @@
       "canonical_url": "https://github.com/oraios/serena",
       "source_present": true,
       "superseded_by": null,
-      "last_commit_date": "2026-09-23"
+      "last_commit_date": "2026-09-23",
+      "verification_method": "github-api",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Augment Context Engine",
@@ -24,7 +28,9 @@
       "canonical_url": "https://docs.augmentcode.com/context-services/mcp/overview",
       "source_present": false,
       "superseded_by": null,
-      "last_commit_date": null
+      "last_commit_date": null,
+      "verification_method": "official-docs",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Sourcegraph",
@@ -32,7 +38,9 @@
       "canonical_url": "https://github.com/sourcegraph/sourcegraph",
       "source_present": true,
       "superseded_by": null,
-      "last_commit_date": null
+      "last_commit_date": null,
+      "verification_method": "official-docs",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Mem0",
@@ -40,7 +48,9 @@
       "canonical_url": "https://github.com/mem0ai/mem0",
       "source_present": true,
       "superseded_by": null,
-      "last_commit_date": "2026-09-23"
+      "last_commit_date": "2026-09-23",
+      "verification_method": "github-api",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Letta (retired server)",
@@ -48,7 +58,9 @@
       "canonical_url": "https://github.com/letta-ai/letta",
       "source_present": false,
       "superseded_by": "letta-code",
-      "last_commit_date": "2026-08-15"
+      "last_commit_date": "2026-08-15",
+      "verification_method": "github-api",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Letta Code",
@@ -56,7 +68,9 @@
       "canonical_url": "https://github.com/letta-ai/letta-code",
       "source_present": true,
       "superseded_by": null,
-      "last_commit_date": "2026-09-24"
+      "last_commit_date": "2026-09-24",
+      "verification_method": "github-api",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Zep (hosted)",
@@ -64,7 +78,9 @@
       "canonical_url": "https://www.getzep.com/",
       "source_present": false,
       "superseded_by": null,
-      "last_commit_date": null
+      "last_commit_date": null,
+      "verification_method": "official-docs",
+      "verified_at": "2026-09-24"
     },
     {
       "name": "Graphiti",
@@ -72,7 +88,9 @@
       "canonical_url": "https://github.com/getzep/graphiti",
       "source_present": true,
       "superseded_by": null,
-      "last_commit_date": "2026-09-24"
+      "last_commit_date": "2026-09-24",
+      "verification_method": "github-api",
+      "verified_at": "2026-09-24"
     }
   ]
 }
