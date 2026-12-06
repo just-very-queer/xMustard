@@ -100,9 +100,11 @@ var sections = []Section{
 			{Name: "changed_files", Signal: true}, {Name: "dirty_symbols", Signal: true},
 			{Name: "contract_breaks", Signal: true}, {Name: "broken_contracts", Signal: true},
 			{Name: "coverage", Signal: true},
+			// the answering generation's file/chunk/symbol counts with provenance
+			{Name: "index_status", Signal: true, Keep: []string{"provenance", "generation", "observed_at", "files", "chunks", "symbols", "complete"}},
 		},
 		Recover: "ground sections=index max_chars=N; past 65536 chars, recover_uri",
-		Doc:     "working-tree changes against the indexed baseline, changed signatures in the order the index lists them, and per-language symbol coverage",
+		Doc:     "working-tree changes against the indexed baseline, changed signatures in the order the index lists them, per-language symbol coverage, and index_status: the file, chunk and symbol counts of the generation that answered with its provenance (live, snapshot or advisory), generation and observed_at (null when no index answered, never zero)",
 	},
 	{
 		Name: "memory", Cap: 2048,

@@ -68,6 +68,7 @@ pub mod rerank;
 pub mod resolve;
 pub mod scan;
 pub mod schema;
+pub mod status;
 pub mod trace;
 pub mod uid;
 pub mod watch;
@@ -1964,6 +1965,8 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
             "exists": false,
             "root": root.to_string_lossy(),
             "index_path": path.to_string_lossy(),
+            // no index answered: unknown counts, never zeros (WS-N20)
+            "status": status::advisory(),
         }));
     };
     let get = |k: &str| meta::get(&conn, k).ok().flatten().unwrap_or_default();
@@ -1973,6 +1976,10 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
     eff.content_retention = stored_retention;
     let rebuild_reason = full_rebuild_reason(&conn, &eff).map_err(sql_err)?;
     let coverage = meta::coverage(&conn, &eff).map_err(sql_err)?;
+    // the stored coverage row's generation, not the string above: the two are read from
+    // one store, but this one is parsed, so a torn meta cannot pair a count with another
+    // generation
+    let coverage_generation: Option<i64> = get("generation").parse().ok();
     let db_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let fact_cache_entries: i64 = conn
         .query_row("SELECT count(*) FROM fact_cache", [], |r| r.get(0))
@@ -1996,6 +2003,14 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
         "fact_cache_entries": fact_cache_entries,
         "last_run": serde_json::from_str::<serde_json::Value>(&get("last_run")).unwrap_or(serde_json::Value::Null),
         "coverage": coverage,
+        // one status payload (WS-N20): the stored generation's file/chunk/symbol
+        // counts with provenance and observed_at; the coverage and generation above are
+        // the same store read, so the counts and generation agree.
+        "status": status::payload(
+            status::LIVE,
+            coverage_generation,
+            Some(&reader::StatusCounts::of(&coverage)),
+        ),
     });
     if digest {
         // the FTS5 vocabulary table lives in the connection's temp schema, which a
