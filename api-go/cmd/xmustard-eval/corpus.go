@@ -144,9 +144,9 @@ type GoldSpan struct {
 	Path  string `yaml:"path"`
 	Start int    `yaml:"start"`
 	End   int    `yaml:"end"`
-	// Measure records the byte extent of the span against the starting file. It is
-	// false when the starting bytes were not readable at load (a path repository that
-	// was not cloned), and the span is then scored in lines only.
+	// StartByte and EndByte are the half-open byte extent of the same lines in the
+	// starting file; Measured is false when those bytes were not readable at load (a
+	// path repository that was not cloned), and the span is then scored in lines only.
 	StartByte int  `yaml:"-"`
 	EndByte   int  `yaml:"-"`
 	Measured  bool `yaml:"-"`
