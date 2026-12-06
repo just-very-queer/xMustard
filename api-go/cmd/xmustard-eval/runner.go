@@ -369,6 +369,7 @@ type RunRecord struct {
 	Oracle       *CheckResult   `json:"oracle,omitempty"`
 	Churn        *DiffChurn     `json:"churn,omitempty"`
 	Localization *Localization  `json:"localization,omitempty"`
+	Gold         *GoldResult    `json:"gold,omitempty"`
 	RSS          *RSSSummary    `json:"rss,omitempty"`
 	Stack        *StackInfo     `json:"stack,omitempty"`
 	Memory       *MemoryMetrics `json:"memory,omitempty"`
@@ -388,6 +389,7 @@ type Manifest struct {
 	Corpus         string            `json:"corpus"`
 	CorpusName     string            `json:"corpus_name"`
 	CorpusSHA256   string            `json:"corpus_sha256"`
+	CorpusSchema   string            `json:"corpus_schema"`
 	CorpusFiles    map[string]string `json:"corpus_files_sha256"` // oracle sources and reference patches as loaded
 	HiddenRepos    []string          `json:"hidden_repository_paths,omitempty"`
 	Config         RunConfig         `json:"config"`
@@ -465,7 +467,7 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 	}()
 
 	m := &Manifest{Schema: manifestSchema, StartedAt: nowUTC(), Corpus: corpus.Path, CorpusName: corpus.Name,
-		CorpusSHA256: corpus.SHA256, CorpusFiles: corpus.FileSHA256, HiddenRepos: cfg.hiddenRepos,
+		CorpusSHA256: corpus.SHA256, CorpusSchema: corpus.Schema, CorpusFiles: corpus.FileSHA256, HiddenRepos: cfg.hiddenRepos,
 		Config: *cfg, Containment: cfg.contain, DryRun: cfg.Fake || cfg.Stack.Kind == StackStub,
 		Host: map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "cpus": runtime.NumCPU(), "go": runtime.Version()}}
 	m.Config.Peers = nil
@@ -811,6 +813,43 @@ func (ex *executor) openRun(e *runEnv, rep int, repo, sha string) *runFailure {
 	return nil
 }
 
+// scoreGold scores the task's WS-N30 gold from the run's own evidence: the ranked hits
+// its search results carried (the transcript's xMustard results, in order), the line
+// ranges its diff wrote (the harness's diff.patch), the paths it changed, the harness's
+// own tool-call and wall counts, and the fixture-planted secrets that reached the model.
+// Nothing here reads a client's self-report.
+func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) *GoldResult {
+	t, rec := e.t, e.rec
+	if len(t.GoldFiles) == 0 && len(t.GoldSymbols) == 0 && len(t.GoldSpans) == 0 && len(t.GoldEditLocs) == 0 {
+		return nil
+	}
+	var delivered []goldHit
+	toolCalls, xmBytes := 0, 0
+	if rec.Transcript != nil {
+		toolCalls = len(rec.Transcript.XmResults)
+		for _, r := range rec.Transcript.XmResults {
+			xmBytes += r.Bytes
+			if r.Tool == "search" {
+				delivered = append(delivered, goldHitsFromSearch(r.Text)...)
+			}
+		}
+	}
+	patch, _ := os.ReadFile(filepath.Join(e.art, "diff.patch"))
+	g := scoreGold(t, delivered, diffEditSpans(string(patch)), churn.Files, toolCalls, goldWallMS(rec), xmBytes)
+	if g != nil && rec.Transcript != nil {
+		g.RedactionLeaks = redactionLeaks(t, rec.Transcript.XmResults)
+	}
+	return g
+}
+
+// goldWallMS is the run's agent wall time from the harness's own client exit, nil-safe.
+func goldWallMS(rec *RunRecord) int64 {
+	if rec.Client == nil {
+		return 0
+	}
+	return rec.Client.WallMS
+}
+
 // closeRun is the run's cleanup, whatever its outcome. Nothing the run started may
 // outlive it that the sweep can find; the worktree goes back to its path; the judge
 // copy holds the staged oracle, so it never outlives the run; and the run directory
@@ -1032,6 +1071,7 @@ func (ex *executor) judgePhase(ctx context.Context, e *runEnv) *runFailure {
 	}
 	rec.Churn = &churn
 	rec.Localization = editLocalization(t.GoldFiles, churn.Files)
+	rec.Gold = ex.scoreGold(e, &churn)
 	if t.Verify != nil {
 		var f *runFailure
 		if held, f = ex.verifyPhase(ctx, e, finalTree); f != nil {

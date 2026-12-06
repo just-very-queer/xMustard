@@ -28,10 +28,21 @@ func syntheticRecords() []RunRecord {
 				Churn:        &DiffChurn{Insertions: i, Deletions: 1},
 				Localization: &Localization{Gold: 1, Hits: map[bool]int{true: 1}[solved], Recall: map[bool]float64{true: 1}[solved]},
 			}
+			// WS-N30 gold: every run is scored on the engine lane at span granularity,
+			// the memory arm also on the memory lane; task t11 is the reference-mode row.
+			mode := GoldOwn
+			if i == 11 {
+				mode = GoldReference
+			}
+			r.Gold = &GoldResult{Mode: mode, Granularity: GranularitySpan, Lane: LaneEngine, Items: 2,
+				Covered: map[bool]int{true: 2, false: 1}[solved], Coverage: map[bool]float64{true: 1, false: 0.5}[solved],
+				Ranks: []int{0, 1}, RankedGold: 2}
 			if arm == ArmXmustardMemory {
 				zero := 0
 				r.Memory = &MemoryMetrics{Seeded: map[string]int{LabelCurrent: 1}, Served: map[string]int{LabelCurrent: 1},
-					CurrentFactRecall: ratio(1, 1), PromotionErrors: &zero, HarmfulServed: i == 11}
+					CurrentFactRecall: ratio(1, 1), PromotionErrors: &zero, HarmfulServed: i == 11,
+					DistinctServed: 1, ServedMoreThanOnce: 0, DeliveryRedundancy: ratio(0, 1)}
+				r.Gold.Lane, r.Gold.Granularity = LaneMemory, GranularitySymbol
 			}
 			recs = append(recs, r)
 		}
@@ -41,7 +52,7 @@ func syntheticRecords() []RunRecord {
 }
 
 func syntheticManifest() *Manifest {
-	return &Manifest{Schema: manifestSchema, CorpusName: "c", CorpusSHA256: "abc", Containment: ContainSandbox, ClientVersion: "1.0",
+	return &Manifest{Schema: manifestSchema, CorpusName: "c", CorpusSHA256: "abc", CorpusSchema: CorpusSchemaV2, Containment: ContainSandbox, ClientVersion: "1.0",
 		Config: RunConfig{Driver: "claude", Model: "m", Seed: 7, Repeats: 1, ReferenceArm: ArmBaseline,
 			Arms: []string{ArmBaseline, ArmXmustardMCP, ArmXmustardMCPHooks, ArmXmustardMemory}, Stack: StackConfig{Kind: StackReal},
 			Thresholds: ThresholdConfig{MaxP: 0.05, BootstrapIters: 2000, Alpha: 0.05}}}
@@ -409,4 +420,48 @@ func sumRSS(ps []psProc) int64 {
 		n += p.rssKiB
 	}
 	return n
+}
+
+// TestGoldHeadlinesAreSeparatePerLaneAndMode: the engine and memory lanes, and own and
+// reference gold, get their own headline lines; nothing sums them into one score.
+func TestGoldHeadlinesAreSeparatePerLaneAndMode(t *testing.T) {
+	rep := buildReport(syntheticManifest(), syntheticRecords())
+	// engine lane: 12 tasks x 2 non-memory arms, own gold except t11 (reference)
+	// memory lane: 12 tasks x 1 memory arm
+	var engineOwn, engineRef, memoryOwn int
+	for _, h := range rep.GoldHeadlines {
+		if h.Mode == GoldReference {
+			engineRef++
+		}
+		switch h.Lane {
+		case LaneEngine:
+			engineOwn++
+		case LaneMemory:
+			memoryOwn++
+		}
+	}
+	if engineOwn == 0 || memoryOwn == 0 || engineRef == 0 {
+		t.Fatalf("lanes/modes: engine %d memory %d reference %d", engineOwn, memoryOwn, engineRef)
+	}
+	// t11 is the reference-mode engine row: one headline per arm, each scoring the one
+	// run of t11 on that arm; the two engine arms total two runs.
+	refRuns := 0
+	for _, h := range rep.GoldHeadlines {
+		if h.Mode == GoldReference {
+			if h.Runs != 1 {
+				t.Fatalf("reference headline %+v, want one run per arm", h)
+			}
+			refRuns += h.Runs
+		}
+	}
+	// t11 ran on all three arms, but the memory arm scores it on the memory lane
+	if refRuns != 3 {
+		t.Fatalf("reference mode runs %d, want 3 (t11 on three arms)", refRuns)
+	}
+	if rep.Schema != "xmustard.eval.report/v2" || rep.CorpusSchema != CorpusSchemaV2 || rep.MethodLabel == "" {
+		t.Fatalf("schema/method: %q %q %q", rep.Schema, rep.CorpusSchema, rep.MethodLabel)
+	}
+	if !strings.Contains(renderMarkdown(rep), "## Retrieval lane (WS-N30)") {
+		t.Fatal("markdown has no retrieval-lane table")
+	}
 }

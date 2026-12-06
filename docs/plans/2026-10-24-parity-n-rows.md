@@ -318,13 +318,15 @@ Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -cou
 
 ### WS-N30 — Context retrieval evaluation lane (M, Rust+Go)
 
-**Source:** `research-2026-10-03b/REPORT.md` §3.6. **Status:** Partly. Retrieval and memory evaluation tooling exist (`api-go/cmd/xmustard-eval`, `scripts/bench`); a four-granularity gold metric lane with AUC-Coverage/Redundancy and `ground_truth_mode` was not verified.
+**Source:** `research-2026-10-03b/REPORT.md` §3.6. **Status:** Implemented (2026-12-07, OQ-N30 default: own, versioned gold; ContextBench cited as reference, not proof). `xmustard.eval/v2` requires `ground_truth_mode` (`own|reference`) and `granularity` (`file|symbol|span|EditLoc`) per task and refuses a new row without either; each granularity has its own gold list (`gold_files`, `gold_symbols`, `gold_spans`, `gold_edit_locs`), span gold is byte-measured at load, and `gold_edit_locs` is checked against the reference patch's hunks. The runner records a per-run `GoldResult` (coverage, redundancy, AUC-Coverage, byte spans, coverage per call/second/1k tokens, redaction leaks) from the harness's own evidence, and the report emits one `gold_headlines` line per lane (engine, memory) per arm per granularity, never a single score. The coding-memory table gains `delivery_redundancy` for the memory lane. The retrieval gate computes the same AUC-Coverage/Redundancy with the same arithmetic. v1 corpora still load with the `legacy_file_path`/`file` label and a report warning. Fixtures: `eval/tasks/gold/granularities.yaml` (one task per granularity, a redaction task and a memory-lane task); seed and parity corpora moved to v2. Tests: `gold_test.go` (hand-calculated), `scripts/bench/test_retrieval_gate_lane.py`. Acceptance met for the Go eval gate, `make bench-test` and the retrieval gate below.
 
 **Contract:** Evaluation rows record ground-truth mode and granularity `{file,symbol,span,EditLoc}`; score byte-measured spans, AUC-Coverage, Redundancy for engine and memory; normalize trajectories agent-independently. Separate headline per lane; no self-referential single score. Implement in eval task schema/runner and bench reports, not production MCP surface.
 
 **Compatibility:** **OWNER DECISION.** Metrics change published benchmark comparability. Recommend version the eval schema/report and preserve historic results with original method labels; do not silently recompute or compare unlike datasets.
 
 **Acceptance:** schema validation requires both fields; fixtures cover all granularities, redactions and memory lane; metrics match hand-calculated gold and are not circular. Go eval tests and `make bench-test`; retrieval gate owed for changed retrieval scoring. Budget gate not owed unless eval process count/memory moves; benchmark runner itself measured separately.
+
+*Record (2026-12-07):* Go gate `go test -count=1 ./cmd/xmustard-eval/` passes; `make bench-test` passes with the new lane tests; the retrieval gate (`make bench-retrieval`) ran on the Linux build host with the added AUC-Coverage/Redundancy checks passing. Budget gate not owed: the change adds no process, no resident allocation and no core path — it is eval-schema, eval-report and bench-report arithmetic only.
 
 ### WS-N31 — Benchmark-version pinning and decontamination (S, Go)
 

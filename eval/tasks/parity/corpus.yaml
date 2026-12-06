@@ -9,7 +9,7 @@
 #
 # The oracles need Node.js 22.18 or later (TypeScript type stripping on by default) and
 # no npm install: each one imports only modules whose import graph is dependency-free.
-schema: xmustard.eval/v1
+schema: xmustard.eval/v2
 name: parity-v1
 description: Bug fixes, a feature, a localization task and coding-memory lifecycle tasks on pi-mono and cline.
 defaults:
@@ -36,6 +36,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/pi-truncate-reason.test.mts]
       timeout_sec: 120
     reference: {patch: references/pi-truncate-reason.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: packages/agent/src/harness/utils/truncate.ts, start: 190, end: 197}
     gold_files:
       - packages/agent/src/harness/utils/truncate.ts
       - packages/coding-agent/src/core/tools/truncate.ts
@@ -80,6 +84,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/pi-fuzzy-camel-humps.test.mts]
       timeout_sec: 120
     reference: {patch: references/pi-fuzzy-camel-humps.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: packages/tui/src/fuzzy.ts, start: 9, end: 19}
     gold_files: [packages/tui/src/fuzzy.ts]
 
   - id: pi-retry-cap-decision
@@ -96,6 +104,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/pi-retry-cap-decision.test.mts]
       timeout_sec: 120
     reference: {patch: references/pi-retry-cap-decision.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: packages/agent/docs/harness.md, start: 132, end: 138}
     gold_files:
       - packages/ai/src/utils/retry.ts
       - packages/agent/src/harness/pico3/kinds/generation.ts
@@ -157,6 +169,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/pi-protocol-limits-doc.test.mts]
       timeout_sec: 120
     reference: {patch: references/pi-protocol-limits-doc.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: packages/protocol/README.md, start: 38, end: 52}
     gold_files: [packages/protocol/README.md]
     memory:
       seed:
@@ -207,6 +223,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/cline-hub-ipv6-url.test.mts]
       timeout_sec: 120
     reference: {patch: references/cline-hub-ipv6-url.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: apps/cline-hub/src/options.ts, start: 25, end: 42}
     gold_files: [apps/cline-hub/src/options.ts]
     memory:
       seed:
@@ -248,6 +268,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/cline-reasoning-effort-keys.test.mts]
       timeout_sec: 120
     reference: {patch: references/cline-reasoning-effort-keys.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: sdk/packages/shared/src/llms/reasoning-effort.ts, start: 11, end: 37}
     gold_files: [sdk/packages/shared/src/llms/reasoning-effort.ts]
 
   - id: cline-edit-preview-hunk-header
@@ -267,6 +291,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/cline-edit-preview-hunk-header.test.mts]
       timeout_sec: 120
     reference: {patch: references/cline-edit-preview-hunk-header.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: apps/cli/src/tui/utils/diff.ts, start: 91, end: 100}
     gold_files: [apps/cli/src/tui/utils/diff.ts]
 
   - id: cline-schedule-preset-decision
@@ -282,6 +310,10 @@ tasks:
       cmd: [node, --test, .xmustard-oracle/cline-schedule-preset-decision.test.mts]
       timeout_sec: 120
     reference: {patch: references/cline-schedule-preset-decision.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_edit_locs:
+      - {path: apps/cli/src/wizards/schedule/cron-presets.ts, start: 15, end: 25}
     gold_files: [apps/cli/src/wizards/schedule/cron-presets.ts]
     memory:
       recall_k: 3

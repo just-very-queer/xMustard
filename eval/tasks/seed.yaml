@@ -6,7 +6,7 @@
 # in shared memory. They are for dry runs and harness checks, not for parity claims; the
 # evaluation corpus proper (Apache/MIT repositories, oracles validated to fail on the
 # starting state and pass on the reference) is parity/corpus.yaml (WS-63).
-schema: xmustard.eval/v1
+schema: xmustard.eval/v2
 name: seed
 description: Harness seed tasks (bugfix, feature, memory lifecycle) on generated Go fixtures.
 defaults:
@@ -30,8 +30,11 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./calc/]
     reference:
       patch: references/calc-mean.patch
+    ground_truth_mode: own
+    granularity: span
     gold_files: [calc/calc.go]
-
+    gold_spans:
+      - {path: calc/calc.go, start: 14, end: 16}
   - id: calc-median
     class: feature
     repo:
@@ -49,7 +52,11 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./calc/]
     reference:
       patch: references/calc-median.patch
+    ground_truth_mode: own
+    granularity: EditLoc
     gold_files: [calc/calc.go]
+    gold_edit_locs:
+      - {path: calc/calc.go, start: 31, end: 49}
     memory:
       recall_k: 3
       seed:
@@ -86,7 +93,12 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./server/]
     reference:
       patch: references/service-port.patch
+    ground_truth_mode: reference
+    gold_reference: "ContextBench (EuniAI, arxiv 2602.05892) issue-to-edit-location methodology; this row's gold was written here and checked against the reference patch, so the citation is a reference, not proof"
+    granularity: symbol
     gold_files: [server/config.go]
+    gold_symbols:
+      - {path: server/config.go, name: DefaultPort, start: 5, end: 5}
     memory:
       seed:
         - key: port-decision

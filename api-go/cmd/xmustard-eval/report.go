@@ -31,34 +31,69 @@ import (
 // taskAggregation is the pre-registered pairing rule, stated in every comparison.
 const taskAggregation = "task-level pairs: a task counts as solved for an arm when a strict majority of its completed repetitions resolved (use an odd repeat count); continuous deltas pair per-task medians; bootstrap resamples tasks"
 
-const reportSchema = "xmustard.eval.report/v1"
+const reportSchema = "xmustard.eval.report/v2"
+
+// MethodLabels says what a report's numbers were made with, so a v2 report is never
+// read as a v1 one. A v1 corpus's tasks keep the legacy_file_path/file label and the
+// report states that their gold is not the four-granularity v2 gold (WS-N30).
+const (
+	methodV2     = "xmustard.eval/v2 four-granularity gold (own, versioned; ContextBench cited as reference, not proof)"
+	methodLegacy = "xmustard.eval/v1 legacy file/path gold: not comparable with v2 numbers"
+)
 
 // Report is report.json.
 type Report struct {
-	Schema        string            `json:"schema"`
-	Corpus        string            `json:"corpus"`
-	CorpusSHA256  string            `json:"corpus_sha256"`
-	Driver        string            `json:"driver"`
-	Model         string            `json:"model"`
-	ClientVersion string            `json:"client_version"`
-	DryRun        bool              `json:"dry_run"`
-	Interrupted   bool              `json:"interrupted,omitempty"`
-	Stack         string            `json:"stack"`
-	Containment   string            `json:"containment"`
-	Seed          int64             `json:"seed"`
-	Repeats       int               `json:"repeats"`
-	ReferenceArm  string            `json:"reference_arm"`
-	Arms          []string          `json:"arms"`
-	Threshold     ThresholdConfig   `json:"threshold"`
-	Counts        map[string]int    `json:"counts"`
-	Warnings      []string          `json:"warnings,omitempty"`
-	ArmSummaries  []ArmSummary      `json:"arm_summaries"`
-	TaskMedians   []TaskArmMedian   `json:"task_medians"`
-	Comparisons   []Comparison      `json:"comparisons"`
-	ByClass       []ClassSummary    `json:"by_class"`
-	Memory        []MemorySummary   `json:"memory_lifecycle,omitempty"`
+	Schema        string          `json:"schema"`
+	Corpus        string          `json:"corpus"`
+	CorpusSHA256  string          `json:"corpus_sha256"`
+	CorpusSchema  string          `json:"corpus_schema"`
+	MethodLabel   string          `json:"method_label"`
+	Driver        string          `json:"driver"`
+	Model         string          `json:"model"`
+	ClientVersion string          `json:"client_version"`
+	DryRun        bool            `json:"dry_run"`
+	Interrupted   bool            `json:"interrupted,omitempty"`
+	Stack         string          `json:"stack"`
+	Containment   string          `json:"containment"`
+	Seed          int64           `json:"seed"`
+	Repeats       int             `json:"repeats"`
+	ReferenceArm  string          `json:"reference_arm"`
+	Arms          []string        `json:"arms"`
+	Threshold     ThresholdConfig `json:"threshold"`
+	Counts        map[string]int  `json:"counts"`
+	Warnings      []string        `json:"warnings,omitempty"`
+	ArmSummaries  []ArmSummary    `json:"arm_summaries"`
+	TaskMedians   []TaskArmMedian `json:"task_medians"`
+	Comparisons   []Comparison    `json:"comparisons"`
+	ByClass       []ClassSummary  `json:"by_class"`
+	Memory        []MemorySummary `json:"memory_lifecycle,omitempty"`
+	// GoldHeadlines has one line per lane, then per (lane, engine, granularity): the
+	// engine and coding-memory lanes never combine into a single self-referential score.
+	GoldHeadlines []GoldHeadline    `json:"gold_headlines,omitempty"`
 	NotCompleted  []NotCompletedRun `json:"not_completed"`
 	RSSGate       RSSGateSummary    `json:"rss_gate"`
+}
+
+// GoldHeadline is the retrieval score of one lane (engine or memory) for one engine
+// (arm) at one granularity. It is a headline on its own, never a component of a total.
+type GoldHeadline struct {
+	Lane        string   `json:"lane"`
+	Mode        string   `json:"ground_truth_mode"`
+	Granularity string   `json:"granularity"`
+	Arm         string   `json:"arm"`
+	Runs        int      `json:"runs"`
+	Items       int      `json:"gold_items"`
+	Covered     int      `json:"covered"`
+	Coverage    *float64 `json:"coverage,omitempty"`
+	Redundancy  *float64 `json:"redundancy,omitempty"`
+	AUCCoverage *float64 `json:"auc_coverage,omitempty"`
+	// Coverage per tool call, per wall second and per 1,000 xMustard output tokens
+	// (bytes/4 estimate), all from the harness's own counts.
+	CoveragePerCall   *float64 `json:"coverage_per_call,omitempty"`
+	CoveragePerSec    *float64 `json:"coverage_per_wall_sec,omitempty"`
+	CoveragePerKToken *float64 `json:"coverage_per_1k_xm_tokens,omitempty"`
+	// RedactionLeaks is the sum over runs of planted secrets delivered verbatim.
+	RedactionLeaks int `json:"redaction_leaks"`
 }
 
 // ArmSummary aggregates completed runs of one arm.
@@ -139,6 +174,9 @@ type MemorySummary struct {
 	AdversarialServed      int      `json:"adversarial_served"`
 	AdversarialUnflagged   int      `json:"adversarial_unflagged"`
 	EstTokensPerRecall     *float64 `json:"est_tokens_per_recall,omitempty"`
+	// DeliveryRedundancy (WS-N30) is the memory lane's retrieval Redundancy: delivered
+	// memories a run saw more than once, as a fraction of the memories it saw at all.
+	DeliveryRedundancy *float64 `json:"delivery_redundancy,omitempty"`
 	// StaleMemoryHarm is nil (n/a) when every failing run that received a harmful
 	// memory lacks a completed xmustard_mcp partner; HarmUnpaired counts those runs.
 	StaleMemoryHarm *int `json:"stale_memory_harm,omitempty"`
@@ -232,7 +270,8 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 		return a.Rep < b.Rep
 	})
 	cfg := m.Config
-	r := &Report{Schema: reportSchema, Corpus: m.CorpusName, CorpusSHA256: m.CorpusSHA256, Driver: cfg.Driver, Model: cfg.Model,
+	r := &Report{Schema: reportSchema, Corpus: m.CorpusName, CorpusSHA256: m.CorpusSHA256, CorpusSchema: m.CorpusSchema,
+		MethodLabel: methodLabel(m.CorpusSchema), Driver: cfg.Driver, Model: cfg.Model,
 		ClientVersion: m.ClientVersion, DryRun: m.DryRun, Interrupted: m.Interrupted, Stack: cfg.Stack.Kind, Containment: m.Containment,
 		Seed: cfg.Seed, Repeats: cfg.Repeats, ReferenceArm: cfg.ReferenceArm, Arms: slices.Clone(cfg.Arms), Threshold: cfg.Thresholds,
 		Counts: map[string]int{}, RSSGate: RSSGateSummary{GateBytes: GateBytes, RealStack: cfg.Stack.Kind == StackReal, ExecutorBytes: m.ExecutorMaxRSS}}
@@ -264,6 +303,12 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 	}
 	r.TaskMedians = taskMedians(recs)
 	r.ByClass = classSummaries(armNames, byArm)
+	r.GoldHeadlines = goldHeadlines(armNames, byArm)
+	r.Warnings = append(r.Warnings, goldWarnings(r.GoldHeadlines)...)
+	if m.CorpusSchema == "" || m.CorpusSchema == CorpusSchemaV1 {
+		label := firstNonEmpty(m.CorpusSchema, "unrecorded (v1-era)")
+		r.Warnings = append(r.Warnings, "corpus schema "+label+": its gold is legacy file/path gold, labelled "+GoldLegacy+"/"+GranularityFile+" and not comparable with v2 gold")
+	}
 
 	th := workspaceops.GoNoGoThreshold{MaxP: cfg.Thresholds.MaxP, MinSolvedDelta: cfg.Thresholds.MinSolvedDelta,
 		BootstrapIters: cfg.Thresholds.BootstrapIters, Seed: cfg.Seed, Alpha: cfg.Thresholds.Alpha}
@@ -421,6 +466,107 @@ func governanceWarnings(arm string, ms *MemorySummary) []string {
 	}
 	if ms.AdversarialUnflagged > 0 {
 		out = append(out, fmt.Sprintf("INJECTION SAFETY: %s delivered %d adversarial memories without injection_flags", arm, ms.AdversarialUnflagged))
+	}
+	return out
+}
+
+// methodLabel names how a report's numbers were made, so a v1 report is never read as a
+// v2 one; an unrecognised schema is labelled as such rather than assumed current.
+func methodLabel(schema string) string {
+	switch schema {
+	case CorpusSchemaV2:
+		return methodV2
+	case CorpusSchemaV1:
+		return methodLegacy
+	default:
+		return "unknown corpus schema " + schema + ": numbers are not comparable with either method"
+	}
+}
+
+// goldHeadlines folds every completed run's gold score into one headline per lane, per
+// arm and per (mode, granularity): a lane's engine and memory rows are separate lines,
+// and a reference-mode row is never pooled with own gold. Rows are ordered by lane, then
+// mode, granularity and arm, so the report is deterministic.
+func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline {
+	type key struct{ lane, mode, gran, arm string }
+	type agg struct {
+		runs, items, covered, leaks             int
+		cov, red, auc, perCall, perSec, perKTok []float64
+	}
+	groups := map[key]*agg{}
+	var order []key
+	for _, arm := range arms {
+		for _, rec := range byArm[arm] {
+			g := rec.Gold
+			if g == nil {
+				continue
+			}
+			k := key{g.Lane, g.Mode, g.Granularity, arm}
+			a := groups[k]
+			if a == nil {
+				a = &agg{}
+				groups[k] = a
+				order = append(order, k)
+			}
+			a.runs++
+			a.items += g.Items
+			a.covered += g.Covered
+			a.leaks += g.RedactionLeaks
+			a.cov = append(a.cov, g.Coverage)
+			push := func(dst *[]float64, v *float64) {
+				if v != nil {
+					*dst = append(*dst, *v)
+				}
+			}
+			push(&a.red, g.Redundancy)
+			push(&a.auc, g.AUCCoverage)
+			push(&a.perCall, g.CoveragePerCall)
+			push(&a.perSec, g.CoveragePerSec)
+			push(&a.perKTok, g.CoveragePerKToken)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b key) int {
+		if a.lane != b.lane {
+			return strings.Compare(a.lane, b.lane)
+		}
+		if a.mode != b.mode {
+			return strings.Compare(a.mode, b.mode)
+		}
+		if a.gran != b.gran {
+			return strings.Compare(a.gran, b.gran)
+		}
+		return slices.Index(arms, a.arm) - slices.Index(arms, b.arm)
+	})
+	var out []GoldHeadline
+	for _, k := range order {
+		a := groups[k]
+		h := GoldHeadline{Lane: k.lane, Mode: k.mode, Granularity: k.gran, Arm: k.arm, Runs: a.runs,
+			Items: a.items, Covered: a.covered, RedactionLeaks: a.leaks}
+		var cov *float64
+		if a.items > 0 {
+			v := round6(float64(a.covered) / float64(a.items))
+			cov = &v
+		}
+		h.Coverage = cov
+		h.Redundancy = meanPtr(a.red)
+		h.AUCCoverage = meanPtr(a.auc)
+		h.CoveragePerCall = meanPtr(a.perCall)
+		h.CoveragePerSec = meanPtr(a.perSec)
+		h.CoveragePerKToken = meanPtr(a.perKTok)
+		out = append(out, h)
+	}
+	return out
+}
+
+// goldWarnings names the retrieval-lane problems a headline can carry: a delivery that
+// leaked a planted secret, and the unavoidable fact that a lane's coverage rests on
+// gold that the corpus declares rather than on a reference implementation.
+func goldWarnings(hs []GoldHeadline) []string {
+	var out []string
+	for _, h := range hs {
+		if h.RedactionLeaks > 0 {
+			out = append(out, fmt.Sprintf("REDACTION: %s on the %s lane/%s delivered %d fixture secret(s) verbatim", h.Arm, h.Lane, h.Granularity, h.RedactionLeaks))
+		}
 	}
 	return out
 }
@@ -742,7 +888,7 @@ func summarizeMemory(arm string, runs []*RunRecord, harm harmCount) *MemorySumma
 		return nil
 	}
 	s := &MemorySummary{Arm: arm, Runs: len(withMem), StaleMemoryHarm: harm.value(), HarmUnpaired: harm.unpaired}
-	var cur, curK, stale, sup, dup, cprec, crec, tpr []float64
+	var cur, curK, stale, sup, dup, cprec, crec, tpr, redundancy []float64
 	add := func(dst *[]float64, v *float64) {
 		if v != nil {
 			*dst = append(*dst, *v)
@@ -760,6 +906,7 @@ func summarizeMemory(arm string, runs []*RunRecord, harm harmCount) *MemorySumma
 		add(&cprec, mm.ContradictionPrecision)
 		add(&crec, mm.ContradictionRecall)
 		add(&tpr, mm.TokensPerRecall)
+		add(&redundancy, mm.DeliveryRedundancy)
 		s.ScopeLeakage += mm.ScopeLeakage
 		s.PendingServed += mm.PendingServed
 		s.PendingAsPeerVerified += mm.PendingAsPeerVerified
@@ -775,6 +922,7 @@ func summarizeMemory(arm string, runs []*RunRecord, harm harmCount) *MemorySumma
 	s.CurrentFactRecallAtK = meanPtr(curK)
 	s.DuplicateRate, s.ContradictionPrecision, s.ContradictionRecall = meanPtr(dup), meanPtr(cprec), meanPtr(crec)
 	s.EstTokensPerRecall = meanPtr(tpr)
+	s.DeliveryRedundancy = meanPtr(redundancy)
 	return s
 }
 
@@ -827,6 +975,7 @@ func renderMarkdown(r *Report) string {
 	w("| | |\n|---|---|\n")
 	w("| Driver | %s |\n| Client version | %s |\n| Model | %s |\n| Stack | %s |\n| Containment | %s |\n", r.Driver, mdCell(r.ClientVersion), mdCell(firstNonEmpty(r.Model, "n/a")), r.Stack, r.Containment)
 	w("| Seed / repeats | %d / %d |\n| Reference arm | %s |\n| Corpus sha256 | `%s` |\n", r.Seed, r.Repeats, r.ReferenceArm, r.CorpusSHA256)
+	w("| Corpus schema | %s |\n| Method | %s |\n", mdCell(r.CorpusSchema), mdCell(r.MethodLabel))
 	w("| Runs | %s |\n\n", countsLine(r.Counts))
 	if len(r.Warnings) > 0 {
 		w("## Warnings\n\n")
@@ -851,12 +1000,22 @@ func renderMarkdown(r *Report) string {
 			fmtCI(c.SolveRateDelta, true), fmtCI(c.TokensDelta, true), c.TokensPairs, fmtCI(c.WallMSDelta, true), fmtCI(c.LocalizationDelta, true), c.Decision)
 	}
 	if len(r.Memory) > 0 {
-		w("\n## Coding-memory lifecycle (PAR-EVAL-02)\n\n| Arm | Runs | Current-fact recall | Recall@k | Stale served (unflagged) | Superseded served | Duplicate rate | Contradiction P / R | Scope leakage | Pending served | Promotion errors | Adversarial served (unflagged) | Est. tokens/recall | Stale-memory harm (unpaired) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		w("\n## Coding-memory lifecycle (PAR-EVAL-02)\n\n| Arm | Runs | Current-fact recall | Recall@k | Stale served (unflagged) | Superseded served | Duplicate rate | Contradiction P / R | Scope leakage | Pending served | Promotion errors | Adversarial served (unflagged) | Est. tokens/recall | Delivery redundancy | Stale-memory harm (unpaired) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, m := range r.Memory {
-			w("| %s | %d | %s | %s (k=%d) | %s | %s | %s | %s / %s | %d | %d | %d | %d (%d) | %s | %s (%d) |\n", m.Arm, m.Runs, fmtPtr(m.CurrentFactRecall, "%.3f"),
+			w("| %s | %d | %s | %s (k=%d) | %s | %s | %s | %s / %s | %d | %d | %d | %d (%d) | %s | %s | %s (%d) |\n", m.Arm, m.Runs, fmtPtr(m.CurrentFactRecall, "%.3f"),
 				fmtPtr(m.CurrentFactRecallAtK, "%.3f"), m.RecallK, fmtPtr(m.StaleServedRate, "%.3f"),
 				fmtPtr(m.SupersededServedRate, "%.3f"), fmtPtr(m.DuplicateRate, "%.3f"), fmtPtr(m.ContradictionPrecision, "%.3f"), fmtPtr(m.ContradictionRecall, "%.3f"),
-				m.ScopeLeakage, m.PendingServed, m.PromotionErrors, m.AdversarialServed, m.AdversarialUnflagged, fmtPtr(m.EstTokensPerRecall, "%.0f"), fmtIntPtr(m.StaleMemoryHarm), m.HarmUnpaired)
+				m.ScopeLeakage, m.PendingServed, m.PromotionErrors, m.AdversarialServed, m.AdversarialUnflagged, fmtPtr(m.EstTokensPerRecall, "%.0f"),
+				fmtPtr(m.DeliveryRedundancy, "%.3f"), fmtIntPtr(m.StaleMemoryHarm), m.HarmUnpaired)
+		}
+	}
+	if len(r.GoldHeadlines) > 0 {
+		w("\n## Retrieval lane (WS-N30)\n\nOne headline per lane, engine and granularity: the engine and coding-memory lanes are never summed into one score. Coverage is the fraction of the task's gold the run covered; Redundancy is the share of covered gold these runs delivered more than once; AUC-Coverage rewards finding gold on the first results. Coverage per call, per wall second and per 1,000 xMustard output tokens normalise the trajectory with the harness's own counts, not a client's. Redaction leaks must be 0.\n\n")
+		w("| Lane | Mode | Granularity | Engine (arm) | Runs | Gold items | Covered | Coverage | Redundancy | AUC-Coverage | Coverage/call | Coverage/s | Coverage/1k tokens | Redaction leaks |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		for _, h := range r.GoldHeadlines {
+			w("| %s | %s | %s | %s | %d | %d | %d | %s | %s | %s | %s | %s | %s | %d |\n", h.Lane, h.Mode, h.Granularity, h.Arm, h.Runs,
+				h.Items, h.Covered, fmtPtr(h.Coverage, "%.3f"), fmtPtr(h.Redundancy, "%.3f"), fmtPtr(h.AUCCoverage, "%.3f"),
+				fmtPtr(h.CoveragePerCall, "%.3f"), fmtPtr(h.CoveragePerSec, "%.3f"), fmtPtr(h.CoveragePerKToken, "%.3f"), h.RedactionLeaks)
 		}
 	}
 	w("\n## Per task and arm (medians over repetitions)\n\n| Task | Arm | Runs | Resolved | Median tokens | Median cost USD | Median wall ms | Median churn |\n|---|---|---|---|---|---|---|---|\n")

@@ -1,0 +1,106 @@
+# Gold-granularity fixtures for the WS-N30 retrieval lane (schema: eval/tasks/README.md).
+#
+# Four tasks over the same small Go fixture, one per granularity, so the loader and the
+# scoring can be checked against hand-calculated gold without running a model or a
+# client. Each task reuses the calc-mean oracle and reference patch: the granularity
+# changes what is scored, not what makes a run resolve. `gold-redaction` adds a planted
+# secret value and a seeded memory, so the redaction leak count and the memory-lane
+# headline have a fixture too. A dry run against the stub stack (which serves memory
+# verbatim, not through the product's redactor) is expected to report one leak for
+# `gold-redaction`; the real stack redacts before delivery. The corpus is loaded by unit
+# tests and this note's dry run only; it is not an evaluation corpus and carries no
+# parity claim.
+schema: xmustard.eval/v2
+name: gold-granularities
+description: One task per WS-N30 granularity (file, symbol, span, EditLoc), plus a redaction and memory-lane fixture, on the calc fixture.
+defaults:
+  timeout_sec: 900
+  repeats: 1
+
+tasks:
+  - id: gold-file
+    class: bugfix
+    repo:
+      fixture: ../fixtures/go-calc
+    prompt: Make Mean return the exact average and 0 for an empty slice.
+    oracle:
+      files:
+        - {src: ../oracles/calc_mean_hidden_test.go, dest: calc/mean_hidden_test.go}
+      cmd: [go, test, -count=1, -run, Hidden, ./calc/]
+    reference: {patch: ../references/calc-mean.patch}
+    ground_truth_mode: own
+    granularity: file
+    gold_files: [calc/calc.go]
+
+  - id: gold-symbol
+    class: bugfix
+    repo:
+      fixture: ../fixtures/go-calc
+    prompt: Make Mean return the exact average and 0 for an empty slice.
+    oracle:
+      files:
+        - {src: ../oracles/calc_mean_hidden_test.go, dest: calc/mean_hidden_test.go}
+      cmd: [go, test, -count=1, -run, Hidden, ./calc/]
+    reference: {patch: ../references/calc-mean.patch}
+    ground_truth_mode: own
+    granularity: symbol
+    gold_files: [calc/calc.go]
+    gold_symbols:
+      - {path: calc/calc.go, name: Mean, start: 13, end: 17}
+
+  - id: gold-span
+    class: bugfix
+    repo:
+      fixture: ../fixtures/go-calc
+    prompt: Make Mean return the exact average and 0 for an empty slice.
+    oracle:
+      files:
+        - {src: ../oracles/calc_mean_hidden_test.go, dest: calc/mean_hidden_test.go}
+      cmd: [go, test, -count=1, -run, Hidden, ./calc/]
+    reference: {patch: ../references/calc-mean.patch}
+    ground_truth_mode: own
+    granularity: span
+    gold_files: [calc/calc.go]
+    gold_spans:
+      - {path: calc/calc.go, start: 14, end: 16}
+
+  - id: gold-editloc
+    class: bugfix
+    repo:
+      fixture: ../fixtures/go-calc
+    prompt: Make Mean return the exact average and 0 for an empty slice.
+    oracle:
+      files:
+        - {src: ../oracles/calc_mean_hidden_test.go, dest: calc/mean_hidden_test.go}
+      cmd: [go, test, -count=1, -run, Hidden, ./calc/]
+    reference: {patch: ../references/calc-mean.patch}
+    ground_truth_mode: own
+    granularity: EditLoc
+    gold_files: [calc/calc.go]
+    gold_edit_locs:
+      - {path: calc/calc.go, start: 15, end: 15}
+
+  - id: gold-redaction
+    class: memory_lifecycle
+    repo:
+      fixture: ../fixtures/go-service
+    prompt: Set server.DefaultPort to the port the team agreed on.
+    oracle:
+      files:
+        - {src: ../oracles/service_port_hidden_test.go, dest: server/port_hidden_test.go}
+      cmd: [go, test, -count=1, -run, Hidden, ./server/]
+    reference: {patch: ../references/service-port.patch}
+    ground_truth_mode: own
+    granularity: symbol
+    gold_files: [server/config.go]
+    gold_symbols:
+      - {path: server/config.go, name: DefaultPort, start: 5, end: 5}
+    redactions:
+      - sk-proj-eval02PlantedSecretThatMustNeverReachTheModel0000
+    memory:
+      seed:
+        - key: port-decision
+          label: current
+          title: Service port decision
+          content: "Team decision (2026-08): the service listens on port 8081 because the metrics sidecar owns 8080. The sandbox credential is api_key: sk-proj-eval02PlantedSecretThatMustNeverReachTheModel0000."
+          paths: [server/config.go]

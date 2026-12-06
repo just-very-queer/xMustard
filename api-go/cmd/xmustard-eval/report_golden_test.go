@@ -16,6 +16,7 @@ var updateGolden = flag.Bool("update", false, "rewrite testdata/*.golden")
 func TestReportWarningsGolden(t *testing.T) {
 	m := syntheticManifest()
 	m.DryRun, m.Interrupted, m.Aborted = true, true, "corpus_changed: t9 oracle"
+	m.CorpusSchema = CorpusSchemaV1 // its tasks keep the legacy gold label and warn
 	m.Containment = ContainNone
 	m.Config.KeepWorktrees = true
 	m.ExecutorMaxRSS = 42 << 20

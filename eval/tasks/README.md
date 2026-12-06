@@ -54,15 +54,17 @@ The output directory must be new. It receives:
 | `eval.json` | Manifest: corpus sha256, the sha256 of every oracle source and reference patch as loaded, the repository paths hidden alongside them, run config (peer env removed), client version, codex MCP servers, stack binary sha256s, host, the executor's own peak RSS, and `aborted` when the run stopped early |
 | `runs.jsonl` | One `xmustard.eval.run/v1` record per (task, arm, repetition), appended and fsynced as each run ends |
 | `runs/<task>/<arm>/r<n>/` | `prompt.txt`, `transcript.jsonl` (client stdout), `client.stderr.log`, `diff.patch`, `setup-*.log`, `verify.log`, `oracle.log`, `rss.jsonl`, and for xMustard arms `stack/` (API logs and the run's data directory) |
-| `report.json`, `report.md` | The paired report. It is a pure function of `eval.json` and `runs.jsonl` |
+| `report.json`, `report.md` | The paired report (`xmustard.eval.report/v2`). It is a pure function of `eval.json` and `runs.jsonl` |
 
-## Corpus schema (`xmustard.eval/v1`)
+## Corpus schema (`xmustard.eval/v2`)
 
 YAML, decoded strictly: an unknown key is an error. Relative paths resolve against the
-corpus file's directory.
+corpus file's directory. Version 1 is still read, but its tasks keep the
+`legacy_file_path`/`file` method label and the report warns that their numbers are not
+comparable with v2 gold.
 
 ```yaml
-schema: xmustard.eval/v1        # required, exact
+schema: xmustard.eval/v2        # required, exact
 name: seed                      # required
 description: free text
 defaults:
@@ -88,7 +90,17 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./calc/]
       timeout_sec: 600
     reference: {patch: references/calc-mean.patch}   # known-good fix (validate, fake driver)
-    gold_files: [calc/calc.go]  # edit-localization ground truth
+    ground_truth_mode: own      # required (WS-N30): own | reference
+    granularity: span           # required (WS-N30): file | symbol | span | EditLoc
+    gold_reference: "..."       # required when ground_truth_mode is reference (a citation, not proof)
+    gold_files: [calc/calc.go]          # granularity file
+    gold_symbols:                       # granularity symbol: path#name and its declaration lines
+      - {path: calc/calc.go, name: Mean, start: 13, end: 17}
+    gold_spans:                         # granularity span: 1-based inclusive lines
+      - {path: calc/calc.go, start: 14, end: 16}
+    gold_edit_locs:                     # granularity EditLoc: lines the reference patch writes
+      - {path: calc/calc.go, start: 15, end: 15}
+    redactions: [sk-...]        # fixture-planted secrets that must never reach the model verbatim
     arms: [baseline, xmustard_mcp]                   # optional restriction
     timeout_sec: 900            # overrides defaults.timeout_sec
     memory: ...                 # coding-memory fixture, below
@@ -449,7 +461,36 @@ names every run that did not complete, with its reason. It also warns about:
 - processes killed after escaping their group;
 - unpaired stale-memory harm;
 - kept worktrees;
-- an aborted run.
+- an aborted run;
+- fixture-planted secrets delivered verbatim (`REDACTION`);
+- a v1 corpus, whose gold is legacy file/path gold and not comparable.
+
+### Retrieval lane (WS-N30)
+
+`report.json` also carries `gold_headlines`, one line per **lane** (engine or memory)
+per engine (arm) per ground-truth granularity. The two lanes are never summed into a
+single score. Each line gives:
+
+- **Coverage**: the fraction of the task's gold the arm's runs covered, either by a
+  ranked tool result that named it or by the agent's own edit;
+- **Redundancy**: of the gold items the runs covered, the share a ranked result
+  delivered more than once (the coding-memory table's `delivery_redundancy` is the same
+  figure for seeded memories);
+- **AUC-Coverage**: the area under the coverage-vs-rank step curve, normalised against
+  the best possible curve, so covering every gold item on the first results is 1.0;
+- **Coverage per call**, **per wall second** and **per 1,000 xMustard output tokens**,
+  and **Redaction leaks**, from the harness's own counts.
+
+`ground_truth_mode` (`own` or `reference`) differs from the golden set the row is built
+from: an `own` row is this repository's gold, and a `reference` row cites an external
+set (`gold_reference`) as a reference, not as proof. The two are never pooled. A run's
+`GoldResult` (one per `runs.jsonl` line) is derived from the harness's own evidence:
+ranked search hits from the transcript, line ranges from `diff.patch`, the diff's
+changed paths, and the client's wall time. Nothing reads a client's self-report.
+
+The eval gold's methodology is inspired by ContextBench (`arxiv:2602.05892`); xMustard
+maintains and versions its own gold rather than adopting a vendor's, so ContextBench is
+a cited reference, not proof (OQ-N30).
 
 Paired comparisons of each arm against `reference_arm` use `memory_harness.go` as is.
 Repetitions of one task are not independent, so runs pair on the **task**. A task

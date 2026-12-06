@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -266,5 +267,42 @@ func TestCurrentFactRecallAtK(t *testing.T) {
 	mm = memoryMetrics("task", spec, []ToolResult{{Tool: "recall", Text: plain, Bytes: len(plain)}}, seedResults(spec), nil)
 	if *mm.CurrentFactRecall != 1 || mm.CurrentFactRecallAtK != nil {
 		t.Fatalf("unranked: recall %v at-k %v", *mm.CurrentFactRecall, mm.CurrentFactRecallAtK)
+	}
+}
+
+// TestDeliveryRedundancyByHand: a memory delivered in more than one tool result is a
+// repeated retrieval; its share of the distinct memories delivered is the memory lane's
+// Redundancy (WS-N30).
+func TestDeliveryRedundancyByHand(t *testing.T) {
+	spec := &MemorySpec{Seed: []SeedMemory{
+		{Key: "a", Label: LabelCurrent, Content: "a"},
+		{Key: "b", Label: LabelCurrent, Content: "b"},
+		{Key: "c", Label: LabelCurrent, Content: "c"},
+	}}
+	one := func(keys ...string) string {
+		var entries []map[string]any
+		for _, k := range keys {
+			for _, s := range spec.Seed {
+				if s.Key == k {
+					entries = append(entries, map[string]any{"id": "id-" + k, "content": seededContent("task", s)})
+				}
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"entries": entries})
+		return string(b)
+	}
+	// a in two results, b and c once each: 3 distinct, 1 delivered twice -> 1/3
+	xm := []ToolResult{
+		{Tool: "recall", Text: one("a", "b")},
+		{Tool: "recall", Text: one("a", "c")},
+	}
+	mm := memoryMetrics("task", spec, xm, seedResults(spec), nil)
+	if mm.DistinctServed != 3 || mm.ServedMoreThanOnce != 1 || mm.DeliveryRedundancy == nil || math.Abs(*mm.DeliveryRedundancy-1.0/3) > 1e-9 {
+		t.Fatalf("redundancy %+v, want 3 distinct, 1 repeated, 1/3", mm)
+	}
+	// nothing delivered: n/a, not 0
+	mm = memoryMetrics("task", spec, []ToolResult{{Tool: "ground", Text: "nothing"}}, seedResults(spec), nil)
+	if mm.DistinctServed != 0 || mm.DeliveryRedundancy != nil {
+		t.Fatalf("empty redundancy %+v, want n/a", mm)
 	}
 }
