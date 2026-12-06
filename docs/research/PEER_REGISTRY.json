@@ -34,9 +34,9 @@
     },
     {
       "name": "Sourcegraph",
-      "repository": "sourcegraph/sourcegraph",
-      "canonical_url": "https://github.com/sourcegraph/sourcegraph",
-      "source_present": true,
+      "repository": null,
+      "canonical_url": "https://sourcegraph.com/docs/api/mcp",
+      "source_present": false,
       "superseded_by": null,
       "last_commit_date": null,
       "verification_method": "official-docs",

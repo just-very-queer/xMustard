@@ -1,11 +1,16 @@
+import contextlib
+import io
 import json
+import tempfile
 import threading
 import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from check_peer_registry import (
     date_drift_messages,
+    main,
     refresh_peer,
     refreshed_registry,
     registry_check_view,
@@ -120,6 +125,7 @@ class PeerRegistryTest(unittest.TestCase):
         self.assertEqual(refresh_peer(peer, self.api_root), peer)
 
     def test_refresh_preserves_verification_fields(self):
+        """Pin the spread-through contract: a refresh must not rewrite the pair."""
         peer = {
             "name": "Letta (retired server)",
             "repository": "letta-ai/letta",
@@ -156,6 +162,7 @@ class PeerRegistryTest(unittest.TestCase):
                 {"name": "no date", "verification_method": "github-api", "verified_at": None},
                 {"name": "bad date", "verification_method": "official-docs", "verified_at": "2026-13-40"},
                 {"name": "unverified with date", "verification_method": "unverified", "verified_at": "2026-09-24"},
+                {"name": "typo", "verification_method": "github_api", "verified_at": "2026-09-24"},
             ]
         }
         self.assertEqual(
@@ -165,6 +172,7 @@ class PeerRegistryTest(unittest.TestCase):
                 "no date: github-api entry needs a verified_at date",
                 "bad date: verified_at '2026-13-40' is not an ISO date",
                 "unverified with date: unverified entry must have verified_at null",
+                "typo: unknown verification_method 'github_api'",
             ],
         )
 
@@ -175,6 +183,39 @@ class PeerRegistryTest(unittest.TestCase):
         for peer in registry["peers"]:
             self.assertIn("verification_method", peer)
             self.assertIn("verified_at", peer)
+            if peer["verification_method"] == "official-docs":
+                self.assertIsNone(peer["repository"], peer["name"])
+
+    def _run_main(self, registry_path, mode):
+        argv = ["check_peer_registry.py", "--registry", str(registry_path), mode, "--api-root", self.api_root]
+        with mock.patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return main()
+
+    def test_write_and_check_refuse_invalid_registry_without_touching_it(self):
+        registry = {
+            "schema_version": 1,
+            "as_of": "2026-10-03",
+            "peers": [
+                {
+                    "name": "unchecked",
+                    "repository": None,
+                    "canonical_url": "https://example.com",
+                    "source_present": False,
+                    "superseded_by": None,
+                    "last_commit_date": None,
+                    "verification_method": "unverified",
+                    "verified_at": "2026-09-24",
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "PEER_REGISTRY.json"
+            path.write_text(json.dumps(registry), encoding="utf-8")
+            before = path.read_bytes()
+            self.assertEqual(self._run_main(path, "--write"), 1)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(self._run_main(path, "--check"), 1)
+            self.assertEqual(path.read_bytes(), before)
 
 
 if __name__ == "__main__":

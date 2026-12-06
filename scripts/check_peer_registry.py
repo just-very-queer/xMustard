@@ -17,6 +17,7 @@ from typing import Any
 USER_AGENT = "xmustard-peer-registry-check"
 DEFAULT_REGISTRY = Path(__file__).resolve().parents[1] / "docs/research/PEER_REGISTRY.json"
 UNVERIFIED = "unverified"
+VERIFICATION_METHODS = ("github-api", "official-docs", UNVERIFIED)
 
 
 def get_json(url: str, timeout: float = 20.0) -> tuple[Any, str]:
@@ -92,6 +93,9 @@ def verification_errors(registry: dict[str, Any]) -> list[str]:
         verified_at = peer.get("verified_at")
         if not isinstance(method, str) or not method:
             errors.append(f"{name}: missing verification_method")
+            continue
+        if method not in VERIFICATION_METHODS:
+            errors.append(f"{name}: unknown verification_method {method!r}")
             continue
         if method == UNVERIFIED:
             if verified_at is not None:
