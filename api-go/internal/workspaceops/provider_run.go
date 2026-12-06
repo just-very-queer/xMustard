@@ -42,8 +42,7 @@ func StartProviderRun(dataDir, workspaceID, providerName, model, prompt string) 
 // scopes the shared context prepended to the prompt so the run carries only memory
 // that principal could recall (WS-29b's reader rule).
 func StartProviderRunForCaller(dataDir, workspaceID, providerName, model, prompt, caller string) (*runRecord, error) {
-	snapshot, err := loadSnapshot(dataDir, workspaceID)
-	if err != nil {
+	if _, err := loadSnapshot(dataDir, workspaceID); err != nil {
 		return nil, err
 	}
 	prompt = strings.TrimSpace(prompt)
@@ -68,68 +67,145 @@ func StartProviderRunForCaller(dataDir, workspaceID, providerName, model, prompt
 
 	runID := "run_" + hashID(workspaceID, "provider", nowUTC())[:12]
 	runtimeLabel := "provider:" + chosenProvider
-	run := runRecord{
-		RunID:          runID,
-		WorkspaceID:    workspaceID,
-		IssueID:        "provider-run",
-		Runtime:        runtimeLabel,
-		Model:          chosenModel,
-		Status:         "running",
-		Title:          runtimeLabel + ":" + chosenModel,
-		Prompt:         grounded,
-		Command:        []string{runtimeLabel, chosenModel},
-		CommandPreview: runtimeLabel + " " + chosenModel,
-		OutputPath:     filepath.Join(dataDir, "workspaces", workspaceID, "runs", runID+".out.json"),
-		CreatedAt:      nowUTC(),
-		GuidancePaths:  []string{},
-	}
+	run := newProviderRunRecord(dataDir, workspaceID, "provider-run", runID, runtimeLabel, chosenModel, grounded, routeReason)
 	if err := saveRunRecord(dataDir, run); err != nil {
 		return nil, err
 	}
 
 	// Execute the model call and capture its output as the run output.
-	chat, chatErr := OpenAIChat(dataDir, chosenProvider, ChatRequest{Model: chosenModel, Prompt: grounded})
-	completedAt := nowUTC()
-	run.CompletedAt = &completedAt
-	if chatErr != nil {
-		run.Status = "failed"
-		errText := chatErr.Error()
-		run.Error = &errText
-		code := 1
-		run.ExitCode = &code
-		_ = os.WriteFile(run.OutputPath, []byte(errText), 0o644)
-	} else {
-		run.Status = "succeeded"
-		code := 0
-		run.ExitCode = &code
-		content := ""
-		if c, ok := chat["content"].(string); ok {
-			content = c
-		}
-		_ = os.WriteFile(run.OutputPath, []byte(content), 0o644)
-		run.Summary = map[string]any{"served_by": chat["served_by"], "vision": chat["vision"]}
+	executeProviderRun(dataDir, &run, chosenProvider, chosenModel, grounded)
+	return &run, nil
+}
+
+// newProviderRunRecord builds the record a provider execution starts from. The status
+// is "running" until executeProviderRun finalizes it, so a provider run is visible in
+// run history while the model call is in flight.
+func newProviderRunRecord(dataDir, workspaceID, issueID, runID, runtimeLabel, model, prompt, routeReason string) runRecord {
+	run := runRecord{
+		RunID:          runID,
+		WorkspaceID:    workspaceID,
+		IssueID:        issueID,
+		Runtime:        runtimeLabel,
+		Model:          model,
+		Status:         "running",
+		Title:          runtimeLabel + ":" + model,
+		Prompt:         prompt,
+		Command:        []string{runtimeLabel, model},
+		CommandPreview: runtimeLabel + " " + model,
+		OutputPath:     filepath.Join(dataDir, "workspaces", workspaceID, "runs", runID+".out.json"),
+		CreatedAt:      nowUTC(),
+		GuidancePaths:  []string{},
 	}
 	if routeReason != "" {
-		if run.Summary == nil {
-			run.Summary = map[string]any{}
-		}
-		run.Summary["route_reason"] = routeReason
+		run.Summary = map[string]any{"route_reason": routeReason}
 	}
-	_ = saveRunRecord(dataDir, run)
+	return run
+}
+
+// executeProviderRun performs the model call for an already-persisted provider run,
+// records the outcome, and persists the terminal record. A success finishes with the
+// canonical runStatusCompleted, the same terminal status the managed CLI run paths
+// write, so cancel/retry/review treat it like any other finished run.
+//
+// The terminal write goes through the serialized run transaction, exactly like the
+// managed CLI path's finalize: if a cancel committed while the model call was in
+// flight, the record stays cancelled instead of being clobbered to completed.
+func executeProviderRun(dataDir string, run *runRecord, chosenProvider, chosenModel, prompt string) {
+	chat, chatErr := OpenAIChat(dataDir, chosenProvider, ChatRequest{Model: chosenModel, Prompt: prompt})
+	completedAt := nowUTC()
+	errorText := ""
+	content := ""
+	if chatErr != nil {
+		errorText = chatErr.Error()
+		_ = os.WriteFile(run.OutputPath, []byte(errorText), 0o644)
+	} else if c, ok := chat["content"].(string); ok {
+		content = c
+	}
+	if chatErr == nil {
+		_ = os.WriteFile(run.OutputPath, []byte(content), 0o644)
+	}
+
+	final, finalErr := mutateRun(dataDir, run.WorkspaceID, run.RunID, func(r *runRecord) (bool, error) {
+		if isTerminalRunStatus(r.Status) {
+			return false, nil
+		}
+		r.CompletedAt = &completedAt
+		if chatErr != nil {
+			r.Status = "failed"
+			errText := errorText
+			r.Error = &errText
+			code := 1
+			r.ExitCode = &code
+			return true, nil
+		}
+		r.Status = runStatusCompleted
+		code := 0
+		r.ExitCode = &code
+		if r.Summary == nil {
+			r.Summary = map[string]any{}
+		}
+		r.Summary["served_by"] = chat["served_by"]
+		r.Summary["vision"] = chat["vision"]
+		return true, nil
+	})
+	if finalErr == nil && final != nil {
+		*run = *final
+	}
 
 	_ = appendRunActivityWithActor(
-		dataDir, workspaceID, run.IssueID, runID, "run.provider",
+		dataDir, run.WorkspaceID, run.IssueID, run.RunID, "run.provider",
 		fmt.Sprintf("Provider run on %s (%s) finished: %s", chosenProvider, chosenModel, run.Status),
 		activityActor{
 			Kind:    "agent",
 			Name:    chosenProvider,
-			Runtime: ptr(runtimeLabel),
+			Runtime: ptr(run.Runtime),
 			Model:   ptr(chosenModel),
-			Key:     "agent:" + runtimeLabel + ":" + chosenModel,
-			Label:   runtimeLabel + ":" + chosenModel,
+			Key:     "agent:" + run.Runtime + ":" + chosenModel,
+			Label:   run.Runtime + ":" + chosenModel,
 		},
 		map[string]any{"provider": chosenProvider, "model": chosenModel, "status": run.Status},
 	)
-	_ = snapshot
-	return &run, nil
+}
+
+// retryProviderRun starts a fresh provider execution of a finished provider run's
+// prompt. It mirrors the CLI retry contract — a new queued record, an activity entry,
+// then execution — but through the provider path, because the runtime is not a CLI
+// one. A "route" runtime re-routes on the prompt, exactly as the original run did.
+func retryProviderRun(dataDir, workspaceID string, original *runRecord, provider string) (*runRecord, error) {
+	model := original.Model
+	if provider == "" {
+		route, err := RouteModel(dataDir, RouteRequest{Prompt: original.Prompt})
+		if err != nil {
+			return nil, err
+		}
+		if route.Provider == "" {
+			return nil, fmt.Errorf("no provider available to route this run")
+		}
+		provider, model = route.Provider, route.Model
+	}
+	runtimeLabel := "provider:" + provider
+	newRunID := "run_" + hashID(workspaceID, original.IssueID, nowUTC())[:12]
+	retried := newProviderRunRecord(dataDir, workspaceID, original.IssueID, newRunID, runtimeLabel, model, original.Prompt, "")
+	retried.Status = "queued"
+	retried.RunbookID = original.RunbookID
+	retried.Worktree = original.Worktree
+	retried.GuidancePaths = append([]string{}, original.GuidancePaths...)
+	if err := saveRunRecord(dataDir, retried); err != nil {
+		return nil, err
+	}
+	_ = appendRunActivityWithActor(
+		dataDir, workspaceID, retried.IssueID, retried.RunID, "run.retried",
+		fmt.Sprintf("Retried %s run for %s", original.Runtime, original.IssueID),
+		activityActor{
+			Kind:    "agent",
+			Name:    provider,
+			Runtime: ptr(runtimeLabel),
+			Model:   ptr(model),
+			Key:     "agent:" + runtimeLabel + ":" + model,
+			Label:   runtimeLabel + ":" + model,
+		},
+		map[string]any{"previous_run_id": original.RunID, "runtime": runtimeLabel, "model": model},
+	)
+	executeProviderRun(dataDir, &retried, provider, model, original.Prompt)
+	return &retried, nil
 }

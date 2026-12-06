@@ -614,7 +614,7 @@ func buildEvalScenarioReport(dataDir string, workspaceID string, scenario EvalSc
 	successRuns := 0
 	failedRuns := 0
 	for _, run := range selectedRuns {
-		if run.Status == "completed" {
+		if run.Status == runStatusCompleted {
 			successRuns++
 		} else if run.Status == "failed" {
 			failedRuns++
@@ -1525,7 +1525,7 @@ func buildEvalVariantRollups(dataDir string, workspaceID string, scenarios []Eva
 		current.SuccessRuns = 0
 		current.FailedRuns = 0
 		for _, run := range bucketRuns[variantKey] {
-			if run.Status == "completed" {
+			if run.Status == runStatusCompleted {
 				current.SuccessRuns++
 			} else if run.Status == "failed" {
 				current.FailedRuns++
@@ -1739,7 +1739,7 @@ func buildEvalRunDimensionBreakdown(
 			buckets[key] = current
 		}
 		current.TotalRuns++
-		if run.Status == "completed" {
+		if run.Status == runStatusCompleted {
 			current.SuccessRuns++
 		} else if run.Status == "failed" {
 			current.FailedRuns++
