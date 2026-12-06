@@ -301,12 +301,13 @@ Pi gets an in-repo extension instead of MCP: the nine tools as direct HTTP calls
 
 ```bash
 cd integrations/pi && npm ci --ignore-scripts
-XMUSTARD_API_BASE=http://127.0.0.1:8042 XMUSTARD_TOKEN=<token> ./node_modules/.bin/pi -e ./src/index.ts
+XMUSTARD_API_BASE=http://127.0.0.1:8042 XMUSTARD_API_TOKEN=<token> ./node_modules/.bin/pi -e ./src/index.ts
 ```
 
-Pi reads `XMUSTARD_TOKEN`, not `XMUSTARD_API_TOKEN`, and needs it only once auth is on. It never
-registers a repository, so run `workspace load` first. Its built-in tool reduction, masking and
-compaction go through the API's redacting capture. See [integrations/pi](integrations/pi/README.md).
+Pi reads `XMUSTARD_API_TOKEN`, the name every other client reads, with `XMUSTARD_TOKEN` kept as a
+fallback for older setups; it needs a token only once auth is on. It never registers a repository,
+so run `workspace load` first. Its built-in tool reduction, masking and compaction go through the
+API's redacting capture. See [integrations/pi](integrations/pi/README.md).
 
 </details>
 
@@ -382,7 +383,10 @@ xmustard-ops uninstall                    # keeps the data dir and the logs
 ```
 
 On Linux, `loginctl enable-linger` keeps the daemon running without a login session. Through
-the relay, calls wait up to 10 s for a restarting daemon.
+the relay, calls wait up to 10 s for a restarting daemon. Each relay read from the daemon waits
+at most `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s), and a single answer is capped at
+`XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB, matching the Go stdio shim's response cap);
+an answer past either bound is a JSON-RPC error naming it, never a truncated reply.
 
 Keep the xMustard binaries and data directory on the boot data volume (for example,
 `~/.local/xmustard/`), not on removable or separately mounted `/Volumes/*` storage. A volume

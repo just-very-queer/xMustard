@@ -136,8 +136,14 @@ caller's id and roles.
 An MCP tool call receiving an auth-related HTTP 401 or 403 becomes an `isError` result with a safe
 recovery message. At the transport boundary, `/mcp` answers an invalid or missing bearer token with
 an actionable HTTP 401; the stdio relay maps HTTP 401/403 responses to a JSON-RPC error with the
-same recovery guidance. In either case grounding is unavailable until the client can authenticate
-and is authorized. For an expired or missing secret, rotate the existing principal with
+same recovery guidance. The relay validates the credential and the workspace pin as header values
+before either can reach a request (a value holding a control character refuses startup, as
+`xmustard-cursor` refuses its own token), checks a session id the endpoint returns the same way
+before echoing it in a header, and bounds every read from the daemon with
+`XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s) and every answer body with
+`XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB), so a stalled or oversized daemon answer is a
+named error and never an unbounded hold on the client. In either of the first two cases grounding
+is unavailable until the client can authenticate and is authorized. For an expired or missing secret, rotate the existing principal with
 `xmustard-api rotate-token <id> --data-dir <absolute-running-api-data-dir>`, using the directory configured
 on the API process as an absolute path, not the client's working directory. Then update that client's
 `XMUSTARD_API_TOKEN` and restart it. Rotation preserves role, workspace scope, identity, and

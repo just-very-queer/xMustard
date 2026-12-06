@@ -21,14 +21,28 @@
 //! token is read from `XMUSTARD_API_TOKEN` (sent as a header, never in the URL, and
 //! only to a loopback host unless `--allow-insecure-remote` is given);
 //! `--workspace` defaults to `XMUSTARD_WORKSPACE_ID` and is sent as
-//! `X-Xmustard-Workspace`. Each request runs on its own thread, so a long tool call
-//! never blocks a cancellation or a roots/list answer behind it; notifications and
-//! answers are relayed in order on the reading thread. When the API forgets
-//! the session (a restart), the relay replays the client's initialize and retries once.
-//! While the API is down for a restart (an upgrade or a crash under its service
-//! manager), a request waits up to `RESTART_GRACE` for it to listen again instead of
-//! failing at once; the connection is refused before anything is sent, so the wait
-//! never repeats a request.
+//! `X-Xmustard-Workspace`. The token and the workspace are validated before they can
+//! reach a header, the same way `xmustard-cursor` validates its token: a value holding
+//! a control character (the line break that would end the header and start another)
+//! refuses the relay at startup instead of being pasted in, and a session id the
+//! endpoint returns is thrown away rather than sent back when it is not a header
+//! value.
+//!
+//! Each request runs on its own thread, so a long tool call never blocks a
+//! cancellation or a roots/list answer behind it; notifications and answers are
+//! relayed in order on the reading thread. When the API forgets the session (a
+//! restart), the relay replays the client's initialize and retries once. While the API
+//! is down for a restart (an upgrade or a crash under its service manager), a request
+//! waits up to `RESTART_GRACE` for it to listen again instead of failing at once; the
+//! connection is refused before anything is sent, so the wait never repeats a request.
+//!
+//! Every answer is bounded twice, so an endpoint that stops writing or answers with
+//! an unbounded body cannot hang a client or grow the relay without limit: one read
+//! from the endpoint may block for `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s,
+//! the API's own write timeout), and one answer's body may reach
+//! `XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB, the Go shim's response cap).
+//! An answer past either bound ends that request with a JSON-RPC error naming the
+//! bound, never a silent truncation that could pass for the whole answer.
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -48,6 +62,14 @@ const PRESENCE_ONLY_MESSAGE: &str = "xMustard grounding is unavailable: this tok
 const ROLE_FAILURE_MESSAGE: &str = "xMustard grounding is unavailable: this principal lacks the required role. Use a suitably authorized principal; rotation preserves roles and cannot fix this refusal.";
 const SCOPE_FAILURE_MESSAGE: &str = "xMustard grounding is unavailable: this principal is not scoped to the requested workspace. Use a principal authorized for that workspace; rotation preserves workspace scope and cannot fix this refusal.";
 const POLICY_FAILURE_MESSAGE: &str = "xMustard grounding is unavailable: the API refused this request because of its deployment policy. Check the API's allowed-host and route configuration; token rotation will not fix this refusal.";
+/// The sentinel an over-cap body read fails with (see `Capped`); it is compared by
+/// text, so it never collides with an operating-system error.
+const CAP_MESSAGE: &str = "the answer exceeded the relay's response cap";
+const RESPONSE_CAP_MESSAGE: &str = "the xmustard MCP endpoint's answer exceeded the relay's response cap (XMUSTARD_RELAY_MAX_RESPONSE_BYTES); narrow the request or raise the cap";
+const RESPONSE_STALLED_MESSAGE: &str = "the xmustard MCP endpoint stopped answering within the relay's read timeout (XMUSTARD_RELAY_READ_TIMEOUT_MS)";
+/// Largest header section accepted from the endpoint. Headers are not the answer's
+/// body, but an endpoint that never stops writing them must not grow the relay.
+const MAX_HEADER_BYTES: usize = 64 << 10;
 
 fn main() {
     let cfg = match Config::from_args(env::args().skip(1), |k| env::var(k).ok()) {
@@ -72,6 +94,10 @@ struct Config {
     workspace: Option<String>,
     /// How long a request waits while the API refuses connections (RESTART_GRACE).
     restart_grace: Duration,
+    /// How long one read from the endpoint may block (`XMUSTARD_RELAY_READ_TIMEOUT_MS`).
+    read_timeout: Duration,
+    /// Largest answer body relayed (`XMUSTARD_RELAY_MAX_RESPONSE_BYTES`).
+    max_response_bytes: u64,
 }
 
 impl Config {
@@ -117,6 +143,19 @@ impl Config {
         }
         let (host, port, mut target) = parse_http_url(&url)?;
         let token = nonblank(getenv("XMUSTARD_API_TOKEN"));
+        // The token and the workspace become header values. A value holding a control
+        // character would end that header and start another, so it is refused here,
+        // before it can reach the request, exactly as xmustard-cursor refuses its own.
+        if let Some(t) = &token
+            && !valid_header_value(t)
+        {
+            return Err("XMUSTARD_API_TOKEN holds a character that cannot go in a header".into());
+        }
+        if let Some(w) = &workspace
+            && !valid_workspace_id(w)
+        {
+            return Err(format!("{w} is not a workspace id"));
+        }
         // plain http:// carries the bearer token in cleartext: loopback only, unless the
         // operator opts in (a TLS-terminating proxy on another host is their call)
         if token.is_some() && !allow_remote && !is_loopback(&host) {
@@ -138,8 +177,88 @@ impl Config {
             token,
             workspace,
             restart_grace: RESTART_GRACE,
+            read_timeout: env_duration(
+                getenv("XMUSTARD_RELAY_READ_TIMEOUT_MS"),
+                DEFAULT_READ_TIMEOUT,
+                1_000,
+                3_600_000,
+                "XMUSTARD_RELAY_READ_TIMEOUT_MS",
+            )?,
+            max_response_bytes: env_bytes(
+                getenv("XMUSTARD_RELAY_MAX_RESPONSE_BYTES"),
+                DEFAULT_MAX_RESPONSE_BYTES,
+                1024,
+                256 << 20,
+                "XMUSTARD_RELAY_MAX_RESPONSE_BYTES",
+            )?,
         })
     }
+}
+
+/// A whole-answer read bound, generous enough for the largest legitimate `tools/call`
+/// (the Go shim's own response cap is 16 MiB) and small enough that a runaway body
+/// cannot grow the relay without limit.
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 16 << 20;
+/// How long one read from the endpoint may block. The API's own WriteTimeout is 300 s,
+/// so a read still blocked after this names a dead or stalled endpoint.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Reads `XMUSTARD_RELAY_READ_TIMEOUT_MS` (milliseconds, `min..=max`). An unset value
+/// keeps `default`; a malformed or out-of-range value refuses startup rather than
+/// silently running on a bound the operator did not ask for.
+fn env_duration(
+    raw: Option<String>,
+    default: Duration,
+    min_ms: u64,
+    max_ms: u64,
+    name: &str,
+) -> Result<Duration, String> {
+    let Some(v) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    match v.parse::<u64>() {
+        Ok(ms) if (min_ms..=max_ms).contains(&ms) => Ok(Duration::from_millis(ms)),
+        _ => Err(format!(
+            "{name} must be a whole number of milliseconds in {min_ms}..={max_ms}"
+        )),
+    }
+}
+
+/// Reads a byte bound in the same shape as `env_duration`.
+fn env_bytes(
+    raw: Option<String>,
+    default: u64,
+    min: u64,
+    max: u64,
+    name: &str,
+) -> Result<u64, String> {
+    let Some(v) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    match v.parse::<u64>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        _ => Err(format!("{name} must be a whole number in {min}..={max}")),
+    }
+}
+
+/// Whether a value can go into an HTTP header: non-empty and no control character,
+/// which includes the line break that would end the header (the rule
+/// `xmustard-cursor` applies to its own token).
+fn valid_header_value(v: &str) -> bool {
+    !v.is_empty() && !v.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Whether a workspace id is one the clients and the API accept: ascii letters,
+/// digits and `_.-`, at most 128 bytes, no `..`. It mirrors `transport.ValidWorkspaceID`
+/// in Go, the rule `xmustard-cursor` and the hook clients apply; the `/mcp` header
+/// binding's `IsSafeID` admits the same characters without the length bound, so every
+/// id this accepts is one the API accepts and a path is never smuggled in as an id.
+fn valid_workspace_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.contains("..") {
+        return false;
+    }
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 const USAGE: &str = "usage: xmustard-relay [--url URL] [--workspace ID] [--client NAME] [--mode full|readonly] [--schema lean|full] [--allow-insecure-remote]";
@@ -329,11 +448,18 @@ fn relay(cfg: &Config, session: &Shared, out: &Output, line: &str, head: &Head, 
         }
         Ok(mut r) => {
             if initialize {
-                session.lock().unwrap_or_else(|e| e.into_inner()).id = r.header("mcp-session-id");
+                session.lock().unwrap_or_else(|e| e.into_inner()).id = session_id(&r);
             }
             deliver(&mut r, out, id);
         }
     }
+}
+
+/// The session id the endpoint returned, when it is one this process may send back in
+/// a header. Anything else (a control character, an empty value) is dropped, so a
+/// misbehaving endpoint cannot inject a second header through the id the relay echoes.
+fn session_id(r: &Response) -> Option<String> {
+    r.header("mcp-session-id").filter(|v| valid_header_value(v))
 }
 
 /// Replays the client's initialize (and initialized notification) to open a new
@@ -352,7 +478,7 @@ fn reinitialize(cfg: &Config, session: &Shared, stale: &str) -> bool {
         return false;
     };
     let _ = io::copy(&mut r.body, &mut io::sink());
-    s.id = r.header("mcp-session-id");
+    s.id = session_id(&r);
     let Some(id) = s.id.clone() else { return false };
     drop(s);
     let note = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
@@ -361,17 +487,29 @@ fn reinitialize(cfg: &Config, session: &Shared, stale: &str) -> bool {
 }
 
 /// Writes a response to stdout: every event of a stream, or a JSON body. A request
-/// whose answer carries no JSON-RPC message gets an error naming the HTTP status.
+/// whose answer carries no JSON-RPC message gets an error naming the HTTP status, and
+/// one whose body stalls past the read timeout or grows past the response cap gets an
+/// error naming the bound instead of a silently truncated answer.
 fn deliver(r: &mut Response, out: &Output, id: Option<&str>) {
     if r.header("content-type")
         .is_some_and(|t| t.starts_with("text/event-stream"))
     {
-        // a stream that ends without a response is a cancelled call: nothing is owed
-        for_each_event(&mut r.body, |data| emit(out, data));
+        // A stream that ends without a response is a cancelled call: nothing is owed.
+        // A request the client cancelled closes the socket under the relay, so a broken
+        // read is that cancellation, not a fault; only a stall past the read timeout or
+        // the response cap is an answer the relay owes an error for.
+        if let Err(e) = for_each_event(&mut r.body, |data| emit(out, data))
+            && is_bound_error(&e)
+        {
+            report_answer_error(out, id, &e);
+        }
         return;
     }
     let mut body = String::new();
-    let _ = r.body.read_to_string(&mut body);
+    if let Err(e) = r.body.read_to_string(&mut body) {
+        report_answer_error(out, id, &e);
+        return;
+    }
     if body.trim_start().starts_with('{') && body.contains("\"jsonrpc\"") {
         emit(out, &body);
     } else if let (Some(id), true) = (id, r.status >= 300) {
@@ -390,6 +528,39 @@ fn deliver(r: &mut Response, out: &Output, id: Option<&str>) {
             }
         };
         emit(out, &rpc_error(id, -32603, message));
+    }
+}
+
+/// Whether an answer read stopped on one of the relay's own bounds (the read timeout
+/// or the response cap). A broken connection, a reset or a truncated frame is not one:
+/// on a stream it is the client's own cancellation and owes no answer.
+fn is_bound_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) || (e.kind() == io::ErrorKind::InvalidData && e.to_string() == CAP_MESSAGE)
+}
+
+/// A read that stopped on a bound: the answer is incomplete, so a request that owns an
+/// id gets a JSON-RPC error saying which bound it hit. A notification owns no answer,
+/// so the failure is logged on stderr and nothing is written to stdout.
+fn report_answer_error(out: &Output, id: Option<&str>, e: &io::Error) {
+    let message = answer_error_message(e);
+    match id {
+        Some(id) => emit(out, &rpc_error(id, -32603, message)),
+        None => eprintln!("xmustard-relay: {message}"),
+    }
+}
+
+fn answer_error_message(e: &io::Error) -> &'static str {
+    if e.kind() == io::ErrorKind::InvalidData && e.to_string() == CAP_MESSAGE {
+        RESPONSE_CAP_MESSAGE
+    } else {
+        match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => RESPONSE_STALLED_MESSAGE,
+            io::ErrorKind::InvalidData => "the xmustard MCP endpoint's answer was malformed",
+            _ => "the xmustard MCP endpoint's answer could not be read",
+        }
     }
 }
 
@@ -438,14 +609,18 @@ fn json_string(s: &str) -> String {
 }
 
 /// Server-sent events: calls f with the data of each event (multi-line data joined).
-fn for_each_event(r: &mut impl BufRead, mut f: impl FnMut(&str)) {
+/// A read that fails (a stall past the read timeout, the response cap, or a broken
+/// connection) ends the stream and is returned, so the caller can say the answer was
+/// incomplete instead of presenting a short stream as the whole one.
+fn for_each_event(r: &mut impl BufRead, mut f: impl FnMut(&str)) -> io::Result<()> {
     let mut data = String::new();
     let mut line = String::new();
     loop {
         line.clear();
         match r.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(_) => {}
+            Err(e) => return Err(e),
         }
         let l = line.trim_end_matches(['\r', '\n']);
         if l.is_empty() {
@@ -463,6 +638,7 @@ fn for_each_event(r: &mut impl BufRead, mut f: impl FnMut(&str)) {
     if !data.is_empty() {
         f(&data);
     }
+    Ok(())
 }
 
 /// The top-level members of a message the relay routes on.
@@ -611,6 +787,10 @@ fn send(cfg: &Config, method: &str, body: &[u8], session: Option<&str>) -> io::R
     };
     let mut stream = connect(&addr, grace)?;
     let _ = stream.set_nodelay(true);
+    // A socket that stops reading or writing must not hang the client: every read and
+    // write waits at most read_timeout, and the answer's body is capped in read_response.
+    stream.set_read_timeout(Some(cfg.read_timeout))?;
+    stream.set_write_timeout(Some(cfg.read_timeout))?;
     let mut req = format!(
         "{method} {} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         cfg.target,
@@ -635,7 +815,7 @@ fn send(cfg: &Config, method: &str, body: &[u8], session: Option<&str>) -> io::R
     stream.write_all(req.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
-    read_response(BufReader::new(stream))
+    read_response(BufReader::new(stream), cfg.max_response_bytes)
 }
 
 /// Connects to addr, retrying a refused connection (nothing listens: the API is
@@ -657,20 +837,23 @@ fn connect(addr: &SocketAddr, grace: Duration) -> io::Result<TcpStream> {
     }
 }
 
-fn read_response<R: BufRead + Send + 'static>(mut r: R) -> io::Result<Response> {
+fn read_response<R: BufRead + Send + 'static>(mut r: R, cap: u64) -> io::Result<Response> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let status = line
+    let status_line = read_header_line(&mut r, MAX_HEADER_BYTES)?
+        .ok_or_else(|| bad("the answer ended before its status line"))?;
+    let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| bad("malformed status line"))?;
     let mut headers = Vec::new();
+    let mut header_bytes = status_line.len();
     loop {
-        line.clear();
-        if r.read_line(&mut line)? == 0 {
-            return Err(bad("headers cut off"));
+        let line =
+            read_header_line(&mut r, MAX_HEADER_BYTES)?.ok_or_else(|| bad("headers cut off"))?;
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(bad("the answer's headers exceeded the relay's header cap"));
         }
         let l = line.trim_end();
         if l.is_empty() {
@@ -685,24 +868,104 @@ fn read_response<R: BufRead + Send + 'static>(mut r: R) -> io::Result<Response> 
         headers,
         body: Box::new(io::empty()),
     };
+    // The body is capped whatever framing it arrives in: a Content-Length larger than
+    // the cap is not trusted, and a chunked or close-delimited body is counted as it is
+    // read, so a false length or an endless stream still stops at the bound.
     resp.body = if resp
         .header("transfer-encoding")
         .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
     {
-        Box::new(BufReader::new(Chunked {
-            inner: r,
-            left: 0,
-            done: false,
-        }))
-    } else if let Some(n) = resp
-        .header("content-length")
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        Box::new(r.take(n))
+        Box::new(BufReader::new(Capped::new(
+            BufReader::new(Chunked {
+                inner: r,
+                left: 0,
+                done: false,
+            }),
+            cap,
+        )))
     } else {
-        Box::new(r)
+        let framed = match resp
+            .header("content-length")
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Some(n) => Box::new(r.take(n)) as Box<dyn BufRead + Send>,
+            None => Box::new(r) as Box<dyn BufRead + Send>,
+        };
+        Box::new(BufReader::new(Capped::new(framed, cap)))
     };
     Ok(resp)
+}
+
+/// Reads one CRLF- or LF-terminated header line, bounded by `cap` bytes so an endpoint
+/// that never sends a newline cannot grow the line without limit. `None` means the
+/// endpoint closed before a byte arrived.
+fn read_header_line<R: BufRead>(r: &mut R, cap: usize) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let chunk = r.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if line.is_empty() {
+                None
+            } else {
+                Some(finish(line))
+            });
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                if line.len() + i + 1 > cap {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "an answer header line exceeded the relay's header cap",
+                    ));
+                }
+                line.extend_from_slice(&chunk[..=i]);
+                r.consume(i + 1);
+                return Ok(Some(finish(line)));
+            }
+            None => {
+                if line.len() + chunk.len() > cap {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "an answer header line exceeded the relay's header cap",
+                    ));
+                }
+                line.extend_from_slice(chunk);
+                let n = chunk.len();
+                r.consume(n);
+            }
+        }
+    }
+}
+
+/// A reader that fails once it has produced `cap` bytes, so a body over the cap is an
+/// error at the cap and never a silently truncated answer. A body of exactly `cap`
+/// bytes is accepted: the cap is reached only when one more byte exists.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R> Capped<R> {
+    fn new(inner: R, cap: u64) -> Self {
+        Capped { inner, left: cap }
+    }
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            // at the cap: one byte past it is the error, end of input is not
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(io::ErrorKind::InvalidData, CAP_MESSAGE)),
+            };
+        }
+        let want = buf.len().min(self.left as usize);
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 /// Decodes a chunked transfer-encoded body.
@@ -781,13 +1044,221 @@ mod tests {
     fn parses_events_and_chunks() {
         let mut seen = Vec::new();
         let sse = "event: message\ndata: {\"a\":1}\n\n: comment\ndata: {\"b\":\ndata: 2}\n\ndata:{\"c\":3}";
-        for_each_event(&mut sse.as_bytes(), |d| seen.push(d.to_string()));
+        for_each_event(&mut sse.as_bytes(), |d| seen.push(d.to_string())).unwrap();
         assert_eq!(seen, vec!["{\"a\":1}", "{\"b\":\n2}", "{\"c\":3}"]);
         let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7;x=y\r\n, world\r\n0\r\n\r\n";
-        let mut r = read_response(io::Cursor::new(raw.as_bytes().to_vec())).unwrap();
+        let mut r = read_response(
+            io::Cursor::new(raw.as_bytes().to_vec()),
+            DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        .unwrap();
         let mut body = String::new();
         r.body.read_to_string(&mut body).unwrap();
         assert_eq!((r.status, body.as_str()), (200, "hello, world"));
+    }
+
+    /// A reader that hands out its `left` bytes and then would block forever: every read
+    /// after them fails with WouldBlock, as a socket past its read timeout does.
+    struct Stalls {
+        left: Vec<u8>,
+    }
+
+    impl Read for Stalls {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.left.len());
+            buf[..n].copy_from_slice(&self.left[..n]);
+            self.left.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn an_answer_body_stops_at_the_response_cap() {
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let body = format!("5\r\n{}\r\n0\r\n\r\n", "hello");
+        let input = format!("{raw}{body}");
+        // exactly at the cap: accepted whole
+        let mut r = read_response(io::Cursor::new(input.into_bytes()), 5).unwrap();
+        let mut got = String::new();
+        r.body.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "hello");
+        // one byte over the cap: an error naming the cap, never a truncated answer
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let input = format!("{raw}5\r\n{}\r\n0\r\n\r\n", "hello");
+        let mut r = read_response(io::Cursor::new(input.into_bytes()), 4).unwrap();
+        let mut got = String::new();
+        let err = r.body.read_to_string(&mut got).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(answer_error_message(&err), RESPONSE_CAP_MESSAGE);
+        // a Content-Length larger than the cap is not trusted either
+        let raw = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhellohello";
+        let mut r = read_response(io::Cursor::new(raw.as_bytes().to_vec()), 4).unwrap();
+        let mut got = String::new();
+        assert!(r.body.read_to_string(&mut got).is_err());
+        assert!(got.len() <= 4, "{got:?}");
+    }
+
+    #[test]
+    fn an_answer_that_stalls_ends_the_stream_and_is_named() {
+        let stalled = Stalls {
+            left: b"data: {\"partial\":1}\n\n".to_vec(),
+        };
+        let mut seen = Vec::new();
+        let err =
+            for_each_event(&mut BufReader::new(stalled), |d| seen.push(d.to_string())).unwrap_err();
+        assert_eq!(answer_error_message(&err), RESPONSE_STALLED_MESSAGE);
+        // the event already delivered is kept; the stream simply ends short of an answer
+        assert_eq!(seen, vec!["{\"partial\":1}"]);
+    }
+
+    #[test]
+    fn a_stalled_answer_becomes_a_jsonrpc_error_naming_the_bound() {
+        let response = |body: Box<dyn BufRead + Send>| Response {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body,
+        };
+        let sink = Sink::default();
+        let out: Output = Arc::new(Mutex::new(Box::new(sink.clone())));
+        let mut r = response(Box::new(BufReader::new(Stalls {
+            left: b"data: {\"partial\":1}\n\n".to_vec(),
+        })));
+        deliver(&mut r, &out, Some("\"7\""));
+        let answer = lines(&sink).join("\n");
+        assert!(answer.contains(RESPONSE_STALLED_MESSAGE), "{answer}");
+        assert!(answer.contains("\"id\":\"7\""), "{answer}");
+    }
+
+    #[test]
+    fn an_over_cap_json_body_becomes_a_jsonrpc_error_not_a_partial_answer() {
+        let sink = Sink::default();
+        let out: Output = Arc::new(Mutex::new(Box::new(sink.clone())));
+        let mut r = Response {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Box::new(BufReader::new(Capped::new(
+                io::Cursor::new(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec()),
+                8,
+            ))),
+        };
+        deliver(&mut r, &out, Some("1"));
+        let answer = lines(&sink).join("\n");
+        assert!(answer.contains(RESPONSE_CAP_MESSAGE), "{answer}");
+        assert!(!answer.contains("\"result\""), "{answer}");
+    }
+
+    #[test]
+    fn header_values_and_workspace_ids_are_validated_before_they_reach_a_header() {
+        assert!(valid_header_value("tok"));
+        assert!(!valid_header_value(""));
+        assert!(!valid_header_value("a\r\nX-Evil: 1"));
+        assert!(!valid_header_value("a\u{7f}"));
+        assert!(valid_workspace_id("ws-1"));
+        assert!(valid_workspace_id("a.b_c-9"));
+        assert!(!valid_workspace_id(""));
+        assert!(!valid_workspace_id("ws/1"));
+        assert!(!valid_workspace_id("ws 1"));
+        assert!(!valid_workspace_id(".."));
+        assert!(!valid_workspace_id(&"a".repeat(129)));
+        // a token with a line break refuses the relay at startup
+        let bad_env = |k: &str| (k == "XMUSTARD_API_TOKEN").then(|| "tok\r\nX-Evil: 1".to_string());
+        assert!(Config::from_args(std::iter::empty(), bad_env).is_err());
+        // and so does a workspace that is not an id
+        let bad_ws = |k: &str| (k == "XMUSTARD_WORKSPACE_ID").then(|| "ws/1".to_string());
+        assert!(Config::from_args(std::iter::empty(), bad_ws).is_err());
+    }
+
+    #[test]
+    fn a_header_line_without_a_newline_stops_at_the_header_cap() {
+        // a status line with no newline at all: the read must stop at the cap, not grow
+        let endless = io::Cursor::new(vec![b'a'; MAX_HEADER_BYTES + 1024]);
+        let err = read_header_line(&mut BufReader::new(endless), MAX_HEADER_BYTES).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("header cap"), "{err}");
+        // a normal line still reads whole, CRLF or LF
+        let mut r = BufReader::new(io::Cursor::new(b"HTTP/1.1 200 OK\r\n".to_vec()));
+        assert_eq!(
+            read_header_line(&mut r, MAX_HEADER_BYTES)
+                .unwrap()
+                .as_deref(),
+            Some("HTTP/1.1 200 OK\r\n")
+        );
+        // an empty answer is None, not an empty line
+        let mut empty = BufReader::new(io::Cursor::new(Vec::new()));
+        assert_eq!(
+            read_header_line(&mut empty, MAX_HEADER_BYTES).unwrap(),
+            None
+        );
+        // and a header section past the total cap is refused by read_response
+        let mut raw = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..2000 {
+            raw.push_str(&format!("X-Pad-{i}: {}\r\n", "a".repeat(40)));
+        }
+        raw.push_str("\r\n");
+        let err = match read_response(
+            io::Cursor::new(raw.into_bytes()),
+            DEFAULT_MAX_RESPONSE_BYTES,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("a header section over the cap must be refused"),
+        };
+        assert!(err.to_string().contains("header cap"), "{err}");
+    }
+
+    #[test]
+    fn a_session_id_with_a_line_break_is_not_echoed_back() {
+        let r = Response {
+            status: 200,
+            headers: vec![("Mcp-Session-Id".into(), "s1\r\nX-Evil: 1".into())],
+            body: Box::new(io::empty()),
+        };
+        assert_eq!(session_id(&r), None);
+        let ok = Response {
+            status: 200,
+            headers: vec![("Mcp-Session-Id".into(), "s1".into())],
+            body: Box::new(io::empty()),
+        };
+        assert_eq!(session_id(&ok).as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn the_read_timeout_and_response_cap_are_bounded_by_config() {
+        let cfg = |extra: &[(&str, &str)]| {
+            let env: Vec<(String, String)> = extra
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            Config::from_args(std::iter::empty(), move |k| {
+                env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+            })
+        };
+        let d = cfg(&[]).unwrap();
+        assert_eq!(d.read_timeout, DEFAULT_READ_TIMEOUT);
+        assert_eq!(d.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
+        let c = cfg(&[
+            ("XMUSTARD_RELAY_READ_TIMEOUT_MS", "1500"),
+            ("XMUSTARD_RELAY_MAX_RESPONSE_BYTES", "2048"),
+        ])
+        .unwrap();
+        assert_eq!(c.read_timeout, Duration::from_millis(1500));
+        assert_eq!(c.max_response_bytes, 2048);
+        // an invalid or out-of-range value refuses startup rather than defaulting
+        for bad in ["0", "abc", "999999999"] {
+            assert!(
+                cfg(&[("XMUSTARD_RELAY_READ_TIMEOUT_MS", bad)]).is_err(),
+                "{bad}"
+            );
+            assert!(
+                cfg(&[("XMUSTARD_RELAY_MAX_RESPONSE_BYTES", bad)]).is_err(),
+                "{bad}"
+            );
+        }
+        // blank keeps the default
+        let b = cfg(&[("XMUSTARD_RELAY_READ_TIMEOUT_MS", "  ")]).unwrap();
+        assert_eq!(b.read_timeout, DEFAULT_READ_TIMEOUT);
     }
 
     #[test]
@@ -1101,6 +1572,8 @@ mod tests {
             token: Some("tok".into()),
             workspace: None,
             restart_grace: Duration::ZERO,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
 

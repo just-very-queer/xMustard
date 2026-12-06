@@ -54,7 +54,7 @@ capture; see the note after the list.
 
 ```bash
 cd integrations/pi && npm ci --ignore-scripts      # project-local; nothing global
-XMUSTARD_API_BASE=http://127.0.0.1:8042 XMUSTARD_TOKEN=... \
+XMUSTARD_API_BASE=http://127.0.0.1:8042 XMUSTARD_API_TOKEN=... \
   ./node_modules/.bin/pi -e ./src/index.ts
 ```
 
@@ -63,7 +63,8 @@ Or list this directory as a Pi package (`package.json` declares `pi.extensions`)
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `XMUSTARD_API_BASE` | `http://127.0.0.1:8042` | Go API base URL |
-| `XMUSTARD_TOKEN` | unset | Bearer token. `remember`, capture and `hook` delivery need the `proposer` role, `verify` the `verifier` role; `agent` holds both. Sent as a header, never logged or echoed. Required when the API enforces auth. MCP clients read `XMUSTARD_API_TOKEN` instead; this adapter reads only `XMUSTARD_TOKEN`. |
+| `XMUSTARD_API_TOKEN` | unset | Bearer token. `remember`, capture and `hook` delivery need the `proposer` role, `verify` the `verifier` role; `agent` holds both. Sent as a header, never logged or echoed. Required when the API enforces auth. This is the name every xMustard client reads (the relay, the Cursor hook client, OpenCode), so one variable serves them all. |
+| `XMUSTARD_TOKEN` | unset | The adapter's older name for the bearer token, kept as a fallback: `XMUSTARD_API_TOKEN` wins when both are set, and a setup that sets only `XMUSTARD_TOKEN` keeps working. |
 | `XMUSTARD_WORKSPACE_ID` | unset | Workspace for calls that omit `workspace_id`. Unset: the registered workspace whose root contains Pi's working directory (longest root wins). The adapter never registers a repository; an unregistered directory is an explicit error. |
 | `XMUSTARD_PI_DELIVERY` | `source` | `source` or `hook`; see below |
 | `XMUSTARD_PI_TOOL_TIMEOUT_MS` | `60000` | Per-call deadline for tools and `xmustard_expand`; may only be lowered |
@@ -75,7 +76,7 @@ Or list this directory as a Pi package (`package.json` declares `pi.extensions`)
 | `XMUSTARD_PI_MASK_EVERY_TURNS` | `5` | The mask advances only on turns divisible by this (the polling window) |
 | `XMUSTARD_PI_MASK_MIN_BYTES` | `2048` | Smaller results are never masked (min 1025) |
 | `XMUSTARD_PI_COMPACTION` | on | `off` keeps Pi's own compaction |
-| `XMUSTARD_PI_WRAP_BASH` | off | `1`/`on`/`true`/`yes` rewrites each `bash` tool call's `command` to `xmustard-core run --workspace <id> -- bash -c <quoted command>` before Pi executes it (WS-44e, PAR-ADP-09). Also needs `XMUSTARD_API_TOKEN` when `XMUSTARD_TOKEN` is set |
+| `XMUSTARD_PI_WRAP_BASH` | off | `1`/`on`/`true`/`yes` rewrites each `bash` tool call's `command` to `xmustard-core run --workspace <id> -- bash -c <quoted command>` before Pi executes it (WS-44e, PAR-ADP-09). The wrapper reads `XMUSTARD_API_TOKEN` from its own environment, so it must hold the same token this adapter does; with only `XMUSTARD_TOKEN` set the two differ and the call runs natively |
 
 Loading the extension only registers tools and handlers: it starts no sidecar,
 socket, timer or network call. At `session_start` it asks `GET /api/auth/whoami` (2 s
@@ -327,9 +328,11 @@ already wrapped, or in a session with no resolvable workspace is left exactly as
 model wrote it, and so is every tool that is not `bash`.
 
 Two conditions decide the wrap against the API. The wrapper authenticates with
-`XMUSTARD_API_TOKEN` from its own environment and this adapter reads `XMUSTARD_TOKEN`,
-and a `tool_call` hook cannot change the child environment; a token on the command
-line would land in Pi's transcript, the masking walk and every capture body. The
+`XMUSTARD_API_TOKEN` from its own environment (the same name this adapter reads first,
+with `XMUSTARD_TOKEN` as a fallback), and a `tool_call` hook cannot change the child
+environment; a token on the command line would land in Pi's transcript, the masking
+walk and every capture body. So the wrapper's effective token must be this process's
+own, which is why a session that sets only `XMUSTARD_TOKEN` runs natively. The
 wrapper also defaults to its own API base, so a session whose `XMUSTARD_API_BASE` is
 unset while this adapter is pointed elsewhere would capture into a different server.
 So the argv names the wrapper only when the wrapper's token is this process's own
