@@ -400,7 +400,7 @@ gate and registers any directory.
 | Tool disable | `XMUSTARD_DISABLED_TOOLS=impact,why_failed` | The tool's route answers `403 tool_disabled` and the tool leaves `tools/list`. Unknown names stop startup. |
 | Workspace allowlist | `XMUSTARD_WORKSPACE_ALLOWLIST=ws-a,ws-b` | Other workspace ids answer `403 workspace_not_allowed`. The same rule filters `GET /api/workspaces` and checks `POST /api/workspaces/load` (by the id the root would get) and the terminal routes. |
 | Remote execution | profile | Terminals exist only in the platform profile and need `admin`. |
-| why_failed command mode | `XMUSTARD_WHY_FAILED_COMMANDS=1` (default `0`: off on every bind, loopback included) | Read at startup. On, `why_failed` with `command` runs a test, build or lint command for an authenticated `admin` only; off, every command answers `403 commands_disabled`. Enabled command mode is trusted execution of the repository's code on the server host by admin credentials; the program allow-list is not a sandbox ([Commands why_failed runs](#commands-why_failed-runs-ws-21)). Logs and evidence handles are explained either way. Anything but `0` or `1` stops startup. |
+| why_failed command mode | `XMUSTARD_WHY_FAILED_COMMANDS=1` (default `0`: off on every bind, loopback included) | Read at startup. On, `why_failed` with `command` runs a test, build or lint command for an authenticated `admin` only; off, every command answers `403 commands_disabled`. Enabled command mode is trusted execution of the repository's code on the server host by admin credentials; the program allow-list narrows what a command looks like but is not a sandbox, and the environment scrub is the one enforced policy ([Commands why_failed runs](#commands-why_failed-runs-ws-21)). Logs and evidence handles are explained either way. Anything but `0` or `1` stops startup. |
 | Registration roots | `XMUSTARD_REGISTER_ROOTS=/srv/checkouts:/home/ci/src` (OS path list: `:` on Unix, `;` on Windows) | Where a non-admin token may register a git work tree. Empty (the default) means only `admin` registers. Each entry must be an absolute path and not a filesystem root, or the API stops at startup. See [Workspace registration](#workspace-registration). |
 | Registration limit | `XMUSTARD_REGISTER_LIMIT=50` (the default) | How many workspaces one non-admin principal may register. A load over the limit answers `403 registration_not_allowed`, refusal `register_limit`. Anything but a positive integer stops startup. |
 | cwd registration while the client's roots are unknown | `XMUSTARD_REGISTER_CWD_WHEN_ROOTS_UNKNOWN=1` (default off) | Read by the stdio MCP shim (`api-go/cmd/xmustard-mcp/main.go`), the only transport with a working directory. While the client's `roots/list` is unknown (it failed, backed off, or was never delivered) the working directory selects a registered workspace but does not register one, because the roots the client declared may name a different repository. On, the working directory's own enclosing git repository is registered and indexed through `POST /api/workspaces/load` like any other auto-registration, and the caller is still bound by its role, `XMUSTARD_REGISTER_ROOTS` and `XMUSTARD_REGISTER_LIMIT`. Off is the default, and `XMUSTARD_MCP_AUTO_REGISTER=0` refuses the registration whichever way this is set. Only `1` enables it; any other value, including unset, leaves it off. The `/mcp` endpoint has no working directory, so the variable does nothing there. See [Workspace registration](#workspace-registration). |
@@ -622,11 +622,15 @@ client that auto-approves read-only tools still asks.
 **Enabled, command mode is trusted host-code execution by admin credentials.** A test
 or build runs the repository's own code as the daemon's operating-system user, and a
 check-named task runs whatever the repository's build file says it does. The closed
-program table below is defense in depth that narrows what a command looks like; it is
-**not a sandbox**, and an admin token on a server with command mode enabled should be
-treated like shell access to that host. Command-mode trust policy and hardening
-(isolation, and one environment-scrub policy in the Rust core for every `run-*`
-subcommand) are follow-up WS-21B in the parity build plan.
+program table below is defense in depth that narrows what a command looks like. **No
+isolation is enforced**: command mode is not a sandbox, and an admin token on a server
+with command mode enabled should be treated like shell access to that host. The owner
+decided the trust policy on 2026-12-06 (WS-21B): the built-in program table stays
+defense in depth and is not isolation, the per-deployment allow-list and a network-off
+mode are not built, and the environment scrub below is the one enforced policy. An
+allowed command is recorded as one governance audit event before it runs
+(`why_failed_command_allowed`, in the workspace audit log: actor, argv, working
+directory and timeout), so the operator has a record of every command that executed.
 
 The command checks (`api-go/internal/workspaceops/outcome_commands.go`) run in this
 order and fail closed:
@@ -688,13 +692,20 @@ order and fail closed:
 
 The command runs with the daemon's environment minus its own configuration (every
 `XMUSTARD_*` variable: tokens, the Postgres DSN, TLS keys, the data directory) and minus
-every variable the redactor classifies as a secret, so the repository's code cannot
-read the daemon's credentials from its environment. This scrub lives in the Go caller
-(`workspaceops.commandEnv`, handed to `rustcore.RunManagedCommandEnv`); the other `run-*` subcommands of the core do not
-share it yet (WS-21B). Output is redacted (secret rules plus this process's
-secret-named environment values) before it is analyzed or stored, and only the last MiB
-is read. The command's processes are external to the owned process tree the budget
-gate measures.
+every variable whose name marks a secret (`DB_PASSWORD`, `GITHUB_TOKEN`,
+`OPENAI_API_KEY`) or whose value is itself a credential (`ghp_...`, `sk-...`, an AWS key
+id, a JWT, a private key), so the repository's code cannot read the daemon's credentials
+from its environment. This policy has one owner: the Rust core
+(`rust-core/src/childenv.rs`) builds the child's environment explicitly and never
+inherits one, so it applies to every `run-*` subcommand — `why_failed`'s command, the
+platform planner's and the runtime probe's `run-managed-command` calls, and every
+`run-verification-*` call — whichever Go caller started it. Go passes no environment and
+cannot widen it; `workspaceops.commandEnv` and `rustcore.RunManagedCommandEnv` are gone.
+A value shorter than 8 bytes is never taken for a credential by its shape (so `CI=1`
+survives), but a variable whose *name* marks a secret is removed whatever its value's
+length. Output is redacted (secret rules plus this process's secret-named environment
+values) before it is analyzed or stored, and only the last MiB is read. The command's
+processes are external to the owned process tree the budget gate measures.
 
 An outcome keeps a redacted tail, error lines and failing test names from its output.
 Revoking an evidence original (`DELETE .../evidence/{handle}`) or the admin purge
@@ -1173,7 +1184,7 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `GET /api/workspaces/{workspace_id}/runs/{run_id}/why-failed` | core | reader | served | why_failed |  |
 | `GET /api/workspaces/{workspace_id}/search` | core | reader | served | search |  |
 | `GET /api/workspaces/{workspace_id}/session-grounding` | core | reader | served | ground | session state of the workspace's recent sessions (WS-33) |
-| `POST /api/workspaces/{workspace_id}/why-failed` | core | proposer | refused | why_failed | reads an evidence tail or a log and records the outcome; a command runs only with XMUSTARD_WHY_FAILED_COMMANDS=1 and an authenticated admin (host-code execution; the closed program table is not a sandbox) |
+| `POST /api/workspaces/{workspace_id}/why-failed` | core | proposer | refused | why_failed | reads an evidence tail or a log and records the outcome; a command runs only with XMUSTARD_WHY_FAILED_COMMANDS=1 and an authenticated admin (host-code execution; the closed program table narrows a command but is not a sandbox, and the Rust core scrubs the child's environment) |
 | `DELETE /mcp` | core | reader | served |  | ends the caller's own MCP session |
 | `GET /mcp` | core | reader | served |  | no server-initiated stream: 405 |
 | `POST /mcp` | core | reader | served |  | MCP messages; each tool call re-enters the API through its own route gate as the caller |

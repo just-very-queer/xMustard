@@ -523,7 +523,8 @@ compares xMustard with another tool.
 - **Least privilege.** Tokens carry roles, roles gate every route, and `tools/list` shows each
   caller only its tools. `why_failed` runs no commands unless you set
   `XMUSTARD_WHY_FAILED_COMMANDS=1` and call it with an admin token; command mode is host-code
-  execution, not a sandbox.
+  execution, not a sandbox, and every allowed command is audited. The Rust core runs it with
+  an environment scrubbed of the daemon's configuration and secrets.
 - **Secrets stay out.** Memory is redacted on ingest, and captured tool output before a byte is
   kept. Search and capture refuse secret paths such as `.env`, and snippets mask
   credential-shaped words. Capture fails closed without a working redactor. By default, the

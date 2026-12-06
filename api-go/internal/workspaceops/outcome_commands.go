@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode"
 
-	"xmustard/api-go/internal/redact"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -24,12 +23,14 @@ import (
 // mode is trusted host-code execution by admin credentials (docs/SECURITY.md). A
 // command is the caller's argv, checked against a closed table of test, build and lint
 // invocations (defense in depth, not a sandbox) and run through the bounded Rust
-// runner: no shell, a working directory inside the workspace root, the daemon's
-// environment without its own configuration and secrets, and a timeout at which the
-// runner terminates the command's whole process group. One command runs at a time.
+// runner: no shell, a working directory inside the workspace root, an environment the
+// Rust core scrubs (its own configuration and secrets; WS-21B), and a timeout at which
+// the runner terminates the command's whole process group. One command runs at a time.
 
-// runCheckCommand is the bounded runner; tests replace it.
-var runCheckCommand = rustcore.RunManagedCommandEnv
+// runCheckCommand is the bounded runner; tests replace it. The environment policy is the
+// core's (rust-core/src/childenv.rs), so this path and every other run-* caller share
+// one scrub.
+var runCheckCommand = rustcore.RunManagedCommand
 
 // lookPath finds a bare program name on the daemon's PATH; tests replace it.
 var lookPath = exec.LookPath
@@ -54,10 +55,17 @@ type CommandRequest struct {
 	Actor          ContextActor
 }
 
+// AuditCommandAllowed is the audit action recorded for every why_failed command that
+// passes every check and is about to run. The refusal of a missing role is audited by
+// the route (denyMissingRole); a command the program table or the argument rules refuse
+// is a 400 and is not audited, because it never reached execution.
+const AuditCommandAllowed = "why_failed_command_allowed"
+
 // RunFailureCommand runs req's command, records its outcome and explains it. Its guards
 // run in order and fail closed before any spawn, command slot or analysis window: the
 // permit (the operator's opt-in, then an admin), then the command's checks
-// (prepareCommand), then the single command slot.
+// (prepareCommand), then the single command slot. An allowed command is audited before
+// it spawns.
 func RunFailureCommand(ctx context.Context, dataDir, workspaceID string, req CommandRequest) (*FailureExplanation, error) {
 	if !req.Permit.OperatorOptIn {
 		return nil, Forbidden("why_failed commands are off on this server; the operator enables them with XMUSTARD_WHY_FAILED_COMMANDS=1")
@@ -80,6 +88,7 @@ func RunFailureCommand(ctx context.Context, dataDir, workspaceID string, req Com
 	if err != nil {
 		return nil, err
 	}
+	auditAllowedCommand(dataDir, workspaceID, req, cmd)
 	res, err := cmd.run(ctx)
 	release()
 	if err != nil {
@@ -489,23 +498,25 @@ func resolveProgram(root, cwdRel, program string) (string, error) {
 
 // --- running --------------------------------------------------------------------------
 
-// commandEnv is the environment a command runs with: the daemon's, without its own
-// configuration (every XMUSTARD_* variable: tokens, the Postgres DSN, TLS keys, the data
-// directory) and without the variables the redactor classifies as secrets. The command
-// runs the repository's code, which must not be able to act as the daemon.
-func commandEnv(environ []string) []string {
-	secret := map[string]bool{}
-	for _, s := range redact.SecretEnv(environ) {
-		secret[s.Name] = true
+// auditAllowedCommand records one governance audit event per allowed command, before it
+// runs: who asked, the argv as requested, the working directory relative to the root and
+// the timeout. The write is best-effort for the same reason the run-key refusal is: a
+// failed audit write must not turn into a permitted command, and a permitted command must
+// not fail because the audit could not be written. The argv is the checked one, never an
+// environment value, and a secret in an argument is the caller's own text; the outcome
+// tail is redacted elsewhere.
+func auditAllowedCommand(dataDir, workspaceID string, req CommandRequest, cmd *preparedCommand) {
+	actor := strings.TrimSpace(req.Actor.ID)
+	if actor == "" {
+		actor = fallbackStr(req.Permit.Admin, "system")
 	}
-	out := make([]string, 0, len(environ))
-	for _, kv := range environ {
-		name, _, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(name, "XMUSTARD_") && !secret[name] {
-			out = append(out, kv)
-		}
-	}
-	return out
+	_ = recordAuditEventNoGuard(dataDir, workspaceID, AuditEvent{
+		Actor:      actor,
+		Action:     AuditCommandAllowed,
+		TargetType: "why_failed_command",
+		TargetID:   strings.Join(cmd.words, " "),
+		Details:    "cwd " + cmd.rel + ", timeout " + itoa(cmd.timeout) + "s, admin " + req.Permit.Admin,
+	})
 }
 
 // commandSlots bounds the why_failed commands running at once. A command holds one of
@@ -532,7 +543,7 @@ func acquireCommandSlot() (func(), error) {
 func (c *preparedCommand) run(ctx context.Context) (*rustcore.ManagedCommandResult, error) {
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(c.timeout)*time.Second+planningRustCoreBuffer)
 	defer cancel()
-	res, err := runCheckCommand(runCtx, c.dir, c.timeout, c.argv, commandEnv(os.Environ()))
+	res, err := runCheckCommand(runCtx, c.dir, c.timeout, c.argv)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

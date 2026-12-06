@@ -105,7 +105,10 @@ one applies and the tool's arguments; an unknown tool is a JSON-RPC `-32602`.
   `ground.recent_failed_runs`.
 - **No surprise execution.** Command mode is off on every bind. It needs
   `XMUSTARD_WHY_FAILED_COMMANDS=1` at startup and an authenticated admin, and even then
-  it is trusted host-code execution, not a sandbox.
+  it is trusted host-code execution, not a sandbox. Every allowed command is recorded as
+  one governance audit event before it runs, and the Rust core runs it with an
+  environment scrubbed of the daemon's own configuration and secrets (one policy for
+  every `run-*` subcommand, WS-21B).
 
 ## Evidence you can recover
 
@@ -226,7 +229,6 @@ The full posture is in [SECURITY](SECURITY.md).
 
 | Item | Workstream |
 |---|---|
-| `why_failed` command-mode hardening | WS-21B |
 | Dedupe, code anchors, tiered conflicts and structured claims for memory (merged into `feat/parity-v2` after the v0.1.1 cut) | WS-27 |
 | Tiered memory and its own pushed surface | WS-31 |
 | Impact v2: tiers, risk and typed filters (merged into `feat/parity-v2` after the v0.1.1 cut) | WS-35 |

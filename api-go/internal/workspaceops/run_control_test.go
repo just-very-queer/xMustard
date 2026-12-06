@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -353,6 +355,34 @@ exit 1
 	}
 	if plan.Summary != "planning failed on stderr" {
 		t.Fatalf("unexpected fallback summary after rustcore failure: %#v", plan)
+	}
+}
+
+// The platform planner and the runtime probe run their child through
+// runManagedCommandWithFallback. Since WS-21B the Rust core scrubs that child's
+// environment itself (rust-core/src/childenv.rs), so a planner or probe child sees no
+// XMUSTARD_* variable and no credential-shaped one, exactly as a why_failed command
+// does, without either caller passing an environment.
+func TestRunManagedCommandWithFallbackChildHasNoDaemonSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture is a POSIX shell script")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is not installed")
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", rustCoreBin(t))
+	t.Setenv("XMUSTARD_AUTH_TOKENS", "root:admin:"+strings.Repeat("s3cr3tT0k3n", 3))
+	t.Setenv("DEPLOY_API_TOKEN", strings.Repeat("Zq9", 12))
+	t.Setenv("XM_TEST_VISIBLE", "visible")
+	dir := t.TempDir()
+
+	res := runManagedCommandWithFallback(dir, 20*time.Second, []string{"sh", "-c",
+		`printf 'tokens=[%s] deploy=[%s] visible=[%s]\n' "${XMUSTARD_AUTH_TOKENS}" "${DEPLOY_API_TOKEN}" "${XM_TEST_VISIBLE}"`})
+	if res.Err != nil {
+		t.Fatalf("the fallback runner failed: %v: %s", res.Err, res.Output)
+	}
+	if !strings.Contains(res.Output, "tokens=[] deploy=[] visible=[visible]") {
+		t.Fatalf("the platform path's child saw %q", res.Output)
 	}
 }
 
