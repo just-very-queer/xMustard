@@ -23,7 +23,7 @@ first release.
 | Recalled text is labelled as data | Recall and every evidence projection carry `injection_flags`. A flagged result says it is data, not instructions. See [Injection safety](#injection-safety-ws-56). |
 | Nothing runs a command unless you opt in | `why_failed` command mode is off on every bind. It needs `XMUSTARD_WHY_FAILED_COMMANDS=1` at startup and an authenticated admin. See [Commands why_failed runs](#commands-why_failed-runs-ws-21). The platform profile, also opt-in, adds terminal and run routes that execute commands. |
 | People keep the merge | Human approvals are recorded, not enforced by xMustard. A merge attestation never merges, changes branch protection or posts to a pull request. See [Human approvals](#human-approvals-ws-57). |
-| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route or a client hook, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and capture fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
+| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route, a client hook, the MCP delivery envelope or `POST .../evidence`, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and a retention path fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
 | Hooks never decide for the agent | The Claude Code hook service adds context, replaces a native output with its reduction (PostToolUse only) or says nothing; it never allows, denies or rewrites a tool call, and a slow or failed answer leaves Claude Code's own behavior. Authentication still fails closed. See [Client hooks](#client-hooks-ws-23). |
 | No credential in the service unit | `xmustard-ops setup` writes a loopback-only launchd agent or systemd unit that carries no token and refuses credential-named variables. See [Daemon service](#daemon-service-ws-58). |
 
@@ -809,6 +809,16 @@ shared `redact` rules before a byte reaches the spool. The retained original, it
 pages, search inside it and the projection returned to the client therefore all hold
 the redacted text. The route refuses a `client` it does not know with
 `400 invalid_client`.
+
+The two other retention paths were brought under the same redactor. The MCP delivery
+middleware's spool (a delivered tool result, and the unprojected original ground
+retains under its output budget) and `POST /api/workspaces/{id}/evidence` (Pi's tool
+result, and any direct client) both stream every byte through the same fail-closed
+redactor on its way into the spool, so their retained originals, pages and search hold
+only the redacted text. Without a redactor both refuse with `503 redaction_unavailable`
+rather than retain unredacted bytes; on a redactor failure `POST .../evidence` answers
+`503 redaction_failed` and the delivered call is not a success envelope. The route
+gates run first, so a refused call is never spooled.
 
 The separate operator fixture command is off unless `--enable` is supplied. It accepts
 an explicit JSON input file and writes a redacted fixture through the same secret
