@@ -139,6 +139,17 @@ review are listed in [Status](STATUS.md#in-progress).
   and execute bits are still left as the operator chose them; only the group- and
   other-write bits (WS-FIX-11).
 
+### Fixed
+- Confined memory no longer reaches the wrong agent's run prompt. `applyActiveContextToPrompt`
+  now lists promoted context through the starting principal's reader view
+  (`ListContextEntries(..., reader)`), the same WS-29b scope rule recall applies, so a
+  run's prompt carries that principal's own private memory and workspace memory but
+  never another principal's `private`, `dir`, `run` or `session` memory. The starter is
+  bound from the authenticated token by the run routes (`request.Caller`), never from
+  the request body; a path with no principal (open mode) carries workspace-visible
+  memory only. `StartIssueRun`, `StartAgentQuery` (its CLI and provider paths) and an
+  eval-scenario replay all thread the caller.
+
 ## [0.1.1] - 2026-09-28
 
 Fixes v0.1.0's two release-affecting bugs and adds the Claude Code plugin, the index
