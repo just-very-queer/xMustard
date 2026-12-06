@@ -139,6 +139,21 @@ review are listed in [Status](STATUS.md#in-progress).
   and execute bits are still left as the operator chose them; only the group- and
   other-write bits (WS-FIX-11).
 
+### Fixed
+- The Git index reader on a case-insensitive volume (WS-RT18b). A repository whose
+  `core.ignorecase` is true — every macOS checkout, and every Linux one on a
+  case-insensitive filesystem — is read now, with the same path comparison Git uses
+  there, instead of being refused. `cmp_paths` was never that comparator: the index
+  is byte-sorted whatever the setting says. The comparison lives in `path_starts_with`
+  and the walk's cursor. It also scopes a listing and the changes against HEAD when
+  the reader is opened from a directory whose spelling differs in case from the
+  index's (the index records `App/`, the worktree has `app/`): its tracked and
+  untracked listings and `git diff HEAD` answers now equal Git's for that directory,
+  where they used to be wrong. An index whose order does not match the repository's
+  comparison is refused by name rather than read wrong. The refusal also reaches the
+  operator on macOS now: it was filed under the canonical path on one side of a slot
+  and the given path on the other, and a temporary directory is a symlink there.
+
 ## [0.1.1] - 2026-09-28
 
 Fixes v0.1.0's two release-affecting bugs and adds the Claude Code plugin, the index
@@ -148,14 +163,6 @@ measurements, upgrade steps and known limits:
 [releases/v0.1.1.md](releases/v0.1.1.md). This is not a parity claim.
 
 ### Fixed
-- The Git index reader on a case-insensitive volume (WS-RT18b). A repository whose
-  `core.ignorecase` is true — every macOS checkout, and every Linux one on a
-  case-insensitive filesystem — is read now, with the same path comparison Git uses
-  there, instead of being refused. An index whose order does not match the
-  repository's comparison is refused by name rather than read wrong. The refusal
-  also reaches the operator on macOS now: it was filed under the canonical path on
-  one side of a slot and the given path on the other, and a temporary directory is a
-  symlink there.
 - Evidence capture works in release builds, and every capture is redacted (WS-FIX-03).
   v0.1.0 wired no redactor, so `POST .../evidence/capture` answered
   `503 redaction_unavailable` and Pi's built-in reduction, masking and compaction fell

@@ -877,7 +877,7 @@ pub(crate) fn head_changes(repo: &Repo) -> Result<Option<Vec<HeadChange>>, Refus
     let prefix = repo.prefix.as_slice();
     let mut changed: Vec<HeadChange> = changed
         .into_iter()
-        .filter(|c| c.path.starts_with(prefix))
+        .filter(|c| super::path_starts_with(&c.path, prefix, repo.ignore_case))
         .map(|mut c| {
             c.path.drain(..prefix.len());
             c

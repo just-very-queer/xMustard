@@ -195,6 +195,144 @@ fn ignorecase_listing_does_not_walk_a_case_folded_sibling() {
 }
 
 #[test]
+fn ignorecase_scoped_listings_fold_the_directory_case_like_git() {
+    let fx = clean();
+    git(&fx.root, &["config", "core.ignorecase", "true"]);
+    // one directory on a case-insensitive volume: the index spells it `App/`, the
+    // worktree `app/`
+    fs::create_dir_all(fx.root.join("app")).unwrap();
+    write(&fx.root, "app/lib.rs", b"lib v1\n");
+    let oid = String::from_utf8(git(&fx.root, &["hash-object", "-w", "app/lib.rs"]))
+        .unwrap()
+        .trim()
+        .to_string();
+    git(
+        &fx.root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{oid},App/lib.rs"),
+        ],
+    );
+    // commit the index as it stands: `git add -A` would add `app/lib.rs` beside
+    // `App/lib.rs` on a case-sensitive volume
+    git(
+        &fx.root,
+        &["commit", "-qm", "case-differing index directory"],
+    );
+    assert!(
+        records(&git(&fx.root, &["ls-files", "-z"]))
+            .iter()
+            .any(|path| path == b"App/lib.rs"),
+        "the index keeps the case-differing spelling"
+    );
+    write(&fx.root, "app/lib.rs", b"lib v2\n");
+    write(&fx.root, "app/new.rs", b"new\n");
+    let scoped = fx.root.join("app");
+    let repo = Repo::open(&scoped).unwrap();
+    assert_eq!(repo.prefix, b"app/");
+    assert!(repo.ignore_case);
+
+    // Git's own answers for that directory under the repository's comparison. Asked
+    // from the differently-cased directory itself, `git ls-files` and `git diff`
+    // answer empty (recorded: Apple Git 2.54 on macOS and Git 2.53 on Linux), because
+    // their cwd prefix is compared byte-wise; the repository's status view does fold
+    // the case and reports the path as modified. `:(icase)` is Git's own comparator
+    // for the directory, the one this reader applies when `core.ignorecase` is set.
+    let scope = ":(icase)app/";
+    let under = |path: &[u8]| path[4..].to_vec();
+
+    let want_tracked: Vec<(Vec<u8>, u32)> = records(&git(
+        &fx.root,
+        &["--no-optional-locks", "ls-files", "-s", "-z", "--", scope],
+    ))
+    .into_iter()
+    .map(|rec| {
+        let tab = rec.iter().position(|b| *b == b'\t').unwrap();
+        let mode = u32::from_str_radix(std::str::from_utf8(&rec[..6]).unwrap(), 8).unwrap();
+        (under(&rec[tab + 1..]), mode)
+    })
+    .collect();
+    assert_eq!(
+        reader_list(&scoped, Listing::Tracked),
+        want_tracked,
+        "scoped tracked listing through a case-differing directory"
+    );
+
+    let want_untracked: Vec<Vec<u8>> = records(&git(
+        &fx.root,
+        &[
+            "--no-optional-locks",
+            "ls-files",
+            "-o",
+            "--exclude-standard",
+            "-z",
+            "--",
+            scope,
+        ],
+    ))
+    .into_iter()
+    .map(|path| under(&path))
+    .collect();
+    let got_untracked: Vec<Vec<u8>> = reader_list(&scoped, Listing::Untracked)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(
+        got_untracked, want_untracked,
+        "scoped untracked listing through a case-differing directory"
+    );
+
+    let width = git(&fx.root, &["rev-parse", "HEAD"]).len() - 1;
+    let want_changes: Vec<(Vec<u8>, u32, String)> = records(&git(
+        &fx.root,
+        &[
+            "--no-optional-locks",
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-ext-diff",
+            "--no-color",
+            "--ignore-submodules=none",
+            "HEAD",
+            "--",
+            scope,
+        ],
+    ))
+    .chunks(2)
+    .map(|pair| {
+        let meta = String::from_utf8_lossy(&pair[0]);
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        (
+            under(&pair[1]),
+            u32::from_str_radix(parts[0], 8).unwrap(),
+            parts[2].to_string(),
+        )
+    })
+    .collect();
+    let got_changes: Vec<(Vec<u8>, u32, String)> =
+        gitindex::head_changes_using(&scoped, Setting::Reader)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.path,
+                    c.mode,
+                    c.oid.map_or_else(|| "0".repeat(width), |o| o.hex()),
+                )
+            })
+            .collect();
+    assert_eq!(
+        got_changes, want_changes,
+        "scoped changes against HEAD through a case-differing directory"
+    );
+}
+
+#[test]
 fn ignorecase_cursor_matches_a_lowercase_index_entry_to_an_uppercase_worktree_name() {
     let fx = clean();
     write(&fx.root, "zeta.txt", b"tracked\n");
