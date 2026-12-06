@@ -86,16 +86,42 @@ func (s *Session) SessionID() string {
 	return ""
 }
 
-// recordResult accounts one tool result the session delivered. Encoding the result
-// costs one transient copy of it, the same order as the transport's own encode of the
-// reply; nothing is retained. A result that cannot be encoded was never delivered, so
-// it adds nothing.
+// recordResult accounts one tool result the session delivered. It encodes the result
+// the same way the transports do and counts the bytes rather than buffering them, so
+// the number is the result object's exact wire size: the application/json reply encodes
+// with json.Encoder (one trailing newline, framing, is subtracted); the SSE reply
+// encodes with json.Marshal (no newline). Recording allocates only the encoder's
+// scratch buffer, never a copy of the result. A result the encoder rejects was never
+// delivered, so it adds nothing.
 func (s *Session) recordResult(res map[string]any) {
-	b, err := json.Marshal(res)
+	delivered, err := encodedSize(res)
 	if err != nil {
 		return
 	}
-	s.bytes.add(int64(len(b)), withheldBytes(res))
+	s.bytes.add(delivered, withheldBytes(res))
+}
+
+// encodedSize is the byte size of res as the transports encode it: json.Encoder's
+// output less its one framing newline.
+func encodedSize(res map[string]any) (int64, error) {
+	var n countingWriter
+	if err := json.NewEncoder(&n).Encode(res); err != nil {
+		return 0, err
+	}
+	// Encode terminates the value with one newline; the SSE path's json.Marshal has
+	// none, so the newline is transport framing, not result bytes.
+	if n > 0 {
+		n--
+	}
+	return int64(n), nil
+}
+
+// countingWriter counts what is written to it and discards the bytes.
+type countingWriter int64
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	*w += countingWriter(len(p))
+	return len(p), nil
 }
 
 // withheldBytes is how many source bytes the result's evidence envelope says the

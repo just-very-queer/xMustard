@@ -12,7 +12,8 @@ import (
 // carry no argument text or secret.
 
 // deliveredSize is the encoded size of a result object, the wire bytes the session
-// counts.
+// counts: json.Marshal's output, which is what the SSE transport sends and the
+// json.Encoder path sends less its framing newline.
 func deliveredSize(t *testing.T, res map[string]any) int64 {
 	t.Helper()
 	b, err := json.Marshal(res)
