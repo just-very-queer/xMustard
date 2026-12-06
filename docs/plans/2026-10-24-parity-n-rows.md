@@ -18,7 +18,7 @@ Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -cou
 
 ### WS-N2 — Freshness `regressed` state (S, Rust)
 
-**Source:** `research-2026-10-03/REPORT.md` §3.1. **Status:** Partly. Freshness currently emits `current|behind|diverged|unknown`; `ahead_behind` uses `git rev-list --left-right --count indexed...head` (`rust-core/src/index/envelope.rs:32-38,96-109`). The `Diverged` arm includes rollback, so it does not distinguish regressed. Commit relation is cached with TTL/watcher epoch (`envelope.rs:7-10,47-58`); branch-name cache identity is not used for index scope (`rust-core/src/indexcache.rs:25-28,1309-1319`).
+**Source:** `research-2026-10-03/REPORT.md` §3.1. **Status:** Implemented (OQ-N2 default). `Status` now has `Regressed` beside `Current`, `Behind`, `Diverged` and `Unknown`, and one `git rev-list --left-right --count indexed...head` classifies every relation (`rust-core/src/index/envelope.rs`): `(0,0)` current, `(0,n)` behind by n, `(n,0)` regressed (the indexed commit is ahead of HEAD and HEAD is its ancestor), `(n,m)` with both positive diverged, and any Git failure unknown. The legacy `status` field keeps its four words — a `Regressed` relation serializes as `diverged` there, so an exhaustive client of the old field sees no new value — and the additive `status_v2` field carries the versioned vocabulary including `regressed`, in every `freshness` block of search, explain, impact and ground. `Opened::coverage` keeps reporting `stable` only for `Current`; the rollback case is still not stable. The commit relation is cached per indexed commit with the TTL/watcher Git epoch and recomputed when that epoch moves, so a reset invalidates it; branch-name cache identity is still not used for index scope (`rust-core/src/indexcache.rs:25-28,1309-1319`).
 
 **Contract:** Derive `regressed` only when indexed commit is not reachable from HEAD but HEAD is an ancestor of indexed commit; retain `diverged` for neither ancestor, `behind` for indexed ancestor, `current` for equality, `unknown` for Git failure/unborn ambiguity. Use one left/right count and preserve SHA-based cache binding. Implement enum/relation in `index/envelope.rs` and every consumer/schema in `index/reader.rs`, `index/mod.rs`, `search.rs`, Go bridge and MCP docs.
 
@@ -375,7 +375,7 @@ Do not adopt the rejected ideas in `research-2026-10-03/REPORT.md` §4 or `resea
 ## Owner decisions
 
 - **OQ-N1:** N1 wire contract: should accounting remain internal first, or add negotiated serialized envelope metrics? Default internal-only; do not add fields or change truncation defaults.
-- **OQ-N2:** N2 freshness enum compatibility: version/negotiation for `regressed` versus legacy `diverged`. Default preserve old field and add versioned status.
+- **OQ-N2:** N2 freshness enum compatibility: version/negotiation for `regressed` versus legacy `diverged`. Default preserve old field and add versioned status. **Decided 2026-12-06: plan default accepted** — `status` keeps `current|behind|diverged|unknown` (a rollback serializes as `diverged`) and `status_v2` adds `regressed`.
 - **OQ-N3:** N3 impact null and unmapped-file shape/schema cap. Default additive list; version nullable count change.
 - **OQ-N4:** N4 one identity function vs shared encoding primitive with separate review/memory wrappers; migration/alias policy. Default primitive plus domain wrappers and dual-read.
 - **OQ-N5:** N5 cache invalidation policy for unverifiable legacy artifacts. Default rebuild only unverifiable/incompatible caches and report it.

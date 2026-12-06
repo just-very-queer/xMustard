@@ -10,6 +10,15 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- The freshness envelope's versioned commit vocabulary (WS-N2, OQ-N2). `search`,
+  `explain`, `impact` and `ground` carry `status_v2` beside `status` in every
+  `freshness` block. `status` keeps its four words (`current`, `behind`, `diverged`,
+  `unknown`) and folds the rollback case into `diverged`; `status_v2` adds `regressed`,
+  which means the indexed commit is ahead of HEAD and HEAD is one of its ancestors (the
+  branch moved back past the index). One `git rev-list --left-right --count` classifies
+  every relation, and the relation is still cached per indexed commit and invalidated
+  by a Git state change (a reset included). `xmustard://docs/tools` documents both
+  fields. Additive: an exhaustive client of `status` sees no new value.
 - The Cursor adapter (WS-40c, PAR-ADP-10, PAR-HAR-12). The daemon answers Cursor's
   four events — `sessionStart`, `preToolUse`, `postToolUse` and `preCompact` — in
   Cursor's own schema on `/api/hooks/cursor/<event>`, one gate row each. The command
