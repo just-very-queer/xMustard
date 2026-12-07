@@ -441,7 +441,13 @@ subjects differ.
 
 - **WS-38c-b** (`c9c5a498`): execution flows. `index flows` lists a repository's entry
   points, scores them by callers over callees, and walks the retained reachability set
-  from each seed, with every bound published in the answer. The workstream was
+  from each seed, with every bound published in the answer. Its freshness envelope
+  compares every result path, not only the first 50, and reports `dirty_paths_checked`,
+  `dirty_paths_omitted` and `dirty_paths_complete` so a dependency past the named list's
+  bound still marks the answer stale (grounding-map follow-up, 2026-12-07). PAR-SYM-09's
+  truncation stats are reported in the answer (the counters and the cap that hit), not
+  persisted here: the read path is read-only like `impact`, and a caller that stores the
+  answer owns any persistence (WS-38c-r4-5, decided 2026-12-06). The workstream was
   fast-forwarded onto the line, so its row cites the branch tip rather than a merge.
 - **WS-59c** (`8fb929c8`): `search mode=exact|regex`. The two modes read the working
   tree's bytes through the existing pread primitive and match them against the query,
