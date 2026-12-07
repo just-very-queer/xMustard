@@ -481,3 +481,47 @@ func TestWhyFailedRouteRefusesCommandsItCannotRun(t *testing.T) {
 		t.Fatalf("refused commands invoked the runner %d times", n)
 	}
 }
+
+// The why_failed response and the outcome list publish the canonical verdict beside the
+// legacy status, and an ambiguous infra fault is never reported as environment.
+func TestWhyFailedPublishesTheCanonicalVerdict(t *testing.T) {
+	withCaptureRedactor(t, nil)
+	f := newOutcomeFixture(t, nil)
+	alice, _ := workspaceops.MintToken(f.dir, "alice", "agent")
+	base := "/api/workspaces/" + f.ws
+	code, b, _ := f.do(t, "POST", base+"/why-failed", alice, strings.NewReader(`{"log":"FAIL\npkg/a.go:3: undefined: Foo\n"}`), nil)
+	rec := decodeMap(t, b)
+	if code != http.StatusOK {
+		t.Fatalf("record: %d %s", code, b)
+	}
+	verdict, _ := rec["verdict_v2"].(map[string]any)
+	if verdict == nil || verdict["schema"] != "xmustard.verdict/v2" || verdict["verdict"] != "failed" {
+		t.Fatalf("verdict_v2 in the response: %v", rec)
+	}
+	if rec["status"] != "failed" || rec["failed"] != true {
+		t.Fatalf("the legacy status must be unchanged: %v", rec)
+	}
+	code, b, _ = f.do(t, "GET", base+"/outcomes", alice, nil, nil)
+	var list struct {
+		Outcomes []struct {
+			Status    string `json:"status"`
+			VerdictV2 string `json:"verdict_v2"`
+		} `json:"outcomes"`
+	}
+	if err := json.Unmarshal(b, &list); err != nil || code != http.StatusOK {
+		t.Fatalf("list: %d %s", code, b)
+	}
+	if len(list.Outcomes) != 1 || list.Outcomes[0].Status != "failed" || list.Outcomes[0].VerdictV2 != "failed" {
+		t.Fatalf("list verdicts = %+v", list.Outcomes)
+	}
+	if _, err := workspaceops.RecordFailureOutcome(t.Context(), f.dir, f.ws, workspaceops.FailureRequest{Log: "ModuleNotFoundError: x", Actor: workspaceops.ContextActor{ID: "alice"}}); err != nil {
+		t.Fatal(err)
+	}
+	code, b, _ = f.do(t, "GET", base+"/outcomes", alice, nil, nil)
+	if code != http.StatusOK || !strings.Contains(string(b), `"infra_tier":"ambiguous"`) {
+		t.Fatalf("an ambiguous fault is published as ambiguous: %d %s", code, b)
+	}
+	if strings.Contains(string(b), `"infra_tier":"environment"`) {
+		t.Fatalf("an ambiguous fault was published as environment: %s", b)
+	}
+}

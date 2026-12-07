@@ -56,6 +56,10 @@ const (
 	TokenTyped   = "terminal"    // typed at the controlling terminal with echo off
 	TokenFile    = "file"        // --token-file
 	TokenEnviron = "environment" // XMUSTARD_APPROVER_TOKEN
+	// TokenBearer is an HTTP Authorization: Bearer token the API already resolved.
+	// It is not a source for AuthorizeHumanApprover (a presence-only token is refused
+	// as a bearer token); the core's independent goal-approval check accepts it.
+	TokenBearer = "bearer"
 )
 
 var tokenSources = map[string]bool{TokenTyped: true, TokenFile: true, TokenEnviron: true}

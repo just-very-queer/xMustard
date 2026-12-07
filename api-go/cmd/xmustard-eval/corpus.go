@@ -1205,11 +1205,18 @@ func isWithin(path, dir string) bool {
 // fixtureEpoch pins fixture commits so the same fixture always yields the same sha.
 const fixtureEpoch = "2026-01-01T00:00:00Z"
 
+// ErrUnreadableInput marks a failure to read or fetch the input a run is built from
+// (a fixture directory or a pinned source repository). It is distinct from a run that
+// executed and failed: an unreadable input means that input was never assessed, so the
+// run's canonical verdict is incomplete, not failed (WS-N26).
+var ErrUnreadableInput = errors.New("unreadable input")
+
 // prepareRepo builds the scratch repository that per-run repositories borrow objects
 // from, and returns it with the full sha of the task's starting commit. A fixture becomes
 // a fresh single-commit repository with a pinned author and date. A path repository
 // is fetched into a scratch repository with history only up to its ref, so an agent
-// cannot find the future fix through `git log --all`.
+// cannot find the future fix through `git log --all`. A fixture or fetch the harness
+// cannot read fails with ErrUnreadableInput.
 func prepareRepo(c *Corpus, t *Task, cacheDir string) (repo, sha string, err error) {
 	repo = filepath.Join(cacheDir, t.ID)
 	if err := os.RemoveAll(repo); err != nil {
@@ -1217,7 +1224,7 @@ func prepareRepo(c *Corpus, t *Task, cacheDir string) (repo, sha string, err err
 	}
 	if t.Repo.Fixture != "" {
 		if err := copyTree(c.resolve(t.Repo.Fixture), repo); err != nil {
-			return "", "", fmt.Errorf("copy fixture: %w", err)
+			return "", "", fmt.Errorf("%w: copy fixture: %v", ErrUnreadableInput, err)
 		}
 		if _, err := git(repo, "init", "-q", "-b", "main"); err != nil {
 			return "", "", err
@@ -1241,11 +1248,11 @@ func prepareRepo(c *Corpus, t *Task, cacheDir string) (repo, sha string, err err
 	}
 	// --update-shallow lets a shallow clone (the usual pinned fixture) be the source.
 	if _, err := git(repo, "fetch", "-q", "--no-tags", "--update-shallow", c.resolve(t.Repo.Path), t.Repo.Ref); err != nil {
-		return "", "", fmt.Errorf("fetch %s at %s: %w", t.Repo.Path, t.Repo.Ref, err)
+		return "", "", fmt.Errorf("%w: fetch %s at %s: %v", ErrUnreadableInput, t.Repo.Path, t.Repo.Ref, err)
 	}
 	sha, err = git(repo, "rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}")
 	if err != nil {
-		return "", "", fmt.Errorf("fetch %s at %s fetched no commit", t.Repo.Path, t.Repo.Ref)
+		return "", "", fmt.Errorf("%w: fetch %s at %s fetched no commit", ErrUnreadableInput, t.Repo.Path, t.Repo.Ref)
 	}
 	// Keep the commit reachable by a ref, and drop FETCH_HEAD: it names the source
 	// repository, whose later history the agent must not find.

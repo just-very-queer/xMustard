@@ -10,6 +10,34 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Deterministic review coverage (WS-N10). A review record now classifies every changed
+  path itself before reading the reviewer's report: a secret path or a submodule is
+  `not_reviewed(excluded)`, a blob that is missing, corrupt or not a file is
+  `not_reviewed(unreadable)`, and a blob over 8 MiB is `not_reviewed(oversized)`,
+  whatever the reviewer claims, so a reviewer cannot shrink the denominator or turn such a
+  file into a `reviewed` one. Every record also carries a versioned `verdict_v2`
+  (`xmustard.review-verdict/v2`: `clean`, `incomplete` or `failed`, with `not_reviewed[]`)
+  beside the unchanged legacy `terminal_state`; it is `clean` only when every changed file
+  was reviewed, and an incomplete review is never called clean. The review diff and changed
+  file list are tree-to-tree diffs from the merge base, so a merge head is diffed as the
+  whole change from that base and the digest does not move with `diff.diffMerges`. An
+  unreadable head blob fails the sealed diff, so no record is stored rather than a clean one.
+  Behind the review build tag; the new field is additive and versioned, and no existing field
+  changes meaning.
+- Canonical pipeline-run verdicts (WS-N26). Every recorded run outcome and every
+  `xmustard-eval` run carries a versioned `verdict_v2` — `clean`, `incomplete` or
+  `failed` — beside its legacy status, and an optional post-hoc
+  `infra_failure{reason,tier}` whose tier is `environment` or `ambiguous`. The verdict
+  is additive: it never replaces the status, the exit code or an evaluation
+  denominator, and only clean eval runs contribute the success headline. An ambiguous
+  infrastructure fault is reported separately and never aggregated as an environment
+  one. Outcomes store their verdict in `governance.db` (migration 6); a row written
+  before the column existed reads back derived, never clean-by-default. The
+  `why_failed` response publishes the versioned object and the outcome list the bare
+  verdict string; the eval report gains `verdicts`, `infra_failures`, a clean-run
+  headline and a verdict per incomplete run. A recorded exit code is evidence the
+  runner executed, so a passing command that prints nothing is clean, and an oracle
+  that never ran (126, 127, or its timeout) is a failed run, not a clean non-resolve.
 - Operator-configurable hook matchers (WS-N16). `XMUSTARD_HOOK_MATCHERS` takes a JSON
   array of `{"client","event","matcher"}` objects, compiled at startup into an
   immutable set (`api-go/internal/hooks/matcher.go`); the syntax is Codex's own

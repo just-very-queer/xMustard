@@ -195,3 +195,70 @@ func stringPtr(value string) *string {
 }
 
 var _ *rustcore.VerificationProfileResult
+
+// WS-N27 review round 4: the Go consumers of a profile result read the closed
+// `pass|fail|unverified` outcome, not only `success`. A profile that returns
+// unverified with success true (a missing coverage report, a timed-out step) must not
+// append the test command to TestsPassed, must not tick the checklist's pass item, and
+// must not score as a clean pass. The success-only reading would have done all three.
+func TestVerificationUnverifiedProfileDoesNotReadAsAPass(t *testing.T) {
+	zero := 0
+	profile := verificationProfileRecord{
+		ProfileID:       "backend-pytest",
+		Name:            "Backend pytest",
+		TestCommand:     "pytest -q",
+		ChecklistItems:  []string{"Regression command passes"},
+		CoverageCommand: stringPtr("pytest --cov"),
+	}
+	unverified := &rustcore.VerificationProfileResult{
+		Success: true, // the core folds a missing coverage report to unverified
+		Outcome: rustcore.VerificationOutcomeUnverified,
+		Attempts: []rustcore.VerificationCommandResult{{
+			Success:  true,
+			Outcome:  rustcore.VerificationOutcomePass,
+			ExitCode: &zero,
+		}},
+		AttemptCount: 1,
+	}
+	if verificationOutcomePassed(unverified) {
+		t.Fatal("an unverified profile must not read as a pass")
+	}
+	if verificationOutcomeLabel(unverified) != "unverified" {
+		t.Fatalf("the activity label must say unverified, got %q", verificationOutcomeLabel(unverified))
+	}
+	if got := scoreVerificationResultConfidence(unverified); got == "high" || got == "medium" {
+		t.Fatalf("an unverified profile must not score a clean confidence, got %q", got)
+	}
+	results := buildVerificationChecklistResults(profile, unverified)
+	if results[0].ItemID != "system:test-command" || results[0].Passed {
+		t.Fatalf("the test-command checklist item must not pass on an unverified profile: %#v", results[0])
+	}
+	for _, item := range results[1:] {
+		if item.Passed {
+			t.Fatalf("checklist item %q must not pass on an unverified profile: %#v", item.ItemID, item)
+		}
+	}
+
+	// A decisive pass still passes everything and scores high.
+	passed := &rustcore.VerificationProfileResult{
+		Success:      true,
+		Outcome:      rustcore.VerificationOutcomePass,
+		AttemptCount: 1,
+	}
+	if !verificationOutcomePassed(passed) || verificationOutcomeLabel(passed) != "passed" {
+		t.Fatalf("a passing profile must read as a pass, got %q", verificationOutcomeLabel(passed))
+	}
+	if got := scoreVerificationResultConfidence(passed); got != "high" {
+		t.Fatalf("a passing single-attempt profile should score high, got %q", got)
+	}
+	if !buildVerificationChecklistResults(profile, passed)[0].Passed {
+		t.Fatal("a passing profile must pass its checklist item")
+	}
+
+	// An older record with no outcome derives pass from success, so a preserved
+	// record keeps its meaning.
+	legacy := &rustcore.VerificationProfileResult{Success: true, AttemptCount: 1}
+	if !verificationOutcomePassed(legacy) {
+		t.Fatal("a legacy success record must still read as a pass")
+	}
+}

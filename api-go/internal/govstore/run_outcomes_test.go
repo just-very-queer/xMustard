@@ -192,3 +192,48 @@ func TestMigrationUpgradesV1FileToRunOutcomes(t *testing.T) {
 	}
 	_ = again.Close()
 }
+
+// The canonical verdict and the post-hoc infra classification are stored beside the
+// legacy status; neither replaces it, and the exit code keeps its own meaning.
+func TestRunOutcomeStoresTheVerdictBesideTheStatus(t *testing.T) {
+	s := openTestStore(t, newClock())
+	one := 1
+	in := RunOutcomeInput{WorkspaceID: "ws1", Source: RunSourceCommand, SourceKey: "c1", Status: RunFailed,
+		VerdictV2: VerdictFailed, ExitCode: &one, OutputBytes: 4, AnalyzedBytes: 4, Analysis: json.RawMessage(`{}`),
+		InfraReason: "out_of_memory", InfraTier: InfraTierEnvironment}
+	o, created := recordRun(t, s, in)
+	if !created || o.Status != RunFailed || o.VerdictV2 != VerdictFailed || o.InfraReason != "out_of_memory" || o.InfraTier != InfraTierEnvironment {
+		t.Fatalf("stored outcome = %+v", o)
+	}
+	if o.ExitCode == nil || *o.ExitCode != 1 || !o.Failed {
+		t.Fatalf("the exit code and legacy failure flag must survive the verdict: %+v", o)
+	}
+	// An unclassified row stores NULL and reads back "", not clean.
+	in2 := RunOutcomeInput{WorkspaceID: "ws1", Source: RunSourceLog, SourceKey: "l1", Status: RunPassed, OutputBytes: 3, AnalyzedBytes: 3}
+	o2, _ := recordRun(t, s, in2)
+	if o2.VerdictV2 != "" || o2.InfraTier != "" {
+		t.Fatalf("an unclassified row reads back unclassified: %+v", o2)
+	}
+	// A verdict or tier outside the closed sets is refused.
+	for _, bad := range []RunOutcomeInput{
+		{WorkspaceID: "ws1", Source: RunSourceLog, SourceKey: "k2", Status: RunPassed, VerdictV2: "passed"},
+		{WorkspaceID: "ws1", Source: RunSourceLog, SourceKey: "k3", Status: RunPassed, InfraTier: "maybe"},
+		{WorkspaceID: "ws1", Source: RunSourceLog, SourceKey: "k4", Status: RunPassed, InfraReason: "oom"},
+	} {
+		if err := bad.validate(); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
+// The verdict and infra classification survive the round trip through the list read.
+func TestRunOutcomeListCarriesTheVerdict(t *testing.T) {
+	s := openTestStore(t, newClock())
+	zero := 0
+	recordRun(t, s, RunOutcomeInput{WorkspaceID: "ws1", Source: RunSourceCommand, SourceKey: "c1", Status: RunPassed,
+		VerdictV2: VerdictClean, ExitCode: &zero, OutputBytes: 2, AnalyzedBytes: 2})
+	got := listRuns(t, s, RunOutcomeFilter{WorkspaceID: "ws1"})
+	if len(got) != 1 || got[0].VerdictV2 != VerdictClean || got[0].ExitCode == nil || *got[0].ExitCode != 0 {
+		t.Fatalf("list = %+v", got)
+	}
+}

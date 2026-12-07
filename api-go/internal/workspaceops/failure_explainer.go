@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"xmustard/api-go/internal/runverdict"
 )
 
 // ExplainRunFailure produces a concise, grounded "why did this run fail" answer
@@ -19,9 +21,16 @@ import (
 // likely cause and where to look instead of re-reading the whole log.
 
 type FailureExplanation struct {
-	RunID           string   `json:"run_id"`
-	Failed          bool     `json:"failed"`
-	Status          string   `json:"status"`
+	RunID  string `json:"run_id"`
+	Failed bool   `json:"failed"`
+	Status string `json:"status"`
+	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status and
+	// exit code. It is optional so a response from an older build still decodes.
+	VerdictV2 *runverdict.V2 `json:"verdict_v2,omitempty"`
+	// Outcome is the closed pass|fail|unverified verification verdict beside the
+	// status (WS-N27). A timed-out step or one that could not start is unverified,
+	// never a decisive failure. Optional, so an older response still decodes.
+	Outcome         string   `json:"outcome,omitempty"`
 	ExitCode        *int     `json:"exit_code,omitempty"`
 	Signals         []string `json:"signals"`          // detected failure markers
 	ErrorLines      []string `json:"error_lines"`      // salient lines pulled from output
@@ -81,17 +90,19 @@ func ExplainRunFailureCtx(ctx context.Context, dataDir, workspaceID, runID strin
 	if err != nil {
 		return nil, err
 	}
-	output, window := "", &OutcomeOutput{}
+	output, window, outputBytes := "", &OutcomeOutput{}, int64(-1)
 	if strings.TrimSpace(run.OutputPath) != "" {
 		if content, total, readErr := readFileTail(run.OutputPath, outcomeTailBytes); readErr == nil {
-			output = string(content)
+			output, outputBytes = string(content), total
 			window = &OutcomeOutput{TotalBytes: total, AnalyzedBytes: int64(len(content)), Truncated: int64(len(content)) < total}
 		}
 	}
 
+	verdict := platformRunVerdict(run, outputBytes)
 	exp := &FailureExplanation{
 		RunID:       runID,
 		Status:      run.Status,
+		VerdictV2:   &verdict,
 		ExitCode:    run.ExitCode,
 		Signals:     detectPatchIssues(run, output),
 		GeneratedAt: nowUTC(),

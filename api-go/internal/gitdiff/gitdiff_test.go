@@ -1,7 +1,10 @@
 package gitdiff
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -89,6 +92,100 @@ func TestResolveCommitReadsOnlyCommits(t *testing.T) {
 		if _, err := ResolveCommit(ctx, dir, bad, time.Minute); !errors.Is(err, ErrBadRef) {
 			t.Fatalf("%q: want ErrBadRef, got %v", bad, err)
 		}
+	}
+}
+
+// The review diff is a tree-to-tree diff, so a merge head among the commits is never
+// rendered as a merge: the listing is the whole change from the base, including the
+// second parent's content, and the bytes are the same whatever the repository's
+// diff.diffMerges says.
+func TestMergeHeadIsDiffedAsTheWholeChangeFromTheBase(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(Env(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t",
+			"GIT_COMMITTER_EMAIL=t@example.com")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	write("a.txt", "a\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	git("checkout", "-q", "-b", "feature")
+	write("feature.txt", "feature\n")
+	write("a.txt", "a\nfeature\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "feature")
+	git("checkout", "-q", "main")
+	write("main.txt", "main\n")
+	write("a.txt", "a\nmain\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "main")
+	git("checkout", "-q", "feature")
+	cmd := exec.Command("git", "merge", "-q", "--no-edit", "main")
+	cmd.Dir = dir
+	cmd.Env = append(Env(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t",
+		"GIT_COMMITTER_EMAIL=t@example.com")
+	_ = cmd.Run() // a conflict is fine; the merge commit is taken from the tree below
+	write("a.txt", "a\nmerged\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "merge")
+	head := git("rev-parse", "HEAD")
+	if parents := strings.Fields(git("rev-list", "--parents", "-n", "1", head)); len(parents) != 3 {
+		t.Fatalf("%s is not a merge commit: %v", head, parents)
+	}
+	ctx := context.Background()
+	changed := func(args []string) []string {
+		var buf bytes.Buffer
+		if err := Run(ctx, dir, &buf, time.Minute, args...); err != nil {
+			t.Fatalf("git %v: %v", args[:3], err)
+		}
+		return strings.Split(strings.TrimSuffix(buf.String(), "\x00"), "\x00")
+	}
+	got := changed(ChangedFilesArgs(base, head))
+	want := []string{"a.txt", "feature.txt", "main.txt"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("changed files %v, want %v", got, want)
+	}
+	// What the review shows is the whole change from the merge base, so it includes the
+	// second parent's feature.txt; a diff against the merge's first parent would be the
+	// narrower change the merge itself resolved, which is a different question and is not
+	// what the review's two-point diff answers.
+	if got, want := changed(ChangedFilesArgs(git("rev-parse", "HEAD^1"), head)), []string{"a.txt", "main.txt"}; !slices.Equal(got, want) {
+		t.Fatalf("first-parent changed files %v, want %v", got, want)
+	}
+	if got, want := changed([]string{"diff", "--name-only", "-z", "--no-renames", base, head, "--"}), []string{"a.txt", "feature.txt", "main.txt"}; !slices.Equal(got, want) {
+		t.Fatalf("unflagged files %v, want %v", got, want)
+	}
+	// The pinned options make diff.diffMerges inert: a tree-to-tree diff never renders a
+	// merge, with or without the configuration, so the two digest the same bytes.
+	git("config", "diff.diffMerges", "combined")
+	digest := func(args []string) string {
+		var buf bytes.Buffer
+		if err := Run(ctx, dir, &buf, time.Minute, args...); err != nil {
+			t.Fatalf("git %v: %v", args[:3], err)
+		}
+		sum := sha256.Sum256(buf.Bytes())
+		return hex.EncodeToString(sum[:])
+	}
+	withConfig := digest(ReviewDiffArgs(base, head))
+	git("config", "--unset", "diff.diffMerges")
+	plain := digest(ReviewDiffArgs(base, head))
+	if withConfig != plain {
+		t.Fatalf("the reviewed bytes changed with diff.diffMerges: %s vs %s", withConfig, plain)
 	}
 }
 

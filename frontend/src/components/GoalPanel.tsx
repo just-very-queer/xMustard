@@ -27,7 +27,9 @@ function goalSummary(goal: GoalRecord | null) {
   if (!goal) return 'No goal selected.'
   const criteria = goal.acceptance_criteria?.length ?? 0
   const evidence = goal.evidence?.length ?? 0
-  return `${goal.status} · ${criteria} criteria · ${evidence} evidence records`
+  // A skipped or timed-out verification is unverified and never a pass (WS-N27).
+  const verification = goal.verification_status ? ` · ${goal.verification_status}` : ''
+  return `${goal.status}${verification} · ${criteria} criteria · ${evidence} evidence records`
 }
 
 export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }: Props) {
@@ -146,13 +148,23 @@ export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }:
     setLoading(true)
     setMessage('')
     try {
-      await updateGoalStatus(workspaceId, selectedGoal.goal_id, {
+      const updated = await updateGoalStatus(workspaceId, selectedGoal.goal_id, {
         status: statusDraft,
         verification_skipped_reason: skipReason.trim() || undefined,
       })
       setSkipReason('')
       await refreshGoals(selectedGoal.goal_id)
-      setMessage('Goal status updated.')
+      // A skip reason does not complete the goal: the core answers 200 with the
+      // goal still blocked and unverified and `withheld: true` (skip is not approve,
+      // WS-N27). Say so instead of claiming the requested status took effect.
+      if (statusDraft === 'complete' && (updated.withheld || updated.status !== 'complete')) {
+        setMessage(
+          `Completion withheld: ${updated.verification_status ?? 'unverified'}. ` +
+            'A skip reason is not an approval; a human approver must approve it.',
+        )
+      } else {
+        setMessage('Goal status updated.')
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error))
     } finally {
@@ -312,7 +324,7 @@ export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }:
           </button>
         </div>
         <label className="detail-section field-stack" htmlFor="goal-skip-reason">
-          <span className="filter-label">Verification skip reason, required only when completing without evidence</span>
+          <span className="filter-label">Verification skip reason (recorded for audit; a human approver must still approve)</span>
           <textarea id="goal-skip-reason" className="text-area" rows={2} value={skipReason} onChange={(event) => setSkipReason(event.target.value)} />
         </label>
       </div>

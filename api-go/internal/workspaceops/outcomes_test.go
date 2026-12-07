@@ -17,6 +17,7 @@ import (
 
 	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/govstore"
+	"xmustard/api-go/internal/runverdict"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -516,3 +517,264 @@ func BenchmarkAnalyzedOutput(b *testing.B) {
 		analyzedOutput(text, int64(len(text)))
 	}
 }
+
+// A recorded outcome carries the canonical verdict beside its legacy status (WS-N26):
+// a passing command is clean, a failing one is failed, a timed-out one is failed, and
+// the exit code and the failure flag are unchanged.
+func TestRunOutcomeCarriesTheVerdict(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	one, zero := 1, 0
+	stubRunner(t, &rustcore.ManagedCommandResult{ExitCode: &one, StdoutExcerpt: "--- FAIL: TestThing (0.00s)\n"})
+	fail, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fail.VerdictV2 == nil || fail.VerdictV2.Verdict != runverdict.Failed || fail.Status != govstore.RunFailed || fail.ExitCode == nil || *fail.ExitCode != 1 {
+		t.Fatalf("failed outcome verdict = %+v", fail)
+	}
+	runCheckCommand = func(_ context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error) {
+		return &rustcore.ManagedCommandResult{ExitCode: &zero, Success: true, StdoutExcerpt: "ok"}, nil
+	}
+	pass, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./x"}, Permit: permitted, Actor: agent})
+	if err != nil || pass.VerdictV2 == nil || pass.VerdictV2.Verdict != runverdict.Clean || pass.Status != govstore.RunPassed {
+		t.Fatalf("passing outcome verdict = %+v, %v", pass, err)
+	}
+	// A passing command that prints nothing (a build that has nothing to say) is still
+	// clean: its recorded exit code is positive evidence that it ran.
+	runCheckCommand = func(_ context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error) {
+		return &rustcore.ManagedCommandResult{ExitCode: &zero, Success: true}, nil
+	}
+	silent, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "build", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil || silent.VerdictV2 == nil || silent.VerdictV2.Verdict != runverdict.Clean || silent.Status != govstore.RunPassed {
+		t.Fatalf("silent pass verdict = %+v, %v (want clean, not failed for no output)", silent, err)
+	}
+	// The stored row and the list summary carry it too.
+	list, err := ListRunOutcomes(context.Background(), dataDir, ws, false, 0)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	seen := map[string]string{}
+	for _, o := range list {
+		seen[o.Status] = o.VerdictV2
+	}
+	if seen[govstore.RunFailed] != string(runverdict.Failed) || seen[govstore.RunPassed] != string(runverdict.Clean) {
+		t.Fatalf("list verdicts = %v", seen)
+	}
+}
+
+// A timed-out command is failed, and its verdict never reads clean.
+func TestTimedOutOutcomeVerdictIsFailed(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	stubRunner(t, &rustcore.ManagedCommandResult{TimedOut: true, StdoutExcerpt: "partial\n"})
+	exp, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, TimeoutSeconds: 5, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.VerdictV2 == nil || exp.VerdictV2.Verdict != runverdict.Failed || exp.Status != govstore.RunTimedOut || !exp.TimedOut {
+		t.Fatalf("timeout verdict = %+v", exp)
+	}
+	// The closed outcome is unverified: a timeout never produced a decisive result,
+	// even though the legacy status stays timed_out.
+	if exp.Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a timed-out command should be unverified, got %q", exp.Outcome)
+	}
+}
+
+// WS-N27 review round 4: a why_failed command whose program cannot start is recorded
+// as unverified, not a decisive failure. The core returns `unverified` with no exit
+// code; the Go status column keeps its legacy `failed` value, but the reported outcome
+// and the signal must not call it a failure.
+func TestUnstartedWhyFailedCommandIsUnverified(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	stubRunner(t, &rustcore.ManagedCommandResult{
+		Success: false, TimedOut: false, ExitCode: nil,
+		Outcome:       rustcore.VerificationOutcomeUnverified,
+		StderrExcerpt: "program not found",
+	})
+	exp, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a step that could not start should be unverified, got %q", exp.Outcome)
+	}
+	if slices.ContainsFunc(exp.Signals, func(s string) bool { return strings.Contains(s, "exited abnormally") }) {
+		t.Fatalf("a step that never started must not be called an abnormal exit: %v", exp.Signals)
+	}
+	if !slices.ContainsFunc(exp.Signals, func(s string) bool { return strings.Contains(s, "unverified") }) {
+		t.Fatalf("the signal should say the result is unverified: %v", exp.Signals)
+	}
+	// The stored row and the list carry the unverified outcome too.
+	list, err := ListRunOutcomes(context.Background(), dataDir, ws, false, 0)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if list[0].Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("the list row's outcome = %q, want unverified", list[0].Outcome)
+	}
+}
+
+// A command the core ran and reported failed with no exit code (a signal kill: a crash
+// or the OOM killer) is a fail, not unverified, and its signal says it exited
+// abnormally; only the core's own `unverified` means it never started (WS-N27, review
+// round 4).
+func TestSignalKilledWhyFailedCommandIsAFail(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	stubRunner(t, &rustcore.ManagedCommandResult{
+		Success: false, TimedOut: false, ExitCode: nil,
+		Outcome:       rustcore.VerificationOutcomeFail,
+		StderrExcerpt: "Segmentation fault",
+	})
+	exp, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.Outcome != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a signal-killed step should be a fail, got %q", exp.Outcome)
+	}
+	if !slices.ContainsFunc(exp.Signals, func(s string) bool { return strings.Contains(s, "exited abnormally") }) {
+		t.Fatalf("the signal should say it exited abnormally: %v", exp.Signals)
+	}
+	if got := closedOutcome(govstore.RunFailed); got != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a failed capture or evidence row is a fail, got %q", got)
+	}
+	// An older runner result with no recorded outcome and no exit code is a fail too.
+	stubRunner(t, &rustcore.ManagedCommandResult{Success: false, ExitCode: nil, StderrExcerpt: "Killed"})
+	old, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./y"}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Outcome != rustcore.VerificationOutcomeFail || !slices.ContainsFunc(old.Signals, func(s string) bool { return strings.Contains(s, "exited abnormally") }) {
+		t.Fatalf("a failed result with no outcome and no exit code is a fail that exited abnormally: %q %v", old.Outcome, old.Signals)
+	}
+	// A legacy stored row (no recorded analysis) that failed with no exit code reads fail.
+	legacy := govstore.RunOutcome{Source: govstore.RunSourceCommand, Status: govstore.RunFailed}
+	if got := storedOutcome(legacy); got != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a legacy failed command row with no exit code is a fail, got %q", got)
+	}
+}
+
+// A pasted log's text classifies an infrastructure fault post-hoc: environment for an
+// OOM kill, ambiguous for a missing module, and no fault for a genuine test failure.
+func TestPastedLogClassifiesInfrastructurePostHoc(t *testing.T) {
+	cases := []struct{ log, tier, reason string }{
+		{"Killed\n", govstore.InfraTierEnvironment, "out_of_memory"},
+		{"Error: Cannot find module 'x'\n", govstore.InfraTierAmbiguous, "missing_module"},
+		{"--- FAIL: TestX (0.00s)\n    want 3, got 4\n", "", ""},
+	}
+	for _, c := range cases {
+		dataDir, ws, _ := seedOutcomeWorkspace(t)
+		exp, err := RecordFailureOutcome(context.Background(), dataDir, ws, FailureRequest{Log: c.log, Actor: agent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exp.VerdictV2 == nil || exp.VerdictV2.Verdict != runverdict.Failed {
+			t.Fatalf("%q: a pasted log records failed: %+v", c.log, exp)
+		}
+		gotTier, gotReason := "", ""
+		if exp.VerdictV2.InfraFailure != nil {
+			gotTier, gotReason = exp.VerdictV2.InfraFailure.Tier, exp.VerdictV2.InfraFailure.Reason
+		}
+		if gotTier != c.tier || gotReason != c.reason {
+			t.Fatalf("%q: infra = %q/%q, want %q/%q", c.log, gotTier, gotReason, c.tier, c.reason)
+		}
+	}
+}
+
+// An ambiguous infrastructure fault is never reported as environment on the read path.
+func TestAmbiguousInfraIsNeverEnvironment(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	exp, err := RecordFailureOutcome(context.Background(), dataDir, ws, FailureRequest{Log: "ModuleNotFoundError: no module named x\n", Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.VerdictV2 == nil || exp.VerdictV2.InfraFailure == nil || exp.VerdictV2.InfraFailure.IsEnvironment() {
+		t.Fatalf("ambiguous must not be environment: %+v", exp.VerdictV2)
+	}
+	// The stored read path agrees.
+	again, err := ExplainRunOutcome(context.Background(), dataDir, ws, exp.RunID)
+	if err != nil || again.VerdictV2 == nil || again.VerdictV2.InfraFailure == nil || again.VerdictV2.InfraFailure.Tier != govstore.InfraTierAmbiguous {
+		t.Fatalf("stored read = %+v, %v", again, err)
+	}
+}
+
+// The platform-run why_failed path publishes the canonical verdict too: a completed
+// run whose output file holds bytes is clean, a failed run is failed, and a cancelled
+// one is incomplete. The output file's size is what says a run produced output: every
+// run is created with an output path, so the path alone is no evidence, and an empty
+// output file reads failed for a completed run. A file that cannot be read falls back
+// to the recorded path.
+func TestPlatformRunVerdict(t *testing.T) {
+	succeeded, one := "succeeded", 1
+	output := "/tmp/run-output.log"
+	const (
+		wrote  int64 = 12 // the output file holds bytes
+		empty  int64 = 0  // the output file exists and is empty
+		unread int64 = -1 // the output file could not be read
+	)
+	cases := []struct {
+		status string
+		exit   *int
+		output string
+		bytes  int64
+		err    *string
+		want   runverdict.Verdict
+	}{
+		{"completed", &zeroInt, output, wrote, nil, runverdict.Clean},
+		{"succeeded", &zeroInt, output, wrote, nil, runverdict.Clean},
+		{"completed", &one, output, wrote, nil, runverdict.Failed},
+		{"failed", &one, output, wrote, nil, runverdict.Failed},
+		{"completed", &zeroInt, output, empty, nil, runverdict.Failed},
+		{"completed", &zeroInt, output, unread, nil, runverdict.Clean},
+		{"completed", &zeroInt, "", unread, nil, runverdict.Failed},
+		{"cancelled", nil, "", unread, nil, runverdict.Incomplete},
+		{"queued", nil, "", unread, nil, runverdict.Incomplete},
+		{"completed", &zeroInt, output, wrote, &succeeded, runverdict.Failed},
+	}
+	for _, c := range cases {
+		run := runRecord{RunID: "r1", Status: c.status, ExitCode: c.exit, OutputPath: c.output, Error: c.err}
+		if got := platformRunVerdict(&run, c.bytes); got.Verdict != c.want {
+			t.Errorf("%+v: verdict %q, want %q", c, got.Verdict, c.want)
+		}
+	}
+}
+
+// A row written before the verdict column existed is derived from the stored facts, and
+// a recorded exit code is evidence the runner executed: a silent exit-0 row is clean,
+// not failed for having printed nothing.
+func TestLegacyOutcomeDerivesTheVerdictFromTheExitCode(t *testing.T) {
+	zero := 0
+	silent := govstore.RunOutcome{Status: govstore.RunPassed, ExitCode: &zero}
+	if got := outcomeVerdict(silent); got.Verdict != runverdict.Clean {
+		t.Fatalf("a silent exit-0 legacy row = %+v, want clean", got)
+	}
+	// No output and no exit status at all has no positive evidence: failed.
+	noEvidence := govstore.RunOutcome{Status: govstore.RunPassed}
+	if got := outcomeVerdict(noEvidence); got.Verdict != runverdict.Failed {
+		t.Fatalf("a legacy row with neither output nor exit = %+v, want failed", got)
+	}
+}
+
+// A row stored without a verdict (as a build before migration 6 wrote it) reads back
+// derived from the outcome list too, never unclassified.
+func TestOutcomeListDerivesALegacyRowsVerdict(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	zero := 0
+	if err := memoryUpdate(context.Background(), dataDir, ws, func(tx govstore.Tx) error {
+		_, _, err := tx.RecordRunOutcome(context.Background(), govstore.RunOutcomeInput{
+			WorkspaceID: ws, Source: govstore.RunSourceCommand, SourceKey: "legacy:1", Status: govstore.RunPassed,
+			ExitCode: &zero, OutputBytes: 0, AnalyzedBytes: 0}, govstore.Actor{Principal: "alice"})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := ListRunOutcomes(context.Background(), dataDir, ws, false, 0)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if list[0].VerdictV2 != string(runverdict.Clean) {
+		t.Fatalf("a legacy row's verdict = %q, want clean", list[0].VerdictV2)
+	}
+}
+
+var zeroInt = 0

@@ -1,6 +1,7 @@
 package govstore
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -90,19 +91,67 @@ const (
 const dedupeIoU = 0.6
 
 // Coverage: every changed file is reviewed or not_reviewed with a reason. A changed file
-// the reviewer did not report is not_reviewed with ReasonNotReported.
+// the reviewer did not report is not_reviewed with ReasonNotReported. A file the review
+// itself classified (WS-N10) as unreadable, oversized or excluded is not_reviewed with
+// that reason whatever the reviewer reports; the closed file reasons are ReasonUnreadable,
+// ReasonOversized and ReasonExcluded, and ReasonFailed is the record-wide execution verdict
+// that appears on no file. The closed set governs the reasons the review computes; a
+// reviewer's own free-text reason on a file the review left changed is kept as declared
+// text, not checked against it.
 const (
 	CoverageReviewed    = "reviewed"
 	CoverageNotReviewed = "not_reviewed"
 	ReasonNotReported   = "not_reported"
+	ReasonUnreadable    = "unreadable"
+	ReasonOversized     = "oversized"
+	ReasonExcluded      = "excluded"
+	ReasonFailed        = "failed"
 )
 
-// Terminal states, derived from coverage and never taken from the reviewer's claim.
+// reviewKinds is the closed set of a changed file's classification: KindChanged or one of
+// the file reasons.
+var reviewKinds = set(KindChanged, ReasonUnreadable, ReasonOversized, ReasonExcluded)
+
+// reviewReasons is the closed set of the coverage reasons the review itself computes. A
+// reviewer's own not_reviewed reason on a file the review left changed is not checked
+// against it (see the Coverage comment).
+var reviewReasons = set(ReasonNotReported, ReasonUnreadable, ReasonOversized, ReasonExcluded, ReasonFailed)
+
+// Terminal states, derived from coverage and never taken from the reviewer's claim. The
+// legacy vocabulary is kept exactly as WS-66 shipped it; the versioned verdict
+// (ReviewVerdictSchema) is published beside it and never replaces it (OQ-N10).
 const (
 	ReviewComplete = "complete"
 	ReviewPartial  = "partial"
 	ReviewSkipped  = "skipped"
 )
+
+// Versioned review verdicts (WS-N10, OQ-N10 default): clean only when every changed file
+// was reviewed, incomplete when any was not, failed when the review's execution failed. An
+// incomplete record is never called clean.
+const (
+	ReviewVerdictSchema     = "xmustard.review-verdict/v2"
+	ReviewVerdictClean      = "clean"
+	ReviewVerdictIncomplete = "incomplete"
+	ReviewVerdictFailed     = "failed"
+)
+
+// reviewVerdict is the versioned coverage verdict the record stores beside the legacy
+// terminal state. NotReviewed lists every changed file that was not reviewed, in the
+// record's order, with its closed reason.
+type reviewVerdict struct {
+	Schema       string                 `json:"schema"`
+	Verdict      string                 `json:"verdict"`
+	Reason       string                 `json:"reason,omitempty"`
+	ChangedFiles int                    `json:"changed_files"`
+	Reviewed     int                    `json:"reviewed"`
+	NotReviewed  []reviewVerdictNotFile `json:"not_reviewed"`
+}
+
+type reviewVerdictNotFile struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
 
 // AnchorUnanchored is the anchor status of a finding with no place: WS-65's resolver
 // found its quoted code nowhere, or in several places, and never guesses.
@@ -174,11 +223,24 @@ type ReviewChecks struct {
 	SymbolResolved string `json:"symbol_resolved"`
 }
 
-// ReviewCoverage is one changed file's coverage.
+// ReviewCoverage is one changed file's coverage as a record stores it: WS-66's shape
+// (path, status, reason), plus Kind when the review itself classified the file before the
+// reviewer's report. For a file the review classified as unreadable, oversized or
+// excluded, Status and Reason are that classification, never the reviewer's; the reviewer's
+// own note for it is kept as DeclaredStatus/DeclaredReason. For a file the review left as
+// changed, Status and Reason are the reviewer's report, or not_reviewed(not_reported); a
+// reviewer's Reason there is open text (the closed enum is the review's own reasons), so a
+// not_reviewed(not_reported) the review computed is the only reason a record adds itself.
 type ReviewCoverage struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
 	Reason string `json:"reason,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	// DeclaredStatus and DeclaredReason are the reviewer's own report for a file the review
+	// classified as unreadable, oversized or excluded; they are "" when the reviewer said
+	// nothing about the file, or when the file was left for the reviewer to report.
+	DeclaredStatus string `json:"declared_status,omitempty"`
+	DeclaredReason string `json:"declared_reason,omitempty"`
 }
 
 // ReviewFindingInput is one finding, already anchored by WS-65's resolver: Path, the
@@ -208,22 +270,40 @@ type ReviewFindingInput struct {
 	Normalized     []string     `json:"normalized,omitempty"`
 }
 
-// ReviewRecordInput records one review of one change. ChangedFiles is every file the
-// change touches: the coverage denominator, which the caller computes from the diff
-// and the reviewer cannot shrink. Coverage is the reviewer's report; a changed file it
-// leaves out is not_reviewed(not_reported), and a path outside the change is refused.
-// Lineage groups the records of one change as it moves from head to head; findings are
-// deduplicated within it.
+// ReviewRecordInput records one review of one change. ChangedFiles is every changed file
+// the change touches with the classification the review computed for it: the coverage
+// denominator, which the caller computes from the diff and the reviewer cannot shrink. A
+// changed file the review classified as unreadable, oversized or excluded is not_reviewed
+// with that reason whatever Coverage reports; Coverage carries the reviewer's own note for
+// the path. A plain reviewer report (ChangedFiles without a Kind) keeps WS-66's rules: a
+// path it leaves out is not_reviewed(not_reported), and a path outside the change is
+// refused. ExecutionFailure, when set, makes the record's versioned verdict failed. Lineage
+// groups the records of one change as it moves from head to head; findings are deduplicated
+// within it.
 type ReviewRecordInput struct {
-	WorkspaceID  string
-	Lineage      string
-	Change       ReviewChange
-	ChangedFiles []string
-	Coverage     []ReviewCoverage
-	Producer     string
-	Sources      []ReviewSource
-	Findings     []ReviewFindingInput
+	WorkspaceID      string
+	Lineage          string
+	Change           ReviewChange
+	ChangedFiles     []ReviewChangedFile
+	Coverage         []ReviewCoverage
+	ExecutionFailure string
+	Producer         string
+	Sources          []ReviewSource
+	Findings         []ReviewFindingInput
 }
+
+// ReviewChangedFile is one changed file as the review classified it before reading the
+// reviewer's report: its path and the closed kind (KindChanged, or the file reasons
+// unreadable, oversized, excluded). A file of any kind but KindChanged is not_reviewed with
+// that kind's reason.
+type ReviewChangedFile struct {
+	Path string
+	Kind string
+}
+
+// KindChanged is the classification of a changed file the review can examine. It matches
+// the review package's constant of the same name; both name the same closed vocabulary.
+const KindChanged = "changed"
 
 // ReviewRecord is a stored record. Author, AuthorOwner and AuthorKind are the writing
 // principal as the store recorded it.
@@ -250,6 +330,7 @@ type reviewRecordData struct {
 	NotReviewed   int              `json:"not_reviewed"`
 	CoverageRate  float64          `json:"coverage_rate"`
 	TerminalState string           `json:"terminal_state"`
+	VerdictV2     *reviewVerdict   `json:"verdict_v2,omitempty"`
 	FindingIDs    []string         `json:"findings"`
 }
 
@@ -485,11 +566,14 @@ func (f ReviewFindingInput) validate() error {
 	return nil
 }
 
-// reviewCoverage builds the manifest: one entry per changed file, in the order given,
-// with the reviewer's report or not_reviewed(not_reported). It refuses a report on a
-// path outside the change, a report twice on one path, and a not_reviewed without a
-// reason.
-func reviewCoverage(changed []string, reports []ReviewCoverage) ([]ReviewCoverage, error) {
+// reviewCoverage builds the manifest: one entry per changed file, in the order given. A
+// file the review classified as unreadable, oversized or excluded is not_reviewed with that
+// reason whatever the reviewer reports, and the reviewer's own report is kept apart as its
+// declared note. A file left as changed takes the reviewer's report, or
+// not_reviewed(not_reported). It refuses a report on a path outside the change, a report
+// twice on one path, a not_reviewed without a reason, and a classification kind outside the
+// closed vocabulary.
+func reviewCoverage(changed []ReviewChangedFile, reports []ReviewCoverage) ([]ReviewCoverage, error) {
 	if len(changed) == 0 || len(changed) > MaxReviewChangedFiles {
 		return nil, fmt.Errorf("%w: a record covers 1 to %d changed files, not %d", ErrInvalid, MaxReviewChangedFiles, len(changed))
 	}
@@ -497,10 +581,10 @@ func reviewCoverage(changed []string, reports []ReviewCoverage) ([]ReviewCoverag
 	for _, c := range reports {
 		reason := strings.TrimSpace(c.Reason)
 		switch _, dup := byPath[c.Path]; {
-		case c.Status != CoverageReviewed && c.Status != CoverageNotReviewed:
-			return nil, fmt.Errorf("%w: coverage status %q", ErrInvalid, c.Status)
 		case dup:
 			return nil, fmt.Errorf("%w: coverage reports %s twice", ErrInvalid, c.Path)
+		case c.Status != CoverageReviewed && c.Status != CoverageNotReviewed:
+			return nil, fmt.Errorf("%w: coverage status %q", ErrInvalid, c.Status)
 		case c.Status == CoverageNotReviewed && reason == "":
 			return nil, fmt.Errorf("%w: %s is not_reviewed without a reason", ErrInvalid, c.Path)
 		}
@@ -511,17 +595,30 @@ func reviewCoverage(changed []string, reports []ReviewCoverage) ([]ReviewCoverag
 	}
 	out := make([]ReviewCoverage, 0, len(changed))
 	inChange := make(map[string]bool, len(changed))
-	for _, p := range changed {
-		if err := validReviewPath("changed file", p); err != nil {
+	for _, f := range changed {
+		if err := validReviewPath("changed file", f.Path); err != nil {
 			return nil, err
 		}
-		if inChange[p] {
-			return nil, fmt.Errorf("%w: changed file %s listed twice", ErrInvalid, p)
+		if inChange[f.Path] {
+			return nil, fmt.Errorf("%w: changed file %s listed twice", ErrInvalid, f.Path)
 		}
-		inChange[p] = true
-		c, ok := byPath[p]
-		if !ok {
-			c = ReviewCoverage{Path: p, Status: CoverageNotReviewed, Reason: ReasonNotReported}
+		inChange[f.Path] = true
+		kind := cmp.Or(f.Kind, KindChanged)
+		if !reviewKinds[kind] {
+			return nil, fmt.Errorf("%w: changed file %s has kind %q", ErrInvalid, f.Path, kind)
+		}
+		c := ReviewCoverage{Path: f.Path}
+		rep, reported := byPath[f.Path]
+		switch {
+		case kind != KindChanged:
+			c.Kind, c.Status, c.Reason = kind, CoverageNotReviewed, kind
+			if reported {
+				c.DeclaredStatus, c.DeclaredReason = rep.Status, rep.Reason
+			}
+		case reported:
+			c.Status, c.Reason = rep.Status, rep.Reason
+		default:
+			c.Status, c.Reason = CoverageNotReviewed, ReasonNotReported
 		}
 		out = append(out, c)
 	}
@@ -533,16 +630,23 @@ func reviewCoverage(changed []string, reports []ReviewCoverage) ([]ReviewCoverag
 	return out, nil
 }
 
-// withCounts derives the counts, the rate and the terminal state from the coverage.
-func (d *reviewRecordData) withCounts() {
+// withCounts derives the counts, the rate, the legacy terminal state and the versioned
+// verdict from the coverage. The versioned verdict can never be clean while a file was not
+// reviewed, and an execution failure is failed whatever the coverage says.
+func (d *reviewRecordData) withCounts(executionFailure string) {
 	d.ChangedFiles, d.Reviewed = len(d.Coverage), 0
+	notReviewed := make([]reviewVerdictNotFile, 0, len(d.Coverage))
 	for _, c := range d.Coverage {
 		if c.Status == CoverageReviewed {
 			d.Reviewed++
+			continue
 		}
+		notReviewed = append(notReviewed, reviewVerdictNotFile{Path: c.Path, Reason: cmp.Or(c.Reason, ReasonNotReported)})
 	}
 	d.NotReviewed = d.ChangedFiles - d.Reviewed
-	d.CoverageRate = float64(d.Reviewed) / float64(d.ChangedFiles)
+	if d.ChangedFiles > 0 {
+		d.CoverageRate = float64(d.Reviewed) / float64(d.ChangedFiles)
+	}
 	switch d.Reviewed {
 	case d.ChangedFiles:
 		d.TerminalState = ReviewComplete
@@ -551,6 +655,18 @@ func (d *reviewRecordData) withCounts() {
 	default:
 		d.TerminalState = ReviewPartial
 	}
+	v := &reviewVerdict{Schema: ReviewVerdictSchema, ChangedFiles: d.ChangedFiles, Reviewed: d.Reviewed, NotReviewed: notReviewed}
+	switch {
+	case executionFailure != "":
+		v.Verdict, v.Reason = ReviewVerdictFailed, "execution failed: "+executionFailure
+	case d.ChangedFiles > 0 && d.Reviewed == d.ChangedFiles && len(notReviewed) == 0:
+		v.Verdict = ReviewVerdictClean
+	case d.ChangedFiles == 0:
+		v.Verdict, v.Reason = ReviewVerdictIncomplete, "no changed file was recorded"
+	default:
+		v.Verdict, v.Reason = ReviewVerdictIncomplete, fmt.Sprintf("%d of %d changed files reviewed", d.Reviewed, d.ChangedFiles)
+	}
+	d.VerdictV2 = v
 }
 
 // RecordReview stores a record and its findings (see ReviewWriter).
@@ -639,12 +755,15 @@ func validateReviewRecord(in ReviewRecordInput) (*reviewRecordData, error) {
 			return nil, err
 		}
 	}
+	if err := validReviewLabel("execution_failure", in.ExecutionFailure, false); err != nil {
+		return nil, err
+	}
 	coverage, err := reviewCoverage(in.ChangedFiles, in.Coverage)
 	if err != nil {
 		return nil, err
 	}
 	d := &reviewRecordData{Lineage: in.Lineage, Change: c, Producer: in.Producer, Sources: in.Sources, Coverage: coverage}
-	d.withCounts()
+	d.withCounts(strings.TrimSpace(in.ExecutionFailure))
 	return d, nil
 }
 

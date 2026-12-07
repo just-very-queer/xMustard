@@ -105,6 +105,11 @@ type outcomeAnalysis struct {
 	FailingTests   []string `json:"failing_tests,omitempty"`
 	Redacted       int      `json:"redacted,omitempty"`
 	TimedOut       bool     `json:"timed_out,omitempty"`
+	// Outcome is the closed pass|fail|unverified verdict of the execution recorded
+	// beside the legacy status (WS-N27). A timed-out step or one whose program could
+	// not start is unverified and never reads as a decisive failure; a row written
+	// before this field derives it from its status and exit code.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // collectedOutput is what to record about one source's redacted, analyzed output.
@@ -179,10 +184,23 @@ func IsRunOutcomeID(id string) bool { return strings.HasPrefix(id, govstore.RunO
 
 // RunOutcomeSummary is one row of the outcome list: the outcome without its analysis.
 type RunOutcomeSummary struct {
-	ID          string `json:"id"`
-	Source      string `json:"source"`
-	Status      string `json:"status"`
-	Failed      bool   `json:"failed"`
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Status string `json:"status"`
+	Failed bool   `json:"failed"`
+	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status. It is
+	// the bare verdict string (the why_failed response carries the full versioned
+	// object), and it is present on every row: a row written before the column existed
+	// reads back derived.
+	VerdictV2 string `json:"verdict_v2"`
+	// Infra failure classification, when one was recorded.
+	InfraReason string `json:"infra_reason,omitempty"`
+	InfraTier   string `json:"infra_tier,omitempty"`
+	// Outcome is the closed pass|fail|unverified verification verdict beside the
+	// legacy status (WS-N27). A timed-out step or one that could not start is
+	// unverified, never a decisive failure; a row written before it existed derives
+	// it from its status and exit code.
+	Outcome     string `json:"outcome,omitempty"`
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	Command     string `json:"command,omitempty"`
 	Tool        string `json:"tool,omitempty"`
@@ -210,11 +228,41 @@ func ListRunOutcomes(ctx context.Context, dataDir, workspaceID string, open bool
 	}
 	out := make([]RunOutcomeSummary, 0, len(recs))
 	for _, o := range recs {
+		// Every row carries a verdict: a row written before the column existed (or an
+		// unclassified one) is derived the same way why_failed derives it. The list's
+		// verdict_v2 is the bare verdict string; the why_failed response carries the
+		// full versioned object.
+		verdict := outcomeVerdict(o)
 		out = append(out, RunOutcomeSummary{ID: o.ID, Source: o.Source, Status: o.Status, Failed: o.Failed,
+			VerdictV2: string(verdict.Verdict), InfraReason: verdictInfraReason(verdict), InfraTier: verdictInfraTier(verdict),
+			Outcome:  storedOutcome(o),
 			ExitCode: o.ExitCode, Command: o.Command, Tool: o.Tool, Principal: o.Principal, HeadSHA: o.HeadSHA,
 			RecordedAt: o.CreatedAt, ResolvedBy: o.ResolvedBy, ResolvedAt: o.ResolvedAt, OutputBytes: o.OutputBytes})
 	}
 	return out, nil
+}
+
+// storedOutcome is an outcome row's closed pass|fail|unverified verdict: the analysis
+// it recorded (WS-N27), else derived from its legacy status. A legacy failed row is a
+// fail whatever its exit code: a signal-killed command has none, so a missing code does
+// not show the command never started.
+func storedOutcome(rec govstore.RunOutcome) string {
+	var a outcomeAnalysis
+	if len(rec.Analysis) > 0 && json.Unmarshal(rec.Analysis, &a) == nil {
+		switch strings.ToLower(strings.TrimSpace(a.Outcome)) {
+		case rustcore.VerificationOutcomePass, rustcore.VerificationOutcomeFail, rustcore.VerificationOutcomeUnverified:
+			return strings.ToLower(strings.TrimSpace(a.Outcome))
+		}
+	}
+	switch rec.Status {
+	case govstore.RunPassed:
+		return rustcore.VerificationOutcomePass
+	case govstore.RunTimedOut:
+		return rustcore.VerificationOutcomeUnverified
+	}
+	// A row with no recorded outcome predates WS-N27. Its missing exit code cannot show
+	// the command never started (a signal kill has none either), so it stays a fail.
+	return rustcore.VerificationOutcomeFail
 }
 
 // DeleteRunOutcome removes one recorded outcome: the admin's answer to a secret the
@@ -275,7 +323,8 @@ func commandOutput(ctx context.Context, cmd *preparedCommand, res *rustcore.Mana
 	status := commandStatus(res)
 	out := analyzedOutput(raw, streamBytes(res.StdoutExcerpt)+streamBytes(res.StderrExcerpt))
 	out.analysis.TimedOut = res.TimedOut
-	out.analysis.Signals = append(statusSignals(status, res.ExitCode, cmd.timeout), out.analysis.Signals...)
+	out.analysis.Outcome = commandOutcome(res)
+	out.analysis.Signals = append(statusSignals(status, out.analysis.Outcome, res.ExitCode, cmd.timeout), out.analysis.Signals...)
 	out.in.Source, out.in.SourceKey = govstore.RunSourceCommand, "command:"+nonce
 	out.in.SubjectKey = commandSubject(cmd.rel, cmd.words)
 	out.in.Status, out.in.ExitCode = status, res.ExitCode
@@ -297,7 +346,11 @@ func streamBytes(excerpt string) int64 {
 	return int64(len(excerpt))
 }
 
-// commandStatus maps the runner's result onto the outcome statuses.
+// commandStatus maps the runner's result onto the legacy outcome statuses. The column
+// is a closed passed|failed|timed_out set that clients read, so it stays as it was; the
+// closed pass|fail|unverified verdict is recorded beside it in the analysis (see
+// commandOutcome), where a step that could not start reads unverified rather than a
+// decisive failure (WS-N27).
 func commandStatus(res *rustcore.ManagedCommandResult) string {
 	switch {
 	case res.TimedOut:
@@ -308,15 +361,42 @@ func commandStatus(res *rustcore.ManagedCommandResult) string {
 	return govstore.RunFailed
 }
 
-// statusSignals names what the status says about a command.
-func statusSignals(status string, exitCode *int, timeout int) []string {
+// commandOutcome is a managed command's closed pass|fail|unverified verdict. The core
+// already reports `unverified` for a timeout or a program that could not start; an
+// older runner result with no recorded outcome derives from its flags, where a timeout
+// is unverified and a failure is a fail (WS-N27).
+func commandOutcome(res *rustcore.ManagedCommandResult) string {
+	return rustcore.NormalizeVerificationOutcome(res.Outcome, res.Success, res.TimedOut, res.ExitCode)
+}
+
+// closedOutcome derives the pass|fail|unverified verdict of an evidence or capture row
+// from its status. A timeout is unverified. A failed row is a fail with or without an
+// exit code: a hook capture supplies none, and its failure (a tool error, failing tests
+// parsed from the output) is decisive. Command rows take the core's own verdict instead
+// (commandOutcome), which is the only source that can say a program never started.
+func closedOutcome(status string) string {
+	switch status {
+	case govstore.RunPassed:
+		return rustcore.VerificationOutcomePass
+	case govstore.RunTimedOut:
+		return rustcore.VerificationOutcomeUnverified
+	}
+	return rustcore.VerificationOutcomeFail
+}
+
+// statusSignals names what the status says about a command. outcome is the core's own
+// verdict (commandOutcome): only it can say a command with no exit code never started,
+// since a signal-killed child has no exit code either.
+func statusSignals(status, outcome string, exitCode *int, timeout int) []string {
 	switch {
 	case status == govstore.RunTimedOut:
 		return []string{fmt.Sprintf("timed out after %ds; the command's process group was terminated", timeout)}
 	case exitCode != nil && *exitCode != 0:
 		return []string{fmt.Sprintf("exited with code %d", *exitCode)}
+	case status == govstore.RunFailed && exitCode == nil && outcome == rustcore.VerificationOutcomeUnverified:
+		return []string{"did not start; the command never produced a decisive result (unverified)"}
 	case status == govstore.RunFailed:
-		return []string{"exited abnormally (no exit code)"}
+		return []string{"exited abnormally (no exit code, as when killed by a signal)"}
 	}
 	return nil
 }
@@ -356,6 +436,7 @@ func evidenceOutput(tail *evidence.Tail) *collectedOutput {
 	out.analysis.FailingTests = boundedStrings(tail.FailingTests, maxOutcomeErrorLines)
 	out.in.SourceKey = "evidence:" + digestHex(tail.Handle)
 	out.in.Status, out.in.ExitCode, out.in.Tool = status, tail.ExitCode, tail.Tool
+	out.analysis.Outcome = closedOutcome(status)
 	out.in.EvidenceHandle, out.in.OutputSHA256 = tail.Handle, tail.RawSHA256
 	return out
 }
@@ -381,6 +462,9 @@ func pastedLogOutput(text string) *collectedOutput {
 	out := analyzedOutput(text, int64(len(text)))
 	out.in.Source, out.in.SourceKey = govstore.RunSourceLog, "log:"+hex.EncodeToString(sum[:])
 	out.in.Status, out.in.OutputSHA256 = govstore.RunFailed, hex.EncodeToString(sum[:])
+	// A pasted log is a failure report the caller chose to explain, not a step the
+	// runner executed: it is a decisive failure with no exit code of its own.
+	out.analysis.Outcome = rustcore.VerificationOutcomeFail
 	return out
 }
 
@@ -431,6 +515,7 @@ func RecordCapturedOutcome(ctx context.Context, dataDir, workspaceID string, c C
 	if c.Failed {
 		out.in.Status = govstore.RunFailed
 	}
+	out.analysis.Outcome = closedOutcome(out.in.Status)
 	_, _, err = storeRunOutcome(ctx, dataDir, workspaceID, out, c.Actor.storeActor(contextRoot(dataDir, workspaceID)))
 	return err
 }
@@ -621,8 +706,10 @@ func explainOutcome(ctx context.Context, dataDir, workspaceID string, rec govsto
 		log.Printf("why_failed: outcome %s has an unreadable analysis: %v", rec.ID, err)
 	}
 	root := contextRoot(dataDir, workspaceID)
+	verdict := outcomeVerdict(rec)
 	exp := &FailureExplanation{
-		RunID: rec.ID, Failed: rec.Failed, Status: rec.Status, ExitCode: rec.ExitCode,
+		RunID: rec.ID, Failed: rec.Failed, Status: rec.Status, VerdictV2: &verdict, ExitCode: rec.ExitCode,
+		Outcome: storedOutcome(rec),
 		Signals: nonNil(a.Signals), ErrorLines: nonNil(a.ErrorLines), ChangedFiles: nonNil(changed),
 		GeneratedAt: nowUTC(), Source: rec.Source, Command: rec.Command, Cwd: rec.Cwd, TimedOut: a.TimedOut,
 		FailingTests: a.FailingTests, EvidenceHandle: rec.EvidenceHandle, RecordedAt: rec.CreatedAt,
@@ -693,6 +780,9 @@ func recentRunOutcomes(ctx context.Context, dataDir, workspaceID string) ([]govs
 
 // storeRunOutcome records out with its analysis, which it keeps typed until here.
 func storeRunOutcome(ctx context.Context, dataDir, workspaceID string, out *collectedOutput, actor govstore.Actor) (govstore.RunOutcome, bool, error) {
+	// The verdict is derived here, once, from the finalized status, exit code and
+	// analyzed output, and stored beside them (WS-N26).
+	classifiedOutcome(out)
 	analysis, err := json.Marshal(out.analysis)
 	if err != nil {
 		return govstore.RunOutcome{}, false, err

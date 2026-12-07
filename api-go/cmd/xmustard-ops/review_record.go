@@ -75,11 +75,12 @@ func readBounded(path string, limit int64) ([]byte, error) {
 // holds at most 50 findings, and a record at most 500.
 func runReviewRecord(e opsEnv, workspaceID string, args []string) int {
 	usage := "usage: xmustard-ops review record <workspace_id> --base REF [--head REF] [--findings FILE]... [--evidence HANDLE]... " +
-		"[--coverage FILE] [--lineage NAME] [--producer agent|ocr|human] [--token-file PATH] [--data-dir DIR]"
+		"[--coverage FILE] [--execution-failure TEXT] [--lineage NAME] [--producer agent|ocr|human] [--token-file PATH] [--data-dir DIR]"
 	fs, rf := e.reviewFlagSet("record")
 	base := fs.String("base", "", "the ref the change merges into (required)")
 	head := fs.String("head", "HEAD", "the head of the reviewed change")
 	coverage := fs.String("coverage", "", "coverage JSON: [{path, status: reviewed|not_reviewed, reason}]")
+	failure := fs.String("execution-failure", "", "record that the review's execution failed (the verdict is failed); the text is the reason")
 	lineage := fs.String("lineage", "", "the change's lineage (default: <base>@<merge base>:<head branch>; "+
 		"required when --head is not a branch)")
 	producer := fs.String("producer", "agent", "who produced the findings: agent, ocr or human (human needs a token of kind human)")
@@ -93,7 +94,8 @@ func runReviewRecord(e opsEnv, workspaceID string, args []string) int {
 	if err != nil {
 		return e.fail(err)
 	}
-	sub := workspaceops.ReviewSubmission{BaseRef: *base, HeadRef: *head, Lineage: *lineage, Producer: *producer}
+	sub := workspaceops.ReviewSubmission{BaseRef: *base, HeadRef: *head, Lineage: *lineage, Producer: *producer,
+		ExecutionFailure: *failure}
 	// findingsFrom reads a findings file, or an evidence handle as the token's principal.
 	inputs := make([][2]string, 0, len(files)+len(handles))
 	for _, f := range files {

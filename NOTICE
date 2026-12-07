@@ -66,6 +66,12 @@ option. It ships no NOTICE file and is a dependency of signal-hook, not a transl
 
 Design references (ideas only; no code, text or tests are copied from them):
 
+  SWE-bench (https://github.com/SWE-bench/SWE-bench), licensed under the MIT License.
+  Its harness informed the post-hoc, read-only infrastructure-failure classification
+  and the rule that a classification never changes the scoring denominator
+  (api-go/internal/runverdict, WS-N26). No code, text, prompts or fixtures are
+  copied, and it is not an xMustard runtime dependency.
+
   ContextBench (https://github.com/EuniAI/ContextBench), licensed under the Apache
   License, Version 2.0. Its published metric ladder — file, symbol, span (byte-interval
   intersection) and EditLoc (gold-patch lines), with coverage and precision at a top-k

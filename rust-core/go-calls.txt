@@ -20,6 +20,7 @@ called changetrack index
 called changetrack lineage
 called changetrack working-changes
 called explain-path
+called goal approve
 called goal context
 called goal create
 called goal get

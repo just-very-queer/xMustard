@@ -5,14 +5,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
+)
+
+// Verification outcomes (WS-N27, OQ-N27 default): a required step's result is
+// pass only when its command exited zero. A fail is decisive; an unverified step
+// (timed out, could not start, missing or unreadable evidence) never counts as a
+// pass and never promotes. An absent outcome on an older record reads as
+// unverified, never pass.
+const (
+	VerificationOutcomePass       = "pass"
+	VerificationOutcomeFail       = "fail"
+	VerificationOutcomeUnverified = "unverified"
 )
 
 type VerificationCommandResult struct {
-	Command       string `json:"command"`
-	Cwd           string `json:"cwd"`
-	ExitCode      *int   `json:"exit_code"`
-	Success       bool   `json:"success"`
-	TimedOut      bool   `json:"timed_out"`
+	Command  string `json:"command"`
+	Cwd      string `json:"cwd"`
+	ExitCode *int   `json:"exit_code"`
+	Success  bool   `json:"success"`
+	TimedOut bool   `json:"timed_out"`
+	// Outcome is the closed pass|fail|unverified verdict. Empty on a record
+	// written before WS-N27; NormalizeVerificationOutcome then derives it from the
+	// success flag, and a timeout always reads unverified, never pass.
+	Outcome       string `json:"outcome,omitempty"`
 	DurationMS    int64  `json:"duration_ms"`
 	StdoutExcerpt string `json:"stdout_excerpt"`
 	StderrExcerpt string `json:"stderr_excerpt"`
@@ -46,21 +62,60 @@ type VerificationChecklistResult struct {
 }
 
 type VerificationProfileResult struct {
-	ProfileID             string                        `json:"profile_id"`
-	WorkspaceID           string                        `json:"workspace_id"`
-	ExecutionID           string                        `json:"execution_id"`
-	ProfileName           string                        `json:"profile_name"`
-	IssueID               *string                       `json:"issue_id,omitempty"`
-	RunID                 *string                       `json:"run_id,omitempty"`
-	Attempts              []VerificationCommandResult   `json:"attempts"`
-	AttemptCount          int                           `json:"attempt_count"`
-	Success               bool                          `json:"success"`
+	ProfileID    string                      `json:"profile_id"`
+	WorkspaceID  string                      `json:"workspace_id"`
+	ExecutionID  string                      `json:"execution_id"`
+	ProfileName  string                      `json:"profile_name"`
+	IssueID      *string                     `json:"issue_id,omitempty"`
+	RunID        *string                     `json:"run_id,omitempty"`
+	Attempts     []VerificationCommandResult `json:"attempts"`
+	AttemptCount int                         `json:"attempt_count"`
+	Success      bool                        `json:"success"`
+	// Outcome is the profile's closed pass|fail|unverified verdict, the fold of
+	// every required step (unverified outranks fail so a timeout never reads as a
+	// decisive failure). Empty on older records; normalized as unverified.
+	Outcome               string                        `json:"outcome,omitempty"`
 	CoverageCommandResult *VerificationCommandResult    `json:"coverage_command_result"`
 	CoverageResult        *CoverageResult               `json:"coverage_result"`
 	ChecklistResults      []VerificationChecklistResult `json:"checklist_results"`
 	Confidence            string                        `json:"confidence"`
 	CoverageReportPath    *string                       `json:"coverage_report_path"`
 	CreatedAt             string                        `json:"created_at"`
+}
+
+// NormalizeVerificationOutcome maps a stored outcome to the closed vocabulary. A
+// known outcome passes through, with a timeout demoted to unverified. A record with
+// no outcome derives it from its flags, because a preserved older record that
+// recorded a zero exit is positive evidence that step ran: success at no exit code or
+// with a zero exit is a pass, and any recorded failure is a fail. A failure with no
+// exit code is a fail too: a child killed by a signal (a crash, the OOM killer) has no
+// exit code, so a missing code does not show the step never started. Only the runner
+// says that, by recording `unverified` itself, which passes through above. A timeout
+// always reads unverified regardless. An unknown string is never a pass.
+func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool, exitCode *int) string {
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case VerificationOutcomePass:
+		if timedOut {
+			return VerificationOutcomeUnverified
+		}
+		return VerificationOutcomePass
+	case VerificationOutcomeFail:
+		return VerificationOutcomeFail
+	case VerificationOutcomeUnverified:
+		return VerificationOutcomeUnverified
+	case "":
+		// No recorded outcome: derive it from the result flags below.
+	default:
+		// an unknown string is not a pass
+		return VerificationOutcomeUnverified
+	}
+	if timedOut {
+		return VerificationOutcomeUnverified
+	}
+	if success {
+		return VerificationOutcomePass
+	}
+	return VerificationOutcomeFail
 }
 
 func RunVerificationCommand(ctx context.Context, workspaceRoot string, timeoutSeconds int, command string) (*VerificationCommandResult, error) {

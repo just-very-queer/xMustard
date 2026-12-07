@@ -58,20 +58,20 @@ func init() {
 // reviewProbeInput is record i: its lineage, its head (one per record, plus the head the
 // reopen probe records at again) and n findings spread over the files.
 func reviewProbeInput(i, n int) ReviewRecordInput {
-	files := make([]string, reviewProbeFiles)
+	files := make([]ReviewChangedFile, reviewProbeFiles)
 	for j := range files {
-		files[j] = fmt.Sprintf("pkg%d/file%03d.go", j%20, j)
+		files[j] = ReviewChangedFile{Path: fmt.Sprintf("pkg%d/file%03d.go", j%20, j), Kind: KindChanged}
 	}
 	in := ReviewRecordInput{WorkspaceID: "ws1", Lineage: fmt.Sprintf("main@mb%02d", i%reviewProbeLineages),
 		Change: ReviewChange{Repository: "/repo", BaseRef: "main", MergeBase: fmt.Sprintf("mb%02d", i%reviewProbeLineages),
 			Head: "h" + strconv.Itoa(i), DiffSHA256: fmt.Sprintf("%064d", i), DiffBytes: 1 << 20},
 		ChangedFiles: files, Producer: "agent", Coverage: make([]ReviewCoverage, 0, len(files))}
 	for _, f := range files {
-		in.Coverage = append(in.Coverage, ReviewCoverage{Path: f, Status: CoverageReviewed})
+		in.Coverage = append(in.Coverage, ReviewCoverage{Path: f.Path, Status: CoverageReviewed})
 	}
 	for j := range n {
 		start := (j/reviewProbeFiles)*10 + 1
-		in.Findings = append(in.Findings, ReviewFindingInput{Path: files[j%reviewProbeFiles], StartLine: start, EndLine: start + 2,
+		in.Findings = append(in.Findings, ReviewFindingInput{Path: files[j%reviewProbeFiles].Path, StartLine: start, EndLine: start + 2,
 			Side: "new", AnchorStatus: "exact_new", Category: "bug", Severity: "medium", Support: "supported",
 			Checks:       ReviewChecks{CodePresent: "yes", InChangedHunk: "yes", InScope: "yes", SymbolResolved: "unknown"},
 			Content:      fmt.Sprintf("finding %d of record %d: the error from Close is dropped on this path", j, i),

@@ -124,10 +124,48 @@ var ErrBadRef = errors.New("not a revision")
 // MaxRefLen bounds a revision expression.
 const MaxRefLen = 256
 
-// ReviewDiffArgs is the review diff from one commit to another.
+// ReviewDiffArgs is the review diff from one commit to another: a tree-to-tree diff
+// between the two commits. A merge commit among them is never rendered as a merge (that
+// is a commit-walk rendering, which `--diff-merges` controls), so the bytes depend on
+// neither the repository's diff.diffMerges nor whether a commit is a merge. What the
+// review shows of a merge head is the whole change from the merge base, which is what
+// merging that head would bring; its own resolution against its first parent is a
+// different, narrower diff.
 func ReviewDiffArgs(from, to string) []string {
 	args := append([]string{"diff"}, ReviewFlags...)
 	return append(args, "--end-of-options", from, to, "--")
+}
+
+// ChangedFilesArgs lists the files one commit differs from another in, NUL-separated and
+// unrenamed (a rename counts both paths). It is the same tree-to-tree diff the review
+// digests, so a merge head's listing is the whole change from the merge base.
+func ChangedFilesArgs(from, to string) []string {
+	return []string{"diff", "--name-only", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+		"--no-relative", "--ignore-submodules=none", "--end-of-options", from, to, "--"}
+}
+
+// ChangedEntriesArgs lists the files one commit differs from another in, with their old and
+// new modes: the raw format `:<oldmode> <newmode> <oldoid> <newoid> <status>` and the path,
+// NUL-separated, unrenamed, from the same tree-to-tree diff. A mode of 000000 marks a file
+// added (no old blob) or deleted (no new blob).
+func ChangedEntriesArgs(from, to string) []string {
+	return []string{"diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+		"--no-relative", "--ignore-submodules=none", "--end-of-options", from, to, "--"}
+}
+
+// Object is what Git knows about one object id: its type and, for a blob, its size.
+type Object struct {
+	Type string
+	Size int64
+}
+
+// ObjectArgs is `git cat-file --batch-check`, which answers one object id per line with
+// "<oid> <type> <size>", a type without a size for anything but a blob, and
+// "<oid> missing" for an id the repository does not hold. A corrupt object reads as
+// missing with an error on stderr (Git's batch mode keeps going past it), so a caller that
+// must tell absent from corrupt reads the count of answers it got.
+func ObjectArgs() []string {
+	return []string{"cat-file", "--batch-check"}
 }
 
 // Env is the environment of a Git child: this process's, less the scrubbed variables,

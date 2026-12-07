@@ -45,7 +45,7 @@ func TestMigrationUpgradesV4FileToCollectionMembers(t *testing.T) {
 	}
 	defer s.Close()
 	info, err := s.SchemaInfo(ctx)
-	if err != nil || info.Version != 5 {
+	if err != nil || info.Version != LatestSchemaVersion() {
 		t.Fatalf("schema after upgrade = %+v, %v", info, err)
 	}
 	if n := countRows(t, s, "SELECT count(*) FROM schema_migrations"); n != len(all) {

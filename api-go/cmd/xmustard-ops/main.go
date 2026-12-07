@@ -26,7 +26,7 @@ func (s *stringSliceFlag) Set(value string) error {
 func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
-		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|semantic|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored> ...")
+		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|semantic|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored|goal> ...")
 	}
 	if run, ok := approvalCommands[args[0]]; ok { // the human-approval surface (approval.go)
 		os.Exit(run(defaultOpsEnv(), args[1:]))
@@ -36,6 +36,9 @@ func main() {
 	}
 	if run, ok := governanceCommands[args[0]]; ok { // memory policy, tiers and guidance (policy.go, guidance.go)
 		os.Exit(run(defaultOpsEnv(), args[1:]))
+	}
+	if args[0] == "goal" { // goal human approval (goal.go, WS-N27)
+		os.Exit(runGoalCommands(defaultOpsEnv(), args[1:]))
 	}
 	if run, ok := semanticCommands[args[0]]; ok { // the opt-in intent lane's switch and notice (semantic.go)
 		os.Exit(run(defaultOpsEnv(), args[1:]))
@@ -66,7 +69,7 @@ func main() {
 	case "status", "is-ignored":
 		os.Exit(runRepositoryPathCommand(args[1:]))
 	default:
-		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|semantic|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored> ...")
+		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|semantic|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored|goal> ...")
 	}
 }
 

@@ -14,9 +14,12 @@ import (
 func rustCoreBin(t *testing.T) string {
 	t.Helper()
 	if override := os.Getenv("XMUSTARD_CORE_BIN"); override != "" {
-		if _, err := os.Stat(override); err == nil {
-			return override
+		// An explicit override is an instruction to run these tests: a missing
+		// binary is a failure, not a quiet skip that hides them (WS-N27 review).
+		if _, err := os.Stat(override); err != nil {
+			t.Fatalf("XMUSTARD_CORE_BIN=%s does not exist: build the core or unset it", override)
 		}
+		return override
 	}
 	// Package dir is api-go/internal/workspaceops; repo root is three up.
 	candidate := filepath.Join("..", "..", "..", "rust-core", "target", "release", "xmustard-core")

@@ -32,7 +32,11 @@ func renderGateTable() string {
 		if method == "" {
 			method = "ANY"
 		}
-		b.WriteString("| `" + method + " " + patternPath(pattern) + "` | " + profile + " | " + g.Role + " | " + ro + " | " + g.Tool + " | " + g.Note + " |\n")
+		role := g.Role
+		if len(g.AnyRole) > 0 {
+			role = strings.Join(append([]string{g.Role}, g.AnyRole...), " or ")
+		}
+		b.WriteString("| `" + method + " " + patternPath(pattern) + "` | " + profile + " | " + role + " | " + ro + " | " + g.Tool + " | " + g.Note + " |\n")
 	}
 	return b.String()
 }

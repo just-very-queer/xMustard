@@ -237,6 +237,16 @@ type ctxKey string
 
 const principalCtxKey ctxKey = "principal"
 
+// bearerTokenCtxKey holds the raw bearer token the caller authenticated with, so a
+// handler that must re-prove the caller's credential to another component (the
+// core's independent goal-approval check, WS-N27) can pass it through.
+const bearerTokenCtxKey ctxKey = "bearer-token"
+
+func bearerTokenFromContext(ctx context.Context) string {
+	token, _ := ctx.Value(bearerTokenCtxKey).(string)
+	return token
+}
+
 func principalFromContext(ctx context.Context) *workspaceops.Principal {
 	p, _ := ctx.Value(principalCtxKey).(*workspaceops.Principal)
 	return p
@@ -599,7 +609,13 @@ func authMiddleware(c serverConfig, next http.Handler) http.Handler {
 				"reason": "delegation_refused"})
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey, principal)))
+		ctx := context.WithValue(r.Context(), principalCtxKey, principal)
+		if token != "" {
+			// Keep the caller's credential for a component that re-proves it (the
+			// core authenticates a goal approval against the same token store).
+			ctx = context.WithValue(ctx, bearerTokenCtxKey, token)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

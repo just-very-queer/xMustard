@@ -653,6 +653,8 @@ export type VerificationCommandResult = {
   exit_code?: number | null
   success: boolean
   timed_out: boolean
+  /** Closed pass|fail|unverified verdict (WS-N27); absent on records written before it. */
+  outcome?: 'pass' | 'fail' | 'unverified'
   duration_ms: number
   stdout_excerpt: string
   stderr_excerpt: string
@@ -677,6 +679,8 @@ export type VerificationProfileExecutionResult = {
   attempts: VerificationCommandResult[]
   attempt_count: number
   success: boolean
+  /** Closed pass|fail|unverified verdict (WS-N27); absent on older records. */
+  outcome?: 'pass' | 'fail' | 'unverified'
   coverage_command_result?: VerificationCommandResult | null
   coverage_result?: CoverageResult | null
   checklist_results: VerificationChecklistResult[]
@@ -1503,10 +1507,20 @@ export type GoalEvidence = {
   created_at?: string
 }
 
+export type GoalApproval = {
+  approver: string
+  owner?: string
+  assurance?: string
+  note?: string
+  at?: string
+}
+
 export type GoalIterationRecord = {
   iteration_id: string
   goal_id: string
   role?: string
+  /** The principal that appended it; a human approver must be a different one. */
+  author?: string
   summary: string
   outcome?: string
   runtime?: string
@@ -1521,6 +1535,8 @@ export type GoalRecord = {
   workspace_id: string
   title: string
   objective: string
+  /** The principal that created it; a human approver must be a different one. */
+  created_by?: string
   status: GoalStatus
   acceptance_criteria?: string[]
   current_tranche?: string
@@ -1530,6 +1546,12 @@ export type GoalRecord = {
   runtime_preference?: 'manual' | 'codex' | 'opencode' | string
   preferred_model?: string
   resumption_notes?: string
+  /** pass | fail | unverified (WS-N27); unverified never counts as a pass. */
+  verification_status?: string
+  /** Set when a `complete` request was refused: the status did not take effect. */
+  withheld?: boolean
+  /** Human approvers' decisions, the only approval basis; evidence never is. */
+  approvals?: GoalApproval[]
   evidence?: GoalEvidence[]
   created_at: string
   updated_at: string
@@ -1562,4 +1584,7 @@ export type GoalIterationAppendRequest = {
 export type GoalStatusUpdateRequest = {
   status: GoalStatus
   verification_skipped_reason?: string
+  /** Honoured only for an authenticated human approver; completes a skipped goal. */
+  human_approved?: boolean
+  approval_note?: string
 }

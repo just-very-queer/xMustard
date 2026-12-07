@@ -90,7 +90,7 @@ A token carries a role spec: one role, or several joined with `+`.
 | `reader` | read routes and the read tools (`ground`, `recall`, `search`, `explain`, `impact`, `diagnostics`, and `why_failed` reading a run or outcome by id) |
 | `proposer` | reader, plus `remember`, `why_failed` with a `log` or `evidence_handle` (records a run-independent outcome; never runs anything), editing memory it authored, platform writes, and registering a git work tree under `XMUSTARD_REGISTER_ROOTS` ([Workspace registration](#workspace-registration)) |
 | `verifier` | reader, plus `verify` |
-| `human-approver` | reader, plus policy changes and approvals (workspace policy, security acceptance criteria and dispositions, run-plan approve/reject, run accept); with a token of kind `human`, the `xmustard-ops` approval commands ([Human approvals](#human-approvals-ws-57)) |
+| `human-approver` | reader, plus policy changes and approvals (workspace policy, security acceptance criteria and dispositions, run-plan approve/reject, run accept, and a goal approval on `PATCH …/goals/{goal_id}/status`); with a token of kind `human`, the `xmustard-ops` approval commands and `xmustard-ops goal approve` ([Human approvals](#human-approvals-ws-57)) |
 | `indexer` | reader, plus `POST /api/workspaces/{id}/index` (rebaseline) |
 | `admin` | every role, plus token administration, settings, providers, Postgres bootstrap, integration credentials, verification-profile definitions, terminals, registering any directory as a workspace and, only where the operator enabled command mode, `why_failed` with a `command` ([Commands why_failed runs](#commands-why_failed-runs-ws-21)) |
 
@@ -860,7 +860,18 @@ curl -H "Authorization: Bearer $ADMIN" \
 `presence_only` is optional. A presence-only token is accepted only when typed at the
 `xmustard-ops` prompt: the API refuses it as a bearer token (`401
 presence_only_token`), and `xmustard-ops` refuses it from a file or the environment.
-Both refusals are audited.
+Both refusals are audited. `xmustard-ops goal approve` hands the token to the core on
+standard input, never through a temp file, so a same-user agent process cannot read it
+from the system temp dir and a crash cannot leave it there.
+
+A refused goal approval on `PATCH …/goals/{goal_id}/status` is written to the auth
+audit log as an `approval_denied` event. It has its own throttle bucket beside
+`denied`: each audit file keeps at most one event of each action a second per API
+process (an `xmustard-ops` invocation is its own process), and the
+next event counts those suppressed. A flood of plain denials therefore cannot hide a
+refused approval. Because the refusal is reachable without a credential, a flood of
+refused approvals cannot rewrite the file per request or push the human's approvals
+out of the capped log either.
 
 **The CLI.** `xmustard-ops` reads the approver's token from `--token-file`, then from
 `XMUSTARD_APPROVER_TOKEN`, and otherwise prompts at the terminal with echo off.
@@ -904,7 +915,16 @@ themselves (`xmustard-ops review record|show|triage`) exist only in builds with 
 `triage` the verifier or human-approver role, the author of a finding can mark it
 `fixed` or `wont_fix` but never confirm or dismiss it, and only a distinct principal's
 `confirm` corroborates. Secrets are redacted from a finding's text, quoted code and
-notes before it is stored. A review record is evidence; it never approves a change.
+notes before it is stored. The review classifies every changed path itself before the
+reviewer's report is read: a secret path or a submodule is `not_reviewed(excluded)`, a
+blob that is missing, corrupt or not a file is `not_reviewed(unreadable)`, and a blob over
+8 MiB is `not_reviewed(oversized)`, whatever the reviewer claims, so a reviewer cannot
+shrink the denominator or launder such a file into a `reviewed` one. A record carries a
+versioned `verdict_v2` (`clean|incomplete|failed`) that is `clean` only when every changed
+file was reviewed, and a merge head is reviewed as the whole tree-to-tree change from the
+merge base. A deleted secret path or submodule is excluded too, since the diff that removes
+it shows the secret, and an unreadable head blob fails the sealed diff, so no record is
+stored rather than a clean one. A review record is evidence; it never approves a change.
 The review-run orchestrator (`xmustard-ops review plan`, WS-N11) also exists only under
 the tag: it reads the change through the hardened diff policy and adds no model call and
 no network. It adds no process beyond the hardened git calls that `review approve` and
@@ -1509,7 +1529,7 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `GET /api/workspaces/{workspace_id}/goals/{goal_id}/context` | platform | reader | served |  |  |
 | `POST /api/workspaces/{workspace_id}/goals/{goal_id}/iterations` | platform | proposer | refused |  |  |
 | `GET /api/workspaces/{workspace_id}/goals/{goal_id}/ledger` | platform | reader | served |  |  |
-| `PATCH /api/workspaces/{workspace_id}/goals/{goal_id}/status` | platform | proposer | refused |  |  |
+| `PATCH /api/workspaces/{workspace_id}/goals/{goal_id}/status` | platform | proposer or human-approver | refused |  | sets a status; a human approval completes a skipped goal |
 | `GET /api/workspaces/{workspace_id}/guidance` | platform | reader | served |  |  |
 | `POST /api/workspaces/{workspace_id}/guidance/customize` | platform | proposer | refused |  |  |
 | `POST /api/workspaces/{workspace_id}/guidance/starters` | platform | proposer | refused |  | writes files into the repository |

@@ -188,7 +188,11 @@ func RunIssueVerificationProfile(
 	}
 
 	issue := snapshot.Issues[issueIndex]
-	if result.Success {
+	// Only a decisive pass feeds the issue-level signal (WS-N27). An `unverified`
+	// profile (a timed-out step, a step that could not start, a missing coverage
+	// report) has success true on the wire, so reading Success alone would record
+	// the command under TestsPassed as if it ran green.
+	if verificationOutcomePassed(result) {
 		issue.TestsPassed = appendUnique(issue.TestsPassed, profile.TestCommand)
 	}
 	if result.CoverageReportPath != nil && *result.CoverageReportPath != "" {
@@ -227,11 +231,12 @@ func RunIssueVerificationProfile(
 	}
 
 	if err := appendActivity(dataDir, workspaceID, issueID, runID, "verification.profile_run",
-		fmt.Sprintf("Ran verification profile %s (%s)", profile.Name, map[bool]string{true: "passed", false: "failed"}[result.Success]),
+		fmt.Sprintf("Ran verification profile %s (%s)", profile.Name, verificationOutcomeLabel(result)),
 		map[string]any{
 			"profile_id":           profile.ProfileID,
 			"attempt_count":        result.AttemptCount,
 			"success":              result.Success,
+			"outcome":              verificationOutcome(result),
 			"confidence":           result.Confidence,
 			"checklist_results":    result.ChecklistResults,
 			"coverage_report_path": result.CoverageReportPath,
@@ -307,17 +312,25 @@ func saveVerificationProfileHistory(dataDir string, workspaceID string, items []
 
 func buildVerificationChecklistResults(profile verificationProfileRecord, result *rustcore.VerificationProfileResult) []rustcore.VerificationChecklistResult {
 	coverageAvailable := result.CoverageResult != nil || (result.CoverageCommandResult != nil && result.CoverageCommandResult.Success)
+	// A checklist item is passed only for a decisive pass (WS-N27). An `unverified`
+	// profile (a timed-out step, one that could not start, a missing coverage
+	// report) keeps success true on the wire, so reading it alone would report a
+	// clean pass for a step that never proved anything.
+	passed := verificationOutcomePassed(result)
 	results := []rustcore.VerificationChecklistResult{
 		{
 			ItemID: "system:test-command",
 			Title:  "Verification command passes",
 			Kind:   "system",
-			Passed: result.Success,
+			Passed: passed,
 		},
 	}
 	if len(result.Attempts) > 0 {
-		if result.Success {
+		if passed {
 			details := "Latest verification attempt succeeded."
+			results[0].Details = &details
+		} else if verificationOutcome(result) == rustcore.VerificationOutcomeUnverified {
+			details := "Verification is unverified (a step timed out, could not start, or its required artifact is missing); it is not a pass."
 			results[0].Details = &details
 		} else if latest := result.Attempts[len(result.Attempts)-1]; latest.StderrExcerpt != "" {
 			details := latest.StderrExcerpt
@@ -344,24 +357,28 @@ func buildVerificationChecklistResults(profile verificationProfileRecord, result
 		})
 	}
 	for idx, item := range profile.ChecklistItems {
-		passed := result.Success
+		itemPassed := passed
 		detailText := "Verification completed successfully."
 		if containsCoverageWord(item) {
-			passed = coverageAvailable
+			itemPassed = coverageAvailable
 			if coverageAvailable {
 				detailText = "Coverage data was captured."
 			} else {
 				detailText = "Coverage data is still missing."
 			}
-		} else if !passed {
-			detailText = "Verification did not complete cleanly."
+		} else if !itemPassed {
+			if verificationOutcome(result) == rustcore.VerificationOutcomeUnverified {
+				detailText = "Verification is unverified; it did not complete cleanly."
+			} else {
+				detailText = "Verification did not complete cleanly."
+			}
 		}
 		details := detailText
 		results = append(results, rustcore.VerificationChecklistResult{
 			ItemID:  fmt.Sprintf("custom:%d", idx+1),
 			Title:   item,
 			Kind:    "custom",
-			Passed:  passed,
+			Passed:  itemPassed,
 			Details: &details,
 		})
 	}
@@ -369,7 +386,7 @@ func buildVerificationChecklistResults(profile verificationProfileRecord, result
 }
 
 func scoreVerificationResultConfidence(result *rustcore.VerificationProfileResult) string {
-	if !result.Success {
+	if !verificationOutcomePassed(result) {
 		return "low"
 	}
 	for _, item := range result.ChecklistResults {
@@ -381,6 +398,38 @@ func scoreVerificationResultConfidence(result *rustcore.VerificationProfileResul
 		return "high"
 	}
 	return "medium"
+}
+
+// verificationOutcome is a profile result's closed pass|fail|unverified verdict: the
+// recorded outcome when there is one, else derived from its success flag, with a
+// timeout always reading unverified (WS-N27; see rustcore.NormalizeVerificationOutcome).
+func verificationOutcome(result *rustcore.VerificationProfileResult) string {
+	var exitCode *int
+	if latest := lastVerificationAttempt(*result); latest != nil {
+		exitCode = latest.ExitCode
+	}
+	return rustcore.NormalizeVerificationOutcome(result.Outcome, result.Success, profileTimedOut(*result), exitCode)
+}
+
+// verificationOutcomePassed reports whether a profile result is a decisive pass, the
+// only outcome that may feed the issue-level signal (TestsPassed, the checklist and the
+// confidence score). An older record with no outcome derives it from its success flag.
+func verificationOutcomePassed(result *rustcore.VerificationProfileResult) bool {
+	return verificationOutcome(result) == rustcore.VerificationOutcomePass
+}
+
+// verificationOutcomeLabel is the word the profile_run activity summary uses: a pass is
+// "passed", a decisive failure "failed", anything else (a timeout, a step that could not
+// start, a missing coverage report) "unverified".
+func verificationOutcomeLabel(result *rustcore.VerificationProfileResult) string {
+	switch verificationOutcome(result) {
+	case rustcore.VerificationOutcomePass:
+		return "passed"
+	case rustcore.VerificationOutcomeFail:
+		return "failed"
+	default:
+		return "unverified"
+	}
 }
 
 func containsCoverageWord(value string) bool {

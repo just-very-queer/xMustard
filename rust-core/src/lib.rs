@@ -4,6 +4,7 @@
 //! Memory safety is compiler-enforced for the whole crate.
 #![forbid(unsafe_code)]
 
+pub mod approvers;
 pub mod changetrack;
 pub mod childenv;
 pub mod cursorhook;

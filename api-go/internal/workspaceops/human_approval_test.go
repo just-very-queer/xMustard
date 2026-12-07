@@ -83,9 +83,7 @@ func TestAuthorizeHumanApproverFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deniedThrottleMu.Lock() // the process-global denied-event throttle: order-independent
-	lastDeniedWrite, deniedSuppressed = time.Time{}, 0
-	deniedThrottleMu.Unlock()
+	resetAuditThrottle() // the process-global refusal throttle: order-independent
 	// the assurance belongs to the token: an ordinary token is advisory even when typed,
 	// a presence-only one is user presence and only when typed
 	for _, tc := range []struct{ raw, source, label string }{

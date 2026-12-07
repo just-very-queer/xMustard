@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"xmustard/api-go/internal/runverdict"
 )
 
 // Regression tests for the round-3 review: the oracle must see setup's absolute paths
@@ -149,6 +151,9 @@ func TestUnrunnableOracleIsFlagged(t *testing.T) {
 	}
 	if r := readRecords(t, out)[0]; r.Status != StatusCompleted || r.Resolved || r.Oracle.ExitCode != 127 {
 		t.Fatalf("status %s resolved %v oracle %+v", r.Status, r.Resolved, r.Oracle)
+	} else if r.VerdictV2 == nil || r.VerdictV2.Verdict != runverdict.Failed {
+		// An oracle that never ran assessed nothing: the record's verdict is not clean.
+		t.Fatalf("an unrunnable oracle must not read clean: %+v", r.VerdictV2)
 	}
 	if rep := buildReportFromDir(t, out); !hasWarning(rep, "exited 127") {
 		t.Fatalf("warnings %v", rep.Warnings)

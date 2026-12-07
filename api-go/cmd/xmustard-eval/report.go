@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"xmustard/api-go/internal/runverdict"
 	"xmustard/api-go/internal/workspaceops"
 )
 
@@ -61,19 +62,26 @@ type Report struct {
 	Arms          []string        `json:"arms"`
 	Threshold     ThresholdConfig `json:"threshold"`
 	Counts        map[string]int  `json:"counts"`
-	Warnings      []string        `json:"warnings,omitempty"`
-	ArmSummaries  []ArmSummary    `json:"arm_summaries"`
-	TaskMedians   []TaskArmMedian `json:"task_medians"`
-	Comparisons   []Comparison    `json:"comparisons"`
-	ByClass       []ClassSummary  `json:"by_class"`
-	Memory        []MemorySummary `json:"memory_lifecycle,omitempty"`
+	// Verdicts counts every run by its canonical verdict_v2 (WS-N26). Runs is the number
+	// classified, which is every run in the set; DenominatorCounted is the number the
+	// paired statistics count, and it is decided by the legacy status alone.
+	Verdicts     VerdictCounts   `json:"verdicts"`
+	Warnings     []string        `json:"warnings,omitempty"`
+	ArmSummaries []ArmSummary    `json:"arm_summaries"`
+	TaskMedians  []TaskArmMedian `json:"task_medians"`
+	Comparisons  []Comparison    `json:"comparisons"`
+	ByClass      []ClassSummary  `json:"by_class"`
+	Memory       []MemorySummary `json:"memory_lifecycle,omitempty"`
 	// GoldHeadlines has one line per lane, then per (lane, engine, granularity): the
 	// engine lane scores code gold and the memory lane scores the task's seeded memories
 	// from the run's recall deliveries, and they never combine into a single
 	// self-referential score.
 	GoldHeadlines []GoldHeadline    `json:"gold_headlines,omitempty"`
 	NotCompleted  []NotCompletedRun `json:"not_completed"`
-	RSSGate       RSSGateSummary    `json:"rss_gate"`
+	// InfraFailures is the post-hoc infrastructure classification. It never changes a
+	// count above: every id it names is still counted by its legacy status.
+	InfraFailures InfraFailures  `json:"infra_failures"`
+	RSSGate       RSSGateSummary `json:"rss_gate"`
 	// WS-N31 provenance. Dataset is the manifest's block with the run placed in its
 	// decontamination window and the comparability verdict computed; a legacy result
 	// (no dataset version) is unversioned/unknown and excluded from direct comparison.
@@ -110,6 +118,15 @@ type GoldHeadline struct {
 	RedactionLeaks int `json:"redaction_leaks"`
 }
 
+// VerdictCounts is the report's canonical-verdict tally.
+type VerdictCounts struct {
+	Runs               int `json:"runs"`
+	Clean              int `json:"clean"`
+	Incomplete         int `json:"incomplete"`
+	Failed             int `json:"failed"`
+	DenominatorCounted int `json:"denominator_counted"`
+}
+
 // ArmSummary aggregates completed runs of one arm.
 type ArmSummary struct {
 	Arm               string   `json:"arm"`
@@ -130,6 +147,16 @@ type ArmSummary struct {
 	NoFinalEvent      int      `json:"runs_without_final_event"`
 	TimedOut          int      `json:"timed_out"`
 	ClientErrors      int      `json:"client_errors"` // non-zero exit or error event, scored as outcomes
+	// Clean is how many completed runs are clean; CleanResolved is how many clean runs
+	// the oracle also resolved. Only a clean, resolved run contributes to the success
+	// headline: a resolve over a run with no output or an unreadable input is not
+	// evidence of success. The headline rate is CleanResolved/Clean, and it does not move
+	// the denominator: Denominator and NotClean state what the verdict left in place.
+	Clean         int     `json:"clean"`
+	CleanResolved int     `json:"clean_resolved"`
+	HeadlineRate  float64 `json:"headline_resolve_rate"`
+	NotClean      int     `json:"completed_but_not_clean"`
+	Denominator   int     `json:"denominator"`
 }
 
 // TaskArmMedian is the per-task, per-arm median over repetitions (§6.12).
@@ -205,7 +232,9 @@ type NotCompletedRun struct {
 	Arm    string `json:"arm"`
 	Rep    int    `json:"rep"`
 	Status string `json:"status"`
-	Reason string `json:"reason"`
+	// Verdict is the run's canonical verdict_v2, beside the legacy status.
+	Verdict string `json:"verdict,omitempty"`
+	Reason  string `json:"reason"`
 }
 
 // RSSGateSummary is the sampled xMustard-tree peak across runs, against the gate.
@@ -315,10 +344,24 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 	for i := range recs {
 		rec := &recs[i]
 		r.Counts[rec.Status]++
+		// The verdict is counted beside the status and never instead of it: a run is in
+		// the paired statistics exactly when its legacy status is completed.
+		verdict := ensureVerdict(rec)
+		r.Verdicts.Runs++
+		switch verdict.Verdict {
+		case runverdict.Clean:
+			r.Verdicts.Clean++
+		case runverdict.Incomplete:
+			r.Verdicts.Incomplete++
+		case runverdict.Failed:
+			r.Verdicts.Failed++
+		}
+		r.InfraFailures.observe(rec)
 		if rec.Status != StatusCompleted {
-			r.NotCompleted = append(r.NotCompleted, NotCompletedRun{rec.TaskID, rec.Arm, rec.Rep, rec.Status, rec.Reason})
+			r.NotCompleted = append(r.NotCompleted, NotCompletedRun{TaskID: rec.TaskID, Arm: rec.Arm, Rep: rec.Rep, Status: rec.Status, Verdict: string(verdict.Verdict), Reason: rec.Reason})
 			continue
 		}
+		r.Verdicts.DenominatorCounted++
 		byArm[rec.Arm] = append(byArm[rec.Arm], rec)
 		r.Warnings = append(r.Warnings, runWarnings(rec)...)
 		r.RSSGate.observe(rec)
@@ -327,6 +370,7 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 	if len(r.NotCompleted) > 0 {
 		r.Warnings = append(r.Warnings, fmt.Sprintf("%d run(s) did not complete; see not_completed", len(r.NotCompleted)))
 	}
+	r.Warnings = append(r.Warnings, verdictWarnings(&r.Verdicts, r.InfraFailures)...)
 
 	armNames := slices.Clone(cfg.Arms)
 	for _, arm := range armNames {
@@ -615,6 +659,19 @@ func summarizeArm(arm string, runs []*RunRecord) ArmSummary {
 	s := ArmSummary{Arm: arm, Completed: len(runs)}
 	var tokens, costs, walls, churn, loc []float64
 	for _, rec := range runs {
+		s.Denominator++
+		// The success headline counts only clean runs: a resolved run whose verdict is
+		// incomplete or failed is reported in the flag counts, never in the headline.
+		// The run still counts here (it is a completed run): the verdict changes the
+		// headline, never the denominator.
+		if ensureVerdict(rec).Verdict == runverdict.Clean {
+			s.Clean++
+			if rec.Resolved {
+				s.CleanResolved++
+			}
+		} else {
+			s.NotClean++
+		}
 		if rec.Resolved {
 			s.Resolved++
 		}
@@ -657,6 +714,11 @@ func summarizeArm(arm string, runs []*RunRecord) ArmSummary {
 	}
 	if s.Completed > 0 {
 		s.ResolveRate = round6(float64(s.Resolved) / float64(s.Completed))
+	}
+	// The success headline divides by clean runs, so a resolve over a non-clean run can
+	// never lift it.
+	if s.Clean > 0 {
+		s.HeadlineRate = round6(float64(s.CleanResolved) / float64(s.Clean))
 	}
 	s.MedianTokens = medianPtr(tokens)
 	s.CostCoverage = len(costs)
@@ -1039,7 +1101,8 @@ func renderMarkdown(r *Report) string {
 	w("| Dataset | %s |\n| Benchmark code version | %s |\n| Dataset version | %s |\n| Dataset commit | %s |\n| Freshness | %s |\n| Decontamination window | %s |\n| Contamination check | %s |\n| Result outside window | %s |\n| Direct comparison allowed | %t |\n",
 		mdCell(firstNonEmpty(d.Name, "unrecorded")), mdCell(firstNonEmpty(d.BenchmarkCodeVersion, "unrecorded")), mdCell(firstNonEmpty(d.Version, "unversioned")),
 		mdCell(firstNonEmpty(d.Commit, "unversioned")), mdCell(freshness), mdCell(window), mdCell(check), outside, d.DirectComparisonAllowed)
-	w("| Runs | %s |\n\n", countsLine(r.Counts))
+	w("| Runs | %s |\n", countsLine(r.Counts))
+	w("| Verdicts (verdict_v2) | %s |\n\n", verdictsLine(r.Verdicts))
 	if len(r.Warnings) > 0 {
 		w("## Warnings\n\n")
 		for _, x := range r.Warnings {
@@ -1047,10 +1110,11 @@ func renderMarkdown(r *Report) string {
 		}
 		w("\n")
 	}
-	w("## Arms\n\n| Arm | Completed | Resolved (hidden oracle) | Visible verify pass | Median tokens | Runs without usage | Median cost USD | Median wall ms | Median churn lines | Median edit-loc recall | xMustard calls | Client errors | Max xMustard RSS KiB | Max agent RSS KiB |\n")
-	w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	w("## Arms\n\n| Arm | Completed | Resolved (hidden oracle) | Clean | Clean resolved (headline) | Completed, not clean | Visible verify pass | Median tokens | Runs without usage | Median cost USD | Median wall ms | Median churn lines | Median edit-loc recall | xMustard calls | Client errors | Max xMustard RSS KiB | Max agent RSS KiB |\n")
+	w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, a := range r.ArmSummaries {
-		w("| %s | %d | %d (%.3f) | %d | %s | %d | %s | %.0f | %.0f | %s | %d | %d | %d | %d |\n", a.Arm, a.Completed, a.Resolved, a.ResolveRate, a.VisibleVerifyPass,
+		w("| %s | %d | %d (%.3f) | %d | %d (%.3f) | %d | %d | %s | %d | %s | %.0f | %.0f | %s | %d | %d | %d | %d |\n", a.Arm, a.Completed, a.Resolved, a.ResolveRate,
+			a.Clean, a.CleanResolved, a.HeadlineRate, a.NotClean, a.VisibleVerifyPass,
 			fmtPtr(a.MedianTokens, "%.0f"), a.UsageUnknown, fmtPtr(a.MedianCostUSD, "%.6f"), a.MedianWallMS, a.MedianChurn, fmtPtr(a.MedianLocRecall, "%.3f"), a.XmustardToolCalls,
 			a.ClientErrors, a.MaxXmRSSKiB, a.MaxAgentRSSKiB)
 	}
@@ -1100,9 +1164,24 @@ func renderMarkdown(r *Report) string {
 	if len(r.NotCompleted) == 0 {
 		w("None.\n")
 	} else {
-		w("| Task | Arm | Rep | Status | Reason |\n|---|---|---|---|---|\n")
+		w("| Task | Arm | Rep | Status | Verdict | Reason |\n|---|---|---|---|---|---|\n")
 		for _, n := range r.NotCompleted {
-			w("| %s | %s | %d | %s | %s |\n", n.TaskID, n.Arm, n.Rep, n.Status, mdCell(n.Reason))
+			w("| %s | %s | %d | %s | %s | %s |\n", n.TaskID, n.Arm, n.Rep, n.Status, firstNonEmpty(n.Verdict, "n/a"), mdCell(n.Reason))
+		}
+	}
+	if env, amb := r.InfraFailures.Environment, r.InfraFailures.Ambiguous; len(env) > 0 || len(amb) > 0 {
+		w("\n## Post-hoc infrastructure classification\n\nRead-only; no run's status, exit code or place in the denominator changes.\n\n")
+		if len(env) > 0 {
+			w("- environment (%d): %s\n", len(env), strings.Join(env, ", "))
+		}
+		if len(amb) > 0 {
+			w("- ambiguous (%d, never counted as environment): %s\n", len(amb), strings.Join(amb, ", "))
+		}
+		if len(r.InfraFailures.Reasons) > 0 {
+			w("\n")
+			for _, id := range sortedKeys(r.InfraFailures.Reasons) {
+				w("- %s: %s\n", id, r.InfraFailures.Reasons[id])
+			}
 		}
 	}
 	return b.String()
@@ -1114,6 +1193,14 @@ func countsLine(c map[string]int) string {
 		parts = append(parts, fmt.Sprintf("%s %d", k, c[k]))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// verdictsLine states the canonical tally and, separately, how many runs the paired
+// statistics count: only clean runs can carry the headline, and the denominator is
+// decided by the legacy status, never by the verdict.
+func verdictsLine(v VerdictCounts) string {
+	return fmt.Sprintf("clean %d, incomplete %d, failed %d (of %d; denominator counts %d by legacy status)",
+		v.Clean, v.Incomplete, v.Failed, v.Runs, v.DenominatorCounted)
 }
 
 func fmtPtr(v *float64, format string) string {

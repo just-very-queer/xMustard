@@ -28,7 +28,11 @@ import (
 type routeGate struct {
 	Core bool
 	Role string
-	Tool string
+	// AnyRole lists further roles, any one of which also satisfies the gate. It is
+	// for a route two kinds of caller legitimately use (the goal status PATCH:
+	// proposer for a status, human-approver for an approval).
+	AnyRole []string
+	Tool    string
 	// ReadSafe marks a non-GET route read-only mode still serves: it changes no
 	// shared state (capture or revocation of the caller's own tool output, policy
 	// evaluation), or it only withdraws access (token revoke, so a leaked token can
@@ -54,6 +58,15 @@ func coreGate(role, tool, note string) routeGate {
 }
 
 func platformGate(role, note string) routeGate { return routeGate{Role: role, Note: note} }
+
+// anyRoleGate is a platform row any one of `roles` satisfies. It exists for a route
+// that serves two callers with different jobs: the goal status PATCH sets a status
+// (a proposer's write) and records a human approval (a human approver's write), and
+// a token minted as `human-approver` only must be able to approve. A handler still
+// applies its own stricter check for the sensitive half (the goal approval).
+func anyRoleGate(roles []string, note string) routeGate {
+	return routeGate{Role: roles[0], AnyRole: roles[1:], Note: note}
+}
 
 // hookGate is a hook route's row: core, and served in read-only mode, because there a
 // hook changes no shared state beyond the caller's own capture: the outcome a capture
@@ -315,7 +328,7 @@ var routeGateTable = map[string]routeGate{
 	"POST /api/workspaces/{workspace_id}/runbooks":                                                 platformGate(roleProposer, ""),
 	"DELETE /api/workspaces/{workspace_id}/runbooks/{runbook_id}":                                  platformGate(roleProposer, ""),
 	"POST /api/workspaces/{workspace_id}/goals":                                                    platformGate(roleProposer, ""),
-	"PATCH /api/workspaces/{workspace_id}/goals/{goal_id}/status":                                  platformGate(roleProposer, ""),
+	"PATCH /api/workspaces/{workspace_id}/goals/{goal_id}/status":                                  anyRoleGate([]string{roleProposer, roleApprover}, "sets a status; a human approval completes a skipped goal"),
 	"POST /api/workspaces/{workspace_id}/goals/{goal_id}/iterations":                               platformGate(roleProposer, ""),
 	"POST /api/workspaces/{workspace_id}/verification-profiles":                                    platformGate(roleAdmin, "defines commands a run executes"),
 	"DELETE /api/workspaces/{workspace_id}/verification-profiles/{profile_id}":                     platformGate(roleAdmin, ""),
@@ -409,6 +422,11 @@ func (m *gatedMux) gate(pattern string) routeGate {
 	}
 	if g.Role == "" || !validGateRole(g.Role) {
 		panic(fmt.Sprintf("route %q has an invalid gate role %q", pattern, g.Role))
+	}
+	for _, role := range g.AnyRole {
+		if !validGateRole(role) {
+			panic(fmt.Sprintf("route %q has an invalid alternative gate role %q", pattern, role))
+		}
 	}
 	return g
 }
