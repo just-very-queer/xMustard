@@ -232,6 +232,14 @@ fn delete_reports_blocking_refs_and_is_safe_only_when_nothing_references_it() {
     assert_eq!(safe["safe"].as_bool(), Some(true), "{safe}");
     assert_eq!(safe["safety"].as_str(), Some("safe"));
     assert_eq!(safe["epistemic"]["completeness"].as_str(), Some("exact"));
+
+    // A name the index does not declare is not safe to delete: an empty blocking list for
+    // a name nobody holds says the index cannot answer, not that nothing references the
+    // symbol. `safe` must fail closed here, the same way the no-index branch does.
+    let missing = plan(r.path(), "delete", "MispletName", &[]);
+    assert_eq!(missing["found"].as_bool(), Some(false), "{missing}");
+    assert_eq!(missing["safe"].as_bool(), Some(false), "{missing}");
+    assert_eq!(missing["safety"].as_str(), Some("unsafe"), "{missing}");
 }
 
 // A rename's new_name is required: a plan with no new name writes nothing, so it is
@@ -299,5 +307,133 @@ fn a_plan_page_reports_total_and_a_cursor_for_the_rest() {
     assert_eq!(
         cursor, "1",
         "the cursor does not continue after the one row sent"
+    );
+}
+
+// An import line and a re-export are places the old name occurs: a plan that read only
+// use rows would omit every consuming file's `import { X }` and call an
+// only-imported symbol unblocked. A rename lists one edit on each line, and a delete
+// lists each as a blocking ref (WS-59f r1-3).
+#[test]
+fn a_plan_lists_an_import_and_a_reexport_as_places_the_name_occurs() {
+    let r = repo(&[
+        (
+            "web/store.ts",
+            "export function NewStore(): number { return 1 }\n",
+        ),
+        (
+            "web/uses.ts",
+            "import { NewStore } from './store';\n\
+             \n\
+             export { NewStore };\n\
+             \n\
+             export function take(): number { return NewStore(); }\n",
+        ),
+    ]);
+    build(r.path());
+
+    let rename = plan(
+        r.path(),
+        "rename",
+        "NewStore",
+        &["--new-name=OpenStore".into()],
+    );
+    let lines: Vec<u64> = rows(&rename, "edits")
+        .iter()
+        .filter(|e| e["path"].as_str() == Some("web/uses.ts"))
+        .map(|e| e["range"]["line"].as_u64().unwrap())
+        .collect();
+    // the import on line 1, the re-export on line 3 and the call on line 5
+    assert!(
+        lines.contains(&1) && lines.contains(&3) && lines.contains(&5),
+        "the plan omitted an import or a re-export: {lines:?}"
+    );
+    assert_eq!(
+        lines.len(),
+        3,
+        "the plan listed rows other than the three: {lines:?}"
+    );
+    // the import's kind is the row's own: the plan's span and text are the import
+    // specifier, not some other name on the same line
+    let import = rows(&rename, "edits")
+        .into_iter()
+        .find(|e| e["path"].as_str() == Some("web/uses.ts") && e["range"]["line"] == 1)
+        .expect("the plan omitted the import line");
+    assert_eq!(import["old"].as_str(), Some("NewStore"));
+
+    let delete = plan(r.path(), "delete", "NewStore", &[]);
+    let kinds: Vec<String> = rows(&delete, "blocking_refs")
+        .iter()
+        .filter(|b| b["path"].as_str() == Some("web/uses.ts"))
+        .map(|b| b["kind"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        kinds.len(),
+        3,
+        "a symbol that is only imported or re-exported read as unblocked: {kinds:?}"
+    );
+    // a symbol imported and re-exported before anything calls it is not safe to delete
+    let owned = repo(&[
+        (
+            "web/store.ts",
+            "export function Old(): number { return 1 }\n",
+        ),
+        (
+            "web/uses.ts",
+            "import { Old } from './store';\n\
+             export { Old };\n",
+        ),
+    ]);
+    build(owned.path());
+    let blocked = plan(owned.path(), "delete", "Old", &[]);
+    assert_eq!(
+        blocked["safe"].as_bool(),
+        Some(false),
+        "an imported-only symbol read as safe to delete: {blocked}"
+    );
+    assert_eq!(blocked["safety"].as_str(), Some("unsafe"));
+}
+
+// The index stores a reference's column as a byte offset, but the span is documented as
+// counting characters (WS-59f r1-4), so a multibyte character before the reference on
+// the same line must not shift the reported column.
+#[test]
+fn an_edit_span_counts_characters_not_bytes() {
+    // the café string puts an extra byte before the reference, so a byte column and a
+    // character column disagree from there on
+    const LINE: &str = "var note = \"café\"; func F() int { return F() }";
+    let r = repo(&[
+        ("go.mod", GO_MOD),
+        (
+            "pkg/a.go",
+            "package a\n\nvar note = \"café\"; func F() int { return F() }\n",
+        ),
+    ]);
+    build(r.path());
+    let v = plan(r.path(), "rename", "F", &["--new-name=G".into()]);
+    let edits = rows(&v, "edits");
+    let e = edits
+        .iter()
+        .find(|e| e["path"].as_str() == Some("pkg/a.go"))
+        .expect("the plan omitted the use on the line with a multibyte character");
+    let line = e["range"]["line"].as_u64().unwrap();
+    let col = e["range"]["col"].as_u64().unwrap();
+    let end_col = e["range"]["end_col"].as_u64().unwrap();
+    assert_eq!(line, 3);
+    assert_eq!(end_col - col, 1, "the span is not one character long: {e}");
+    // the declaration's `F` is not a reference, so the plan's only row is the call; its
+    // 1-based character column is the last ` F` on the line, counted in chars
+    let want = LINE
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0] == ' ' && w[1] == 'F')
+        .map(|(i, _)| i as u64 + 2)
+        .next_back()
+        .expect("the fixture has no reference to measure");
+    assert_eq!(
+        col, want,
+        "the column is a byte offset, not a character one: {e}"
     );
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 
 	"xmustard/api-go/internal/rustcore"
 )
@@ -335,10 +336,20 @@ func occurrencePageOffset(res map[string]json.RawMessage, list string) (next int
 		return 0, true, page.NextCursor != nil, false
 	}
 	_, counted := res[list+"_by_path"]
-	if page.Budget != nil && page.Budget.Stage == "trimmed" {
+	if page.Budget != nil && trimmedStage(page.Budget.Stage) {
 		if l, ok := page.Budget.Lists[list]; ok {
 			trimmed = l.Kept < l.Total
 		}
 	}
 	return *page.Offset + len(*rows), counted, page.NextCursor != nil, trimmed
+}
+
+// trimmedStage reports whether a rung dropped rows from a paged list rather than
+// renaming or removing it. The occurrence ladder names its rung "trimmed"; a plan's
+// list rung is prefixed by its member ("edits_trimmed", "blocking_trimmed"), so a
+// check for the bare name alone would miss the cut on every plan page. The counts and
+// total rungs are excluded: they replace the rows rather than delivering fewer of them,
+// and the caller's cut branch handles them.
+func trimmedStage(stage string) bool {
+	return stage == "trimmed" || strings.HasSuffix(stage, "_trimmed")
 }

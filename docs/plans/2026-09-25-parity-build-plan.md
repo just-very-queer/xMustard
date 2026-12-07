@@ -5653,7 +5653,8 @@ in the list member's name.
 **Implementation record (branch fix/w2-ws59, 2026-12-07).**
 
 - *What was built.* The plan half above: `rust-core/src/index/plan.rs` with the two
-  operations, the safety label and the shared use-row projection; the `symbolgraph plan`
+  operations, the safety label and the plan's own reference kinds (uses, imports and
+  exports); the `symbolgraph plan`
   arm; the Go `ImpactOps` / `PlanOps` enums, the `new_name` Advanced argument and its
   bound, `SymbolPlanCtx` and `ReconcilePlanPaging`; the route and budget dispatch; the
   plan budget ladder; the goldens, caps and Pi mirror. The search half (RET-09,
@@ -5679,6 +5680,49 @@ in the list member's name.
   `name_match_occurrences` cause waits on. (2) A plan does not attempt to keep a rename
   from colliding with an existing name (`new_name` that a symbol already holds); the
   caller judges from the rows, and a conflict check would need the same binding.
+
+**Review round 1 (2026-12-07).** Six findings, all fixed:
+
+- *Reconciler missed a plan's trim rung.* `occurrencePageOffset` recognised a trim only
+  when `degraded_stage` was `"trimmed"`, the occurrence ladder's rung; a plan's rungs are
+  `edits_trimmed` and `blocking_trimmed`, so on a plan's last page (or a single-page
+  plan) the core had no `next_cursor` and the reconciler re-signed nothing while the core
+  cursor was still deleted: the caller lost the rows past the cut. `trimmedStage` now
+  accepts the bare name and any `*_trimmed` suffix.
+  `TestPlanCursorIsBoundToItsOperationAndTheReconcilerReadsItsList` gained a last rename
+  page (`offset` set, no core cursor, `edits_trimmed`,
+  `kept < total`) and a matching `blocking_trimmed` delete page, each asserting the
+  re-signed cursor decodes to offset plus the rows delivered. Both fail if the suffix is
+  removed.
+- *Delete was fail-open on a name the index does not hold.* `safe` is now
+  `found && completeness == "exact" && blocking.is_empty()`: a misspelt name, or one
+  declared only outside the index, returns `found: false, safe: false, safety: "unsafe"`,
+  the same answer the no-index branch gives. A rename is gated the same way: an empty
+  edit page against a name the index does not declare is not evidence that nothing
+  mentions it, so its `safe` also requires `found`. The delete contract test asserts the
+  delete case, and it fails if `found &&` is removed.
+- *A plan omitted imports and exports.* A plan now reads `PLAN_KINDS` (the occurrence
+  `USE_KINDS` plus `ref_kind::IMPORT` and `ref_kind::EXPORT`), because `import { X }` and
+  `export { X }` are places the old name occurs and block a delete. The new TypeScript
+  contract test asserts an edit on the import line, the re-export line and the call line,
+  and a delete blocked by an imported-but-never-called symbol; it fails against the
+  occurrence kind set.
+- *Columns were bytes, documented as characters.* `range_of` converts the stored byte
+  column from the reference line's text (`char_col`), which `span_and_snippet` reads once
+  for the span and the snippet; a line that cannot be read keeps the byte column and says
+  so in `snippet_unavailable`. A multibyte unit test, a range unit test and a `café` line
+  in the integration suite pin it; the docs paragraph now names the byte-to-character
+  conversion.
+- *Wrong cause recorded for the lean cap drop.* The WS-59f note claimed `op`'s shortened
+  description paid for the enum; `op` is Advanced and absent from the lean schema, so
+  neither it nor its enum can move a lean measurement. Re-measuring with `tool_impact.go`
+  swapped between `f7d495dd` and this branch gives identical lean sizes, so the cause is
+  not this row: the 15 and 23 bytes are recorded as a re-measurement of the merged tree,
+  and the note says so.
+- *No Go-to-core argv test.* `TestPlanReadsTheRealCoreWithItsFlags` runs the release
+  core (skipped when it is not built, like the sibling core tests) against a small Go
+  repository and asserts `edits` and `blocking_refs` come back for a rename and a delete,
+  so a flag or positional drift between the two sides fails a test.
 
 ### WS-RT18 — Streamed `.git/index` reader: no index-loading Git child for identity, change tracking and listing
 

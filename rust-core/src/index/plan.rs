@@ -9,13 +9,24 @@
 //!   labelled `unsafe`: the reference table has no binding from a reference to the
 //!   declaration it uses, so a same-language name match is a namesake's use as readily
 //!   as the target's, and renaming every row would rename those too. `safe` is true
-//!   only when the plan is complete and every edit rests on a resolved edge, which
-//!   today no index can guarantee (WS-59d's `name_match` finding); the label is
-//!   computed from the rows, never assumed.
+//!   only when the index declares the symbol, the plan is complete and every edit rests
+//!   on a resolved edge, which today no index can guarantee (WS-59d's `name_match`
+//!   finding); the label is computed from the rows, never assumed.
 //! - `delete` returns `{safe, blocking_refs}`: whether the symbol may be removed
 //!   without breaking a live reference, and the references that block it. A delete is
-//!   safe when the symbol occurs outside its own declaration nowhere, which is the one
-//!   claim the index can prove; any other occurrence is listed as blocking.
+//!   safe only when the index declares the name and it occurs outside its own
+//!   declaration nowhere, which is the one claim the index can prove; any other
+//!   occurrence is listed as blocking, and a name the index does not declare is never
+//!   safe (a misspelt name, or one declared only outside the index, is not evidence
+//!   that nothing references it).
+//!
+//! A plan reads a different kind set from an occurrence list: it adds `IMPORT` and
+//! `EXPORT` rows to the occurrences' use kinds, because `import { NewStore } from
+//! "./store"` and `export { NewStore }` are real places the old name occurs. A rename
+//! that skipped them would leave every consuming file's import line unchanged, and a
+//! delete would call a symbol that is only imported or re-exported unblocked. The
+//! occurrence list keeps them out by design (WS-59d): a caller reading occurrences
+//! wants uses, not the binding a same-file import is.
 //!
 //! Provenance is `name_match` when the reference's language has a scope resolver and
 //! `lexical` otherwise, exactly as [`super::occurrences`] labels its rows, and either
@@ -29,14 +40,32 @@ use std::path::Path;
 use rusqlite::Connection;
 use serde::Serialize;
 
+use super::facts::ref_kind;
 use super::namepath::{self, Texts};
 use super::occurrences::{
-    LEXICAL_CONFIDENCE, MAX_OCCURRENCES, NAME_MATCH_CONFIDENCE, USE_KINDS, resolve_target,
+    LEXICAL_CONFIDENCE, MAX_OCCURRENCES, NAME_MATCH_CONFIDENCE, resolve_target,
 };
 use super::resolve::resolves;
 
 /// The operations this module answers, in the order the tool documents them.
 pub const PLAN_OPERATIONS: [&str; 2] = ["rename", "delete"];
+
+/// The reference kinds a plan reads: every use, plus imports and exports, which are
+/// places the name occurs too (see the module docs). Eleven is `USE_KINDS.len()` (9)
+/// plus the two added kinds.
+const PLAN_KINDS: [u8; 11] = [
+    ref_kind::READ,
+    ref_kind::CALL,
+    ref_kind::TYPE,
+    ref_kind::WRITE,
+    ref_kind::IMPORT,
+    ref_kind::EXTENDS,
+    ref_kind::IMPLEMENTS,
+    ref_kind::MEMBER,
+    ref_kind::MEMBER_CALL,
+    ref_kind::EXPORT,
+    ref_kind::WORD,
+];
 
 /// One planned edit: where the old name occurs, the span to replace, and what it
 /// becomes. `range` is 1-based, and its columns count characters of the indexed line,
@@ -63,7 +92,10 @@ pub struct Edit {
 
 /// A half-open span in a file: `line`, `col` of the first character and `end_line`,
 /// `end_col` of the first character past the name. Lines are 1-based; columns count
-/// characters on the line, also 1-based.
+/// characters on the line, also 1-based. The index stores a reference's column as a
+/// byte offset, so a span is converted from the line's text before it is reported; a
+/// line the read could not get leaves the byte column and says so in
+/// `snippet_unavailable`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Range {
     pub line: u32,
@@ -252,9 +284,9 @@ impl Plan {
     }
 }
 
-/// The projection and predicate a plan reads. Both operations read the same use rows as
-/// `refs` (a rename targets every use; a delete is blocked by every use), so the two
-/// cannot disagree about which rows are uses.
+/// The projection and predicate a plan reads. Both operations read the same rows, so
+/// the two cannot disagree about which rows a plan is about: every use, plus an import
+/// and an export, which are places the name occurs as surely as a call is.
 fn statement() -> String {
     format!(
         "SELECT r.start_byte, f.path, f.lang, f.id, f.content_hash, r.line, r.col, \
@@ -262,7 +294,7 @@ fn statement() -> String {
          FROM refs r JOIN names n ON n.id = r.name_id JOIN files f ON f.id = r.file_id \
          LEFT JOIN symbols s ON s.id = r.symbol_id \
          WHERE n.name = ?1 AND r.kind IN ({})",
-        kinds_clause(&USE_KINDS)
+        kinds_clause(&PLAN_KINDS)
     )
 }
 
@@ -450,9 +482,13 @@ pub fn read(
                 }
             }
             // The one claim the index can prove is "nothing references it", and only when
-            // the plan is complete: a page of an unfinished list cannot call an empty
-            // page a safe delete. Fail closed (5.1 rule 7).
-            let safe = epistemic.completeness == "exact" && blocking.is_empty();
+            // the plan is complete AND the index declares the name: a page of an
+            // unfinished list cannot call an empty page a safe delete, and neither can a
+            // name the index does not hold. A misspelt name, or one declared only
+            // outside the index, returns `found: false` with no blocking rows, and
+            // calling that safe would read as "nothing references it" when the truth is
+            // "this index cannot say". Fail closed (5.1 rule 7).
+            let safe = found && epistemic.completeness == "exact" && blocking.is_empty();
             Plan::Delete(DeletePlan {
                 target: q.target.clone(),
                 op: "delete",
@@ -480,8 +516,11 @@ pub fn read(
             // A plan is safe only when it is complete and every edit is a bound edge. No
             // row this build produces is `resolved` (the table holds no binding), so a
             // plan with edits is always unsafe, and the label says so rather than
-            // implying a guarantee the index cannot give.
-            let safe = epistemic.completeness == "exact"
+            // implying a guarantee the index cannot give. A name the index does not
+            // declare is unsafe too: an empty page against an unknown name is not
+            // evidence that nothing mentions it.
+            let safe = found
+                && epistemic.completeness == "exact"
                 && edits.iter().all(|e| e.provenance == "resolved");
             Plan::Rename(RenamePlan {
                 target: q.target.clone(),
@@ -506,10 +545,10 @@ pub fn read(
 
 fn blocking_ref(texts: &mut Texts, root: &Path, row: &Row) -> BlockingRef {
     let (name, kind) = container_name(row);
-    let (snippet, snippet_unavailable) = snippet_of(texts, root, row);
+    let (range, snippet, snippet_unavailable) = span_and_snippet(texts, root, row);
     BlockingRef {
         path: row.path.clone(),
-        range: range_of(row),
+        range,
         name,
         kind,
         provenance: row.provenance,
@@ -520,10 +559,10 @@ fn blocking_ref(texts: &mut Texts, root: &Path, row: &Row) -> BlockingRef {
 }
 
 fn edit(texts: &mut Texts, root: &Path, row: &Row, new_name: &str) -> Edit {
-    let (snippet, snippet_unavailable) = snippet_of(texts, root, row);
+    let (range, snippet, snippet_unavailable) = span_and_snippet(texts, root, row);
     Edit {
         path: row.path.clone(),
-        range: range_of(row),
+        range,
         old: row.name.clone(),
         new: new_name.to_string(),
         provenance: row.provenance,
@@ -543,31 +582,109 @@ fn container_name(row: &Row) -> (String, String) {
 /// The span of the name at `row`: its line and 1-based column, and the end computed
 /// from the name's own character count, so a caller applying the edit replaces exactly
 /// the name the row matched.
-fn range_of(row: &Row) -> Range {
+///
+/// The stored column is a byte offset — tree-sitter's `start_position().column` and the
+/// lexical scanner's `m.start()` both count bytes of the line — and the span is
+/// documented as counting characters, so `line` (the row's own line, when its file was
+/// readable) is used to convert. A line that cannot be read leaves the byte column in
+/// place; the row's snippet is absent then too, and `snippet_unavailable` says why.
+fn range_of(row: &Row, line: Option<&str>) -> Range {
     let len = row.name.chars().count().max(1) as u32;
+    let col = match line {
+        Some(text) => char_col(text, row.col),
+        None => row.col,
+    };
     Range {
         line: row.line,
-        col: row.col,
+        col,
         end_line: row.line,
-        end_col: row.col + len,
+        end_col: col + len,
     }
 }
 
-fn snippet_of(texts: &mut Texts, root: &Path, row: &Row) -> (Option<String>, Option<&'static str>) {
+/// A 1-based byte column on `text` as a 1-based character column. A column past the
+/// line's end counts the characters the line has, plus one.
+fn char_col(text: &str, byte_col: u32) -> u32 {
+    let mut cut = (byte_col.saturating_sub(1) as usize).min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text[..cut].chars().count() as u32 + 1
+}
+
+/// The row's span and snippet, from one read of its file: the snippet's line is the
+/// line the span's column is converted against, so the two never describe different
+/// text.
+fn span_and_snippet(
+    texts: &mut Texts,
+    root: &Path,
+    row: &Row,
+) -> (Range, Option<String>, Option<&'static str>) {
     match texts.file(root, row.file_id, &row.path, &row.blob) {
         Ok(text) => {
+            let line = text.lines().nth(row.line.saturating_sub(1) as usize);
+            let range = range_of(row, line);
             let s = namepath::snippet(text, row.line);
             if s.is_empty() {
-                (None, Some("line not in the indexed text"))
+                (range, None, Some("line not in the indexed text"))
             } else {
-                (Some(s), None)
+                (range, Some(s), None)
             }
         }
-        Err(why) => (None, Some(why)),
+        Err(why) => (range_of(row, None), None, Some(why)),
     }
 }
 
 /// The operations, for the core's usage line.
 pub fn usage_operations() -> String {
     PLAN_OPERATIONS.join("|")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A span counts characters on the line, while the stored column is a byte offset:
+    /// a multibyte character before the reference must not shift the reported column
+    /// (WS-59f r1-4).
+    #[test]
+    fn a_column_is_converted_from_bytes_to_characters() {
+        // 1-based byte column of the second `F` on the line
+        let line = "var note = \"café\"; func F() int { return F() }";
+        let byte = line.find("return F").unwrap() + "return ".len();
+        // the fixture is only meaningful while the two counts differ
+        assert_ne!(
+            byte + 1,
+            line[..byte].chars().count() + 1,
+            "the fixture has no multibyte character before the reference"
+        );
+        assert_eq!(
+            char_col(line, byte as u32 + 1),
+            line[..byte].chars().count() as u32 + 1
+        );
+        // a column past the end counts the line's characters, plus one
+        assert_eq!(char_col("aé", 9), 3);
+        assert_eq!(char_col("aé", 1), 1);
+        assert_eq!(char_col("aé", 2), 2); // the second byte of `é` backs up to its start
+    }
+
+    #[test]
+    fn a_range_ends_one_name_length_past_its_column() {
+        let row = Row {
+            path: "a.go".into(),
+            line: 7,
+            col: 4,
+            container: None,
+            file_id: 1,
+            blob: String::new(),
+            provenance: "lexical",
+            confidence: 0.5,
+            name: "Store".into(),
+        };
+        let r = range_of(&row, Some("   Store := 1"));
+        assert_eq!((r.line, r.col, r.end_line, r.end_col), (7, 4, 7, 9));
+        // an unreadable line leaves the stored column alone
+        let r = range_of(&row, None);
+        assert_eq!((r.col, r.end_col), (4, 9));
+    }
 }

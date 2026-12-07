@@ -2,9 +2,13 @@ package workspaceops
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // WS-59f: op=rename and op=delete are the blast form's own operations, alongside the
@@ -132,6 +136,42 @@ func TestPlanCursorIsBoundToItsOperationAndTheReconcilerReadsItsList(t *testing.
 		t.Fatalf("the reconciled cursor continues at %d, want offset 2 plus 1 row: %v", n, err)
 	}
 
+	// A plan's trim rung is named by its list member (edits_trimmed, blocking_trimmed),
+	// not the occurrence ladder's bare "trimmed", so the reconciler must read the
+	// prefixed name too. This is the last page of a rename: offset 2, one edit delivered
+	// by the budget, no core next_cursor, and the core cursor gone (the budget cut it).
+	// Without the prefixed name the cut is invisible and the client loses the rows past
+	// it with no way back (WS-59f r1-1, the WS-59d-r5-1 defect).
+	const lastRenamePage = `{"total":9,"offset":2,"edits":[{"path":"c.go"}],` +
+		`"output_budget":{"degraded_stage":"edits_trimmed","stages":["edits_trimmed"],` +
+		`"lists":{"edits":{"state":"edits_trimmed","kept":1,"total":3}}}}`
+	out = ReconcilePlanPaging(ws, symbol, "rename", []byte(lastRenamePage))
+	var trimmedPage map[string]json.RawMessage
+	if err := json.Unmarshal(out, &trimmedPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(trimmedPage["next_cursor"], &next); err != nil {
+		t.Fatalf("a trimmed last rename page has no cursor to continue at: %s", out)
+	}
+	if n, err := DecodeOccurrenceCursor(ws, symbol, "rename", next); err != nil || n != 3 {
+		t.Fatalf("the trimmed last rename page continues at %d, want offset 2 plus 1 row: %v", n, err)
+	}
+
+	// the same cut on a delete's last page is reconciled over blocking_refs
+	const lastDeletePage = `{"total":9,"offset":4,"blocking_refs":[{"path":"e.go"}],` +
+		`"output_budget":{"degraded_stage":"blocking_trimmed","stages":["blocking_trimmed"],` +
+		`"lists":{"blocking_refs":{"state":"blocking_trimmed","kept":1,"total":4}}}}`
+	out = ReconcilePlanPaging(ws, symbol, "delete", []byte(lastDeletePage))
+	if err := json.Unmarshal(out, &trimmedPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(trimmedPage["next_cursor"], &next); err != nil {
+		t.Fatalf("a trimmed last delete page has no cursor to continue at: %s", out)
+	}
+	if n, err := DecodeOccurrenceCursor(ws, symbol, "delete", next); err != nil || n != 5 {
+		t.Fatalf("the trimmed last delete page continues at %d, want offset 4 plus 1 row: %v", n, err)
+	}
+
 	// a delete page is reconciled over blocking_refs, and a page it does not recognise is
 	// left untouched
 	deletePage := `{"total":4,"offset":0,"blocking_refs":[{"path":"a.go"}],"next_cursor":"1"}`
@@ -184,5 +224,94 @@ func TestPlanTakesTheOccurrenceArgumentSetNotTheWalk(t *testing.T) {
 		if _, err := occurrenceCoreParams(p); !IsInvalidInput(err) {
 			t.Fatalf("a plan took the walk argument %s: %v", arg, err)
 		}
+	}
+}
+
+// A plan crosses two languages' argv: Go builds the flags and the core parses them, so a
+// drift between the two sides (a renamed flag, a positional and a flag in the wrong
+// order, an offset the Go side puts after the positionals the core stops reading at)
+// would pass both suites while every real request failed. This runs the real release
+// core, skipped when it is not built, against a small Go repository and asserts the
+// edits and blocking refs a rename and a delete actually return (WS-59f r1-6).
+func TestPlanReadsTheRealCoreWithItsFlags(t *testing.T) {
+	t.Setenv("XMUSTARD_CORE_BIN", rustCoreBin(t))
+	t.Setenv("XMUSTARD_CORE_WORKER", "")
+	useTestGovernor(t, 60*time.Second)
+	root := t.TempDir()
+	write := func(rel, body string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/app\n\ngo 1.22\n")
+	write("pkg/store/store.go", "package store\n\nfunc NewStore() *T { return &T{} }\n\ntype T struct{}\n")
+	// the call site is a row to rename and a reference blocking the delete
+	write("cmd/main.go", "package main\n\nimport \"example.com/app/pkg/store\"\n\nfunc run() { _ = store.NewStore() }\n")
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"},
+		{"add", "-A"}, {"commit", "-qm", "c"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	dataDir := t.TempDir()
+	snap, err := LoadWorkspace(dataDir, WorkspaceLoadRequest{RootPath: root, AutoScan: true, PreferCachedSnapshot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := snap.Workspace.WorkspaceID
+
+	rename, err := SymbolPlanCtx(t.Context(), dataDir, ws, "NewStore", map[string]string{
+		"op": "rename", "new_name": "OpenStore", "limit": "25",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan struct {
+		Edits []struct {
+			Path  string `json:"path"`
+			Range struct {
+				Line, Col, EndLine, EndCol int
+			} `json:"range"`
+			Old string `json:"old"`
+			New string `json:"new"`
+		} `json:"edits"`
+		Safe   bool   `json:"safe"`
+		Safety string `json:"safety"`
+	}
+	if err := json.Unmarshal(rename, &plan); err != nil {
+		t.Fatalf("the rename is not a plan: %v: %s", err, rename)
+	}
+	if len(plan.Edits) == 0 {
+		t.Fatalf("the real core returned no rename edits, so the flag contract is broken: %s", rename)
+	}
+	if plan.Edits[0].Old != "NewStore" || plan.Edits[0].New != "OpenStore" {
+		t.Fatalf("the edit rewrites the wrong name: %+v", plan.Edits[0])
+	}
+	if plan.Safety != "unsafe" || plan.Safe {
+		t.Fatalf("a name-match rename is not labelled unsafe: %s", rename)
+	}
+
+	remove, err := SymbolPlanCtx(t.Context(), dataDir, ws, "NewStore", map[string]string{"op": "delete"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var del struct {
+		BlockingRefs []struct {
+			Path string `json:"path"`
+			Name string `json:"name"`
+		} `json:"blocking_refs"`
+		Safe bool `json:"safe"`
+	}
+	if err := json.Unmarshal(remove, &del); err != nil {
+		t.Fatalf("the delete is not a plan: %v: %s", err, remove)
+	}
+	if len(del.BlockingRefs) == 0 || del.Safe {
+		t.Fatalf("a referenced symbol read as safe, so the delete contract is broken: %s", remove)
 	}
 }
