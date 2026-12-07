@@ -463,7 +463,7 @@ func TestGroundRouteDegradesAFailedCoreToUnknown(t *testing.T) {
 	t.Setenv("XMUSTARD_CORE_BIN", writeScript(t, `echo "$1 $2: core unavailable" >&2
 exit 1
 `))
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: dir}, newAPIHandler())))
 	t.Cleanup(srv.Close)
 	code, body, ground := getGround(t, srv.URL+"/api/workspaces/ws/session-grounding")
 	if code != http.StatusOK {
