@@ -42,11 +42,12 @@
 //! - `retained_before_serialize`: the live heap just before the graph segment is
 //!   written, after the file loop, the edge phase and the connection's close;
 //! - `retained_after_scan_release`: the live heap just after the file loop's writer and
-//!   the scan's candidates were freed, before the edge/FTS phases allocate. The proof
-//!   bounds the pre-serialize reading against `min(baseline, retained_after_scan_release)`:
-//!   a per-file leak raises this reading and the pre-serialize one together (but not the
-//!   pre-loop baseline), so the baseline arm is what catches it, while the post-release arm
-//!   keeps the allowance from counting the freed candidates' bytes as retention;
+//!   the scan's candidates were freed, before the edge/FTS phases allocate. The proof has
+//!   two arms: `retained_after_scan_release <= baseline + slack`, and the pre-serialize
+//!   reading `<= min(baseline, retained_after_scan_release) + slack`. A per-file leak
+//!   raises this reading and the pre-serialize one together (but not the pre-loop
+//!   baseline), so the baseline arms are what catch it, while the post-release term keeps
+//!   the allowance from counting the freed candidates' bytes as retention;
 //! - `serialize_peak`: the high-water mark while the segment was written;
 //! - `segment_bytes`: the segment's size on disk (it streams, so it is never held whole);
 //! - `graph_cache_retained` / `trees_live_at_graph_cache`: the same two readings just
@@ -55,7 +56,8 @@
 //! - `trees_live_at_checkpoint`: trees still registered at `BeforeSerialize` -- zero unless
 //!   a tree handed out by a parse site is still owned somewhere, and it must be 0.
 //!
-//! The pre-serialize reading not rising above `min(baseline, retained_after_scan_release)`,
+//! The post-release reading not rising above the baseline, the pre-serialize reading not
+//! rising above `min(baseline, retained_after_scan_release)` (each within the slack),
 //! `trees_live_at_checkpoint` 0 and `tree_drops == tree_parses` together are the evidence:
 //! with the probe on, the serialized store is published while the per-file facts and the
 //! trees the parse sites handed out are gone.
@@ -89,9 +91,11 @@ pub enum Checkpoint {
     /// The build's parse state is gone and the graph segment is about to be written.
     BeforeSerialize,
     /// The file loop's writer and the scan's candidates have just been freed, before
-    /// the edge/FTS phases allocate. This is the honest comparison point for the
-    /// per-file state a build could retain: the scan's own candidates are gone here, so
-    /// the later serialization reading is measured against a heap without them.
+    /// the edge/FTS phases allocate. On its own this reading proves nothing about
+    /// per-file retention, because a per-file leak is live here too. It is the lower of
+    /// the two comparison points for the serialization reading (the scan's candidates
+    /// are gone here); per-file retention is caught by the separate bound of this
+    /// reading against the pre-loop baseline.
     AfterScanRelease,
     /// The per-file features are stored and the graph snapshot is about to be stored
     /// (the shared graph cache, `indexcache::store_graph`).
@@ -176,12 +180,14 @@ fn simulated_leak_buffer() -> &'static Mutex<Vec<u8>> {
 /// the shape of a real per-file leak. A negative test asserts the retained-heap bound
 /// rejects it. Nothing in a shipped build calls this; with it zero the hook is one relaxed
 /// load and allocates nothing.
+#[doc(hidden)]
 pub fn arm_simulated_leak(bytes: u64) {
     SIMULATED_LEAK.store(bytes as usize, Ordering::Relaxed);
 }
 
 /// Test-only: disarm the simulated leak. A run that records also disarms it, so an armed
 /// switch never reaches the next test.
+#[doc(hidden)]
 pub fn disarm_simulated_leak() {
     SIMULATED_LEAK.store(0, Ordering::Relaxed);
 }

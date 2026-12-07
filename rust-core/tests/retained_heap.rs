@@ -124,8 +124,10 @@ fn fresh(n: usize) -> tempfile::TempDir {
 }
 
 /// Slack over `min(baseline, retained_after_scan_release)` for the pre-segment reading, in
-/// bytes. The edge/FTS phases and the writer's own read buffers are small and constant; a
-/// repository's worth of per-file state is far above this.
+/// bytes. It covers the edge/FTS phases' residual state and the writer's read buffers.
+/// Per-file retention is detected once it exceeds the scan candidates' freed bytes plus
+/// this slack (about 45 KiB on the 401-file fixture); a smaller per-file leak is below
+/// this bound's resolution.
 const PRE_SERIALIZE_SLACK: u64 = 8 << 10;
 
 /// Bytes the negative test's simulated per-file leak holds: ~160 B for each of the 401
@@ -341,7 +343,8 @@ fn a_simulated_per_file_leak_fails_the_retained_bound() {
     let err = check_pre_serialize_bound(&probe)
         .expect_err("a 64 KiB per-file leak must fail the retained-heap bound");
     eprintln!("retained bound rejected the simulated leak: {err}");
-    // The leak is freed when the run records; a later build is leak-free again.
+    // The simulated leak is a byte buffer, not a tree: this only checks that arming it
+    // did not disturb the tree registry.
     assert_eq!(
         retained::live_trees(),
         0,
