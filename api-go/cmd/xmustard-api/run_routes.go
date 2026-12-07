@@ -49,12 +49,12 @@ var (
 	runReviewFailure = notFoundElse("Missing resource",
 		invalidOnPhrase(withStatus(http.StatusInternalServerError), "workspace query", "only completed", "invalid disposition"))
 	// Accepting a run that has not finished is new: it was accepted before, recording
-	// a fix for a queued, running or failed run. The refusal ("only completed") is
-	// answered 400 like the other accept refusals, because it is the same shape of
-	// bad input to this operation — a run that is not a finished issue run. Accepting
-	// a workspace-query run's result, or one that already has a fix, stays 400.
+	// a fix for a queued, running or failed run. The refusal ("only completed") joins
+	// the two older refusals (a workspace-query run, a run that already has a fix) as
+	// a 400 bad-input answer. Every other error from AcceptRunReview (a failed snapshot
+	// or write, a failed review-queue sync) stays the 500 fallback it always was.
 	runAcceptFailure = notFoundElse("Missing resource",
-		invalidOnPhrase(withStatus(http.StatusBadRequest), "workspace query", "only completed", "already has a recorded fix"))
+		invalidOnPhrase(withStatus(http.StatusInternalServerError), "workspace query", "only completed", "already has a recorded fix"))
 )
 
 // startIssueRun launches an agent run on an issue: an agent action, never a reader's.

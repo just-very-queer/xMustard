@@ -101,6 +101,40 @@ func TestAcceptRouteRefusesAQueuedRunAsBadRequest(t *testing.T) {
 	}
 }
 
+// POST .../runs/{id}/plan on a run that has left the plannable state answers 409, not
+// 400 or 500: GenerateRunPlan's refusal is a typed state conflict. This is the second
+// wire answer the accept/plan guard pair pins alongside the accept refusal's 400.
+func TestPlanRouteAnswersAConflictForARunThatIsNotPlannable(t *testing.T) {
+	t.Setenv("XMUSTARD_PROFILE", "platform")
+	srv, dir := newRouteServer(t)
+	seedRouteWorkspace(t, dir, "wsPlan")
+	runDir := filepath.Join(dir, "workspaces", "wsPlan", "runs")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run, _ := json.Marshal(map[string]any{
+		"run_id":       "run-running",
+		"workspace_id": "wsPlan",
+		"issue_id":     "P0_25M03_001",
+		"status":       "running",
+		"runtime":      "codex",
+		"model":        "gpt-5.4-mini",
+		"command":      []string{"codex", "exec"},
+	})
+	if err := os.WriteFile(filepath.Join(runDir, "run-running.json"), run, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := call(t, "POST", srv.URL+"/api/workspaces/wsPlan/runs/run-running/plan", "", `{}`, nil)
+	if code != http.StatusConflict {
+		t.Fatalf("planning a running run: want 409, got %d %v", code, out)
+	}
+	msg, _ := out["error"].(string)
+	if !strings.Contains(strings.ToLower(msg), "cannot generate plan") {
+		t.Fatalf("expected the not-plannable refusal, got %v", out)
+	}
+}
+
 // The Pi e2e seeds diagnostics through this route with a path under `.git` (a
 // workspace-relative path that git status does not list). Postgres is stubbed out with
 // a fake core that echoes a normalized batch, so the test proves the route reaches the

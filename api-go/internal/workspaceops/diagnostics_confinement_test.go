@@ -2,6 +2,7 @@ package workspaceops
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,6 +131,27 @@ func TestStageDiagnosticsInputRefusesSymlinksAndCopiesTheFile(t *testing.T) {
 	cleanup()
 	if _, err := os.Stat(staged); !os.IsNotExist(err) {
 		t.Fatalf("cleanup must remove the staged copy")
+	}
+}
+
+// A staging failure that is not the walk's symlink/escape refusal is reported as a
+// read failure, not as a symlink: a missing file or a permission error must not read
+// as a planted symlink in plan.blockers or in a persisted plan.
+func TestStageDiagnosticsInputReportsNonSymlinkFailuresNeutrally(t *testing.T) {
+	_, _, _, repoRoot := writeIssueContextFixture(t, false)
+	_, _, err := stageDiagnosticsInput(repoRoot, "does-not-exist.json")
+	if err == nil {
+		t.Fatalf("a missing input must fail staging")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "symlink") {
+		t.Fatalf("a missing file was described as a symlink refusal: %v", err)
+	}
+	if !strings.Contains(msg, "could not be read") {
+		t.Fatalf("expected a neutral read-failure message, got %v", err)
+	}
+	if !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("a staging failure must stay a diagnostics bad-input error, got %v", err)
 	}
 }
 

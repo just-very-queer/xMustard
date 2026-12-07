@@ -306,9 +306,10 @@ type runRecord struct {
 	GuidancePaths     []string        `json:"guidance_paths"`
 	Summary           map[string]any  `json:"summary,omitempty"`
 	Plan              *RunPlan        `json:"plan,omitempty"`
-	// RetryOf is the run id this record was retried from, when it was. It is how a
-	// second retry of the same origin is found and refused (a retry is one new record
-	// per origin, created under that origin's lock).
+	// RetryOf is the origin run id this record was retried from, kept as lineage. A
+	// retry of the same origin is refused only while an earlier retry is still in
+	// flight (liveRetryOf: queued, planning or running); a finished, failed or
+	// cancelled retry does not block the next one.
 	RetryOf *string `json:"retry_of,omitempty"`
 	// MirrorRevision is a durable, per-run monotonic counter bumped on every
 	// saveRunRecord and carried into the Postgres mirror's ordering guard. Persisting

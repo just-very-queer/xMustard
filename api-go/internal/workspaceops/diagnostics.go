@@ -945,7 +945,15 @@ func resolveDiagnosticsInput(rootPath string, inputPath string, options Diagnost
 func stageDiagnosticsInput(rootPath, rel string) (string, func(), error) {
 	f, err := openWorkspaceFileBeneath(rootPath, rel)
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: diagnostics input_path must not be, or cross, a symlink: %s", ErrInvalidDiagnosticsRequest, rel)
+		// Only the walk's own escape refusal (a leading "..", or O_NOFOLLOW hitting a
+		// final-component symlink) describes a symlink refusal. Other walk errors (the
+		// file removed between the stat and the open, a permission error, an
+		// unreadable root) are reported neutrally, or a caller and a persisted plan
+		// would read a plain I/O failure as a planted symlink.
+		if errors.Is(err, errEscape) {
+			return "", nil, fmt.Errorf("%w: diagnostics input_path must not be, or cross, a symlink: %s", ErrInvalidDiagnosticsRequest, rel)
+		}
+		return "", nil, fmt.Errorf("%w: diagnostics input could not be read: %s: %v", ErrInvalidDiagnosticsRequest, rel, err)
 	}
 	defer f.Close()
 	info, err := f.Stat() // fstat on the held fd, not a re-stat by path
