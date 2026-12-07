@@ -10,6 +10,14 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Operator-configurable hook matchers (WS-N16). `XMUSTARD_HOOK_MATCHERS` takes a JSON
+  array of `{"client","event","matcher"}` objects, compiled at startup into an
+  immutable set (`api-go/internal/hooks/matcher.go`); the syntax is Codex's own
+  (empty or `*` matches every call, a `|`-joined list of tool names is exact, anything
+  else is a Go RE2 regexp). An invalid pattern refuses startup instead of matching
+  every call; a call the matcher declines answers empty, so the client keeps its native
+  output. Unset means every event acts on every call as before, and the built-in
+  client matchers are unchanged.
 - The Rust workspace lint and dependency policy (WS-N28, OQ-N28). `rust-core/Cargo.toml`
   sets `[workspace.lints.clippy]` `exhaustive_enums` and `exhaustive_structs` to `warn`,
   so a public enum or struct that is exhaustive warns when a variant or field is added,
@@ -177,6 +185,21 @@ review are listed in [Status](STATUS.md#in-progress).
   such user could replace `index.db` even though the files in it are owner-only. Read
   and execute bits are still left as the operator chose them; only the group- and
   other-write bits (WS-FIX-11).
+
+### Fixed
+- Governance writes record the caller. `PUT .../policy` wrote no audit actor and
+  `PUT .../security/findings/{id}/disposition` took the actor from the request body's
+  `reviewer`, so a disposition event could name anyone. Both now record the
+  authenticated principal (`actorOf`), and the disposition's `reviewer` and
+  `risk_accepted_by` stay on the record as the analyst's notes, never as the event's
+  actor. The policy and disposition stores also take the package's `lockStore` now, so
+  two concurrent writes can no longer lose one another.
+- The run policy's `required_verification_profile_ids` is documented as recorded, not
+  enforced. Its comment claimed "must pass before complete" while no completion, review
+  or merge path read it. It is now described accurately (recorded and reported by the
+  workspace dashboard, not enforced) in the code, `docs/SECURITY.md` and
+  `docs/PLANNED_FEATURES.md`. Enforcement would need a written rule no plan or docs
+  section carries; the per-entry `verify` quorum is a separate, enforced rule.
 
 ### Fixed
 - `ground` degrades a failed index section instead of failing the whole call. A core or
