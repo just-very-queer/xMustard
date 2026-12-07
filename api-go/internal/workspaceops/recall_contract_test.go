@@ -105,8 +105,11 @@ func TestPlainRecallWithDirtyTreeStillReturnsRecencyTopN(t *testing.T) {
 	dir := t.TempDir()
 	ws := "wsRecallDirty"
 	seedPromoted(t, dir, ws, 12)
-	recallChangedFiles = func(context.Context, string, string) []string { return []string{"unrelated/changed.go"} }
-	defer func() { recallChangedFiles = currentChangedFiles }()
+	origChanges := recallWorkingChanges
+	t.Cleanup(func() { recallWorkingChanges = origChanges })
+	recallWorkingChanges = func(context.Context, string, string) workingChange {
+		return workingChange{files: []string{"unrelated/changed.go"}}
+	}
 
 	res, err := RecallContext(dir, ws, "", nil, 0)
 	if err != nil {
@@ -182,8 +185,11 @@ func TestPlainRecallBoostsMemoryAboutChangedFiles(t *testing.T) {
 			e.Paths = []string{"changed.go"} // the OLDEST memory is about the changed file
 		}
 	})
-	recallChangedFiles = func(context.Context, string, string) []string { return []string{"changed.go"} }
-	defer func() { recallChangedFiles = currentChangedFiles }()
+	origChanges := recallWorkingChanges
+	t.Cleanup(func() { recallWorkingChanges = origChanges })
+	recallWorkingChanges = func(context.Context, string, string) workingChange {
+		return workingChange{files: []string{"changed.go"}}
+	}
 	res, err := RecallContext(dir, ws, "", nil, 0)
 	if err != nil {
 		t.Fatal(err)

@@ -385,6 +385,11 @@
             "description": "a/b/c",
             "type": "string"
           },
+          "valid_from": {
+            "description": "when the fact became true (date or RFC 3339 time)",
+            "maxLength": 64,
+            "type": "string"
+          },
           "workspace_id": {
             "description": "workspace id; auto-resolved if omitted",
             "type": "string"
