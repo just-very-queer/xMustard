@@ -39,7 +39,7 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		// a handoff capsule is session evidence, not memory (WS-33): schema-checked and
 		// stored in the session ledger, never proposed or verified
 		if strings.EqualFold(strings.TrimSpace(req.Kind), workspaceops.LedgerHandoff) {
-			result, err := workspaceops.RememberHandoff(dataDir(), r.PathValue("workspace_id"), req, req.SessionID, caller.actor())
+			result, err := workspaceops.RememberHandoff(dataDirOf(r), r.PathValue("workspace_id"), req, req.SessionID, caller.actor())
 			respondMemoryWrite(w, r, caller, result, err)
 			return
 		}
@@ -48,18 +48,18 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		// routed before the human hold because a job's answer is ordinary proposal work, not a
 		// confirmation, and because the claim must not be held open waiting for a human.
 		if strings.EqualFold(strings.TrimSpace(req.Op), workspaceops.RememberOpJob) {
-			outcome, err := workspaceops.AnswerJob(r.Context(), dataDir(), r.PathValue("workspace_id"),
+			outcome, err := workspaceops.AnswerJob(r.Context(), dataDirOf(r), r.PathValue("workspace_id"),
 				workspaceops.JobRequest{JobID: req.JobID, Actor: caller.actor(), Decision: req.Decision,
 					Proposal: &req, Skip: strings.TrimSpace(req.Title) == "" && strings.TrimSpace(req.Content) == ""})
 			respondMemoryWrite(w, r, caller, outcome, err)
 			return
 		}
 		if _, ok := holdForHuman(w, r, caller, func() (workspaceops.HumanConfirmation, error) {
-			return workspaceops.DescribeRemember(dataDir(), r.PathValue("workspace_id"), req)
+			return workspaceops.DescribeRemember(dataDirOf(r), r.PathValue("workspace_id"), req)
 		}); !ok {
 			return
 		}
-		result, err := workspaceops.Remember(dataDir(), r.PathValue("workspace_id"), req, caller.actor())
+		result, err := workspaceops.Remember(dataDirOf(r), r.PathValue("workspace_id"), req, caller.actor())
 		respondMemoryWrite(w, r, caller, result, err)
 	})
 	mux.HandleFunc("POST /api/workspaces/{workspace_id}/context/{entry_id}/verify", func(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +103,7 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		verify := workspaceops.VerifyRequest{Outcome: req.Outcome, Revision: req.Revision, Note: req.Note,
 			Target: req.Target, EvidenceHandle: req.EvidenceHandle}
 		confirmed, ok := holdForHuman(w, r, caller, func() (workspaceops.HumanConfirmation, error) {
-			return workspaceops.DescribeVerify(dataDir(), r.PathValue("workspace_id"), r.PathValue("entry_id"), verify)
+			return workspaceops.DescribeVerify(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("entry_id"), verify)
 		})
 		if !ok {
 			return
@@ -114,7 +114,7 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		// The verifier is the AUTHENTICATED principal; a body "agent" is ignored. In
 		// open mode all unauthenticated callers collapse to a single identity, so N
 		// fabricated agent names cannot satisfy the multi-agent gate.
-		result, err := workspaceops.VerifyContextOutcome(dataDir(), r.PathValue("workspace_id"), r.PathValue("entry_id"),
+		result, err := workspaceops.VerifyContextOutcome(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("entry_id"),
 			caller.actor(), verify)
 		respondMemoryWrite(w, r, caller, result, err)
 	})
@@ -136,7 +136,7 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		if !requireJSONBody(w, r, &req) {
 			return
 		}
-		result, err := workspaceops.UpdateContextContent(dataDir(), r.PathValue("workspace_id"), r.PathValue("entry_id"), req.Content, caller.actor())
+		result, err := workspaceops.UpdateContextContent(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("entry_id"), req.Content, caller.actor())
 		respondMemoryWrite(w, r, caller, result, err)
 	})
 	// The approver's lifecycle routes, not MCP tools: DELETE retracts at once, or with
@@ -166,7 +166,7 @@ func registerMemoryRoutes(mux routeRegistrar) {
 			}
 			budget = n
 		}
-		p, err := workspaceops.CoreProjection(r.Context(), dataDir(), r.PathValue("workspace_id"), budget)
+		p, err := workspaceops.CoreProjection(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), budget)
 		if err != nil {
 			respondError(w, err)
 			return
@@ -192,7 +192,7 @@ func approverLifecycleWrite(w http.ResponseWriter, r *http.Request,
 	if req.Reason == "" {
 		req.Reason = r.URL.Query().Get("reason")
 	}
-	result, err := change(dataDir(), r.PathValue("workspace_id"), r.PathValue("entry_id"), req.Reason, caller.actor())
+	result, err := change(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("entry_id"), req.Reason, caller.actor())
 	respondMemoryWrite(w, r, caller, result, err)
 }
 
@@ -210,7 +210,7 @@ func respondMemoryWrite(w http.ResponseWriter, r *http.Request, caller memoryCal
 		status := http.StatusBadRequest
 		if pv.NeedsHumanApprover() {
 			status = http.StatusForbidden
-			workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+			workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 				Action: "denied", Actor: caller.id(), Detail: err.Error(),
 				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 			})
@@ -220,7 +220,7 @@ func respondMemoryWrite(w http.ResponseWriter, r *http.Request, caller memoryCal
 	}
 	for _, denied := range memoryAuthorityErrors {
 		if errors.Is(err, denied) {
-			workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+			workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 				Action: "denied", Actor: caller.id(), Detail: err.Error(),
 				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 			})

@@ -47,7 +47,7 @@ func toolBudgetMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		ws := workspaceIDFromPath(r.URL.Path)
-		page, err := budgetPage(spec, ws, q, req)
+		page, err := budgetPage(dataDirOf(r), spec, ws, q, req)
 		if err != nil {
 			respondError(w, err)
 			return
@@ -150,7 +150,7 @@ const budgetSlack = 256 << 10
 // budgetPage says where the tool's paged list sits: explain pages its list here (the
 // cursor is decoded before the handler runs); search pages in the core, so only its
 // cursor signer is needed; impact is not paged here (WS-35 pages its depth tiers).
-func budgetPage(spec *toolbudget.Spec, ws string, q url.Values, req toolbudget.Request) (toolbudget.Page, error) {
+func budgetPage(dataDir string, spec *toolbudget.Spec, ws string, q url.Values, req toolbudget.Request) (toolbudget.Page, error) {
 	switch spec.Tool {
 	case "explain":
 		offset, err := workspaceops.DecodeExplainCursor(ws, q, req.Cursor)
@@ -161,7 +161,7 @@ func budgetPage(spec *toolbudget.Spec, ws string, q url.Values, req toolbudget.R
 			// advance the next page: issue none (has_more/recover_uri still report the cut).
 			return toolbudget.Page{}, nil
 		}
-		return toolbudget.Page{Cursor: workspaceops.SearchCursor(ws, q, workspaceops.SemanticRankingToken(dataDir(), q.Get("mode")))}, nil
+		return toolbudget.Page{Cursor: workspaceops.SearchCursor(ws, q, workspaceops.SemanticRankingToken(dataDir, q.Get("mode")))}, nil
 	}
 	return toolbudget.Page{}, nil
 }

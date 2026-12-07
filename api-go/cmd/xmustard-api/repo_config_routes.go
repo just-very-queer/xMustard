@@ -8,10 +8,10 @@ import (
 	"xmustard/api-go/internal/workspaceops"
 )
 
-func registerRepoConfigRoutes(mux routeRegistrar, dataDir string) {
+func registerRepoConfigRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /api/workspaces/{workspace_id}/repo-config", func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
-		result, err := workspaceops.ReadWorkspaceRepoConfig(dataDir, workspaceID)
+		result, err := workspaceops.ReadWorkspaceRepoConfig(dataDirOf(r), workspaceID)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				writeJSON(w, http.StatusNotFound, map[string]any{
@@ -28,7 +28,7 @@ func registerRepoConfigRoutes(mux routeRegistrar, dataDir string) {
 	})
 	mux.HandleFunc("GET /api/workspaces/{workspace_id}/repo-config/health", func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
-		result, err := workspaceops.GetWorkspaceRepoConfigHealth(dataDir, workspaceID)
+		result, err := workspaceops.GetWorkspaceRepoConfigHealth(dataDirOf(r), workspaceID)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				writeJSON(w, http.StatusNotFound, map[string]any{

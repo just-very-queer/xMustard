@@ -46,8 +46,8 @@ func newMatcherFixture(t *testing.T, set *hooks.MatcherSet) *matcherFixture {
 	f.token = tok
 	mux := newGatedMux()
 	registerRoutes(mux)
-	registerHookRoutesWithMatchers(mux, nil, nil, set)
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", routeGateMiddleware(postureFromEnv(), mux, mux))))
+	registerHookRoutesWithMatchers(mux, loadConfig(), nil, nil, set)
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: f.dir}, routeGateMiddleware(postureFromEnv(), mux, mux))))
 	t.Cleanup(f.srv.Close)
 	return f
 }

@@ -143,7 +143,7 @@ esac
 	t.Setenv("XMUSTARD_CORE_BIN", core)
 	workspaceops.InvalidateRepoIdentity("")
 	t.Cleanup(func() { workspaceops.InvalidateRepoIdentity("") })
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: f.dir}, newAPIHandler())))
 	t.Cleanup(f.srv.Close)
 	// the identity cache trusts a file's stat key only once it is older than the
 	// racy window (2 s): let the fixture's files age past it

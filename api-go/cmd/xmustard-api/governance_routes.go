@@ -26,6 +26,6 @@ var governanceRoutes = []routeSpec{
 }
 
 func listAuditEvents(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ListAuditEvents(dataDir(), r.PathValue("workspace_id"), queryInt(r, "limit", 0))
+	result, err := workspaceops.ListAuditEvents(dataDirOf(r), r.PathValue("workspace_id"), queryInt(r, "limit", 0))
 	reply(w, result, err, respondError)
 }

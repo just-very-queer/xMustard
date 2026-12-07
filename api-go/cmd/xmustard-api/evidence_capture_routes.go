@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -157,9 +155,9 @@ func registerEvidenceCaptureRoutes(mux routeRegistrar, store *evidence.Store) {
 			return
 		}
 		res, err := store.Observe(r.Context(), reg, evidence.ObservationInput{
-			WorkspaceID: ws, RepoScope: workspaceops.WorkspaceRepoScope(dataDir(), ws), Actor: actor, AuthEnforced: enforced,
+			WorkspaceID: ws, RepoScope: workspaceops.WorkspaceRepoScope(dataDirOf(r), ws), Actor: actor, AuthEnforced: enforced,
 			Format: format, Body: r.Body, Meta: meta, Sel: sel, Target: derefInt(target),
-			Upstream: upstream, UpstreamRoots: upstreamRoots(workspaceops.WorkspaceRepoScope(dataDir(), ws)),
+			Upstream: upstream, UpstreamRoots: upstreamRoots(configOf(r).upstreamRoots, workspaceops.WorkspaceRepoScope(dataDirOf(r), ws)),
 			Redact: func(w io.Writer) evidence.StreamRedactor { return &failClosed{next: redact(w)} },
 		})
 		if err != nil {
@@ -184,7 +182,7 @@ func registerEvidenceCaptureRoutes(mux routeRegistrar, store *evidence.Store) {
 		ws := r.PathValue("workspace_id")
 		actor, enforced := principalScope(r)
 		req := evidence.SearchRequest{Pattern: q.Get("pattern"), Query: q.Get("query"),
-			ReadRequest: evidence.ReadRequest{WorkspaceID: ws, Handle: q.Get("handle"), Actor: actor, AuthEnforced: enforced, RepoKey: repoIdentityFunc(ws)}}
+			ReadRequest: evidence.ReadRequest{WorkspaceID: ws, Handle: q.Get("handle"), Actor: actor, AuthEnforced: enforced, RepoKey: repoIdentityFunc(dataDirOf(r), ws)}}
 		ints := []struct {
 			name string
 			dst  *int
@@ -255,16 +253,12 @@ func upstreamRef(q url.Values) (*evidence.UpstreamRef, error) {
 }
 
 // upstreamRoots are where a referenced original may live: the workspace repository and
-// the operator's XMUSTARD_UPSTREAM_ROOTS (a path list), such as a client's tool-result
-// directory. Nothing else is readable through a reference.
-func upstreamRoots(repo string) []string {
+// the operator's XMUSTARD_UPSTREAM_ROOTS (a path list, already reduced to its absolute
+// entries by loadConfig), such as a client's tool-result directory. Nothing else is
+// readable through a reference.
+func upstreamRoots(extra []string, repo string) []string {
 	roots := []string{repo}
-	for _, p := range filepath.SplitList(os.Getenv("XMUSTARD_UPSTREAM_ROOTS")) {
-		if filepath.IsAbs(p) {
-			roots = append(roots, p)
-		}
-	}
-	return roots
+	return append(roots, extra...)
 }
 
 func badCapture(w http.ResponseWriter, reason, msg string) {
