@@ -26,7 +26,7 @@ var postgresRoutes = []routeSpec{
 var bootstrapFailure = invalidOnPhrase(withStatus(http.StatusInternalServerError), "required", "must ")
 
 func renderPostgresSchema(w http.ResponseWriter, r *http.Request) {
-	sqlText, err := workspaceops.RenderPostgresSchemaSQL(dataDir(), r.URL.Query().Get("schema"))
+	sqlText, err := workspaceops.RenderPostgresSchemaSQL(dataDirOf(r), r.URL.Query().Get("schema"))
 	reply(w, map[string]any{"sql": sqlText}, err, respondError)
 }
 
@@ -35,7 +35,7 @@ func bootstrapPostgresSchema(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.BootstrapPostgresSchema(dataDir(), request)
+	result, err := workspaceops.BootstrapPostgresSchema(dataDirOf(r), request)
 	reply(w, result, err, bootstrapFailure)
 }
 
@@ -44,7 +44,7 @@ func searchPostgres(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	result, err := workspaceops.SearchPostgres(dataDir(), r.PathValue("workspace_id"), query, queryInt(r, "limit", 25))
+	result, err := workspaceops.SearchPostgres(dataDirOf(r), r.PathValue("workspace_id"), query, queryInt(r, "limit", 25))
 	reply(w, result, err, respondError)
 }
 

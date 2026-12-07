@@ -252,29 +252,73 @@ func TestWhyFailedProgramResolution(t *testing.T) {
 	}
 }
 
-// The command's environment is the daemon's without its own configuration and secrets.
-func TestCommandEnvDropsDaemonSecrets(t *testing.T) {
-	env := commandEnv([]string{
-		"PATH=/usr/bin:/bin", "HOME=/home/dev", "GOFLAGS=-count=1",
-		"XMUSTARD_AUTH_TOKENS=root:admin:" + strings.Repeat("s3cr3tT0k3n", 3), "XMUSTARD_PG_DSN=postgres://x", "XMUSTARD_DATA_DIR=/srv/xm",
-		"DEPLOY_API_TOKEN=" + strings.Repeat("Zq9", 12), "UNLABELLED=ghp_" + strings.Repeat("A1b2C3d4", 5),
-	})
-	if want := []string{"PATH=/usr/bin:/bin", "HOME=/home/dev", "GOFLAGS=-count=1"}; !slices.Equal(env, want) {
-		t.Fatalf("command env = %q, want %q", env, want)
-	}
-	if env := commandEnv(nil); env == nil {
-		t.Fatal("an empty environment must stay explicit (nil would inherit the daemon's)")
-	}
-	calls := stubRunner(t, &rustcore.ManagedCommandResult{Success: true})
-	t.Setenv("XMUSTARD_AUTH_TOKENS", "root:admin:"+strings.Repeat("s3cr3tT0k3n", 3))
+// The environment scrub moved into the Rust core (WS-21B): this Go caller no longer
+// builds an environment for the runner. The real-core test
+// TestWhyFailedCommandEnvironmentHasNoDaemonSecrets proves the effect end to end.
+
+// An allowed command is audited once, before it runs, with the actor, the argv and the
+// working directory; a command the program table or the argument rules refuse never
+// reaches the runner and is not audited (it is a 400, not execution).
+func TestAnAllowedCommandIsAuditedAndARefusedOneIsNot(t *testing.T) {
 	dataDir, ws, _ := seedOutcomeWorkspace(t)
-	if _, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Command: "go test ./...", Permit: permitted, Actor: agent}); err != nil {
+
+	// a refused command: not a check program, exec never happened
+	stubRunner(t, &rustcore.ManagedCommandResult{Success: true})
+	if _, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{
+		Command: "curl https://example.com", Permit: permitted, Actor: agent,
+	}); !IsInvalidInput(err) {
+		t.Fatalf("an unlisted program: %v", err)
+	}
+	if events, _ := ListAuditEvents(dataDir, ws, 0); len(events) != 0 {
+		t.Fatalf("a refused command was audited: %+v", events)
+	}
+
+	// an allowed command: audited once, before the run, naming actor, argv and cwd
+	calls := stubRunner(t, &rustcore.ManagedCommandResult{Success: true})
+	if _, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{
+		Command: "go test ./...", Cwd: "pkg", Permit: permitted, Actor: ContextActor{ID: "root"},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	got := (*calls)[0].env
-	if got == nil || slices.ContainsFunc(got, func(kv string) bool { return strings.HasPrefix(kv, "XMUSTARD_") }) ||
-		!slices.ContainsFunc(got, func(kv string) bool { return strings.HasPrefix(kv, "PATH=") }) {
-		t.Fatalf("the runner got env %q", got)
+	if len(*calls) != 1 {
+		t.Fatalf("runner calls = %d", len(*calls))
+	}
+	events, err := ListAuditEvents(dataDir, ws, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Action != AuditCommandAllowed || events[0].Actor != "root" ||
+		events[0].TargetType != "why_failed_command" || events[0].TargetID != "go test ./..." ||
+		!strings.Contains(events[0].Details, "cwd pkg") {
+		t.Fatalf("audit = %+v", events)
+	}
+}
+
+// The audit fails closed: a permitted command whose audit event cannot be written does
+// not run, and it holds no slot afterwards. The audit is the one enforced record of what
+// executed, and it runs before anything spawns, so refusing here is free.
+func TestAnAllowedCommandWhoseAuditCannotBeWrittenDoesNotRun(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	calls := stubRunner(t, &rustcore.ManagedCommandResult{Success: true})
+
+	// Make the audit log unwritable: a directory where the log file's lock goes, so the
+	// write fails after every earlier guard has passed.
+	auditPath := auditLogPath(dataDir, ws)
+	if err := os.MkdirAll(auditPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{
+		Command: "go test ./...", Permit: permitted, Actor: ContextActor{ID: "root"},
+	})
+	if _, ok := AsDomainError(err); !ok {
+		t.Fatalf("an unwritable audit must refuse the command: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("a command ran although its audit failed (%d runner calls)", len(*calls))
+	}
+	if len(commandSlots) != 0 {
+		t.Fatalf("a refused command kept its slot")
 	}
 }
 
@@ -283,7 +327,7 @@ func TestCommandEnvDropsDaemonSecrets(t *testing.T) {
 func TestWhyFailedRunsOneCommandAtATime(t *testing.T) {
 	dataDir, ws, _ := seedOutcomeWorkspace(t)
 	entered, release := make(chan struct{}), make(chan struct{})
-	stubRunnerFunc(t, func(context.Context, string, int, []string, []string) (*rustcore.ManagedCommandResult, error) {
+	stubRunnerFunc(t, func(context.Context, string, int, []string) (*rustcore.ManagedCommandResult, error) {
 		entered <- struct{}{}
 		<-release
 		return &rustcore.ManagedCommandResult{Success: true}, nil
@@ -321,7 +365,7 @@ func TestWhyFailedAdmitsTheAnalysisWindowAfterTheRun(t *testing.T) {
 	scope := budget.NewScope(budget.NewByteBudget(64 << 20))
 	defer scope.Close()
 	var heldWhileRunning int64 = -1
-	stubRunnerFunc(t, func(context.Context, string, int, []string, []string) (*rustcore.ManagedCommandResult, error) {
+	stubRunnerFunc(t, func(context.Context, string, int, []string) (*rustcore.ManagedCommandResult, error) {
 		heldWhileRunning = scope.Held()
 		return &rustcore.ManagedCommandResult{StdoutExcerpt: out}, nil
 	})

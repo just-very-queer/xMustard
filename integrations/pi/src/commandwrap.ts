@@ -127,14 +127,15 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 //
 // Both refusals are about the wrapper's ability to reach the same server this
 // adapter uses. The wrapper authenticates with XMUSTARD_API_TOKEN from its own
-// environment (rust-core/src/run_wrapper.rs) and this adapter reads XMUSTARD_TOKEN;
-// a tool_call hook cannot change the child environment, and a token on the command
-// line would be written into Pi's session transcript, the masking walk and every
-// capture body. So the argv may only name the wrapper when the wrapper would reach
-// the same endpoint with a credential this process holds: the base it is pointed at
-// must be this adapter's, and when a token is configured the wrapper's own must be
-// the same one. Otherwise the command runs natively and projectBuiltin captures its
-// result through the adapter, which can authenticate.
+// environment (rust-core/src/run_wrapper.rs), which is the name this adapter now
+// reads first (XMUSTARD_TOKEN stays as a fallback); a tool_call hook cannot change
+// the child environment, and a token on the command line would be written into Pi's
+// session transcript, the masking walk and every capture body. So the argv may only
+// name the wrapper when the wrapper would reach the same endpoint with a credential
+// this process holds: the base it is pointed at must be this adapter's, and when a
+// token is configured the wrapper's own must be the same one. Otherwise the command
+// runs natively and projectBuiltin captures its result through the adapter, which
+// can authenticate.
 export function shouldWrapBash(
 	event: unknown,
 	opts: {
@@ -164,7 +165,7 @@ export function shouldWrapBash(
 	// The handle the wrapper issues is spent through this adapter, so both sides must
 	// hold the same effective credential, including both holding none: a wrapper
 	// token with no adapter token captures fine and then fails xmustard_expand.
-	// Trimmed, because the adapter trims XMUSTARD_TOKEN and the wrapper's nonblank()
+	// Trimmed, because the adapter trims its token and the wrapper's nonblank()
 	// ignores whitespace only.
 	return effectiveToken(opts.token) === effectiveToken(opts.wrapperToken);
 }

@@ -248,6 +248,14 @@ func PlanDiagnosticsWithOptions(dataDir string, workspaceID string, request Diag
 	if targetSchema == "" {
 		targetSchema = "xmustard"
 	}
+	// The schema is interpolated into SQL as an identifier. Validate it here, at the
+	// plan boundary, before anything connects to Postgres: a request-supplied
+	// schema_name is client input, so a malformed one is a 400 rather than a query.
+	validatedSchema, err := validatePostgresSchemaName(targetSchema)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDiagnosticsRequest, err)
+	}
+	targetSchema = validatedSchema
 	blockers := []string{}
 	warnings := []string{}
 	sourceKind := normalizeDiagnosticSourceKind(request.SourceKind)
@@ -530,6 +538,10 @@ func ReadDiagnosticsCtx(ctx context.Context, dataDir string, workspaceID string,
 }
 
 func persistDiagnosticsBaseline(dataDir string, dsn string, schema string, plan *DiagnosticsPlan) (*DiagnosticRun, int, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return nil, 0, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	connection, err := connectSemanticPostgres(ctx, dsn)
@@ -730,6 +742,10 @@ func upsertDiagnosticLinkedRun(ctx context.Context, connection semanticMateriali
 	if runID == nil || strings.TrimSpace(*runID) == "" {
 		return nil
 	}
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return err
+	}
 	run, err := loadRun(dataDir, workspaceID, strings.TrimSpace(*runID))
 	if err != nil {
 		return fmt.Errorf("load linked run for diagnostics baseline: %w", err)
@@ -785,6 +801,10 @@ func readDiagnosticRunByID(ctx context.Context, dsn string, schema string, works
 }
 
 func readDiagnosticRun(ctx context.Context, dsn string, schema string, workspaceID string, targetRunID string) (*DiagnosticRun, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	connection, err := connectSemanticPostgres(ctx, dsn)
@@ -862,6 +882,10 @@ func readDiagnosticRun(ctx context.Context, dsn string, schema string, workspace
 }
 
 func readDiagnosticRows(ctx context.Context, dsn string, schema string, workspaceID string, runID string) ([]DiagnosticRecord, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	connection, err := connectSemanticPostgres(ctx, dsn)
@@ -1124,6 +1148,10 @@ type diagnosticSemanticBaselineCandidate struct {
 func resolveDiagnosticSemanticBaseline(ctx context.Context, connection semanticMaterializationConn, schema string, workspaceID string, headSHA *string, paths []string) (*DiagnosticSemanticBaseline, error) {
 	if len(paths) == 0 {
 		return nil, nil
+	}
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return nil, err
 	}
 	var payload []byte
 	if err := connection.QueryRow(

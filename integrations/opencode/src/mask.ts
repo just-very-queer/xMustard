@@ -24,12 +24,13 @@ export const MASK_PREFIX = "[xmustard masked: ";
 
 // Structural views of @opencode/ai 2.0.1 messages (schema/messages.d.ts): a
 // tool-result part carries the call id, the tool name (and namespace) and a result
-// value of type text, json, error or content.
+// value of type text, json, error or content; a text part carries its text.
 export interface PartView {
 	readonly type: string;
 	readonly id?: string;
 	readonly name?: string;
 	readonly namespace?: string;
+	readonly text?: string | null;
 	readonly input?: unknown;
 	readonly result?: { readonly type: string; readonly value?: unknown };
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -65,6 +66,66 @@ func TestParseClaudeFinalEvent(t *testing.T) {
 	tr = claudeDriver{}.Parse(strings.NewReader(`{"type":"system","subtype":"init"}`), "xmustard")
 	if tr.FinalEvent || tr.CostUSD != nil || tr.CostSource != CostUnpriced || tr.UsageReported {
 		t.Fatalf("missing final %+v", tr)
+	}
+}
+
+const opencodeStream = `{"type":"step_start","timestamp":1796602049729,"sessionID":"ses_x","part":{"id":"prt_1","sessionID":"ses_x","messageID":"msg_1","type":"step-start"}}
+{"type":"tool_use","timestamp":1796602050482,"sessionID":"ses_x","part":{"partID":"prt_2","sessionID":"ses_x","messageID":"msg_1","type":"tool","id":"call_x","tool":"shell","state":{"status":"completed","input":{"command":"echo hi"},"output":"hi\n","title":"shell","metadata":{"metadata":{"status":"completed","truncated":false,"exit":0},"content":[{"type":"text","text":"hi\n"}]},"time":{"start":1,"end":2}}}}
+{"type":"step_finish","timestamp":1796602050483,"sessionID":"ses_x","part":{"type":"step-finish","reason":"tool-calls","cost":0.001,"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":3,"write":4}}}}
+{"type":"step_start","timestamp":1796602050491,"sessionID":"ses_x","part":{"type":"step-start"}}
+{"type":"tool_use","timestamp":1796602050500,"sessionID":"ses_x","part":{"type":"tool","id":"call_y","tool":"xmustard_recall","state":{"status":"completed","input":{},"metadata":{"content":[{"type":"text","text":"{\"entries\":[]}"}]}}}}
+{"type":"text","timestamp":1796602050493,"sessionID":"ses_x","part":{"type":"text","text":"done"}}
+{"type":"step_finish","timestamp":1796602050493,"sessionID":"ses_x","part":{"type":"step-finish","reason":"stop","cost":0.002,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}
+`
+
+func TestParseOpenCodeFinalEvent(t *testing.T) {
+	tr := opencodeDriver{}.Parse(strings.NewReader(opencodeStream), "xmustard")
+	if !tr.FinalEvent || tr.FinalKind != "step_finish" || tr.IsError || !tr.UsageReported {
+		t.Fatalf("final event: %+v", tr)
+	}
+	want := Usage{Input: 11, Output: 3, Reasoning: 1, CacheRead: 3, CacheWrite: 4, Total: 21}
+	if tr.Usage != want || tr.UsageSource != "step_finish" {
+		t.Fatalf("usage %+v (%s), want %+v", tr.Usage, tr.UsageSource, want)
+	}
+	if tr.CostUSD == nil || math.Abs(*tr.CostUSD-0.003) > 1e-9 || tr.CostSource != CostClientFinal {
+		t.Fatalf("cost %v %s", tr.CostUSD, tr.CostSource)
+	}
+	if tr.NumTurns != 2 || tr.ToolCalls["shell"] != 1 || tr.ToolCalls["xmustard_recall"] != 1 {
+		t.Fatalf("turns %d tools %v", tr.NumTurns, tr.ToolCalls)
+	}
+	if len(tr.XmResults) != 1 || tr.XmResults[0].Tool != "recall" || tr.XmResults[0].Text != `{"entries":[]}` {
+		t.Fatalf("xmustard results %+v", tr.XmResults)
+	}
+	// an error event with no later step is the run's failure
+	errStream := `{"type":"step_start","timestamp":1,"sessionID":"ses_x","part":{"type":"step-start"}}
+{"type":"error","timestamp":2,"sessionID":"ses_x","error":{"type":"unknown","message":"boom"}}`
+	tr = opencodeDriver{}.Parse(strings.NewReader(errStream), "xmustard")
+	if !tr.IsError || tr.ErrorText != "boom" || tr.CostUSD != nil || tr.CostSource != CostUnpriced {
+		t.Fatalf("error stream %+v", tr)
+	}
+}
+
+func TestParseOpenCodeFailedToolIsRecorded(t *testing.T) {
+	// a failed xMustard call is state.error, not a completed metadata.content: it must be
+	// recorded with IsError so memoryMetrics counts it as failed, not absent
+	stream := `{"type":"tool_use","timestamp":1,"sessionID":"ses_x","part":{"type":"tool","id":"call_e","tool":"xmustard_verify","state":{"status":"error","input":{"entry_id":"m1"},"error":"entry not found"}}}
+{"type":"tool_use","timestamp":2,"sessionID":"ses_x","part":{"type":"tool","id":"call_f","tool":"github_issue","state":{"status":"error","input":{},"error":[{"type":"text","text":"401 "},{"type":"text","text":"unauthorized"}]}}}
+{"type":"tool_use","timestamp":3,"sessionID":"ses_x","part":{"type":"tool","id":"call_s","tool":"shell","state":{"status":"completed","input":{},"output":"ok\n"}}}
+`
+	tr := opencodeDriver{}.Parse(strings.NewReader(stream), "xmustard")
+	if len(tr.XmResults) != 1 || tr.XmResults[0].Tool != "verify" || !tr.XmResults[0].IsError || tr.XmResults[0].Text != "entry not found" {
+		t.Fatalf("xmustard failed result %+v", tr.XmResults)
+	}
+	if len(tr.PeerResults) != 1 || tr.PeerResults[0].Tool != "github_issue" || !tr.PeerResults[0].IsError || tr.PeerResults[0].Text != "401 unauthorized" {
+		t.Fatalf("peer failed result %+v", tr.PeerResults)
+	}
+	if tr.ToolCalls["shell"] != 1 {
+		t.Fatalf("a built-in's failed/completed call is still counted: %v", tr.ToolCalls)
+	}
+	// the stream carries no MCP server inventory: the report's baseline guard cannot see
+	// this driver's servers, which the driver comment says
+	if len(tr.MCPServers) != 0 {
+		t.Fatalf("servers %v", tr.MCPServers)
 	}
 }
 
@@ -264,11 +325,65 @@ func TestDriverInvocationsPerArm(t *testing.T) {
 	}
 
 	// no client keeps a session on disk that a later run (of any arm) could read
-	for name, want := range map[Driver]string{claudeDriver{}: "--no-session-persistence", codexDriver{}: "--ephemeral", piDriver{}: "--no-session"} {
+	for name, want := range map[Driver]string{claudeDriver{}: "--no-session-persistence", codexDriver{}: "--ephemeral", piDriver{}: "--no-session", opencodeDriver{}: "--archived"} {
 		inv, err := name.Build(DriverRequest{Arm: arm(ArmBaseline), Model: "m", WorkDir: "/wt", ConfigDir: cfgDir}, "p")
 		if err != nil || !slices.Contains(inv.Args, want) {
 			t.Fatalf("%T must pass %s: %v %v", name, want, inv.Args, err)
 		}
+	}
+
+	// opencode: a stdin prompt, --standalone and --format json, and a private config file
+	// that holds the arm's servers (not the operator's); credentials stay in it.
+	ocDir := t.TempDir()
+	inv, err = opencodeDriver{}.Build(DriverRequest{Arm: arm(ArmXmustardMCP), Model: "m", WorkDir: "/wt", Servers: []MCPServer{xm}, ConfigDir: ocDir}, "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"run", "--standalone", "--auto", "--format", "json", "--model", "m"} {
+		if !slices.Contains(inv.Args, want) {
+			t.Fatalf("opencode args missing %q: %v", want, inv.Args)
+		}
+	}
+	if inv.Stdin != "p" || strings.Contains(strings.Join(inv.Args, " "), `t"k`) {
+		t.Fatalf("opencode: prompt from stdin, no credential on argv: %v", inv.Args)
+	}
+	// the version probe (runner.go clientVersion) must name the binary Build runs: one
+	// default per driver, so an unset clients.opencode.bin records opencode2's version,
+	// not the 1.x `opencode`'s
+	if inv.Bin != defaultBin("opencode") || defaultBin("opencode") != "opencode2" {
+		t.Fatalf("opencode default bin %q, version probe %q", inv.Bin, defaultBin("opencode"))
+	}
+	if got := binOr(ClientConfig{Bin: "custom-oc"}, defaultBin("opencode")); got != "custom-oc" {
+		t.Fatalf("a configured bin must win: %q", got)
+	}
+	for _, want := range []string{"OPENCODE_CONFIG=" + filepath.Join(ocDir, "opencode.json"), "HOME=" + filepath.Join(ocDir, "home"), "OPENCODE_DISABLE_AUTOUPDATE=1"} {
+		if !slices.Contains(inv.Env, want) {
+			t.Fatalf("opencode env missing %q: %v", want, inv.Env)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(ocDir, "opencode.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ocfg map[string]any
+	if err := json.Unmarshal(raw, &ocfg); err != nil {
+		t.Fatalf("opencode config is not JSON: %v", err)
+	}
+	gsrv, _ := ocfg["mcp"].(map[string]any)["servers"].(map[string]any)
+	entry, _ := gsrv["xmustard"].(map[string]any)
+	env, _ := entry["environment"].(map[string]any)
+	if entry["type"] != "local" || env["XMUSTARD_API_TOKEN"] != `t"k` {
+		t.Fatalf("opencode config does not carry the server: %s", raw)
+	}
+	// a project config a project may have is never merged in for an isolated arm, and the
+	// hooks arm is refused until its wiring exists
+	baseDir := t.TempDir()
+	inv, _ = opencodeDriver{}.Build(DriverRequest{Arm: arm(ArmBaseline), Model: "m", ConfigDir: baseDir}, "p")
+	if b, _ := os.ReadFile(filepath.Join(baseDir, "opencode.json")); strings.Contains(string(b), "mcp") {
+		t.Fatalf("opencode baseline must not add MCP servers: %s", b)
+	}
+	if _, err := (opencodeDriver{}).Build(DriverRequest{Arm: arm(ArmXmustardMCPHooks), HookArgs: []string{"--x"}}, "p"); err == nil {
+		t.Fatal("opencode hooks arm without wiring must fail")
 	}
 }
 

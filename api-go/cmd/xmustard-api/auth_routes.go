@@ -32,7 +32,7 @@ func listPrincipals(w http.ResponseWriter, r *http.Request) {
 	if !requireRole(w, r, "admin") {
 		return
 	}
-	writeJSON(w, http.StatusOK, workspaceops.ListPrincipals(dataDir()))
+	writeJSON(w, http.StatusOK, workspaceops.ListPrincipals(dataDirOf(r)))
 }
 
 func mintToken(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +59,7 @@ func mintToken(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Role = strings.Join(req.Roles, "+")
 	}
-	raw, err := workspaceops.MintIdentityToken(dataDir(), req.ID, req.Role, req.TTLSeconds, req.Workspaces, req.TokenIdentity)
+	raw, err := workspaceops.MintIdentityToken(dataDirOf(r), req.ID, req.Role, req.TTLSeconds, req.Workspaces, req.TokenIdentity)
 	if err != nil {
 		withStatus(http.StatusBadRequest)(w, err)
 		return
@@ -77,7 +77,7 @@ func rotateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req) // body optional
 	id := r.PathValue("id")
-	raw, err := workspaceops.RotateToken(dataDir(), id, req.TTLSeconds)
+	raw, err := workspaceops.RotateToken(dataDirOf(r), id, req.TTLSeconds)
 	if err != nil {
 		notFoundOrInvalid(errorText)(w, err)
 		return
@@ -91,7 +91,7 @@ func revokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := workspaceops.RevokeToken(dataDir(), id); err != nil {
+	if err := workspaceops.RevokeToken(dataDirOf(r), id); err != nil {
 		notFoundAsIs(w, err)
 		return
 	}
@@ -103,7 +103,7 @@ func listAuthAudit(w http.ResponseWriter, r *http.Request) {
 	if !requireRole(w, r, "admin") {
 		return
 	}
-	writeJSON(w, http.StatusOK, workspaceops.ListAuthAudit(dataDir(), queryInt(r, "limit", 100)))
+	writeJSON(w, http.StatusOK, workspaceops.ListAuthAudit(dataDirOf(r), queryInt(r, "limit", 100)))
 }
 
 // auditToken records a token administration action by the calling admin ("system"
@@ -113,7 +113,7 @@ func auditToken(r *http.Request, action, tokenID, role string) {
 	if p := principalFromContext(r.Context()); p != nil {
 		actor = p.ID
 	}
-	workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+	workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 		Action: action, Actor: actor, TokenID: tokenID, Role: role,
 		Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 	})

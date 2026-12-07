@@ -26,7 +26,7 @@ func TestDeliverySeamReleasesSpoolOnPanicAndCancel(t *testing.T) {
 		}
 		<-r.Context().Done() // hold until the client cancels
 	})
-	srv := httptest.NewServer(evidenceDeliveryMiddleware(store, handler))
+	srv := httptest.NewServer(evidenceDeliveryMiddleware(loadConfig(), store, handler))
 	defer srv.Close()
 
 	req, _ := http.NewRequest("GET", srv.URL+"/api/workspaces/ws/search?q=panic", nil)

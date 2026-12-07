@@ -32,17 +32,25 @@ import (
 // watchPaths or updatedToolOutput, say) is invalid, and Codex fails the hook run and
 // drops the whole answer. codexReply writes exactly the contract keys.
 
-// CodexEvents are the Codex events with a route. Stop and PreCompact are left out: they
-// would only mark the queue until WS-33 gives them work, and each hook costs Codex a
-// login shell and a client start. Codex has no PostToolUseFailure (a failed call never
-// reaches a hook), PostToolBatch, CwdChanged, FileChanged or WorktreeRemove.
+// CodexEvents are the Codex events with a route. Every one is also one Claude Code
+// routes, and the handlers stay shared by event name. After WS-33 (5235a788) the queue
+// is not a no-op: PreCompact takes the compaction snapshot and Stop mines the turn's
+// completed work (session_mining.go), so both are routed here as they are for Claude
+// Code (`claude.go`). The earlier reason for leaving them out, that they "would only
+// mark the queue until WS-33 gives them work" (parity/ws-40a, 2026-09-28), expired when
+// WS-33 landed; each still costs Codex a login shell and a client start, which is the
+// same cost the other six queued/answered events pay. Codex has no PostToolUseFailure
+// (a failed call never reaches a hook), PostToolBatch, CwdChanged, FileChanged or
+// WorktreeRemove.
 var CodexEvents = []Event{
 	{Name: "SessionStart", Context: true},
 	{Name: "SubagentStart", Context: true},
 	{Name: "UserPromptSubmit", Context: true},
 	{Name: "PreToolUse", Context: true},
 	{Name: "PostToolUse", Context: true, Replaces: true},
+	{Name: "PreCompact", Mode: Enqueue},
 	{Name: "PostCompact", Mode: Enqueue},
+	{Name: "Stop", Mode: Enqueue},
 	{Name: "SubagentStop", Mode: Enqueue},
 	{Name: "SessionEnd", Mode: Enqueue},
 }

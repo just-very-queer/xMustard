@@ -15,7 +15,7 @@ import (
 var runRoutes = []routeSpec{
 	{"POST /api/workspaces/{workspace_id}/issues/{issue_id}/runs", startIssueRun},
 	{"POST /api/workspaces/{workspace_id}/agent/probe", probeRuntime},
-	{"POST /api/workspaces/{workspace_id}/agent/query", wsBodyCall(workspaceops.StartAgentQuery, respondError)},
+	{"POST /api/workspaces/{workspace_id}/agent/query", startAgentQuery},
 	{"GET /api/workspaces/{workspace_id}/runs", wsCall(workspaceops.ListRuns, notFoundWorkspace)},
 	{"GET /api/workspaces/{workspace_id}/runs/{run_id}", itemCall("run_id", workspaceops.ReadRun, notFoundRun)},
 	{"GET /api/workspaces/{workspace_id}/runs/{run_id}/log", readRunLog},
@@ -58,6 +58,8 @@ var (
 )
 
 // startIssueRun launches an agent run on an issue: an agent action, never a reader's.
+// The starting principal is recorded on the request so the run's prompt carries only
+// shared context that principal could recall (WS-29b's reader rule).
 func startIssueRun(w http.ResponseWriter, r *http.Request) {
 	if !requireRole(w, r, "agent") {
 		return
@@ -66,7 +68,21 @@ func startIssueRun(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.StartIssueRun(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), request)
+	request.Caller = callerOf(r).ID
+	result, err := workspaceops.StartIssueRun(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), request)
+	reply(w, result, err, respondError)
+}
+
+// startAgentQuery is the workspace-query route: like startIssueRun, it binds the run's
+// shared context to the principal that started it, rather than to whatever memory the
+// workspace holds.
+func startAgentQuery(w http.ResponseWriter, r *http.Request) {
+	var request workspaceops.AgentQueryRequest
+	if !decodeJSONBody(w, r, &request) {
+		return
+	}
+	request.Caller = callerOf(r).ID
+	result, err := workspaceops.StartAgentQuery(dataDirOf(r), r.PathValue("workspace_id"), request)
 	reply(w, result, err, respondError)
 }
 
@@ -75,7 +91,7 @@ func probeRuntime(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.ProbeRuntime(dataDir(), r.PathValue("workspace_id"), request.Runtime, request.Model)
+	result, err := workspaceops.ProbeRuntime(dataDirOf(r), r.PathValue("workspace_id"), request.Runtime, request.Model)
 	reply(w, result, err, respondError)
 }
 
@@ -84,7 +100,7 @@ func readRunLog(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		offset = 0 // absent or not a number: from the start
 	}
-	result, err := workspaceops.ReadRunLog(dataDir(), r.PathValue("workspace_id"), r.PathValue("run_id"), offset)
+	result, err := workspaceops.ReadRunLog(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("run_id"), offset)
 	reply(w, result, err, notFoundRun)
 }
 
@@ -93,6 +109,6 @@ func dismissImprovement(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.DismissImprovement(dataDir(), r.PathValue("workspace_id"), r.PathValue("run_id"), r.PathValue("suggestion_id"), request)
+	result, err := workspaceops.DismissImprovement(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("run_id"), r.PathValue("suggestion_id"), request)
 	reply(w, result, err, notFoundAsIs)
 }

@@ -80,8 +80,17 @@ export function normalizeApiBase(raw: string): string {
 	return raw.trim().replace(/\/+$/, "");
 }
 
+// configToken reads the bearer token from the environment. XMUSTARD_API_TOKEN is the
+// name every other client (the relay, the Cursor hook client, OpenCode) reads, so it
+// wins; XMUSTARD_TOKEN is the adapter's older name and stays as a fallback so an
+// existing Pi setup keeps working unchanged.
+export function configToken(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const t = env.XMUSTARD_API_TOKEN?.trim() || env.XMUSTARD_TOKEN?.trim();
+	return t ? t : undefined;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig {
-	const token = env.XMUSTARD_TOKEN?.trim();
+	const token = configToken(env);
 	const workspaceId = env.XMUSTARD_WORKSPACE_ID?.trim();
 	return {
 		apiBase: normalizeApiBase(env.XMUSTARD_API_BASE ?? "") || DEFAULT_API_BASE,

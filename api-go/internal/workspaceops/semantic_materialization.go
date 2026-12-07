@@ -540,6 +540,10 @@ func applyPathSymbolMaterialization(
 	fileSummaryRow *FileSymbolSummaryMaterializationRecord,
 	symbolRows []SymbolMaterializationRecord,
 ) (*PostgresSemanticMaterializationResult, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidSemanticRequest)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	connection, err := connectSemanticPostgres(ctx, dsn)
@@ -639,6 +643,10 @@ func applySemanticSearchMaterialization(
 	queryRow *SemanticQueryMaterializationRecord,
 	matchRows []SemanticMatchMaterializationRecord,
 ) (*PostgresSemanticMaterializationResult, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidSemanticRequest)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	connection, err := connectSemanticPostgres(ctx, dsn)
@@ -729,6 +737,10 @@ func applySemanticSearchMaterialization(
 }
 
 func upsertSemanticWorkspace(ctx context.Context, connection semanticMaterializationConn, schema string, workspaceID string, workspaceName string, workspaceRoot string) error {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidSemanticRequest)
+	if err != nil {
+		return err
+	}
 	if _, err := connection.Exec(
 		ctx,
 		fmt.Sprintf(
@@ -745,6 +757,10 @@ func upsertSemanticWorkspace(ctx context.Context, connection semanticMaterializa
 }
 
 func upsertSemanticFile(ctx context.Context, connection semanticMaterializationConn, schema string, workspaceID string, workspaceRoot string, relativePath string, language *string, role string) (*int64, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidSemanticRequest)
+	if err != nil {
+		return nil, err
+	}
 	sizeBytes, contentHash, err := semanticFileMetadata(workspaceRoot, relativePath)
 	if err != nil {
 		return nil, err

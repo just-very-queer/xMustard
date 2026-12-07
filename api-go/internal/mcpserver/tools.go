@@ -5,6 +5,13 @@ import (
 	"strings"
 )
 
+// The published tool contract (WS-N29) is generated from this package's tool table so
+// a deliberate change to a type, bound, enum, description or output is a reviewable
+// regeneration diff. Regenerate with `go generate ./api-go/internal/mcpserver`; the
+// internal/mcpschema test fails if the generated file lags the table.
+//
+//go:generate go run ../mcpschema/gen -write
+
 // Tools returns the nine agent-facing tools in their advertised order. The surface is
 // deliberately small (docs/RETHINK.md): governed memory, grounding and narrow
 // retrieval. Each tool lives in its own tool_<name>.go file.
@@ -29,6 +36,21 @@ func ToolByName(name string) (*Tool, bool) {
 		}
 	}
 	return nil, false
+}
+
+// PublishedTools renders every tool as tools/list publishes it for one schema profile
+// and protocol version, in advertised order. It is the published contract the
+// build-time generator records in internal/mcpschema: the same typed tool table the
+// server validates calls against, so a deliberate change to a type, bound, enum,
+// description or output surfaces there as a regeneration diff rather than drifting
+// from what clients are told.
+func PublishedTools(profile SchemaProfile, version string) []map[string]any {
+	tools := Tools()
+	list := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		list = append(list, t.ListEntry(version, profile))
+	}
+	return list
 }
 
 // workspaceArg is optional on every tool: an omitted id resolves from the
