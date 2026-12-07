@@ -855,23 +855,36 @@ func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) (*GoldResult, *GoldRe
 	}
 	var delivered []goldHit
 	var results []ToolResult
-	toolCalls, xmBytes, deliveries := 0, 0, 0
+	toolCalls, xmBytes, deliveries, reduced := 0, 0, 0, 0
 	if rec.Transcript != nil {
 		results = rec.Transcript.XmResults
 		toolCalls = len(results)
 		for _, r := range results {
 			xmBytes += r.Bytes
-			if r.Tool == "search" {
-				delivered = append(delivered, goldHitsFromSearch(r.Text, deliveries)...)
-				deliveries++
+			if r.Tool != "search" {
+				continue
 			}
+			hits := goldHitsFromSearch(r.Text, deliveries)
+			// A compacted result whose projection carries no hits is the case where
+			// the transcript cannot show what the search delivered: count it so the
+			// run's coverage reads as a lower bound. A reduced result that still
+			// carries hits was read, so it is not counted.
+			if len(hits) == 0 && reducedDelivery(r.Text) {
+				reduced++
+			}
+			delivered = append(delivered, hits...)
+			deliveries++
 		}
 	}
 	wall := goldWallMS(rec)
 	patch, _ := os.ReadFile(filepath.Join(e.art, "diff.patch"))
 	code := scoreGold(t, delivered, diffEditSpans(string(patch)), deliveries, churn.Files, toolCalls, wall, xmBytes)
+	// A planted secret is attributed to one lane (the first result that carried it
+	// verbatim), so one leak is one count and is not also charged to the other lane.
+	engineLeaks, memoryLeaks := redactionLeaksByLane(t, results)
 	if code != nil {
-		code.RedactionLeaks = redactionLeaks(t, results)
+		code.RedactionLeaks = engineLeaks
+		code.ReducedResults = reduced
 	}
 	// The memory lane exists only where the arm seeded the task's memory; every other
 	// arm has no seeded memory to retrieve.
@@ -884,7 +897,7 @@ func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) (*GoldResult, *GoldRe
 		mem = scoreMemoryGold(t, results, seeds, toolCalls, wall, xmBytes)
 	}
 	if mem != nil {
-		mem.RedactionLeaks = redactionLeaks(t, results)
+		mem.RedactionLeaks = memoryLeaks
 	}
 	return code, mem
 }

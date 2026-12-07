@@ -407,8 +407,10 @@ func parsePatch(patch string) []patchFile {
 		if oldLeft > 0 || newLeft > 0 {
 			switch {
 			case strings.HasPrefix(l, "+"):
-				h := &out[cur].Hunks[len(out[cur].Hunks)-1]
-				h.Added = append(h.Added, patchAddedLine{Line: line, Text: l[1:]})
+				if cur >= 0 {
+					h := &out[cur].Hunks[len(out[cur].Hunks)-1]
+					h.Added = append(h.Added, patchAddedLine{Line: line, Text: l[1:]})
+				}
 				line++
 				newLeft--
 			case strings.HasPrefix(l, "-"):
@@ -446,24 +448,26 @@ func parsePatch(patch string) []patchFile {
 	return out
 }
 
-// hunkOldCount reads a hunk header's old-side count: "@@ -a,b +c,d @@" gives b.
+// hunkOldCount reads a hunk header's old-side count: "@@ -a,b +c,d @@" gives b. The
+// range is cut at the first space (the header's " @@" and context follow it) before the
+// comma split, so "-a,b" reads as a range and not as a bare start: a pure-deletion hunk
+// ("@@ -5,3 +4,0 @@") must hold the parser in its body for all three removed lines.
 func hunkOldCount(header string) int {
 	minus := strings.Index(header, "-")
 	if minus < 0 {
 		return 0
 	}
 	rest := header[minus+1:]
-	if end := strings.IndexAny(rest, " ,"); end >= 0 {
+	if end := strings.IndexByte(rest, ' '); end >= 0 {
 		rest = rest[:end]
 	}
-	comma := strings.Index(rest, ",")
-	if comma < 0 {
-		return 1
+	if _, count, ok := strings.Cut(rest, ","); ok {
+		if n, err := strconv.Atoi(count); err == nil {
+			return n
+		}
+		return 0
 	}
-	if n, err := strconv.Atoi(rest[comma+1:]); err == nil {
-		return n
-	}
-	return 0
+	return 1
 }
 
 // hunkNewRange reads a hunk header's new-file range: "@@ -a,b +c,d @@ context" gives
@@ -954,8 +958,15 @@ func (c *Corpus) validateGold(t *Task) []error {
 		if v2 {
 			add("granularity is required (one of %v)", granularities)
 		}
-	} else if !slices.Contains(granularities, t.Granularity) && !(t.Granularity == GranularityFile && t.GroundTruthMode == GoldLegacy) {
+	} else if !slices.Contains(granularities, t.Granularity) {
 		add("granularity must be one of %v, got %q", granularities, t.Granularity)
+	}
+	// An EditLoc names the reference edit's own lines: gold_edit_locs without the
+	// reference patch cannot be checked or carry RefLines, so a v2 row that states it
+	// is refused rather than scored as if it were verified (validateEditLocs skips a
+	// task with no reference, which is reachable only for a v1 corpus now).
+	if v2 && len(t.GoldEditLocs) > 0 && t.Reference == nil {
+		add("gold_edit_locs needs reference.patch: an edit loc is checked against the reference")
 	}
 	// each list is checked whenever it is present; the granularity in force must have one
 	line := func(field string, i, start, end int) {

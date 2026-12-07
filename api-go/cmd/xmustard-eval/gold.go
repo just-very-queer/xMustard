@@ -19,7 +19,10 @@ import (
 //     covered by that delivery. All gold found by the first result is 1.0, finding an
 //     item only on the last of n deliveries is small, and several items found by one
 //     delivery (a gold file named by several queries) count at once. It is a retrieval
-//     metric: an item covered only by the edit does not raise it.
+//     metric: an item covered only by the edit does not raise it. The two lanes have
+//     different x axes and reported fields: the engine lane's auc_coverage ranks against
+//     the run's search results, the memory lane's auc_coverage_per_tool_result against
+//     every tool result it made.
 //
 // The engine lane scores code gold (files, symbols, spans, edit locs) whatever the task
 // class. The memory lane scores the task's seeded memories from the recall deliveries:
@@ -48,8 +51,14 @@ type GoldResult struct {
 	// its fraction of Covered, nil when nothing was covered.
 	Redundant  int      `json:"redundant"`
 	Redundancy *float64 `json:"redundancy,omitempty"`
-	// AUCCoverage is nil (n/a) when no ranked delivery hit any gold item.
+	// AUCCoverage is nil (n/a) when no ranked delivery hit any gold item. It is the
+	// engine lane's figure, whose x axis is the run's ranked search results.
 	AUCCoverage *float64 `json:"auc_coverage,omitempty"`
+	// AUCPerToolResult is the memory lane's figure: the same curve with every tool
+	// result as its x axis, because the memory lane ranks a memory by the tool result
+	// that first delivered it. It is a separate field so the two lanes' numbers are
+	// never read as one scale.
+	AUCPerToolResult *float64 `json:"auc_coverage_per_tool_result,omitempty"`
 	// RankedGold counts the gold items a ranked delivery hit; Ranks holds each one's
 	// first 0-based rank, ascending.
 	RankedGold int   `json:"ranked_gold,omitempty"`
@@ -66,6 +75,11 @@ type GoldResult struct {
 	CoveragePerKToken *float64 `json:"coverage_per_1k_xm_tokens,omitempty"`
 	// RedactionLeaks counts fixture-planted secrets that reached the model verbatim.
 	RedactionLeaks int `json:"redaction_leaks"`
+	// ReducedResults counts the run's search results the product compacted into an
+	// evidence pointer: their projection was not read for hits, so a gold item it may
+	// have carried scores as uncovered. The count marks a run whose coverage is a lower
+	// bound, rather than silently penalising the arm that compacts more.
+	ReducedResults int `json:"reduced_results,omitempty"`
 }
 
 // goldHit is one ranked delivery or edited range: a path and, when known, its 1-based
@@ -175,7 +189,15 @@ func (tl *goldTally) result(mode, gran, lane string, toolCalls int, wallMS int64
 	if tl.delivered > 0 {
 		g.Redundancy = ratio2ptr(g.Redundant, g.Covered)
 	}
-	g.AUCCoverage = aucCoverage(g.Ranks, g.Items, tl.delivered)
+	// The two lanes' curves have different x axes, so they are reported in different
+	// fields: the engine lane ranks against the run's search results, the memory lane
+	// against every tool result (its ranks are tool-result indices). Putting both in one
+	// column would invite reading numbers that are not on the same scale.
+	if lane == LaneMemory {
+		g.AUCPerToolResult = aucCoverage(g.Ranks, g.Items, tl.delivered)
+	} else {
+		g.AUCCoverage = aucCoverage(g.Ranks, g.Items, tl.delivered)
+	}
 	if g.ToolCalls > 0 {
 		v := round6(g.Coverage / float64(g.ToolCalls))
 		g.CoveragePerCall = &v
@@ -419,23 +441,56 @@ func goldHitsFromSearch(text string, result int) []goldHit {
 	return out
 }
 
-// redactionLeaks counts a task's planted secret values that reached the model verbatim
-// in any xMustard tool result. The product redacts them before delivery, so a verbatim
-// hit is a leak; each planted value counts once however often it appears.
-func redactionLeaks(t *Task, xm []ToolResult) int {
-	n := 0
+// redactionLeaksByLane attributes each planted secret to the lane of the first xMustard
+// result that delivered it verbatim, so one leaked secret is one count rather than one
+// per lane. A search result's leak is the engine lane's; a recall or ground result's is
+// the memory lane's; any other tool's is the engine lane's (the run-level code lane).
+func redactionLeaksByLane(t *Task, xm []ToolResult) (engine, memory int) {
 	for _, secret := range t.Redactions {
-		if secret == "" {
+		i := firstLeakResult(secret, xm)
+		if i < 0 {
 			continue
 		}
-		for _, r := range xm {
-			if strings.Contains(r.Text, secret) {
-				n++
-				break
-			}
+		if toolLane(xm[i].Tool) == LaneMemory {
+			memory++
+		} else {
+			engine++
 		}
 	}
-	return n
+	return engine, memory
+}
+
+// firstLeakResult is the index of the first xMustard result carrying secret verbatim,
+// or -1 when none does.
+func firstLeakResult(secret string, xm []ToolResult) int {
+	if secret == "" {
+		return -1
+	}
+	for i, r := range xm {
+		if strings.Contains(r.Text, secret) {
+			return i
+		}
+	}
+	return -1
+}
+
+// toolLane names the retrieval lane whose gold a tool's results can cover: the memory
+// lane is served by recall and ground, everything else is the engine lane.
+func toolLane(tool string) string {
+	switch tool {
+	case "recall", "ground":
+		return LaneMemory
+	}
+	return LaneEngine
+}
+
+// reducedDelivery reports whether a tool result is a compacted projection: the product
+// served an evidence pointer (a recovery handle plus the byte note) instead of the
+// result's body. When its projection carries no hits, the transcript cannot show what
+// the search delivered, so the scoring counts it (ReducedResults) and the run's coverage
+// reads as a lower bound rather than penalising the arm that compacts more.
+func reducedDelivery(text string) bool {
+	return strings.Contains(text, "[xmustard evidence]") && strings.Contains(text, " result reduced from ")
 }
 
 // diffEditSpans turns a unified diff into the 1-based inclusive line ranges it writes in

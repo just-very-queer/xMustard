@@ -486,7 +486,60 @@ func TestGoldHeadlinesAreSeparatePerLaneAndMode(t *testing.T) {
 	if rep.Schema != "xmustard.eval.report/v2" || rep.CorpusSchema != CorpusSchemaV2 || rep.MethodLabel == "" {
 		t.Fatalf("schema/method: %q %q %q", rep.Schema, rep.CorpusSchema, rep.MethodLabel)
 	}
+	// The two lanes' AUC-Coverage are on different x axes and stay in different fields
+	// and columns: the engine lane reports auc_coverage, the memory lane
+	// auc_coverage_per_tool_result, and never both on one headline.
+	for _, h := range rep.GoldHeadlines {
+		switch h.Lane {
+		case LaneEngine:
+			if h.AUCPerToolResult != nil {
+				t.Fatalf("engine headline carries the memory lane's AUC: %+v", h)
+			}
+		case LaneMemory:
+			if h.AUCCoverage != nil {
+				t.Fatalf("memory headline carries the engine lane's AUC: %+v", h)
+			}
+		}
+	}
+	md := renderMarkdown(rep)
+	if !strings.Contains(md, "| AUC-Coverage | AUC-Coverage/tool result |") {
+		t.Fatal("markdown does not keep the two AUC-Coverage columns apart")
+	}
 	if !strings.Contains(renderMarkdown(rep), "## Retrieval lane (WS-N30)") {
 		t.Fatal("markdown has no retrieval-lane table")
+	}
+}
+
+// TestGoldWarningsCountOneLeakPerLane: a redaction leak is charged to one lane, so the
+// warnings and the headline sums count it once rather than once per lane.
+func TestGoldWarningsCountOneLeakPerLane(t *testing.T) {
+	leak := 2
+	rep := buildReport(syntheticManifest(), []RunRecord{{
+		Schema: RunSchema, TaskID: "t0", TaskClass: "bugfix", Arm: ArmXmustardMemory, Status: StatusCompleted,
+		Gold:       &GoldResult{Mode: GoldOwn, Granularity: GranularitySpan, Lane: LaneEngine, Items: 1, Covered: 0, RedactionLeaks: 0, ReducedResults: 3},
+		MemoryGold: &GoldResult{Mode: GoldOwn, Granularity: GranularityMemory, Lane: LaneMemory, Items: 2, Covered: 2, RedactionLeaks: leak},
+	}})
+	var leaks, reduced int
+	for _, h := range rep.GoldHeadlines {
+		leaks += h.RedactionLeaks
+		reduced += h.ReducedResults
+	}
+	if leaks != leak {
+		t.Fatalf("headline leaks sum to %d, want %d (one count, one lane)", leaks, leak)
+	}
+	if reduced != 3 {
+		t.Fatalf("headline reduced results sum to %d, want 3", reduced)
+	}
+	var redaction, reducedWarning bool
+	for _, w := range rep.Warnings {
+		if strings.HasPrefix(w, "REDACTION: ") {
+			redaction = true
+		}
+		if strings.HasPrefix(w, "REDUCED RESULTS: ") {
+			reducedWarning = true
+		}
+	}
+	if !redaction || !reducedWarning {
+		t.Fatalf("warnings %v, want both a REDACTION and a REDUCED RESULTS note", rep.Warnings)
 	}
 }

@@ -546,13 +546,18 @@ Each line gives:
 - **Redundancy**: of the gold items the runs covered, the share a ranked result
   delivered more than once (the coding-memory table's `delivery_redundancy` is the same
   figure for seeded memories);
-- **AUC-Coverage**: the mean, over the ranked deliveries, of the fraction of gold
-  covered by that delivery. Covering every gold item on the first results is 1.0, an
-  item found only on the last of n deliveries is small, and several items found by one
-  delivery (a gold file named by several queries) count at once. It is a retrieval
-  metric: an item only an edit covered does not raise it;
+- **AUC-Coverage** (engine lane): the mean, over the run's ranked **search results**,
+  of the fraction of gold covered by that result. Covering every gold item on the first
+  results is 1.0, an item found only on the last of n results is small, and several
+  items found by one result (a gold file named by several queries) count at once. It is
+  a retrieval metric: an item only an edit covered does not raise it;
+- **AUC-Coverage/tool result** (memory lane): the same curve with every xMustard **tool
+  result** as a step, because the memory lane ranks a memory by the tool result that
+  first delivered it. It is a separate column and a separate JSON field
+  (`auc_coverage_per_tool_result`); the two AUC figures are on different x axes and must
+  not be compared with each other;
 - **Coverage per call**, **per wall second** and **per 1,000 xMustard output tokens**,
-  and **Redaction leaks**, from the harness's own counts.
+  **Reduced results** and **Redaction leaks**, from the harness's own counts.
 
 The **engine lane** scores the task's code gold (files, symbols, spans, edit locs)
 whatever the task class. The **memory lane** scores the task's seeded memories, one
@@ -562,7 +567,18 @@ first call served scores above one the fifth did). A `memory_lifecycle` task
 therefore has an engine row for its code gold and a separate memory row for its
 memories; the memory row is only produced on the arm that seeds memory (`xmustard_memory`),
 and a host whose recall results carry no ranked `entries` list records no rank, so that
-lane's AUC-Coverage is n/a there.
+lane's AUC-Coverage/tool result is n/a there.
+
+A search result the product **compacted into an evidence pointer** (`reduced: true`, with
+a recovery handle) carries the envelope's expansion note instead of its ranked hits, so
+its hits are not in the transcript. Such a run scores zero ranked coverage for those
+results and its coverage is a **lower bound**, not a failure of retrieval: the hits may
+have been retrievable through `resources/read` of the stored evidence document. The
+per-run `reduced_results` count and the headline's Reduced-results column record it, and
+the report raises a REDUCED RESULTS warning, so an arm that compacts more is not silently
+scored as retrieving less. A leak is attributed to one lane (the first xMustard result
+that carried a planted secret verbatim), so one leaked secret is one count on one headline
+rather than one per lane.
 
 `diff.patch` scoring reads only added lines (`+`): a hunk header's `+c,d` also spans
 unchanged context, so an edit three lines above gold must not count as covering it. An
@@ -571,7 +587,12 @@ them as well as the line range, so an edit the agent's earlier insertions shifte
 counts. `spans` and `symbols` are matched by line range. `gold_edit_locs`,
 `gold_symbols` and `gold_files` are checked against the starting tree at load (a
 fixture's missing file or out-of-range lines are refused); a `repo.path` corpus is read
-at its pinned `ref` with `git show`, never from whatever checkout is on disk.
+at its pinned `ref` with `git show`, never from whatever checkout is on disk. A v2 task
+that states `gold_edit_locs` without a `reference.patch` is refused: an edit loc is
+checked against the reference's written lines, and gold the reference cannot satisfy is
+not gold. A pure-deletion hunk (`@@ -5,3 +4,0 @@`) is held in its body for all its
+removed lines, so a removed line whose text begins `-- ` is never read as the next
+file's `--- ` header.
 
 `ground_truth_mode` (`own` or `reference`) differs from the golden set the row is built
 from: an `own` row is this repository's gold, and a `reference` row cites an external

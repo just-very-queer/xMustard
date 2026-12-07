@@ -316,9 +316,9 @@ func TestSeedCorpusDryRunAllArms(t *testing.T) {
 			// every servable memory is first delivered there: the coverage share after
 			// result 0 is 0 and after result 1 is servable/items, mean (by hand).
 			wantAUC := round6((0 + float64(servable)/float64(r.MemoryGold.Items)) / 2)
-			if r.MemoryGold.Redundancy == nil || *r.MemoryGold.Redundancy != 0 || r.MemoryGold.AUCCoverage == nil || *r.MemoryGold.AUCCoverage != wantAUC {
-				t.Fatalf("%s/%s: memory redundancy %v AUC %v, want 0 and %v: %+v ranks %v",
-					r.TaskID, r.Arm, r.MemoryGold.Redundancy, r.MemoryGold.AUCCoverage, wantAUC, r.MemoryGold, r.MemoryGold.Ranks)
+			if r.MemoryGold.Redundancy == nil || *r.MemoryGold.Redundancy != 0 || r.MemoryGold.AUCPerToolResult == nil || *r.MemoryGold.AUCPerToolResult != wantAUC || r.MemoryGold.AUCCoverage != nil {
+				t.Fatalf("%s/%s: memory redundancy %v AUC %v (engine field %v), want 0 and %v: %+v ranks %v",
+					r.TaskID, r.Arm, r.MemoryGold.Redundancy, r.MemoryGold.AUCPerToolResult, r.MemoryGold.AUCCoverage, wantAUC, r.MemoryGold, r.MemoryGold.Ranks)
 			}
 		case r.MemoryGold != nil:
 			t.Fatalf("%s/%s: memory gold on a run that seeded no memory", r.TaskID, r.Arm)
@@ -339,7 +339,7 @@ func TestSeedCorpusDryRunAllArms(t *testing.T) {
 			}
 		case LaneMemory:
 			memory++
-			if h.Granularity != GranularityMemory || h.Redundancy == nil || h.AUCCoverage == nil {
+			if h.Granularity != GranularityMemory || h.Redundancy == nil || h.AUCPerToolResult == nil || h.AUCCoverage != nil {
 				t.Fatalf("memory headline %+v, want the memory lane with redundancy and AUC", h)
 			}
 		default:

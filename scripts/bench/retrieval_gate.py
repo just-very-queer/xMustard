@@ -10,8 +10,10 @@ without reparsing unchanged files, and no stale hit presented as current. WS-N30
 the engine lane's AUC-Coverage, computed by the same arithmetic
 api-go/cmd/xmustard-eval/gold.go uses, gated against the measured baseline. This pass
 runs each query once, so a (query, gold item) pair is delivered at most once and a
-Redundancy here would be a constant 0: the engine and memory lanes' Redundancy headlines
-are the eval report's, where a run makes several tool results. Internal regression gate only: not competitor parity
+Redundancy here would be a constant 0: each pass records `redundancy: 0.0` (with a note,
+not gated) so the field exists if the pass shape changes, and the engine and memory
+lanes' measured Redundancy headlines are the eval report's, where a run makes several
+tool results. Internal regression gate only: not competitor parity
 and not proof of task success. No model or provider calls.
 """
 
@@ -82,11 +84,13 @@ def auc_coverage(ranks, items, delivered):
 
 def lane_scores(spec, hits_per_query):
     """The engine lane's figure for one pass: AUC-Coverage over each search query's gold
-    item. Each query's gold is one item (a path and span), ranked by the position of the
-    first hit on that span. Redundancy is not measured here: a pass runs each query once,
-    so a (query, gold item) pair is delivered at most once and the figure would be a
-    constant 0. The engine and memory lanes' Redundancy headlines are the eval report's,
-    where a run makes several tool results. The memory lane has no fixtures here."""
+    item, plus the Redundancy field. Each query's gold is one item (a path and span),
+    ranked by the position of the first hit on that span. Redundancy is reported as 0.0
+    but not gated: a pass runs each query once, so a (query, gold item) pair is delivered
+    at most once and the figure is a constant 0 today. The field exists so that a pass
+    shape that ever runs a query twice has a figure to gate, and the eval report's
+    headline remains where the measured Redundancy lives. The memory lane has no
+    fixtures here."""
     ranks, items = [], 0
     for q in spec["queries"]:
         if q.get("kind") != "search":
@@ -100,8 +104,10 @@ def lane_scores(spec, hits_per_query):
                 ranks.append(i)
                 break
     if items == 0:
-        return {"auc_coverage": None, "gold_items": 0}
-    return {"auc_coverage": auc_coverage(ranks, items, items), "gold_items": items}
+        return {"auc_coverage": None, "gold_items": 0, "redundancy": 0.0,
+                "redundancy_note": "one run per query: no pair is delivered twice by construction"}
+    return {"auc_coverage": auc_coverage(ranks, items, items), "gold_items": items, "redundancy": 0.0,
+            "redundancy_note": "one run per query: no pair is delivered twice by construction"}
 
 
 def main():
@@ -199,6 +205,7 @@ def main():
             results["passes"][label] = {"score": score, "span_hits": spans, "mrr": round(mrr, 4), "rows": rows,
                                          "body_score": body_score, "body_rows": body_rows,
                                          "auc_coverage": lane["auc_coverage"], "gold_items": lane["gold_items"],
+                                         "redundancy": lane["redundancy"], "redundancy_note": lane["redundancy_note"],
                                          "search_latency_s": {"mean": sum(latencies) / len(latencies), "max": max(latencies)}}
             checks.check(f"{label}: >= {pass_min}/12 gold in top {top_k}", score >= pass_min, f"{score}/12, spans {spans}/10; misses {[r['id'] for r in rows if not r['ok']]}")
             checks.check(f"{label}: >= {span_min}/10 gold spans in top {top_k}", spans >= span_min, f"{spans}/10")

@@ -82,6 +82,18 @@ class LaneScoresTest(unittest.TestCase):
         # not change its rank.
         self.assertEqual(got["gold_items"], 2)
         self.assertEqual(got["auc_coverage"], 0.75)
+        # Redundancy is recorded, not gated: one run per query makes it a constant 0,
+        # and the pass result carries the field (with its note) for a future shape.
+        self.assertEqual(got["redundancy"], 0.0)
+        self.assertIn("redundancy_note", got)
+
+    def test_no_items_still_reports_redundancy(self):
+        # a pass with no search query records the field too, not only when items exist.
+        got = gate.lane_scores({"queries": []}, {})
+        self.assertEqual(got["gold_items"], 0)
+        self.assertIsNone(got["auc_coverage"])
+        self.assertEqual(got["redundancy"], 0.0)
+        self.assertIn("redundancy_note", got)
 
     def test_shared_path_across_queries_is_two_items(self):
         # the same path is gold for two queries: that is two items, ranked independently.

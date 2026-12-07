@@ -93,6 +93,14 @@ type GoldHeadline struct {
 	Coverage    *float64 `json:"coverage,omitempty"`
 	Redundancy  *float64 `json:"redundancy,omitempty"`
 	AUCCoverage *float64 `json:"auc_coverage,omitempty"`
+	// AUCPerToolResult is the memory lane's AUC-Coverage over every tool result (the
+	// engine lane's auc_coverage ranks against its search results instead); the two are
+	// separate fields and separate columns so they are never compared as one scale.
+	AUCPerToolResult *float64 `json:"auc_coverage_per_tool_result,omitempty"`
+	// ReducedResults is the sum over runs of search results the product compacted into
+	// an evidence pointer: their hits were not in the transcript, so the run's coverage
+	// is a lower bound.
+	ReducedResults int `json:"reduced_results,omitempty"`
 	// Coverage per tool call, per wall second and per 1,000 xMustard output tokens
 	// (bytes/4 estimate), all from the harness's own counts.
 	CoveragePerCall   *float64 `json:"coverage_per_call,omitempty"`
@@ -514,8 +522,8 @@ func methodLabel(schema string) string {
 func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline {
 	type key struct{ lane, mode, gran, arm string }
 	type agg struct {
-		runs, items, covered, leaks             int
-		cov, red, auc, perCall, perSec, perKTok []float64
+		runs, items, covered, leaks, reduced             int
+		cov, red, auc, aucTool, perCall, perSec, perKTok []float64
 	}
 	groups := map[key]*agg{}
 	var order []key
@@ -536,6 +544,7 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 				a.items += g.Items
 				a.covered += g.Covered
 				a.leaks += g.RedactionLeaks
+				a.reduced += g.ReducedResults
 				a.cov = append(a.cov, g.Coverage)
 				push := func(dst *[]float64, v *float64) {
 					if v != nil {
@@ -544,6 +553,7 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 				}
 				push(&a.red, g.Redundancy)
 				push(&a.auc, g.AUCCoverage)
+				push(&a.aucTool, g.AUCPerToolResult)
 				push(&a.perCall, g.CoveragePerCall)
 				push(&a.perSec, g.CoveragePerSec)
 				push(&a.perKTok, g.CoveragePerKToken)
@@ -566,7 +576,7 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 	for _, k := range order {
 		a := groups[k]
 		h := GoldHeadline{Lane: k.lane, Mode: k.mode, Granularity: k.gran, Arm: k.arm, Runs: a.runs,
-			Items: a.items, Covered: a.covered, RedactionLeaks: a.leaks}
+			Items: a.items, Covered: a.covered, RedactionLeaks: a.leaks, ReducedResults: a.reduced}
 		var cov *float64
 		if a.items > 0 {
 			v := round6(float64(a.covered) / float64(a.items))
@@ -575,6 +585,7 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 		h.Coverage = cov
 		h.Redundancy = meanPtr(a.red)
 		h.AUCCoverage = meanPtr(a.auc)
+		h.AUCPerToolResult = meanPtr(a.aucTool)
 		h.CoveragePerCall = meanPtr(a.perCall)
 		h.CoveragePerSec = meanPtr(a.perSec)
 		h.CoveragePerKToken = meanPtr(a.perKTok)
@@ -584,13 +595,17 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 }
 
 // goldWarnings names the retrieval-lane problems a headline can carry: a delivery that
-// leaked a fixture-planted secret verbatim. Coverage and redundancy are not warnings;
+// leaked a fixture-planted secret verbatim, and a run whose search results the product
+// compacted, so its coverage is a lower bound. Coverage and redundancy are not warnings;
 // they are the lane's own headlines, and their gold is the corpus's declared gold.
 func goldWarnings(hs []GoldHeadline) []string {
 	var out []string
 	for _, h := range hs {
 		if h.RedactionLeaks > 0 {
 			out = append(out, fmt.Sprintf("REDACTION: %s on the %s lane/%s delivered %d fixture secret(s) verbatim", h.Arm, h.Lane, h.Granularity, h.RedactionLeaks))
+		}
+		if h.ReducedResults > 0 {
+			out = append(out, fmt.Sprintf("REDUCED RESULTS: %s on the %s lane/%s had %d search result(s) compacted into an evidence pointer; its coverage is a lower bound", h.Arm, h.Lane, h.Granularity, h.ReducedResults))
 		}
 	}
 	return out
@@ -1058,12 +1073,12 @@ func renderMarkdown(r *Report) string {
 		}
 	}
 	if len(r.GoldHeadlines) > 0 {
-		w("\n## Retrieval lane (WS-N30)\n\nOne headline per lane, granularity and engine: the engine and memory lanes are never summed into one score. The engine lane scores the task's code gold (files, symbols, spans, edit locs); the memory lane scores the task's seeded memories, one item each, from the run's recall deliveries. Coverage is the fraction of the lane's gold the run covered; Redundancy is the share of covered gold these runs delivered more than once; AUC-Coverage is the mean fraction of gold covered by each ranked delivery, so finding gold on the first results scores higher. The coding-memory table's delivery_redundancy is the same memory-lane redundancy over the seeded set. Coverage per call, per wall second and per 1,000 xMustard output tokens normalise the trajectory with the harness's own counts, not a client's. Redaction leaks must be 0.\n\n")
-		w("| Lane | Mode | Granularity | Engine (arm) | Runs | Gold items | Covered | Coverage | Redundancy | AUC-Coverage | Coverage/call | Coverage/s | Coverage/1k tokens | Redaction leaks |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		w("\n## Retrieval lane (WS-N30)\n\nOne headline per lane, granularity and engine: the engine and memory lanes are never summed into one score. The engine lane scores the task's code gold (files, symbols, spans, edit locs); the memory lane scores the task's seeded memories, one item each, from the run's recall deliveries. Coverage is the fraction of the lane's gold the run covered; Redundancy is the share of covered gold these runs delivered more than once. The two AUC-Coverage columns are on different x axes, so do not compare them with each other: **AUC-Coverage** (engine lane only) is the mean fraction of gold covered by each ranked search result; **AUC-Coverage/tool result** (memory lane only) uses every xMustard tool result as a step, because a memory is ranked by the tool result that first delivered it. The coding-memory table's delivery_redundancy is the same memory-lane redundancy over the seeded set. Coverage per call, per wall second and per 1,000 xMustard output tokens normalise the trajectory with the harness's own counts, not a client's. Redaction leaks must be 0. Reduced results are search results the product compacted into an evidence pointer: their hits are not in the transcript, so a run's coverage is a lower bound and a non-zero count marks it.\n\n")
+		w("| Lane | Mode | Granularity | Engine (arm) | Runs | Gold items | Covered | Coverage | Redundancy | AUC-Coverage | AUC-Coverage/tool result | Coverage/call | Coverage/s | Coverage/1k tokens | Reduced results | Redaction leaks |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, h := range r.GoldHeadlines {
-			w("| %s | %s | %s | %s | %d | %d | %d | %s | %s | %s | %s | %s | %s | %d |\n", h.Lane, h.Mode, h.Granularity, h.Arm, h.Runs,
-				h.Items, h.Covered, fmtPtr(h.Coverage, "%.3f"), fmtPtr(h.Redundancy, "%.3f"), fmtPtr(h.AUCCoverage, "%.3f"),
-				fmtPtr(h.CoveragePerCall, "%.3f"), fmtPtr(h.CoveragePerSec, "%.3f"), fmtPtr(h.CoveragePerKToken, "%.3f"), h.RedactionLeaks)
+			w("| %s | %s | %s | %s | %d | %d | %d | %s | %s | %s | %s | %s | %s | %s | %d | %d |\n", h.Lane, h.Mode, h.Granularity, h.Arm, h.Runs,
+				h.Items, h.Covered, fmtPtr(h.Coverage, "%.3f"), fmtPtr(h.Redundancy, "%.3f"), fmtPtr(h.AUCCoverage, "%.3f"), fmtPtr(h.AUCPerToolResult, "%.3f"),
+				fmtPtr(h.CoveragePerCall, "%.3f"), fmtPtr(h.CoveragePerSec, "%.3f"), fmtPtr(h.CoveragePerKToken, "%.3f"), h.ReducedResults, h.RedactionLeaks)
 		}
 	}
 	w("\n## Per task and arm (medians over repetitions)\n\n| Task | Arm | Runs | Resolved | Median tokens | Median cost USD | Median wall ms | Median churn |\n|---|---|---|---|---|---|---|---|\n")

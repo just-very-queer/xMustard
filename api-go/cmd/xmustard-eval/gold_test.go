@@ -192,13 +192,54 @@ func TestRedactionLeaksByHand(t *testing.T) {
 		{Tool: "recall", Text: "clean memory text"},
 		{Tool: "search", Text: "leak: api_key: " + plantedSecret},
 	}
-	if got := redactionLeaks(task, results); got != 1 {
-		t.Fatalf("leaks %d, want 1 (the planted openai key only)", got)
+	if engine, memory := redactionLeaksByLane(task, results); engine+memory != 1 {
+		t.Fatalf("leaks %d, want 1 (the planted openai key only)", engine+memory)
 	}
 	// the same leak in two results counts once: it is one planted value.
 	results = append(results, ToolResult{Tool: "ground", Text: plantedSecret + " " + plantedSecret})
-	if got := redactionLeaks(task, results); got != 1 {
-		t.Fatalf("repeated leak %d, want 1", got)
+	if engine, memory := redactionLeaksByLane(task, results); engine+memory != 1 {
+		t.Fatalf("repeated leak %d, want 1", engine+memory)
+	}
+	// Each leak is attributed to one lane, the first result that carried it: a search
+	// result is the engine lane's, a recall or ground result the memory lane's. One
+	// planted secret in three results is engine=1, memory=0, never 1+1.
+	engine, memory := redactionLeaksByLane(task, results)
+	if engine != 1 || memory != 0 {
+		t.Fatalf("lane leaks engine=%d memory=%d, want 1 and 0 (search first)", engine, memory)
+	}
+	results = []ToolResult{
+		{Tool: "recall", Text: "leak in recall: " + plantedSecret},
+		{Tool: "search", Text: plantedSecret},
+	}
+	if engine, memory = redactionLeaksByLane(task, results); engine != 0 || memory != 1 {
+		t.Fatalf("recall-first leaks engine=%d memory=%d, want 0 and 1", engine, memory)
+	}
+	// a value that reaches the model only through a recall is the memory lane's alone
+	results = []ToolResult{{Tool: "recall", Text: plantedSecret}}
+	if engine, memory = redactionLeaksByLane(task, results); engine != 0 || memory != 1 {
+		t.Fatalf("recall-only leak engine=%d memory=%d, want 0 and 1", engine, memory)
+	}
+	// ... and a value the run never saw is neither lane's
+	results = []ToolResult{{Tool: "search", Text: "clean"}}
+	if engine, memory = redactionLeaksByLane(task, results); engine != 0 || memory != 0 {
+		t.Fatalf("no leak engine=%d memory=%d, want 0 and 0", engine, memory)
+	}
+}
+
+// TestReducedDeliveryReadsTheEvidenceNote: a search result the product compacted into an
+// evidence pointer carries the envelope's expansion note and its projection, not the
+// ranked hits; the run's coverage is a lower bound and the result is counted.
+func TestReducedDeliveryReadsTheEvidenceNote(t *testing.T) {
+	note := "[xmustard evidence] search result reduced from 300000 to 11 bytes (2 omitted regions, identity abc). The exact original is retained until 2026-12-08: read it with resources/read uri=xmustard://evidence/xm1.H"
+	if !reducedDelivery(note) {
+		t.Fatal("an evidence pointer was not recognised as a reduced delivery")
+	}
+	if reducedDelivery(`{"hits":[{"path":"a.go","line":4}],"total":1}`) {
+		t.Fatal("a full search result was taken for a reduced one")
+	}
+	// the phrase alone is not enough: the opaque handle and the byte note come together
+	if reducedDelivery("[xmustard evidence] something else entirely") {
+		t.Fatal("an unrelated evidence note was taken for a reduced delivery")
 	}
 }
 
@@ -284,6 +325,8 @@ func TestCorpusSchemaV2RequiresGold(t *testing.T) {
 			"granularity must be one of"},
 		{"unknown mode", "schema: xmustard.eval/v2\nname: x\ntasks:\n  - {id: a, class: bugfix, repo: {fixture: fx}, prompt: p, oracle: {cmd: [true]}, ground_truth_mode: vibes, granularity: file, gold_files: [a.txt]}\n",
 			"ground_truth_mode must be one of"},
+		{"EditLoc without a reference", "schema: xmustard.eval/v2\nname: x\ntasks:\n  - {id: a, class: bugfix, repo: {fixture: fx}, prompt: p, oracle: {cmd: [true]}, ground_truth_mode: own, granularity: EditLoc, gold_edit_locs: [{path: a.txt, start: 1, end: 1}]}\n",
+			"gold_edit_locs needs reference.patch"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -512,8 +555,8 @@ func TestMemoryLaneScoresSeededDeliveriesByHand(t *testing.T) {
 	if g.RankedGold != 3 || len(g.Ranks) != 3 || g.Ranks[0] != 0 || g.Ranks[1] != 1 || g.Ranks[2] != 2 {
 		t.Fatalf("memory ranks %+v, want [0 1 2]", g)
 	}
-	if g.AUCCoverage == nil || *g.AUCCoverage != 0.666667 {
-		t.Fatalf("memory AUC %v, want 0.666667", g.AUCCoverage)
+	if g.AUCPerToolResult == nil || *g.AUCPerToolResult != 0.666667 || g.AUCCoverage != nil {
+		t.Fatalf("memory AUC %v (engine field %v), want 0.666667 on the per-tool-result curve only", g.AUCPerToolResult, g.AUCCoverage)
 	}
 	// A memory-class task's code gold still scores on the engine lane; the memory lane
 	// is not derived from search hits.
@@ -540,5 +583,33 @@ func TestDiffEditSpansReadsHunkBodyNotHeaders(t *testing.T) {
 	if len(got) != 2 || got[0].Path != "a.go" || got[0].Start != 2 || got[0].End != 2 ||
 		got[1].Path != "b.go" || got[1].Start != 1 || got[1].End != 1 {
 		t.Fatalf("spans %+v, want a.go 2-2 and b.go 1-1", got)
+	}
+	// A pure-deletion hunk ("@@ -5,3 +4,0 @@") has no new lines, so its three removed
+	// lines must be held in the hunk body; the second of them starts "-- ", which renders
+	// as "--- ". If the old-side count is read as 1 that line is taken for a file header,
+	// the file's "+++ b/" header is forgotten, and the file's next hunk is dropped.
+	patch = "--- a/a.go\n+++ b/a.go\n@@ -5,3 +4,0 @@\n--- first removed\n--- second removed\n-- third removed\n" +
+		"@@ -10,1 +9,2 @@\n x\n+added after the deletion\n"
+	got = diffEditSpans(patch)
+	if len(got) != 1 || got[0].Path != "a.go" || got[0].Start != 10 || got[0].End != 10 || got[0].Lines[0] != "added after the deletion" {
+		t.Fatalf("a pure-deletion hunk's next hunk was lost: %+v", got)
+	}
+	// hunkOldCount by hand: "-a,b" gives b, "-a" gives the implied 1, and the " @@" and
+	// context that follow the range do not hide the comma.
+	for header, want := range map[string]int{
+		"@@ -5,3 +4,0 @@":        3,
+		"@@ -1,2 +1,2 @@":        2,
+		"@@ -7 +7,2 @@ func f()": 1,
+		"@@ -10,0 +11,4 @@":      0,
+		"@@ -3,4 +3,4 @@ q @@ x": 4,
+	} {
+		if n := hunkOldCount(header); n != want {
+			t.Fatalf("hunkOldCount(%q) = %d, want %d", header, n, want)
+		}
+	}
+	// A hunk header before any file header is a malformed patch: its body must be
+	// skipped without indexing a file that does not exist (which would panic).
+	if got := diffEditSpans("@@ -1,2 +1,2 @@\n-a\n+b\n"); len(got) != 0 {
+		t.Fatalf("a leading hunk header produced spans for no file: %+v", got)
 	}
 }
