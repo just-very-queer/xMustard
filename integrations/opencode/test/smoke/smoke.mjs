@@ -40,7 +40,7 @@ const root = mkdtempSync(path.join(process.env.SMOKE_DIR ?? tmpdir(), "xm-openco
 let seen;
 let script = [];
 const stage = (commands) => {
-	seen = { workspaces: [], mcp: [], captures: [], model: [] };
+	seen = { workspaces: [], mcp: [], captures: [], model: [], ground: [] };
 	script = commands;
 };
 const replacement = (handle) => `[xmustard shell] projected\n[xmustard evidence] {"handle":"${handle}"}`;
@@ -65,7 +65,12 @@ const toolText = (m) => (typeof m.content === "string" ? m.content : (m.content 
 // answerModel calls the script's next command after each tool result, then answers "done".
 function answerModel(res, req) {
 	const results = (req.messages ?? []).filter((m) => m.role === "tool");
-	seen.model.push({ tools: (req.tools ?? []).map((t) => t.function?.name), results: results.map((m) => ({ id: m.tool_call_id, text: toolText(m) })), raw: process.env.KEEP ? req : undefined });
+	seen.model.push({
+		tools: (req.tools ?? []).map((t) => t.function?.name),
+		results: results.map((m) => ({ id: m.tool_call_id, text: toolText(m) })),
+		system: (req.messages ?? []).filter((m) => m.role === "system").map((m) => toolText(m)),
+		raw: process.env.KEEP ? req : undefined,
+	});
 	const next = req.tools?.length ? script[results.length] : undefined;
 	if (next === undefined) return sse(res, [chunk({ role: "assistant", content: req.tools?.length ? "done" : "Smoke" }), { ...chunk({}, "stop"), usage }]);
 	const call = { index: 0, id: `call_smoke_${results.length}`, type: "function", function: { name: "shell", arguments: JSON.stringify({ command: next }) } };
@@ -88,6 +93,20 @@ function answerMCP(res, req, body) {
 	return json(res, 200, { jsonrpc: "2.0", id: m.id, result: {} });
 }
 
+// groundRoute answers the ground line the system hook injects. It is the shape
+// GET /session-grounding returns (groundbudget always returns the summary).
+function groundRoute(res, req) {
+	seen.ground.push({ auth: req.headers.authorization, query: req.url });
+	json(res, 200, {
+		workspace_id: "ws-smoke",
+		summary: "0 changed file(s), 0 dirty symbol(s), 0 contract break(s), 2 failed run(s), 1 stale memory.",
+		blocked_by_failing_verification: true,
+		recent_failed_runs: ["run_a", "run_b"],
+		stale_memory: 1,
+		pending_for_you: 0,
+	});
+}
+
 // answerCapture reduces every capture; the handle names the call.
 function answerCapture(res, req, body) {
 	const url = new URL(req.url, "http://x");
@@ -108,6 +127,7 @@ const server = createServer(async (req, res) => {
 		seen.workspaces.push(req.headers.authorization);
 		return json(res, 200, ["a", "c"].map((d) => ({ workspace_id: "ws-smoke", root_path: path.join(root, d) })));
 	}
+	if (/^\/api\/workspaces\/[^/]+\/session-grounding$/.test(p)) return groundRoute(res, req);
 	if (p === "/mcp") return answerMCP(res, req, body);
 	if (/^\/api\/workspaces\/[^/]+\/evidence\/capture$/.test(p)) return answerCapture(res, req, body);
 	if (p === "/v1/chat/completions") return answerModel(res, JSON.parse(body));
@@ -177,6 +197,80 @@ function opsConfig(ws) {
 const initialize = () => seen.mcp.find((m) => m.method === "initialize");
 const bound = (init, ws) => !!init && init.query.startsWith(`?client=opencode&workspace=${ws}`) && init.auth === `Bearer ${TOKEN}` && init.workspace === ws;
 
+// compactStage drives a private `opencode2 serve` through one prompt and one manual
+// compaction. It expects the plugin's "compaction" hook to set the summary, which the
+// server stores on the compaction message's metadata.xmustard.
+async function compactStage() {
+	const dir = project("d", withPlugin({ mcp: false, system: false }));
+	const password = "smoke-server-password";
+	const port = await new Promise((resolve) => {
+		const probe = createServer();
+		probe.listen(0, "127.0.0.1", () => {
+			const p = probe.address().port;
+			probe.close(() => resolve(p));
+		});
+	});
+	const child = spawn(OPENCODE, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+		cwd: dir,
+		env: { ...env, OPENCODE_SERVER_PASSWORD: password },
+		detached: true,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let log = "";
+	child.stdout.on("data", (c) => (log += c));
+	child.stderr.on("data", (c) => (log += c));
+	const kill = () => {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {}
+	};
+	const base = `http://127.0.0.1:${port}`;
+	const auth = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+	const call = async (method, p, body) => {
+		const res = await fetch(base + p, { method, headers: { Authorization: auth, ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
+		if (!res.ok) throw new Error(`${method} ${p} -> ${res.status}: ${(await res.text()).slice(0, 200)}`);
+		return res.json();
+	};
+	try {
+		// wait for the server's listener (it prints the line on startup)
+		for (let i = 0; i < 80; i++) {
+			try {
+				await call("GET", "/api/session");
+				break;
+			} catch {
+				await new Promise((r) => setTimeout(r, 250));
+			}
+		}
+		const created = await call("POST", "/api/session", { title: "smoke compaction" });
+		const sessionID = created.data.id;
+		await call("POST", `/api/session/${sessionID}/prompt`, { text: "compact me" });
+		// the prompt is admitted before the agent finishes; wait for its idle marker
+		for (let i = 0; i < 120; i++) {
+			const ctx = await call("GET", `/api/session/${sessionID}/context`);
+			if ((ctx.data ?? []).some((m) => m.type === "idle")) break;
+			await new Promise((r) => setTimeout(r, 250));
+		}
+		await call("POST", `/api/session/${sessionID}/compact`, {});
+		let compaction;
+		for (let i = 0; i < 120; i++) {
+			const ctx = await call("GET", `/api/session/${sessionID}/context`);
+			compaction = (ctx.data ?? []).find((m) => m.type === "compaction");
+			if (compaction?.status === "completed" || compaction?.status === "failed") break;
+			await new Promise((r) => setTimeout(r, 250));
+		}
+		if (!compaction || compaction.status !== "completed") {
+			console.log(`FAIL D: compaction did not complete: ${JSON.stringify(compaction)} log=${log.slice(-500)}`);
+			return false;
+		}
+		const xm = compaction.metadata?.xmustard;
+		const ok = xm?.version === "xmustard.opencode-compaction/v1" && xm.verified_memory === false && /^\[xmustard compaction snapshot\] /.test(compaction.summary ?? "");
+		console.log(`${ok ? "ok  " : "FAIL"} D: compaction summary carries metadata.xmustard (no model call) summary=${JSON.stringify((compaction.summary ?? "").slice(0, 160))}`);
+		return ok;
+	} finally {
+		kill();
+	}
+}
+
 try {
 	const version = execFileSync(OPENCODE, ["--version"], { env, encoding: "utf8", timeout: 30_000 }).match(/(\d+\.\d+\.\d+)/)?.[1];
 	console.log(`OpenCode ${version}; tree ${root}`);
@@ -193,14 +287,27 @@ try {
 		const q = cap.query;
 		check("A: capture query", q.format === "opencode" && q.client === "opencode" && q.tool === "shell" && q.tool_version === `opencode/${version}` && q.is_error === "false" && q.target === "4096", q);
 		// the shell hands the hook its own preview: the last 2,000 lines, a note naming
-		// the file with the full output, the exit line; metadata truncated: true
+		// the file with the full output, the exit line; metadata truncated: true. OpenCode
+		// 2.4.5 no longer writes that file: it prefixes the head with an ellipsis and
+		// still sets metadata.truncated.
 		const text = cap.body.content;
-		const preview = text.startsWith("1001\n") && text.includes("\n3000\n\n[output truncated; full output saved to: ") && text.endsWith(".out]\nCommand exited with code 0.");
+		// 2.0.1 hands the hook the last 2,000 lines, a note naming the file with the full
+		// output, and the exit line. 2.4.5 no longer writes that file: it keeps the head and
+		// the tail around a single ellipsis line and appends no exit line when it
+		// truncated. Either way metadata.truncated is set.
+		const preview =
+			(text.startsWith("1001\n") && text.includes("\n[output truncated; full output saved to: ") && text.endsWith(".out]\nCommand exited with code 0.")) ||
+			(text.startsWith("1\n") && text.endsWith("\n3000"));
 		check("A: capture body: the model text and scalar metadata only", preview && cap.body.id === "call_smoke_0" && !("output" in cap.body) && cap.body.metadata?.exit === 0 && cap.body.metadata?.truncated === true, { ...cap.body, content: `${text.slice(0, 40)}…${text.slice(-60)}` });
 	}
 	const sent = seen.model.flatMap((m) => m.results).find((r) => r.id === "call_smoke_0")?.text;
 	check("A: the model read the replacement instead of the output", sent === replacement("xm1.call_smoke_0"), { sent: sent?.slice(0, 300) });
 	check("A: the shell tool was offered to the model", seen.model.some((m) => m.tools.includes("shell")), seen.model.map((m) => m.tools));
+	// the system hook injects the ground line as SessionStart would; it is pushed once per
+	// session, so only the first request carries it
+	const systems = seen.model.map((m) => m.system ?? []).flat();
+	check("A: the ground line reached the model (system injection)", seen.ground.length >= 1 && systems.some((t) => t.startsWith("[xmustard ground] workspace ws-smoke at ")), { ground: seen.ground, systems: systems.map((t) => t.slice(0, 80)) });
+	check("A: the ground line is pushed once", seen.model.filter((m) => (m.system ?? []).some((t) => t.startsWith("[xmustard ground]"))).length === 1, seen.model.map((m) => (m.system ?? []).length));
 
 	// Stage B: the mcp-config form, no plugin
 	stage([]);
@@ -216,6 +323,14 @@ try {
 	const stub = last.find((r) => r.id === "call_smoke_0")?.text ?? "";
 	check("C: the model's last request carries the stub", /^\[xmustard masked: \d+ lines, \d+ bytes of shell output; turn 1; handle xm1\.call_smoke_0; workspace_id ws-smoke; xmustard:\/\/evidence\/xm1\.call_smoke_0\?workspace_id=ws-smoke\] 1$/.test(stub), last);
 	check("C: the latest result stays whole", last.find((r) => r.id === "call_smoke_1")?.text.startsWith("two"), last);
+
+	// Stage D: the compaction snapshot through the server API. A one-shot `run` cannot
+	// reach a compaction boundary without a model, so this starts `opencode2 serve` on a
+	// private port, prompts once, POSTs /session/{id}/compact, and reads the compaction
+	// message back: the plugin supplied the summary (metadata.xmustard) and no model
+	// call happened for it.
+	stage([]);
+	check("D: the compaction snapshot replaces the model's summary", await compactStage(), "see the stage log");
 
 } finally {
 	if (process.env.KEEP) writeFileSync(path.join(root, "seen.json"), JSON.stringify(seen, null, 2));

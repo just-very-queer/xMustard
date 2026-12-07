@@ -18,10 +18,13 @@
 
 import type { Plugin as PluginV2 } from "@opencode/plugin";
 import { Capturer, scalarMetadata, textOf, type ToolOutcome } from "./capture.ts";
+import { createCompactor } from "./compaction.ts";
 import { loadConfig, SETUP_LOOKUP_MS } from "./config.ts";
 import { Masker } from "./mask.ts";
 import { mcpEntry } from "./mcp.ts";
 import { Reducer, type Replacement } from "./reduce.ts";
+import { GroundInjector } from "./system.ts";
+import { trimmedDescription, type ToolView } from "./trim.ts";
 import { WorkspaceResolver } from "./workspace.ts";
 
 export const CODE_MODE_TOOL = "execute";
@@ -127,9 +130,31 @@ export async function setupV2(ctx: PluginV2.Context): Promise<PluginV2.Cleanup> 
 		}),
 	);
 	registrations.push(await ctx.tool.hook("execute.after", (i) => afterV2(reducer, codeMode, i)));
-	if (cfg.mask.enabled) {
-		const masker = new Masker(cfg.mask, reducer);
-		registrations.push(await ctx.session.hook("context", (c) => masker.apply(c)));
+	if (cfg.trim.enabled) {
+		registrations.push(
+			await ctx.tool.transform((editor) => {
+				// list() names the effective tools; update() writes the ones we shorten
+				for (const t of editor.list() as ReadonlyArray<ToolView>) {
+					const desc = trimmedDescription(t, cfg.serverName, cfg.trim.maxBytes);
+					if (desc !== undefined) editor.update(t.id, (tool) => void (tool.description = desc));
+				}
+			}),
+		);
+	}
+	const masker = cfg.mask.enabled ? new Masker(cfg.mask, reducer) : undefined;
+	const injector = cfg.system.enabled ? new GroundInjector(cfg, () => workspaces.resolve(dir)) : undefined;
+	if (masker || injector) {
+		// one context hook: masking and the ground line both run on every request
+		registrations.push(
+			await ctx.session.hook("context", async (c) => {
+				if (injector) await injector.apply(c);
+				if (masker) await masker.apply(c);
+			}),
+		);
+	}
+	if (cfg.compaction.enabled) {
+		const compactor = createCompactor(cfg.compaction, reducer, () => workspaces.resolve(dir));
+		registrations.push(await ctx.session.hook("compaction", (c) => compactor(c)));
 	}
 	return async () => {
 		await Promise.allSettled(registrations.map((r) => r.dispose()));

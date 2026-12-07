@@ -10,12 +10,23 @@ import path from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Capturer, captureBody, scalarMetadata, textOf } from "../src/capture.ts";
-import { DEFAULT_TOOLS, loadConfig, MIN_CAPTURE_TARGET, POLICY_TARGET, type PluginConfig } from "../src/config.ts";
+import { buildCompaction, createCompactor, type CompactionView, labelOf, lastLine, renderSnapshot, snapshotOf, SNAPSHOT_HEADER } from "../src/compaction.ts";
+import {
+	DEFAULT_COMPACTION_BYTES,
+	DEFAULT_TOOLS,
+	DEFAULT_TRIM,
+	loadConfig,
+	MIN_CAPTURE_TARGET,
+	POLICY_TARGET,
+	type PluginConfig,
+} from "../src/config.ts";
 import plugin from "../src/index.ts";
 import { analyze, type MessageView, Masker, MASK_PREFIX } from "../src/mask.ts";
 import { mcpEntry } from "../src/mcp.ts";
 import { Reducer } from "../src/reduce.ts";
-import { applyV1, outcomeV1, serverV1 } from "../src/v1.ts";
+import { analyzeV1, applyV1, outcomeV1, serverV1, V1Masker, V1_MASK_PREFIX } from "../src/v1.ts";
+import { GroundInjector, groundLine, injected } from "../src/system.ts";
+import { DESCRIPTION_MAX_BYTES, shorten, trimmedDescription, isMcpTool, ownTool } from "../src/trim.ts";
 import { type AfterInput, afterV2, CodeModeCalls, outcomeV2, setupV2, withMessage } from "../src/v2.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -307,6 +318,8 @@ describe("2.x setup", () => {
 		const hooks = new Map<string, (i: unknown) => unknown>();
 		let disposed = 0;
 		const reg = () => ({ dispose: async () => void disposed++ });
+		const tools = new Map<string, { id: string; description: string }>();
+		const transforms: string[] = [];
 		const ctx = {
 			app: { name: "opencode", version: "2.0.1", channel: "latest" },
 			location: { directory: "/Users/dev/repo" },
@@ -317,12 +330,19 @@ describe("2.x setup", () => {
 					return reg();
 				},
 			},
-			tool: { hook: async (name: string, cb: (i: unknown) => unknown) => (hooks.set(`tool.${name}`, cb), reg()) },
+			tool: {
+				hook: async (name: string, cb: (i: unknown) => unknown) => (hooks.set(`tool.${name}`, cb), reg()),
+				transform: async (cb: (e: unknown) => void) => {
+					transforms.push("tool.transform");
+					cb({ list: () => [...tools.values()], update: (id: string, fn: (t: unknown) => void) => (tools.has(id) && fn(tools.get(id)), undefined) });
+					return reg();
+				},
+			},
 			session: { hook: async (name: string, cb: (i: unknown) => unknown) => (hooks.set(`session.${name}`, cb), reg()) },
 		};
-		return { ctx, servers, hooks, disposed: () => disposed };
+		return { ctx, servers, hooks, tools, transforms, disposed: () => disposed };
 	}
-	test("registers the MCP entry, the tool hooks and masking; cleanup disposes them", async () => {
+	test("registers the MCP entry, the tool hooks, the transforms and masking; cleanup disposes them", async () => {
 		const f = fakeContext();
 		const cleanup = await setupV2(f.ctx as never);
 		assert.deepEqual(f.servers.get("xmustard"), {
@@ -331,15 +351,17 @@ describe("2.x setup", () => {
 			headers: { "X-Xmustard-Workspace": "ws-1" },
 			oauth: false,
 		});
-		assert.deepEqual([...f.hooks.keys()].sort(), ["session.context", "tool.execute.after", "tool.execute.before"]);
+		assert.deepEqual([...f.hooks.keys()].sort(), ["session.compaction", "session.context", "tool.execute.after", "tool.execute.before"]);
+		assert.deepEqual(f.transforms, ["tool.transform"]);
 		const i = after2("shell", big());
 		await f.hooks.get("tool.execute.after")?.(i);
 		assert.equal(api.captures[0].query.get("tool_version"), "opencode/2.0.1");
 		await cleanup?.();
-		assert.equal(f.disposed(), 4);
+		assert.equal(f.disposed(), 6);
 	});
 	test("never overrides a server entry of the same name", async () => {
 		const f = fakeContext("xmustard");
+		f.ctx.location.directory = "/Users/dev/elsewhere";
 		await setupV2(f.ctx as never);
 		assert.deepEqual(f.servers.get("xmustard"), { type: "remote", url: "user" });
 	});
@@ -458,5 +480,217 @@ describe("masking", () => {
 		await masker.apply({ sessionID: "ses_h", messages: m });
 		assert.equal(api.captures.length, 2, "only c2 needed a capture");
 		assert.match(analyze(m).results[0].text, /; handle xm1\.c1;/);
+	});
+});
+
+// ---- 2.x compaction snapshot --------------------------------------------------------
+
+describe("2.x compaction snapshot", () => {
+	const long = (t: number) => `first line of ${t}\n${"y".repeat(3000)}`;
+	function view(turns: number, text: (t: number) => string = long, failAt?: number): CompactionView {
+		const messages = history(turns, text, failAt) as unknown as MessageView[];
+		return { sessionID: "ses_c", system: [], messages };
+	}
+	test("goal, latest request, failures and files are derived from the messages", () => {
+		const messages = [
+			new Message("user", [{ type: "text", text: "add a health route" }]),
+			new Message("user", [{ type: "text", text: "also pin the doc section" }]),
+			new Message("assistant", [{ type: "tool-call", id: "c1", name: "shell", input: { command: "go test ./..." } }]),
+			new Message("tool", [{ type: "tool-result", id: "c1", name: "shell", result: { type: "error", value: "--- FAIL: TestX\nexit 1\nboom" } }]),
+			new Message("assistant", [{ type: "tool-call", id: "c2", name: "read", input: { file_path: "internal/a.go" } }]),
+			new Message("tool", [{ type: "tool-result", id: "c2", name: "read", result: { type: "text", value: "1: a" } }]),
+			new Message("assistant", [{ type: "tool-call", id: "c3", name: "write", input: { file_path: "internal/b.go" } }]),
+			new Message("tool", [{ type: "tool-result", id: "c3", name: "write", result: { type: "text", value: "ok" } }]),
+		] as unknown as MessageView[];
+		const s = snapshotOf(messages);
+		assert.equal(s.goal, "add a health route");
+		assert.equal(s.latest_request, "also pin the doc section");
+		assert.equal(s.failures.length, 1);
+		assert.equal(s.failures[0].tool, "shell `go test ./...`");
+		assert.equal(s.failures[0].turn, 1);
+		assert.equal(s.failures[0].line, "boom");
+		assert.deepEqual(s.modified_files, ["internal/b.go"]);
+		assert.deepEqual(s.read_files, ["internal/a.go"]);
+	});
+	test("a later success closes an earlier failure with the same call", () => {
+		const messages = [
+			new Message("assistant", [{ type: "tool-call", id: "c1", name: "shell", input: { command: "go test ./..." } }]),
+			new Message("tool", [{ type: "tool-result", id: "c1", name: "shell", result: { type: "error", value: "boom" } }]),
+			new Message("assistant", [{ type: "tool-call", id: "c2", name: "shell", input: { command: "go test ./..." } }]),
+			new Message("tool", [{ type: "tool-result", id: "c2", name: "shell", result: { type: "text", value: "ok" } }]),
+		] as unknown as MessageView[];
+		assert.equal(snapshotOf(messages).failures.length, 0);
+	});
+	test("buildCompaction retains every large output and names it in the summary", async () => {
+		const r = reducer();
+		const out = await buildCompaction(view(3), r, { enabled: true, snapshotBytes: 4096 }, "ws-1");
+		assert.ok(!("fallback" in out), JSON.stringify(out));
+		assert.equal(api.captures.length, 3, "one retention per large result");
+		assert.match(out.summary, new RegExp(`^${SNAPSHOT_HEADER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `));
+		assert.match(out.summary, /→ xm1\.c1/);
+		assert.ok(Buffer.byteLength(out.summary, "utf8") <= 4096);
+		const meta = out.metadata.xmustard as { handles: string[]; verified_memory: boolean; derived: boolean };
+		assert.equal(meta.verified_memory, false);
+		assert.equal(meta.derived, true);
+		assert.deepEqual(meta.handles, ["xm1.c1", "xm1.c2", "xm1.c3"]);
+	});
+	test("the hook sets result and the model is never asked to summarize", async () => {
+		const v = view(2);
+		const compactor = createCompactor({ enabled: true, snapshotBytes: DEFAULT_COMPACTION_BYTES }, reducer(), async () => "ws-1");
+		await compactor(v);
+		assert.ok(v.result, "the hook supplied a summary");
+		assert.match(v.result.summary, /not verified memory/);
+	});
+	test("capture refused for want of a redactor falls back to OpenCode's compaction", async () => {
+		api.answer = () => ({ status: 503, json: { reason: "redaction_unavailable" } });
+		const v = view(1);
+		await createCompactor({ enabled: true, snapshotBytes: DEFAULT_COMPACTION_BYTES }, reducer(), async () => "ws-1")(v);
+		assert.equal(v.result, undefined);
+	});
+	test("nothing to snapshot leaves compaction to OpenCode", async () => {
+		const v: CompactionView = { sessionID: "ses_e", system: [], messages: [new Message("assistant", [{ type: "text", text: "hi" }])] as unknown as MessageView[] };
+		await createCompactor({ enabled: true, snapshotBytes: DEFAULT_COMPACTION_BYTES }, reducer(), async () => "ws-1")(v);
+		assert.equal(v.result, undefined);
+	});
+	test("a narrow budget clips tiers but never a handle line", async () => {
+		const out = await buildCompaction(view(3), reducer(), { enabled: true, snapshotBytes: 512 }, "ws-1");
+		assert.ok(!("fallback" in out));
+		assert.ok(Buffer.byteLength(out.summary, "utf8") <= 512);
+		assert.match(out.summary, /Recoverable outputs/);
+	});
+});
+
+// ---- 2.x system injection (the SessionStart substitute) -------------------------------
+
+describe("2.x system injection", () => {
+	const grounding = (over: Record<string, unknown> = {}) => ({
+		workspace_id: "ws-1",
+		summary: "0 changed file(s), 0 dirty symbol(s), 0 contract break(s), 2 failed run(s), 1 stale memory. 3 pending memory await your verification.",
+		blocked_by_failing_verification: true,
+		recent_failed_runs: ["run_a", "run_b"],
+		stale_memory: 1,
+		pending_for_you: 3,
+		...over,
+	});
+	function fakeInjector(listed = [{ workspace_id: "ws-1", root_path: "/Users/dev/repo" }]) {
+		const server = createServer((req, res) => {
+			const url = new URL(req.url ?? "/", "http://x");
+			const send = (status: number, json: unknown) => {
+				res.writeHead(status, { "Content-Type": "application/json" });
+				res.end(JSON.stringify(json));
+			};
+			if (url.pathname === "/api/workspaces") return send(200, listed);
+			if (/^\/api\/workspaces\/[^/]+\/session-grounding$/.test(url.pathname)) return send(200, grounding());
+			send(404, { error: url.pathname });
+		});
+		return server;
+	}
+	test("ground line renders the hook's line", () => {
+		assert.equal(
+			groundLine(grounding(), "ws-1", "/repo"),
+			"[xmustard ground] workspace ws-1 at /repo: 2 (run_a, run_b) failed run(s), 1 stale memory, 3 pending memory await your verification. Changes, drift and index coverage are not sampled by hooks; the xmustard ground tool reports them.",
+		);
+		// an unknown failure count is "?", never 0
+		assert.match(groundLine({ stale_memory: null, pending_for_you: null, blocked_by_failing_verification: null }, "w", "/r"), /: \? failed run\(s\), \? stale memory, \? pending memory/);
+	});
+	test("the ground line is pushed once per session into the system parts", async () => {
+		const server = fakeInjector();
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		try {
+			const cfg = config({ apiBase: base });
+			const inj = new GroundInjector(cfg, async () => "ws-1");
+			const ctx = { sessionID: "ses_s", messages: [], system: [{ type: "text", text: "base" }] };
+			await inj.apply(ctx);
+			assert.equal(ctx.system.length, 2);
+			assert.match(ctx.system[0].text ?? "", /^\[xmustard ground\] workspace ws-1 at \/Users\/dev\/repo: 2/);
+			assert.equal(ctx.system[1].text, "base");
+			// a second request in the same session does not add another line
+			await inj.apply(ctx);
+			assert.equal(ctx.system.length, 2);
+			assert.ok(injected(ctx.system));
+		} finally {
+			await new Promise<void>((r) => server.close(() => r()));
+		}
+	});
+	test("an unreachable daemon leaves the system parts alone", async () => {
+		const cfg = config({ apiBase: "http://127.0.0.1:9" });
+		const inj = new GroundInjector(cfg, async () => "ws-1");
+		const ctx = { sessionID: "ses_u", messages: [], system: [{ type: "text", text: "base" }] };
+		await inj.apply(ctx);
+		assert.deepEqual(ctx.system, [{ type: "text", text: "base" }]);
+	});
+});
+
+// ---- O13 description trimming -------------------------------------------------------
+
+describe("tool description trimming (O13)", () => {
+	const sentence = (n: number) => `${"word ".repeat(n)}end.`;
+	test("the first sentence is kept when it fits", () => {
+		const d = `First sentence stays. ${sentence(400)}`;
+		const s = shorten(d, 512);
+		assert.equal(s, "First sentence stays.");
+	});
+	test("a description over the cap is cut at a word boundary and marked", () => {
+		const d = `${"x".repeat(1_100)}`;
+		const s = shorten(d, 256);
+		assert.ok(Buffer.byteLength(s, "utf8") <= 256);
+		assert.ok(s.endsWith("…"));
+	});
+	test("only another server's MCP tool is shortened; xMustard's own and fit ones are not", () => {
+		const tools = [
+			{ id: "github_search", description: sentence(400) },
+			{ id: "xmustard_recall", description: sentence(400) },
+			{ id: "read", description: "short" },
+			{ id: "github_fetch", description: "already short" },
+		];
+		const trimmed = trimmedDescription(tools[0], "xmustard", DESCRIPTION_MAX_BYTES);
+		assert.ok(trimmed && Buffer.byteLength(trimmed, "utf8") < Buffer.byteLength(tools[0].description, "utf8"));
+		assert.equal(trimmedDescription(tools[1], "xmustard", DESCRIPTION_MAX_BYTES), undefined, "xMustard's own tools are the server's");
+		assert.equal(trimmedDescription(tools[2], "xmustard", DESCRIPTION_MAX_BYTES), undefined, "built-ins are not MCP tools");
+		assert.equal(trimmedDescription(tools[3], "xmustard", DESCRIPTION_MAX_BYTES), undefined, "already fits");
+		assert.ok(ownTool("xmustard_recall", "xmustard") && !ownTool("github_search", "xmustard"));
+		assert.ok(isMcpTool({ id: "github_search" }) && !isMcpTool({ id: "read" }));
+	});
+});
+
+// ---- 1.x masking --------------------------------------------------------------------
+
+describe("1.x masking", () => {
+	interface P {
+		type: string;
+		id?: string;
+		callID?: string;
+		tool?: string;
+		state?: { status?: string; input?: unknown; output?: unknown; error?: unknown };
+	}
+	// In 1.x a tool part lives in the assistant message's parts, one per turn.
+	function v1History(turns: number, text: (t: number) => string): { info: { role: string; sessionID?: string }; parts: P[] }[] {
+		const out: { info: { role: string; sessionID?: string }; parts: P[] }[] = [{ info: { role: "user", sessionID: "ses_v1" }, parts: [{ type: "text" }] }];
+		for (let t = 1; t <= turns; t++) {
+			out.push({ info: { role: "assistant", sessionID: "ses_v1" }, parts: [{ type: "tool", id: `p${t}`, callID: `c${t}`, tool: "shell", state: { status: "completed", input: { command: `step ${t}` }, output: text(t) } }] });
+		}
+		return out;
+	}
+	test("older results are replaced by a stub; the latest stays whole", async () => {
+		const masker = new V1Masker({ afterTurns: 1, minBytes: 2048 }, reducer(), async () => "ws-1");
+		const messages = v1History(3, (t) => `first line of ${t}\n${"y".repeat(3000)}`);
+		await masker.apply({ messages }, "ses_v1");
+		const { results } = analyzeV1(messages);
+		const masked = results.filter((r) => r.text.startsWith(V1_MASK_PREFIX)).map((r) => r.id);
+		assert.deepEqual(masked, ["c1", "c2"]);
+		assert.match(results[0].text, /^\[xmustard masked: 2 lines, 3016 bytes of shell output; turn 1; handle xm1\.c1;/);
+		assert.ok(messages[3].parts[0].state?.output === `first line of 3\n${"y".repeat(3000)}`);
+	});
+	test("a failed call is masked through state.error and the latest failure is never masked", async () => {
+		const masker = new V1Masker({ afterTurns: 1, minBytes: 512 }, reducer(), async () => "ws-1");
+		const messages = v1History(2, (t) => `out ${t}\n${"y".repeat(1000)}`);
+		// turn 2 fails; turn 1 is a large success that may be masked
+		messages[2].parts[0].state = { status: "error", input: { command: "step 2" }, error: `boom\n${"z".repeat(1000)}` };
+		await masker.apply({ messages }, "ses_v1");
+		const { results } = analyzeV1(messages);
+		const byId = new Map(results.map((r) => [r.id, r.text]));
+		assert.match(byId.get("c1") ?? "", /^\[xmustard masked:/);
+		assert.ok((byId.get("c2") ?? "").startsWith("boom"), "the latest failure stays whole");
 	});
 });
