@@ -1,6 +1,6 @@
-# Configuration — WS-CFG spec (owner review pending)
+# Configuration — WS-CFG spec (owner accepted 2026-12-06)
 
-**Status.** Spec only. Nothing reads `xmustard.toml` yet; this document is what goal §3.5b's WS-CFG row lands before any code, and the owner reviews it before the code row starts. Everything in "Today" was measured on `feat/parity-v2` at `b94221fb` with a read site cited for each claim. Everything in "Proposed" is planned behaviour with no reader, written as planned with its row (WS-CFG; the code row carries WS-48's struct).
+**Status.** Spec only. Nothing reads `xmustard.toml` yet; this document is what goal §3.5b's WS-CFG row lands before any code. The owner accepted the spec and its defaults on 2026-12-06 (plan default accepted), so the code row (WS-48's struct plus the TOML and env surfaces and `xmustard-ops config check`) is unblocked; OQ-1..OQ-5 are answered below the same way. Everything in "Today" was measured on `feat/parity-v2` at `b94221fb` with a read site cited for each claim. Everything in "Proposed" is planned behaviour with no reader, written as planned with its row (WS-CFG; the code row carries WS-48's struct).
 
 ## Today
 
@@ -27,7 +27,7 @@ Two behaviours the design must respect, both measured:
 
 ## Proposed: one `xmustard.toml`
 
-**The file.** One `xmustard.toml` per workspace root, a sibling of `.xmustardignore` and `.xmustard.yaml`. The path can be overridden with the `XMUSTARD_CONFIG` environment variable or an ops flag (exact flag surface is the code row's, with WS-48). A missing file is not an error: every key falls back to its default, so nothing changes for an operator who never writes one. A file that fails to parse, names an unknown key, holds an out-of-range value, or sets an operator-only key is refused (owner question OQ-1 for the parse-failure case; the refusal of operator-only keys is settled — see "Operator-only keys").
+**The file.** One `xmustard.toml` per workspace root, a sibling of `.xmustardignore` and `.xmustard.yaml`. The path can be overridden with the `XMUSTARD_CONFIG` environment variable or an ops flag (exact flag surface is the code row's, with WS-48). A missing file is not an error: every key falls back to its default, so nothing changes for an operator who never writes one. A file that fails to parse, names an unknown key, holds an out-of-range value, or sets an operator-only key is refused (OQ-1, decided 2026-12-06: startup is refused; the refusal of operator-only keys was already settled — see "Operator-only keys").
 
 **The one rule the whole surface follows:** a repository file narrows. It never widens, never raises a bound, and never sets an operator-only key. This is the rule the `.xmustard.json` index section already enforces (`config.rs:282`), extended to the whole surface — and with the index loader's exact semantics: a raise is **ignored and the default kept** (the loader clamps; it does not error), which round-3 finding r3-2 pins so `config check` reports the same contract the cited code has.
 
@@ -52,7 +52,7 @@ One sub-table per enforceable client, starting with `codex` and `cursor`; Claude
 
 The `enabled` and `timeout_ms` settings are operator-only. In particular, if the operator sets a client's `fail=closed`, a committed file cannot set `enabled=false` or lower `timeout_ms`; neither may be accepted from repository content. `XMUSTARD_HOOK_TIMEOUT_MS` remains the all-client timeout override; `XMUSTARD_ENGINE_HOOKS_<CLIENT>_TIMEOUT_MS` overrides it for that client. Invalid values of existing environment variables retain their current ignore-and-default behavior; validation of new variables does not reinterpret the old variables.
 
-In v1 the policy is per client, not per event (owner question OQ-2). `WorktreeRemove` stays fail-open in v1 either way, because a failing hook there blocks the removal; a per-event carve-out is the owner's call.
+In v1 the policy is per client, not per event (OQ-2, decided 2026-12-06: per client, and no event is `closed` beyond the enforcement points named above). `WorktreeRemove` stays fail-open in v1 either way, because a failing hook there blocks the removal; a per-event carve-out is not taken (OQ-2).
 
 ### `[memory]` — file-settable, narrowing only
 
@@ -84,7 +84,7 @@ These never come from `xmustard.toml`. The file loader refuses each of them wher
 | `standing_memory` | `XMUSTARD_MCP_STANDING_MEMORY` | `true` | — |
 | `trusted_run_key_principals` | `XMUSTARD_MEMORY_TRUSTED_RUN_KEY_PRINCIPALS` (comma-separated) | `[]` — trust nobody (WS-29b) | `trusted_run_key_principals` |
 
-The two reserved switches exist so the surface is named before their rows land: `semantic.enabled` is the WS-37 switch and ships off, and turning it on by default is G§5.12, an owner decision; `lsp.enabled` is the WS-45 pool switch. Until those rows merge, the overrides parse and change no behaviour. The `worker` default stays as it is today; whether it flips to default-on is G§5.9, an owner decision.
+The two reserved switches exist so the surface is named before their rows land: `semantic.enabled` is the WS-37 switch and ships off by the 2026-12-06 decision, and a later default-on flip remains a decision of its own that needs the retrieval gate's evidence; `lsp.enabled` is the WS-45 pool switch. Until those rows merge, the overrides parse and change no behaviour. The `worker` default stays as it is today; whether it flips to default-on is G§5.9, an owner decision.
 
 The intent lane (WS-N34, added 2026-12-07) reads `semantic.enabled` as its switch, plus
 three more environment-only keys and one credential. None is file-settable and none names
@@ -106,11 +106,11 @@ cache key). The notice acknowledgement lives under the data directory
 
 `trusted_run_key_principals` is the same setting `settings.json` holds (WS-29b). The goal row's "trusted run-key agents" switch is this environment variable and the `settings.json` key, both reported by `config check`. The default stays empty: with no principals configured anywhere, run-key scope assertions are refused. The effective value is the value from the highest-precedence source that sets it, never the union of sources — a union would silently re-add a principal an operator removed.
 
-The index eligibility keys (content retention, max files, non-Git, untracked) are not duplicated here: they already live in the `.xmustard.json` `index` section under the same narrowing-only rule (`config.rs:263`), and moving them is a migration the owner would have to ask for (owner question OQ-5).
+The index eligibility keys (content retention, max files, non-Git, untracked) are not duplicated here: they already live in the `.xmustard.json` `index` section under the same narrowing-only rule (`config.rs:263`), and moving them is a migration the owner would have to ask for (OQ-5, decided 2026-12-06: no migration; the two files keep distinct jobs).
 
 ### Precedence
 
-There are no keys that `xmustard.toml` may set and `settings.json` currently owns, so no present-day file-over-settings precedence case exists. The proposed chain is environment variable over file over `settings.json` over the compiled default for a future key only if both surfaces own it; environment precedence and the one-winner/no-union rule still apply. Two invariants sit above the chain: the file narrows and never widens or raises; and an operator-only key never comes from the file at all. `xmustard-ops config check` prints, for every key, its effective value and the source it came from (`default`, `file`, `env`, or `settings`). OQ-3 asks which source wins only if a future key is added to both surfaces.
+There are no keys that `xmustard.toml` may set and `settings.json` currently owns, so no present-day file-over-settings precedence case exists. The proposed chain is environment variable over file over `settings.json` over the compiled default for a future key only if both surfaces own it; environment precedence and the one-winner/no-union rule still apply. Two invariants sit above the chain: the file narrows and never widens or raises; and an operator-only key never comes from the file at all. `xmustard-ops config check` prints, for every key, its effective value and the source it came from (`default`, `file`, `env`, or `settings`). OQ-3 (decided 2026-12-06: the file wins over `settings.json` when a future key is added to both surfaces) applies only if such a key is added.
 
 ### `xmustard-ops config check`
 
@@ -124,23 +124,23 @@ It changes nothing; it is a read-only validator and report. It runs against the 
 
 ## Boundaries (not decided here)
 
-- G§5.9 (worker default-on), G§5.11 (WS-21B isolation policy — the surface gains no isolation keys in v1), G§5.12 (semantic lane default-on), G§5.8 (thresholds and parity wording), G§5.13 (no third-party or hosted model keys). None of these is expressed as a config key here.
+- G§5.9 (worker default-on), G§5.11 (decided 2026-12-06: WS-21B's isolation policy is no sandbox and no isolation keys; the surface is unchanged), G§5.12 (semantic lane default-on), G§5.8 (thresholds and parity wording), G§5.13 (no third-party or hosted model keys). None of these is expressed as a config key here.
 - The surface adds no security guard and moves none: `secretpath`, `AdmitMemory`, the route-gate table, read-only mode and path confinement keep their guard shape and their refusal-path tests (§5.1 rule 7). A refused value stays refused; no key can turn a refusal into an acceptance, and no file can relax the exposure posture.
 - `.xmustard.yaml`/`.yml`/`.json` guidance files, `settings.json`'s admin API, `clientPolicies`, the route-gate table and `tools_list_budget.json` are unchanged by the code row, except that `config check` reads and reports them.
 - No existing environment variable is renamed, removed or reinterpreted. New variables follow `XMUSTARD_<SECTION>_<KEY>`, and each lands with a reader on a non-test path, a test, a documentation line and its WS-48 note (§6 A7).
 
-## Open questions for the owner
+## Owner questions (answered 2026-12-06)
 
-- **OQ-1** Malformed configuration: the static hook client's refusal behavior is invariant — a malformed file is never silently replaced by defaults there (except `WorktreeRemove`, which must stay silent). For other startup paths, refuse startup (proposed) or log and continue with defaults?
-- **OQ-2** Hook failure policy per client (proposed for v1) or per event; whether any event may be `closed`, given `WorktreeRemove` must stay silent; and whether the daemon should grow a closed mode of its own for handler failures (proposed: not in v1; the HTTP-hook offline gap is a stated limitation, not something to build around).
-- **OQ-3** If a future key is added to both `xmustard.toml` and `settings.json`, which source wins (proposed: file above settings; trust and posture keys remain settled as operator-only).
-- **OQ-4** File location: the workspace root (proposed) or an additional install-level path. The static hook client reads its own repository copy; whether an install-level path is also supported remains open.
-- **OQ-5** Whether the `.xmustard.json` `index` section should migrate into `xmustard.toml` (`[engine.index]`) in a later row. Proposed: not in the code row; the two files keep distinct jobs (TOML: switches; `.xmustard.*`: guidance and index eligibility).
+- **OQ-1 (decided 2026-12-06: refuse startup; the static client's fail-open rule is unchanged).** Malformed configuration: the static hook client's refusal behavior is invariant — a malformed file is never silently replaced by defaults there (except `WorktreeRemove`, which must stay silent). For other startup paths, refuse startup (proposed) or log and continue with defaults?
+- **OQ-2 (decided 2026-12-06: per client for v1, as proposed).** Hook failure policy per client (proposed for v1) or per event; whether any event may be `closed`, given `WorktreeRemove` must stay silent; and whether the daemon should grow a closed mode of its own for handler failures (proposed: not in v1; the HTTP-hook offline gap is a stated limitation, not something to build around).
+- **OQ-3 (decided 2026-12-06: the file wins over `settings.json`, as proposed; trust and posture keys remain operator-only).** If a future key is added to both `xmustard.toml` and `settings.json`, which source wins.
+- **OQ-4 (decided 2026-12-06: the workspace root, as proposed; no install-level path).** File location: the workspace root. The static hook client reads its own repository copy; an install-level path is not supported.
+- **OQ-5 (decided 2026-12-06: no migration, as proposed).** Whether the `.xmustard.json` `index` section should migrate into `xmustard.toml` (`[engine.index]`) in a later row. Proposed: not in the code row; the two files keep distinct jobs (TOML: switches; `.xmustard.*`: guidance and index eligibility).
 
 ## Tests the code row runs
 
 - `config check` refuses an unknown key and an out-of-range value, naming the key and the file.
-- One test per precedence boundary: environment over file, `settings.json` over the compiled default, with the printed source asserted; no file-over-settings test applies today because no file-settable key is in `settings.json`. If a future key overlaps, add a file-over-settings test when OQ-3 is decided.
+- One test per precedence boundary: environment over file, `settings.json` over the compiled default, with the printed source asserted; no file-over-settings test applies today because no file-settable key is in `settings.json`. If a future key overlaps, add a file-over-settings test when OQ-3's answer (file wins) is first exercised.
 - The file narrows: a lowered quota is accepted; a raised one is ignored and the default kept (the loader clamps, as the index loader does), with `config check` reporting the effective value and source. Hook `timeout_ms` is operator-only, so a repository attempt to lower it is rejected rather than applied.
 - With the environment setting Codex `fail=closed`, a file setting `enabled=false` is rejected and the closed policy remains effective; test the refusal and effective policy. Operator-only keys are refused from the file, one test per class: tool schema, hook enablement and timeout, executable path (`core_bin`), posture (`profile`, `read_only`, `worker`), registration (`register.*`), daemon deployment (`hook.budget_ms`, `hook.socket`), reserved switches, memory trust and standing memory.
 - `trusted_run_key_principals` unset everywhere keeps WS-29b's refusal; an environment-set list behaves exactly like a `settings.json`-set list; the sources are never unioned.
