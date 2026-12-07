@@ -9,7 +9,7 @@ scratch repositories and data roots. None of them talks to a model provider.
 | Budget v1 (frozen at `6411f391`) | `rss.sh` | sampled tree peak ≤ 100,000,000 bytes on the 501-file workload |
 | Budget v2 | `make bench-gate` (CI suite), `make bench-parity` (parity-scale suite) | summed PSS of the xMustard-owned tree ≤ 95.4 MiB on a valid, complete workload (summed ps-RSS where the platform has no PSS) |
 | Gate v2 unit tests | `make bench-test` | stdlib `unittest`, no binaries needed |
-| Edit-location gold (WS-N18) | `make bench-editloc` (`editloc_gold.py`) | not a gate: coverage@1 and precision@k of `symbolgraph edit-location` over the checked-in vendor-neutral gold (`editloc-gold/cases.json`), with the `exact\|lower_bound` marker per case; internal stage measurement, ContextBench's metric ladder cited as reference (OQ-N30), never a competitor claim |
+| Edit-location gold (WS-N18) | `make bench-editloc` (`editloc_gold.py`) | not a gate: coverage@1 and precision@k of `symbolgraph edit-location` over a checked-in 10-case own gold (`editloc-gold/cases.json`), with the `exact\|lower_bound` marker pinned per case; a regression floor for the stage, not ContextBench's verified subset (whose measurement is open under OQ-N18), never a competitor claim |
 | Streaming-runtime baseline (WS-RT1, box only) | `rt_fixtures.sh <dir> nested t100k t1m u200k`, then `rt_baseline.sh <dir> <out> <case>...` | not a gate: records wall time, peak RSS and the core's `pass_counters` per call, and the API's `core_passes` growth per API call |
 
 ## Budget gate v2 (`rss_bench_v2.py`)

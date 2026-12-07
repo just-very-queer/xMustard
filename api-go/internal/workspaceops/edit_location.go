@@ -97,13 +97,29 @@ func PredictEditLocations(ctx context.Context, dataDir, workspaceID string, req 
 	if err := json.Unmarshal(out, &wire); err != nil {
 		return nil, fmt.Errorf("decode edit-location: %w", err)
 	}
+	// The core answers arrays, but a degraded or older core can omit a member or send
+	// null. Normalise to empty slices here so every `edit_locations` block carries
+	// array-typed members (`"candidates":[]`, not `"candidates":null`), matching what the
+	// failure branch in BuildIssueContextPacketWith already builds.
+	candidates := wire.Candidates
+	if candidates == nil {
+		candidates = []EditLocationCandidate{}
+	}
+	causes := wire.Causes
+	if causes == nil {
+		causes = []string{}
+	}
+	terms := wire.QueryTerms
+	if terms == nil {
+		terms = []string{}
+	}
 	return &EditLocationResult{
-		Candidates:          wire.Candidates,
+		Candidates:          candidates,
 		Total:               wire.Total,
 		CandidatesTruncated: wire.CandidatesTruncated,
 		Completeness:        wire.Completeness,
-		Causes:              wire.Causes,
-		QueryTerms:          wire.QueryTerms,
+		Causes:              causes,
+		QueryTerms:          terms,
 		Freshness:           wire.Freshness,
 		Coverage:            wire.Coverage,
 	}, nil

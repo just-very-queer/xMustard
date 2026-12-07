@@ -1,68 +1,158 @@
 {
   "version": 1,
-  "about": "A vendor-neutral, checked-in gold set for the edit-location stage (WS-N18, OQ-N30 default: own/versioned gold, ContextBench cited as the metric ladder, not as the gold or as proof). Each case is an issue's wording and the gold change a fix would make: the changed file, its changed lines (1-based inclusive) and every file the case's change touches. The fixture is scripts/bench/gold/repo, the retrieval gate's own repo, so a regression is reproducible with no network fetch. coverage@1 is the fraction of cases whose top candidate intersects the gold span; precision@k is the fraction of the top-k candidates that come from a touched file. coverage_min is the measured coverage@1 minus noise; it is a regression floor for the stage, not a competitor-parity number.",
+  "about": "A vendor-neutral, checked-in gold set for the edit-location stage (WS-N18). Each case is an issue's wording and the gold change a fix would make: the changed file, its changed lines (1-based inclusive) and every file the case's change touches. The fixture is scripts/bench/gold/repo, the retrieval gate's own repo, so a regression is reproducible with no network fetch. The issue wording names the function a fix would edit, so coverage@1 mostly measures that the stage locates a symbol named in its input: it is a regression floor for this stage, not a calibration of when `exact` is warranted, and not a competitor metric. Each case pins the `exact|lower_bound` marker it was measured to carry (`expect_exact`/`expect_lower_bound`), so a drift in the marker fails the run. coverage@1 is the fraction of cases whose top candidate intersects the gold span; precision@k is the fraction of the top-k candidates that come from a touched file (null when nothing is listed). This is not ContextBench's verified subset; see the plan record's open question on gold provenance. coverage_min is the measured coverage@1 minus noise.",
   "oracle": "scripts/bench/gold/repo at its committed tree; gold lines are the definition spans a fix would edit, read from the fixture sources, not from a model.",
   "coverage_min": 0.75,
   "cases": [
     {
       "id": "go-session",
       "issue_text": "ValidateSession rejects a valid bearer session token and returns the wrong session",
-      "gold": {"path": "auth/session.go", "lines": [14, 20]},
-      "touched_files": ["auth/session.go"]
+      "gold": {
+        "path": "auth/session.go",
+        "lines": [
+          14,
+          20
+        ]
+      },
+      "touched_files": [
+        "auth/session.go"
+      ],
+      "expect_lower_bound": true
     },
     {
       "id": "go-bucket",
       "issue_text": "TokenBucket rate limiter Allow consumes a token even when the bucket is empty",
-      "gold": {"path": "ratelimit/bucket.go", "lines": [12, 19]},
-      "touched_files": ["ratelimit/bucket.go"]
+      "gold": {
+        "path": "ratelimit/bucket.go",
+        "lines": [
+          12,
+          19
+        ]
+      },
+      "touched_files": [
+        "ratelimit/bucket.go"
+      ],
+      "expect_exact": true
     },
     {
       "id": "go-retry",
       "issue_text": "RetryWithBackoff stops retrying too early and does not double the delay",
-      "gold": {"path": "store/retry.go", "lines": [5, 17]},
-      "touched_files": ["store/retry.go"]
+      "gold": {
+        "path": "store/retry.go",
+        "lines": [
+          5,
+          17
+        ]
+      },
+      "touched_files": [
+        "store/retry.go"
+      ],
+      "expect_lower_bound": true
     },
     {
       "id": "go-health",
       "issue_text": "HandleHealthCheck liveness probe returns the wrong status code",
-      "gold": {"path": "httpapi/handlers.go", "lines": [5, 9]},
-      "touched_files": ["httpapi/handlers.go"]
+      "gold": {
+        "path": "httpapi/handlers.go",
+        "lines": [
+          5,
+          9
+        ]
+      },
+      "touched_files": [
+        "httpapi/handlers.go"
+      ],
+      "expect_exact": true
     },
     {
       "id": "rs-config",
       "issue_text": "load_config ignores a missing configuration file instead of reporting it",
-      "gold": {"path": "src/config.rs", "lines": [8, 12]},
-      "touched_files": ["src/config.rs"]
+      "gold": {
+        "path": "src/config.rs",
+        "lines": [
+          8,
+          12
+        ]
+      },
+      "touched_files": [
+        "src/config.rs"
+      ],
+      "expect_exact": true
     },
     {
       "id": "rs-lru",
       "issue_text": "LruCache evict_oldest evicts the wrong key and panics on an empty cache",
-      "gold": {"path": "src/cache.rs", "lines": [9, 17]},
-      "touched_files": ["src/cache.rs"]
+      "gold": {
+        "path": "src/cache.rs",
+        "lines": [
+          9,
+          17
+        ]
+      },
+      "touched_files": [
+        "src/cache.rs"
+      ],
+      "expect_lower_bound": true
     },
     {
       "id": "rs-query",
       "issue_text": "parse_query_string drops a pair whose value contains an equals sign",
-      "gold": {"path": "src/parser.rs", "lines": [3, 10]},
-      "touched_files": ["src/parser.rs"]
+      "gold": {
+        "path": "src/parser.rs",
+        "lines": [
+          3,
+          10
+        ]
+      },
+      "touched_files": [
+        "src/parser.rs"
+      ],
+      "expect_lower_bound": true
     },
     {
       "id": "ts-route",
       "issue_text": "matchRoute returns undefined for a nested child route path",
-      "gold": {"path": "web/src/router.ts", "lines": [6, 9]},
-      "touched_files": ["web/src/router.ts"]
+      "gold": {
+        "path": "web/src/router.ts",
+        "lines": [
+          6,
+          9
+        ]
+      },
+      "touched_files": [
+        "web/src/router.ts"
+      ],
+      "expect_exact": true
     },
     {
       "id": "ts-currency",
       "issue_text": "formatCurrency rounds half cents the wrong way and mislabels the currency",
-      "gold": {"path": "web/src/format.ts", "lines": [1, 4]},
-      "touched_files": ["web/src/format.ts"]
+      "gold": {
+        "path": "web/src/format.ts",
+        "lines": [
+          1,
+          4
+        ]
+      },
+      "touched_files": [
+        "web/src/format.ts"
+      ],
+      "expect_lower_bound": true
     },
     {
       "id": "ts-debounce",
       "issue_text": "debounce never clears its timer so every call fires at once",
-      "gold": {"path": "web/src/debounce.ts", "lines": [1, 8]},
-      "touched_files": ["web/src/debounce.ts"]
+      "gold": {
+        "path": "web/src/debounce.ts",
+        "lines": [
+          1,
+          8
+        ]
+      },
+      "touched_files": [
+        "web/src/debounce.ts"
+      ],
+      "expect_exact": true
     }
   ]
 }

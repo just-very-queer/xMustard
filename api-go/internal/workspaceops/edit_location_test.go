@@ -89,15 +89,51 @@ func TestPredictEditLocationsRunsTheCoreAndDecodesIt(t *testing.T) {
 	}
 }
 
-// An empty issue text is refused before any core runs: there is nothing to rank.
+// An empty issue text is refused before any core runs: there is nothing to rank. The
+// marker file can only exist if the core's edit-location branch ran, so its absence after
+// the call is what shows no core ran.
 func TestPredictEditLocationsRejectsEmptyText(t *testing.T) {
 	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, false)
 	ran := filepath.Join(t.TempDir(), "ran")
-	core, _ := editLocationCore(t, "{}")
-	_ = os.WriteFile(ran, nil, 0o644)
+	core := filepath.Join(filepath.Dir(ran), "xmustard-core")
+	script := "#!/bin/sh\nif [ \"$1\" = symbolgraph ] && [ \"$2\" = edit-location ]; then touch " + ran + "; fi\necho '{}'\n"
+	if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("XMUSTARD_CORE_BIN", core)
 	if _, err := PredictEditLocations(context.Background(), dataDir, workspaceID, EditLocationRequest{IssueText: "   "}); err == nil {
 		t.Fatal("an empty issue text must be refused")
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("an empty issue text must be refused before any core runs")
+	}
+}
+
+// A core answer that omits a member or sends null still yields array-typed members, so
+// every edit_locations block has `"candidates":[]`/`"causes":[]`, never JSON null. The
+// failure branch in BuildIssueContextPacketWith already builds empty slices; this pins the
+// success branch to the same shape.
+func TestPredictEditLocationsNormalisesNilMembers(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, false)
+	core, _ := editLocationCore(t, `{"completeness":"lower_bound"}`)
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	result, err := PredictEditLocations(context.Background(), dataDir, workspaceID, EditLocationRequest{IssueText: "export"})
+	if err != nil {
+		t.Fatalf("predict edit locations: %v", err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, null := range []string{`"candidates":null`, `"causes":null`, `"query_terms":null`} {
+		if strings.Contains(string(encoded), null) {
+			t.Fatalf("a decoded answer must normalise %s to []: %s", null, encoded)
+		}
+	}
+	for _, empty := range []string{`"candidates":[]`, `"causes":[]`, `"query_terms":[]`} {
+		if !strings.Contains(string(encoded), empty) {
+			t.Fatalf("a decoded answer must carry %s: %s", empty, encoded)
+		}
 	}
 }
 
@@ -147,7 +183,6 @@ func TestIssueContextPacketEditLocationsAreOptIn(t *testing.T) {
 func TestIssueContextPacketEditLocationFailureIsLocal(t *testing.T) {
 	dataDir, workspaceID, issueID, repoRoot := writeIssueContextFixture(t, false)
 	installFakeAstGrep(t, repoRoot)
-	core, _ := editLocationCore(t, `{"completeness":"lower_bound","causes":[]}`)
 	// an exit 1 on the prediction: the packet still builds, with a lower bound
 	dir := t.TempDir()
 	failing := filepath.Join(dir, "xmustard-core")
@@ -155,7 +190,6 @@ func TestIssueContextPacketEditLocationFailureIsLocal(t *testing.T) {
 	if err := os.WriteFile(failing, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = core
 	t.Setenv("XMUSTARD_CORE_BIN", failing)
 
 	packet, err := BuildIssueContextPacketWith(dataDir, workspaceID, issueID, EditLocationOptions{Enabled: true})

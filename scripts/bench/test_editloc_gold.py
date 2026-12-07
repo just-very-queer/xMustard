@@ -71,6 +71,24 @@ class EditLocGoldCaseTests(unittest.TestCase):
         # (same file) yet not a coverage hit
         self.assertEqual((hits, precise, listed), (1, 2, 3))
 
+    def test_precision_is_null_when_nothing_is_listed(self):
+        # an empty answer has not been precise: it must not read as 1.0
+        self.assertIsNone(editloc_gold.precision_of(0, 0))
+        self.assertEqual(editloc_gold.precision_of(1, 2), 0.5)
+
+    def test_expected_marker_reads_the_pinned_flag(self):
+        self.assertEqual(editloc_gold.expected_marker({"id": "a", "expect_exact": True}), "exact")
+        self.assertEqual(editloc_gold.expected_marker({"id": "b", "expect_lower_bound": True}), "lower_bound")
+        self.assertIsNone(editloc_gold.expected_marker({"id": "c"}))
+        with self.assertRaises(ValueError):
+            editloc_gold.expected_marker({"id": "d", "expect_exact": True, "expect_lower_bound": True})
+
+    def test_every_case_pins_a_marker(self):
+        # the ladder's exact/lower_bound split is only pinned if each case names its
+        # expected marker; a case with neither would let a marker drift pass silently
+        for case in load_cases()["cases"]:
+            self.assertIsNotNone(editloc_gold.expected_marker(case), f"{case['id']} pins no marker")
+
     def test_top_k_ladder_is_ascending(self):
         self.assertEqual(list(editloc_gold.TOP_K), sorted(editloc_gold.TOP_K))
         self.assertEqual(editloc_gold.TOP_K[0], 1)

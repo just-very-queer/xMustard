@@ -9,11 +9,26 @@
 //!
 //! Completeness is `exact` only when nothing in the answer could be hiding a candidate:
 //! the code index answered this read, it is at HEAD, its coverage is complete (no loss
-//! reasons and no envelope cut), no query term was dropped, every listed region has an
-//! indexed declaration, and the candidate cap did not fire. Every other state is
-//! `lower_bound` with a machine-readable `causes` list. That is OQ-N18's default:
-//! opt-in, and `lower_bound` unless completeness is proven; a partial list is a lower
-//! bound on the set of edit locations even when every region it lists is complete.
+//! reasons and no envelope cut), no term the index can search was dropped, at least one
+//! region matched, the **best-ranked** region has an indexed declaration, the BM25 pool
+//! was not filled to its bound, and neither the page nor the candidate cap cut the list.
+//! Every other state is `lower_bound` with a machine-readable `causes` list. That is
+//! OQ-N18's default: opt-in, and `lower_bound` unless completeness is proven; a partial
+//! list is a lower bound on the set of edit locations even when every region it lists is
+//! complete.
+//!
+//! Only the best-ranked candidate's declaration decides `exact`: a gap chunk at rank 2
+//! is a region the answer lists beside a located symbol, not a missing symbol for the
+//! location the answer points at.
+//!
+//! `exact` is scoped to the terms this index's query path searches, which is what `search`
+//! uses too: the first [`fts::MAX_TERMS`] terms of at least two characters
+//! ([`fts::all_terms`]). One-character words (an `a` or an `I`) and digit-only runs are
+//! not searched by that path; digit-only runs never enter the index at all
+//! ([`chunks::push_word_tokens`]), and a one-character word carries no location signal —
+//! every chunk matching only it would match an OR query on it. A query with no searchable
+//! term, or one that matches no indexed region, is therefore reported as `lower_bound`
+//! with its own cause, never as an exact empty answer.
 //!
 //! The prediction is deterministic and model-free. Every order is a total order over
 //! values the index assigns (path, line, symbol name), the score is an integer, and no
@@ -78,7 +93,14 @@ pub struct Inputs {
     pub terms_dropped: usize,
     /// The best-ranked region has no indexed declaration: the answer located a place to
     /// edit but not the symbol that owns it, which is a lower bound on the location.
+    /// Only the top-ranked candidate decides this; a later gap chunk beside a located
+    /// symbol does not.
     pub top_without_symbol: bool,
+    /// No indexed region matched any query term. On a complete index this is the
+    /// strongest claim the stage can make ("there is no edit location for this issue"),
+    /// but it is still a claim about what the index knows, so it names itself as a
+    /// cause rather than reading as an exact empty answer.
+    pub no_matches: bool,
     /// The BM25 pool itself was cut at [`LANE_POOL`], so chunks past it were never
     /// ranked: more candidates may exist than the pool looked at.
     pub pool_cut: bool,
@@ -96,6 +118,7 @@ impl Inputs {
             coverage_complete: false,
             terms_dropped: 0,
             top_without_symbol: false,
+            no_matches: false,
             pool_cut: false,
             truncated: false,
         }
@@ -137,9 +160,17 @@ pub fn classify(inputs: &Inputs) -> (&'static str, Vec<String>) {
                 .to_string(),
         );
     }
+    if inputs.no_matches {
+        causes.push(
+            "no indexed region matches any query term: the index has no edit location for \
+             this issue"
+                .to_string(),
+        );
+    }
     if inputs.pool_cut {
         causes.push(format!(
-            "the ranked pool is bounded at {LANE_POOL} chunks, so a matching region past it              was never ranked"
+            "the ranked pool is bounded at {LANE_POOL} chunks, so a matching region past it \
+             was never ranked"
         ));
     }
     if inputs.truncated {
@@ -298,6 +329,9 @@ fn rank(conn: &rusqlite::Connection, issue_text: &str) -> rusqlite::Result<Ranke
             .then_with(|| a.rank.cmp(&b.rank))
     });
     let total = resolved.len();
+    // Only the best-ranked candidate decides `exact`: `resolved` is sorted, so the first
+    // row is candidate 1. A gap chunk at a later rank is a region the answer lists beside
+    // a located symbol, not a missing symbol for the location the answer points at.
     let top_without_symbol = resolved.first().is_some_and(|row| row.decl.is_none());
     resolved.truncate(MAX_CANDIDATES);
     let candidates: Vec<Candidate> = resolved
@@ -378,6 +412,7 @@ pub fn answer(
             coverage_complete: coverage.complete && !coverage.truncated,
             terms_dropped: fts::terms_dropped(issue_text),
             top_without_symbol: ranked.top_without_symbol,
+            no_matches: ranked.total == 0,
             pool_cut: ranked.pool_cut,
             truncated: ranked.total > limit,
         })
@@ -561,6 +596,52 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_index_with_no_hit_is_never_an_exact_zero() {
+        // The strongest claim this marker can make is on an empty answer over a complete
+        // index it is at HEAD. Even then it is a lower bound, and it names its cause: the
+        // index holds no region matching any term, which is a statement about what was
+        // indexed, not proof that no edit location exists.
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let out = run(&dir, "kubernetes qwertyuiopasdfgh", 10);
+        assert_eq!(out["candidates"].as_array().unwrap().len(), 0, "{out}");
+        assert_eq!(out["total"], 0, "{out}");
+        assert_eq!(out["completeness"], "lower_bound", "{out}");
+        let causes: Vec<&str> = out["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            causes,
+            vec![
+                "no indexed region matches any query term: the index has no edit location for this issue"
+            ],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_query_of_short_terms_has_no_searchable_term() {
+        // `fts::all_terms` (what `search` also uses) keeps only terms of two characters or
+        // more, so a query of one-character words and digit-only runs searched no term and
+        // says so rather than reading as an exact empty answer. These are not counted as
+        // "dropped" terms: the term builder never offered them to the lanes.
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let out = run(&dir, "a 1 b", 10);
+        assert_eq!(out["query_terms"], serde_json::json!([]), "{out}");
+        assert_eq!(out["completeness"], "lower_bound", "{out}");
+        assert!(
+            out["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("no searchable term")),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn completeness_is_lower_bound_for_every_incomplete_input() {
         let complete = Inputs {
             index_answered: true,
@@ -568,6 +649,7 @@ mod tests {
             coverage_complete: true,
             terms_dropped: 0,
             top_without_symbol: false,
+            no_matches: false,
             pool_cut: false,
             truncated: false,
         };
@@ -603,6 +685,13 @@ mod tests {
                 },
             ),
             (
+                "no matches",
+                Inputs {
+                    no_matches: true,
+                    ..complete
+                },
+            ),
+            (
                 "cut pool",
                 Inputs {
                     pool_cut: true,
@@ -631,16 +720,22 @@ mod tests {
             coverage_complete: false,
             terms_dropped: 2,
             top_without_symbol: true,
+            no_matches: true,
             pool_cut: true,
             truncated: true,
         });
-        assert_eq!(causes.len(), 6, "{causes:?}");
+        assert_eq!(causes.len(), 7, "{causes:?}");
         let mut seen = BTreeSet::new();
         for cause in &causes {
             assert!(seen.insert(cause), "duplicate cause {cause}");
         }
         assert!(causes[0].contains("not at HEAD"));
-        assert!(causes[4].contains("bounded at"));
-        assert!(causes[5].contains("cap of 20"));
+        // the pool-cut cause reads as one sentence: no run of spaces from a lost `\`
+        // continuation, and it names the bound and what was lost
+        assert_eq!(
+            causes[5],
+            "the ranked pool is bounded at 60 chunks, so a matching region past it was never ranked"
+        );
+        assert!(causes[6].contains("cap of 20"));
     }
 }

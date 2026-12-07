@@ -70,11 +70,13 @@ Design references (ideas only; no code, text or tests are copied from them):
   License, Version 2.0. Its published metric ladder — file, symbol, span (byte-interval
   intersection) and EditLoc (gold-patch lines), with coverage and precision at a top-k
   — informed the design of `symbolgraph edit-location` (WS-N18) and the internal
-  measurement in `scripts/bench/editloc_gold.py`. xMustard's own gold set
-  (`scripts/bench/editloc-gold/cases.json`) is vendor-neutral and checked in; no
-  ContextBench code, data, dataset or fixture is copied or read, and ContextBench is
-  not an xMustard runtime dependency. The report this row comes from cites it as the
-  metric ladder only, never as proof (OQ-N30).
+  measurement in `scripts/bench/editloc_gold.py`. The licence and arXiv identifier
+  (2602.05892) are as recorded in this row's research report
+  (`research-2026-10-03b/REPORT.md` §1.6 and §5), which read ContextBench's docs and
+  dataset. xMustard's own gold set (`scripts/bench/editloc-gold/cases.json`) is
+  vendor-neutral and checked in; no ContextBench code, data, dataset or fixture is
+  copied or read, and ContextBench is not an xMustard runtime dependency. The report
+  cites it as the metric ladder only, never as proof, and the same holds here.
 
   Agentless (https://github.com/OpenAutoCoder/Agentless), licensed under the MIT
   License. Its file→symbol→edit-location localization ladder informed the same
