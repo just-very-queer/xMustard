@@ -106,6 +106,23 @@ index baseline. Give automation that rebaselines a dedicated `indexer` token. Ke
 `admin` and `human-approver` tokens with people. An approval route never authorizes
 a Git merge; merges stay a human action.
 
+**Run-plan approval and run acceptance are gated by the role alone, not by kind.**
+`POST .../runs/{run_id}/plan/approve`, `POST .../runs/{run_id}/plan/reject` and
+`POST .../runs/{run_id}/accept` need the `human-approver` role and no token kind
+(`api-go/cmd/xmustard-api/route_gates.go:299-304`); they are not checked for kind.
+An `admin` token holds every role, and `xmustard-api mint-token` mints tokens of kind
+`agent` unless the admin API is given `"kind":"human"`
+(`api-go/internal/workspaceops/auth.go:107`), so an **agent-kind admin token can
+approve and reject run plans and accept runs**. This is the owner's decision of
+2026-12-06, recorded here as the behaviour that ships. The stricter kind check is not
+applied to these three routes: only the role is.
+**Memory approval is stricter.** A human approval of memory, and the `xmustard-ops`
+approval commands, need a principal of kind `human` with the `human-approver` role
+(`workspaceops.IsHumanApprover`, `api-go/internal/workspaceops/human_approval.go:69-70`;
+`AuthorizeHumanApprover` refuses a token of any other kind). So an agent-kind admin
+token can approve run plans and accept runs, but it cannot approve memory or use the
+ops approval CLI.
+
 Mint with the CLI or the admin API:
 
 ```bash
@@ -640,9 +657,11 @@ or build runs the repository's own code as the daemon's operating-system user, a
 check-named task runs whatever the repository's build file says it does. The closed
 program table below is defense in depth that narrows what a command looks like; it is
 **not a sandbox**, and an admin token on a server with command mode enabled should be
-treated like shell access to that host. Command-mode trust policy and hardening
-(isolation, and one environment-scrub policy in the Rust core for every `run-*`
-subcommand) are follow-up WS-21B in the parity build plan.
+treated like shell access to that host. Command mode gets **no worktree or container
+sandbox** (owner decision of 2026-12-06): the table is the policy, and there is no
+isolation behind it. The remaining WS-21B work in the parity build plan is one
+environment-scrub policy in the Rust core for every `run-*` subcommand, plus the
+row's per-deployment allow-list, network-off mode and per-command audit event.
 
 The command checks (`api-go/internal/workspaceops/outcome_commands.go`) run in this
 order and fail closed:

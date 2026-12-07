@@ -447,8 +447,7 @@ means proposer plus verifier.
   gives up in the last ~20 ms of its budget on a loaded host drops an answer the API counted as
   delivered, so those memories are not pushed again until compaction. Codex, Cursor and
   OpenCode get MCP configuration only; their hook adapters are planned. The Pi extension's
-  end-to-end suite passes 9 of its 18 tests; the other nine need a multi-page `impact` result
-  that its fixture no longer produces.
+  end-to-end suite passes 21 of 21 since `9ea53650` (2026-10-24).
 - **Redaction is pattern-based.** Captured output is redacted before it is kept, but a secret
   no rule recognizes is kept as written. A secret file read through a shell (`cat .env`) or
   matched by a directory search is checked by content only, and a secret split across two
