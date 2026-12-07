@@ -10,6 +10,18 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- The Rust workspace lint and dependency policy (WS-N28, OQ-N28). `rust-core/Cargo.toml`
+  sets `[workspace.lints.clippy]` `exhaustive_enums` and `exhaustive_structs` to `warn`,
+  so a public enum or struct that is exhaustive warns when a variant or field is added,
+  and `#[non_exhaustive]` is the opt-out for types expected to grow. The pair stays at
+  `warn`, not `deny`: the existing tree reports 64 enum and 238 struct warnings, and
+  `cargo clippy` must keep passing. `rust-core/DEPENDENCY_POLICY.md` states the
+  necessity, transitive footprint, optionality/feature-gating, maintenance and
+  security criteria a new dependency is reviewed against — a written rationale on the
+  dependency's manifest line, not an automatic compile rejection — with the measured
+  RSS and 50–100 MB process-tree lines as the budget a heavy dependency is held to.
+  No runtime or wire change; `rust-core/tests/lint_policy.rs` proves both warnings
+  fire on a fixture and stay quiet on `#[non_exhaustive]` types.
 - The freshness envelope's versioned commit vocabulary (WS-N2, OQ-N2). `search`,
   `explain`, `impact` and `ground` carry `status_v2` beside `status` in every
   `freshness` block. `status` keeps its four words (`current`, `behind`, `diverged`,
