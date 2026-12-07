@@ -111,11 +111,11 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           # The unit tests import .ts modules directly (`node --test test/unit.test.ts`),
-          # which needs a Node built with TypeScript support: the plugin's engines field
-          # asks >=22.18.0, but a 22.x build without the TS compiler (the build box's
-          # 22.22.1, for one) fails with ERR_NO_TYPESCRIPT. 26 is the release the suite
-          # was verified on.
-          node-version: "26"
+          # which needs type stripping: on by default from 22.18, the plugin's engines
+          # floor. setup-node's official 22 build has it, as the Pi job above relies on; a
+          # distribution 22.x built without it (the build box's 22.22.1) fails with
+          # ERR_NO_TYPESCRIPT, which says nothing about CI.
+          node-version: "22"
       - run: npm ci
       - run: npm run check
 

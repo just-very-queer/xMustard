@@ -1770,13 +1770,9 @@ class ToleranceBasisAndReconciliation(unittest.TestCase):
         with open(os.path.join(REPO, ".github", "workflows", "check.yml")) as f:
             workflow = f.read()
         self.assertIn("make bench-reconcile", workflow)
-        # `continue-on-error` is what keeps the open decision from failing every pull
-        # request; dropping it when the decision lands makes the step the gate.
-        reconcile = workflow.split("name: Reconciliation against the design lines", 1)[1]
-        self.assertIn("continue-on-error: true", reconcile.split("- name:", 1)[0])
-        # the ledger's open reconciliation is why it must keep running: green is what
-        # clearing it looks like
-        self.assertTrue(v2.ledger_reconcile(LEDGER)["over_design"])
+        # Whether the step blocks (`continue-on-error`) and whether the ledger is over its
+        # design lines today are deliberately not asserted: both change when the owner
+        # records the reconciliation decision, and this test must not fail on that day.
 
 
 @unittest.skipUnless(os.environ.get("XMUSTARD_BENCH_LIVE"), "live 3-minute run of the v1 workload (set XMUSTARD_BENCH_LIVE=1)")
