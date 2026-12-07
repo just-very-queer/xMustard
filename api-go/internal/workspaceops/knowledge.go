@@ -3,6 +3,7 @@ package workspaceops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
+	"xmustard/api-go/internal/gitdiff"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -29,6 +31,9 @@ const DefaultSearchLimit = 10
 // maxSearchPathGlobLen bounds path_glob (the MCP argument's maxLength): the core
 // matches it against every candidate path.
 const maxSearchPathGlobLen = 256
+
+// maxSearchRevLen bounds a revision expression (gitdiff.MaxRefLen).
+const maxSearchRevLen = 256
 
 // maxSearchLangLen bounds the `lang` filter at the same 256 bytes as `path_glob`, and the
 // MCP argument advertises the same maxLength, so a schema-valid `lang` is never refused by
@@ -93,8 +98,14 @@ type SearchRequest struct {
 	// Mode is `hybrid` (the default fusion), `text` (the body lane alone), `exact` (the
 	// query as written), `regex` (the query as a pattern) or `intent` (fixture-only intent
 	// ranking). It is a name here, not an enum, so the route decides which value reaches
-	// the core.
+	// the core. The history modes (`commits`, `diff`) and `task` answer from other
+	// surfaces and never reach the core's ranked search (see history_search.go and
+	// task_search.go).
 	Mode string
+	// Rev reads a committed tree through Git's object database (WS-52), never the
+	// worktree: the core lists the revision's files (ranked modes) or scans its bytes
+	// (exact/regex). Empty is the working tree.
+	Rev string
 	// Cursor continues a previous page (next_cursor).
 	Cursor string
 	Limit  int
@@ -112,7 +123,7 @@ type SearchRequest struct {
 // rankingKey names the ranking a cursor pages: the workspace and every argument that
 // orders or filters it. The page size may change between pages.
 func (r SearchRequest) rankingKey(workspaceID string) []byte {
-	b, _ := json.Marshal([]string{workspaceID, r.Query, r.Seed, r.PathGlob, r.Lang, r.Mode,
+	b, _ := json.Marshal([]string{workspaceID, r.Query, r.Seed, r.PathGlob, r.Lang, r.Mode, r.Rev,
 		strconv.Itoa(r.ScanLines), strconv.Itoa(r.ScanBytes), strconv.Itoa(r.ScanTimeoutMS), r.SemanticToken})
 	return b
 }
@@ -166,6 +177,20 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	if req.Mode != "" && !IsSearchMode(req.Mode) {
 		return nil, fmt.Errorf("mode %q is not a search mode: %w", req.Mode, ErrInvalidInput)
 	}
+	if req.Rev != "" {
+		if len(req.Rev) > maxSearchRevLen {
+			return nil, fmt.Errorf("rev is longer than %d bytes: %w", maxSearchRevLen, ErrInvalidInput)
+		}
+		if err := gitdiff.CheckRef(req.Rev); err != nil {
+			return nil, fmt.Errorf("rev %q: %w", req.Rev, ErrInvalidInput)
+		}
+		// `seed` activates the graph-proximity lane, which ranks the working tree's
+		// graph; a revision page lists or scans the tree and never ranks, so a seed
+		// cannot apply. Refuse rather than drop it silently (the rerank rule).
+		if req.Seed != "" {
+			return nil, fmt.Errorf("rev= cannot be combined with seed=: a revision read does not rank the graph: %w", ErrInvalidInput)
+		}
+	}
 	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
 	if err != nil {
 		return nil, err
@@ -212,6 +237,11 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	if req.Lang != "" {
 		coreArgs = append(coreArgs, "--lang="+req.Lang)
 	}
+	// a revision read travels as --rev: the core reads Git's object database, never the
+	// worktree (WS-52)
+	if req.Rev != "" {
+		coreArgs = append(coreArgs, "--rev="+req.Rev)
+	}
 	// `hybrid` is the core's default, so only the other four are sent.
 	if req.Mode != "" && req.Mode != SearchModeHybrid {
 		coreArgs = append(coreArgs, "--mode="+req.Mode)
@@ -239,6 +269,15 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	}
 	out, err := rustcore.RunSearch(ctx, coreArgs...)
 	if err != nil {
+		// A rev= read the core refused (an unknown or malformed revision) names the
+		// caller's input, so it is a 400, not a 500. Without rev= the core has no
+		// revision to refuse, so only the rev= case maps a Refusal.
+		if req.Rev != "" {
+			var refusal *rustcore.Refusal
+			if errors.As(err, &refusal) {
+				return nil, fmt.Errorf("%s: %w", refusal.Reason, ErrInvalidInput)
+			}
+		}
 		return nil, err
 	}
 	if req.Mode == SearchModeIntent && !intent.Enabled {
@@ -282,10 +321,16 @@ func WorkspaceSearchWithFeedbackCtx(ctx context.Context, dataDir, workspaceID, q
 
 // WorkspaceSearchPage is the full search call: one page of the ranking with the
 // feedback boost fused in (within the page, so pages stay disjoint) and next_cursor.
+// A `rev=` page is a revision listing, not a working-tree ranking, so it is neither
+// re-ordered by the feedback boost nor recorded as a retrieval signal: a signal from
+// a historical tree would bias the working tree's ranking.
 func WorkspaceSearchPage(ctx context.Context, dataDir, workspaceID string, req SearchRequest) (json.RawMessage, error) {
 	raw, err := workspaceSearch(ctx, dataDir, workspaceID, req)
 	if err != nil {
 		return nil, err
+	}
+	if req.Rev != "" {
+		return raw, nil
 	}
 	return fuseSearchFeedback(dataDir, workspaceID, raw), nil
 }
@@ -332,6 +377,9 @@ type searchHit struct {
 	Reasons      []string           `json:"reasons,omitempty"`
 	Reason       string             `json:"reason"`
 	Snippet      json.RawMessage    `json:"snippet,omitempty"`
+	// Symbols is a revision page's file hit: the declaration names it holds at the
+	// revision (WS-52). A working-tree hit leaves it empty.
+	Symbols []string `json:"symbols,omitempty"`
 }
 
 type searchResult struct {
@@ -345,7 +393,11 @@ type searchResult struct {
 	Degradations json.RawMessage `json:"degradations,omitempty"`
 	Coverage     json.RawMessage `json:"coverage,omitempty"`  // pass index coverage through to the agent
 	Freshness    json.RawMessage `json:"freshness,omitempty"` // and the graph's freshness envelope
-	GeneratedAt  string          `json:"generated_at"`
+	// Rev and Commit name the revision a `rev=` page read (WS-52); the working-tree
+	// answer carries neither. They travel through the feedback re-encode with the rest.
+	Rev         string `json:"rev,omitempty"`
+	Commit      string `json:"commit,omitempty"`
+	GeneratedAt string `json:"generated_at"`
 }
 
 // WorkspaceSearchReranked runs the live hybrid search, then fuses a NEURAL lane:

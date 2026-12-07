@@ -1230,6 +1230,61 @@ impl<'a> FileScan<'a> {
     }
 }
 
+/// Scan one in-memory buffer as one file's bytes: the same emission as
+/// `FileScan::scan`, for bytes that did not come from the worktree (a revision read,
+/// WS-52). `path` is the span's own path; `report.bytes_scanned` is the caller's to
+/// update, because the caller owns the scan's byte budget across files.
+pub fn scan_buffer(
+    sc: &mut Scanner<'_>,
+    body: &[u8],
+    path: &str,
+    limits: &Limits,
+    report: &mut Report,
+    deadline: &mut Deadline,
+) {
+    let mut work = Work::new(deadline);
+    let mut position = Tracker::default();
+    let outcome = match_buffer(sc, body, Ending::Eof, &mut work, |s, e| {
+        if report.spans.len() >= limits.max_lines {
+            report.cut = Some(Cut::Lines);
+            return ControlFlow::Break(());
+        }
+        let (line, column) = position.advance(body, s);
+        report.spans.push(Span {
+            path: path.to_string(),
+            line,
+            column,
+            byte: s,
+            len: (e - s).min(MAX_MATCH_BYTES),
+        });
+        if e - s > MAX_MATCH_BYTES {
+            report.matches_cut += 1;
+        }
+        ControlFlow::Continue(())
+    });
+    report.work += work.units;
+    match outcome {
+        Outcome::Halt { from, error } => {
+            report.unconfirmed = Some(Unconfirmed {
+                path: path.to_string(),
+                from,
+                read_to: body.len(),
+                why: Why::Matcher(error),
+            });
+        }
+        Outcome::Interrupted { from } => {
+            report.cut = Some(Cut::Time);
+            report.unconfirmed = Some(Unconfirmed {
+                path: path.to_string(),
+                from,
+                read_to: body.len(),
+                why: Why::TimeCap,
+            });
+        }
+        Outcome::Complete | Outcome::Stopped | Outcome::Unconfirmed { .. } => {}
+    }
+}
+
 /// Why one file's bytes were not read. Every variant is reported and counted; none is
 /// treated as an empty file.
 #[derive(Debug, Clone, PartialEq, Eq)]

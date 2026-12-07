@@ -256,7 +256,7 @@
                 "readOnlyHint": true,
                 "title": "Search code"
               },
-              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
+              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
               "inputSchema": {
                 "additionalProperties": false,
                 "properties": {
@@ -280,7 +280,10 @@
                       "regex",
                       "pattern",
                       "symbol",
-                      "intent"
+                      "intent",
+                      "commits",
+                      "diff",
+                      "task"
                     ],
                     "type": "string"
                   },
@@ -675,7 +678,7 @@
               "name": "verify"
             },
             {
-              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
+              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
               "inputSchema": {
                 "additionalProperties": false,
                 "properties": {
@@ -699,7 +702,10 @@
                       "regex",
                       "pattern",
                       "symbol",
-                      "intent"
+                      "intent",
+                      "commits",
+                      "diff",
+                      "task"
                     ],
                     "type": "string"
                   },
@@ -1344,10 +1350,14 @@
                 "readOnlyHint": true,
                 "title": "Search code"
               },
-              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
+              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
               "inputSchema": {
                 "additionalProperties": false,
                 "properties": {
+                  "author": {
+                    "maxLength": 256,
+                    "type": "string"
+                  },
                   "cursor": {
                     "description": "next_cursor of the previous page",
                     "maxLength": 64,
@@ -1410,7 +1420,10 @@
                       "regex",
                       "pattern",
                       "symbol",
-                      "intent"
+                      "intent",
+                      "commits",
+                      "diff",
+                      "task"
                     ],
                     "type": "string"
                   },
@@ -1419,12 +1432,28 @@
                     "maxLength": 256,
                     "type": "string"
                   },
+                  "pickaxe": {
+                    "enum": [
+                      "message",
+                      "string",
+                      "regex"
+                    ],
+                    "type": "string"
+                  },
                   "q": {
                     "description": "the query",
                     "type": "string"
                   },
+                  "rev": {
+                    "maxLength": 256,
+                    "type": "string"
+                  },
                   "seed": {
                     "description": "proximity seed",
+                    "type": "string"
+                  },
+                  "since": {
+                    "maxLength": 64,
                     "type": "string"
                   },
                   "substring": {
@@ -1436,6 +1465,10 @@
                     "maximum": 2000,
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "until": {
+                    "maxLength": 64,
+                    "type": "string"
                   },
                   "workspace_id": {
                     "description": "workspace id; auto-resolved if omitted",
@@ -1539,6 +1572,10 @@
                   "path": {
                     "description": "a repo-relative file or directory path",
                     "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "rev": {
+                    "maxLength": 256,
                     "type": "string"
                   },
                   "symbol": {
@@ -2274,10 +2311,14 @@
               "name": "verify"
             },
             {
-              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
+              "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
               "inputSchema": {
                 "additionalProperties": false,
                 "properties": {
+                  "author": {
+                    "maxLength": 256,
+                    "type": "string"
+                  },
                   "cursor": {
                     "description": "next_cursor of the previous page",
                     "maxLength": 64,
@@ -2340,7 +2381,10 @@
                       "regex",
                       "pattern",
                       "symbol",
-                      "intent"
+                      "intent",
+                      "commits",
+                      "diff",
+                      "task"
                     ],
                     "type": "string"
                   },
@@ -2349,12 +2393,28 @@
                     "maxLength": 256,
                     "type": "string"
                   },
+                  "pickaxe": {
+                    "enum": [
+                      "message",
+                      "string",
+                      "regex"
+                    ],
+                    "type": "string"
+                  },
                   "q": {
                     "description": "the query",
                     "type": "string"
                   },
+                  "rev": {
+                    "maxLength": 256,
+                    "type": "string"
+                  },
                   "seed": {
                     "description": "proximity seed",
+                    "type": "string"
+                  },
+                  "since": {
+                    "maxLength": 64,
                     "type": "string"
                   },
                   "substring": {
@@ -2366,6 +2426,10 @@
                     "maximum": 2000,
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "until": {
+                    "maxLength": 64,
+                    "type": "string"
                   },
                   "workspace_id": {
                     "description": "workspace id; auto-resolved if omitted",
@@ -2420,6 +2484,10 @@
                   "path": {
                     "description": "a repo-relative file or directory path",
                     "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "rev": {
+                    "maxLength": 256,
                     "type": "string"
                   },
                   "symbol": {

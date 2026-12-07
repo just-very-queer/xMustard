@@ -227,11 +227,49 @@ fn syntax_check(mut args: Args) -> CmdResult {
     ))
 }
 
-fn explain_path(mut args: Args) -> CmdResult {
-    let usage = "xmustard-core explain-path <workspace_id> <root_path> <relative_path>";
+fn explain_path(args: Args) -> CmdResult {
+    let usage = "xmustard-core explain-path [--rev=R] <workspace_id> <root_path> <relative_path>";
+    // an optional leading --rev= reads the file at a revision (WS-52); without it the
+    // working-tree explain answers
+    let mut rev = None;
+    let mut leading: Vec<String> = args.collect();
+    while let Some(first) = leading.first() {
+        let Some(r) = first.strip_prefix("--rev=") else {
+            break;
+        };
+        rev = Some(r.to_string());
+        leading.remove(0);
+    }
+    let mut args = leading.into_iter();
     let workspace_id = need(&mut args, usage)?;
     let root = need(&mut args, usage)?;
     let relative_path = need(&mut args, usage)?;
+    if let Some(rev) = rev.filter(|r| !r.trim().is_empty()) {
+        return match xmustard_core::index::revision::explain_at(
+            &PathBuf::from(&root),
+            &workspace_id,
+            &rev,
+            &relative_path,
+        ) {
+            Ok(Some(result)) => json(&result),
+            // the caller named a revision and a path it does not hold: a 404, not a 500.
+            // Only `read_file`'s quiet non-zero exit answers here; a Git or timeout
+            // failure is `RevisionError::Git` and falls through to the failure path.
+            Ok(None) => Err(CmdError::new(
+                4,
+                format!("{relative_path} is not in the tree at {rev}"),
+            )),
+            // a revision the caller named and Git could not resolve is the caller's
+            // input (a 400), not a failure: exit 2 so the reason reaches Go as a Refusal
+            Err(err) if err.is_client_input() => Err(CmdError::new(
+                xmustard_core::index::revision::REFUSED_EXIT,
+                format!("explain-path --rev: {err}"),
+            )),
+            Err(err) => Err(CmdError::failed(format!(
+                "explain-path --rev failed: {err}"
+            ))),
+        };
+    }
     match xmustard_core::repomap::explain_path(&PathBuf::from(root), &workspace_id, &relative_path)
     {
         Ok(result) => json(&result),
@@ -660,8 +698,8 @@ fn identity_flag(args: Args) -> (Option<String>, Args) {
 
 fn search(args: Args) -> CmdResult {
     let usage = "xmustard-core search [--identity-key=K] [--offset=N] [--path-glob=GLOB] \
-                 [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--max-lines=N] [--max-bytes=N] \
-                 [--timeout-ms=N] [--intent-fixture=PATH] [--intent-question=ID] \
+                 [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--rev=R] \
+                 [--max-lines=N] [--max-bytes=N] [--timeout-ms=N] [--intent-fixture=PATH] [--intent-question=ID] \
                  <root> <workspace_id> <query> [limit] [seed]";
     let (key, args) = identity_flag(args);
     // `--name=value` flags lead; the first other argument ends them, so a query or seed
@@ -672,6 +710,7 @@ fn search(args: Args) -> CmdResult {
     let (mut offset, mut path_glob) = (0usize, None::<String>);
     let (mut lang, mut mode) = (None::<String>, None::<String>);
     let (mut max_lines, mut max_bytes, mut timeout_ms) = (0usize, 0u64, 0u64);
+    let mut rev = None::<String>;
     let (mut intent_fixture, mut intent_question) = (None::<String>, None::<String>);
     for flag in flags {
         match flag.split_once('=') {
@@ -683,6 +722,7 @@ fn search(args: Args) -> CmdResult {
             Some(("--path-glob", g)) => path_glob = Some(g.to_string()),
             Some(("--lang", l)) => lang = Some(l.to_string()),
             Some(("--mode", m)) => mode = Some(m.to_string()),
+            Some(("--rev", r)) => rev = Some(r.to_string()),
             Some(("--intent-fixture", p)) => intent_fixture = Some(p.to_string()),
             Some(("--intent-question", q)) => intent_question = Some(q.to_string()),
             Some(("--max-lines", n)) => {
@@ -730,6 +770,47 @@ fn search(args: Args) -> CmdResult {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(25);
     let seed = args.next().filter(|s| !s.trim().is_empty());
+    // `rev=` reads a committed tree through Git's object database, never the worktree
+    if let Some(rev) = rev.as_deref().filter(|r| !r.trim().is_empty()) {
+        let out = if mode.is_scan() {
+            let limits = xmustard_core::exactscan::limits(max_lines, max_bytes, timeout_ms)
+                .map_err(|e| CmdError::new(2, format!("search: {e}\n{usage}")))?;
+            xmustard_core::index::revision::scan_at(
+                &PathBuf::from(&root),
+                &ws,
+                rev,
+                &query,
+                mode.matcher(),
+                &limits,
+                path_glob.as_deref(),
+                lang.as_deref(),
+            )
+        } else {
+            xmustard_core::index::revision::search_at(
+                &PathBuf::from(&root),
+                &ws,
+                rev,
+                &xmustard_core::index::revision::SearchAt {
+                    query: &query,
+                    path_glob: path_glob.as_deref(),
+                    lang: lang.as_deref(),
+                    offset,
+                    limit,
+                },
+            )
+        };
+        // A revision the caller named and Git could not resolve is the caller's input
+        // (a 400), not a failure: exit 2 so the Go bridge reports a Refusal with the
+        // reason. A repository or Git failure keeps the exit-1 failure path.
+        return match out {
+            Ok(v) => json(&v),
+            Err(e) if e.is_client_input() => Err(CmdError::new(
+                xmustard_core::index::revision::REFUSED_EXIT,
+                format!("search --rev: {e}"),
+            )),
+            Err(e) => Err(CmdError::failed(format!("search --rev failed: {e}"))),
+        };
+    }
     // The provider the Go side selected (WS-N34). `--intent-fixture` names a recorded
     // decision file and `--intent-question` the fixture entry (the question text is the
     // query). Go resolves the switch, the notice, the secret and the fixture's location
