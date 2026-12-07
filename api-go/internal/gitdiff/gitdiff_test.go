@@ -1,7 +1,10 @@
 package gitdiff
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -88,5 +91,99 @@ func TestResolveCommitReadsOnlyCommits(t *testing.T) {
 		if _, err := ResolveCommit(ctx, dir, bad, time.Minute); !errors.Is(err, ErrBadRef) {
 			t.Fatalf("%q: want ErrBadRef, got %v", bad, err)
 		}
+	}
+}
+
+// A merge commit is diffed against its first parent, so second-parent content is not a
+// change of the head, and the bytes are the same whatever the repository's
+// diff.diffMerges says (WS-N10).
+func TestMergeIsDiffedAgainstItsFirstParent(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(Env(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t",
+			"GIT_COMMITTER_EMAIL=t@example.com")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	write("a.txt", "a\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	git("checkout", "-q", "-b", "feature")
+	write("feature.txt", "feature\n")
+	write("a.txt", "a\nfeature\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "feature")
+	git("checkout", "-q", "main")
+	write("main.txt", "main\n")
+	write("a.txt", "a\nmain\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "main")
+	git("checkout", "-q", "feature")
+	cmd := exec.Command("git", "merge", "-q", "--no-edit", "main")
+	cmd.Dir = dir
+	cmd.Env = append(Env(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t",
+		"GIT_COMMITTER_EMAIL=t@example.com")
+	_ = cmd.Run() // a conflict is fine; the merge commit is taken from the tree below
+	write("a.txt", "a\nmerged\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "merge")
+	head := git("rev-parse", "HEAD")
+	if parents := strings.Fields(git("rev-list", "--parents", "-n", "1", head)); len(parents) != 3 {
+		t.Fatalf("%s is not a merge commit: %v", head, parents)
+	}
+	ctx := context.Background()
+	changed := func(args []string) []string {
+		var buf bytes.Buffer
+		if err := Run(ctx, dir, &buf, time.Minute, args...); err != nil {
+			t.Fatalf("git %v: %v", args[:3], err)
+		}
+		return strings.Split(strings.TrimSuffix(buf.String(), "\x00"), "\x00")
+	}
+	got := changed(ChangedFilesArgs(base, head))
+	want := []string{"a.txt", "feature.txt", "main.txt"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("changed files %v, want %v", got, want)
+	}
+	// Diffed against only its second parent, the merge would omit the first parent's
+	// main.txt; the first-parent listing keeps it and, from the first parent itself, never
+	// shows the second parent's feature.txt.
+	firstParent := git("rev-parse", "HEAD^1")
+	if got, want := changed(ChangedFilesArgs(firstParent, head)), []string{"a.txt", "main.txt"}; !slices.Equal(got, want) {
+		t.Fatalf("first-parent changed files %v, want %v", got, want)
+	}
+	if got, want := changed([]string{"diff", "--name-only", "-z", "--no-renames", base, head, "--"}), []string{"a.txt", "feature.txt", "main.txt"}; !slices.Equal(got, want) {
+		t.Fatalf("three-dot-less files %v, want %v", got, want)
+	}
+	// A merge diffed against only its second parent omits the first parent's files; that a
+	// hostile diff.diffMerges cannot change the reviewed bytes is what FirstParentDiffArgs
+	// pins.
+	git("config", "diff.diffMerges", "combined")
+	digest := func(args []string) string {
+		var buf bytes.Buffer
+		if err := Run(ctx, dir, &buf, time.Minute, args...); err != nil {
+			t.Fatalf("git %v: %v", args[:3], err)
+		}
+		sum := sha256.Sum256(buf.Bytes())
+		return hex.EncodeToString(sum[:])
+	}
+	withConfig := digest(FirstParentDiffArgs(base, head))
+	git("config", "--unset", "diff.diffMerges")
+	plain := digest(FirstParentDiffArgs(base, head))
+	if withConfig != plain {
+		t.Fatalf("the reviewed bytes changed with diff.diffMerges: %s vs %s", withConfig, plain)
 	}
 }

@@ -7,7 +7,10 @@ import (
 )
 
 // Coverage is a reviewer's report on one changed file (WS-66): reviewed, or
-// not_reviewed with the reason the file was left out.
+// not_reviewed with the reason the file was left out. The review classifies every changed
+// file itself before this report is read (WS-N10), so a file the review found unreadable,
+// oversized or excluded is not_reviewed with that reason whatever this says; a report can
+// neither shrink the denominator nor launder such a file into a reviewed one.
 type Coverage struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
@@ -17,10 +20,10 @@ type Coverage struct {
 // coverageKeys are the member names of a coverage item, closed and exact.
 var coverageKeys = []string{"path", "status", "reason"}
 
-// DecodeCoverage reads a coverage report, a JSON array of {path, status, reason}, under
-// the rules findings are read by: at most MaxFindingsBytes, member names exact and
-// closed, and repository-relative paths. Whether a report fits the change (its paths,
-// statuses and reasons) is for the store to judge against every changed file.
+// DecodeCoverage reads a reviewer's coverage report, a JSON array of {path, status,
+// reason}, under the rules findings are read by: at most MaxFindingsBytes, member names
+// exact and closed, and repository-relative paths. Whether a report fits the change (its
+// paths, statuses and reasons) is for the store to judge against every changed file.
 func DecodeCoverage(data []byte) ([]Coverage, error) {
 	if len(data) > MaxFindingsBytes {
 		return nil, fmt.Errorf("%w: coverage over %d bytes", ErrInvalid, MaxFindingsBytes)

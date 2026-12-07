@@ -766,7 +766,14 @@ themselves (`xmustard-ops review record|show|triage`) exist only in builds with 
 `triage` the verifier or human-approver role, the author of a finding can mark it
 `fixed` or `wont_fix` but never confirm or dismiss it, and only a distinct principal's
 `confirm` corroborates. Secrets are redacted from a finding's text, quoted code and
-notes before it is stored. A review record is evidence; it never approves a change.
+notes before it is stored. The review classifies every changed path itself before the
+reviewer's report is read: a secret path or a submodule is `not_reviewed(excluded)`, a
+blob that is missing, corrupt or not a file is `not_reviewed(unreadable)`, and a blob over
+8 MiB is `not_reviewed(oversized)`, whatever the reviewer claims, so a reviewer cannot
+shrink the denominator or launder such a file into a `reviewed` one. A record carries a
+versioned `verdict_v2` (`clean|incomplete|failed`) that is `clean` only when every changed
+file was reviewed, and a reviewed merge head is diffed against its first parent. A review
+record is evidence; it never approves a change.
 
 **MCP elicitation.** A governed-memory write made under a human approver's token
 through the MCP bridge is held with `human_presence_required`, together with the text

@@ -10,6 +10,24 @@ import (
 	"testing"
 )
 
+// changedFiles classifies each path as an ordinary changed file.
+func changedFiles(paths ...string) []ReviewChangedFile {
+	out := make([]ReviewChangedFile, len(paths))
+	for i, p := range paths {
+		out[i] = ReviewChangedFile{Path: p, Kind: KindChanged}
+	}
+	return out
+}
+
+// classifiedChangedFiles classifies paths with one kind each, in order.
+func classifiedChangedFiles(kind string, paths ...string) []ReviewChangedFile {
+	out := make([]ReviewChangedFile, len(paths))
+	for i, p := range paths {
+		out[i] = ReviewChangedFile{Path: p, Kind: kind}
+	}
+	return out
+}
+
 // reviewChange is the change the review tests record against, at head.
 func reviewChange(head string) ReviewChange {
 	return ReviewChange{Repository: "/repo", BaseRef: "main", MergeBase: "mb0", Head: head, DiffSHA256: "d-" + head, DiffBytes: 42}
@@ -42,7 +60,7 @@ func recordReview(t *testing.T, s Store, who Actor, in ReviewRecordInput) (Revie
 		in.Change = reviewChange("h1")
 	}
 	if in.ChangedFiles == nil {
-		in.ChangedFiles = []string{"a.go", "b.go"}
+		in.ChangedFiles = changedFiles("a.go", "b.go")
 	}
 	if in.Producer == "" {
 		in.Producer = "agent"
@@ -105,7 +123,7 @@ func TestSpanIoUFollowsOpenCodeReview(t *testing.T) {
 func TestReviewCoverageCountsEveryChangedFile(t *testing.T) {
 	s := openTestStore(t, newClock())
 	rec, fs := recordReview(t, s, alice, ReviewRecordInput{
-		ChangedFiles: []string{"a.go", "go.sum", "vendor/x.go", "c.go"},
+		ChangedFiles: changedFiles("a.go", "go.sum", "vendor/x.go", "c.go"),
 		Coverage: []ReviewCoverage{
 			{Path: "a.go", Status: CoverageReviewed},
 			{Path: "go.sum", Status: CoverageNotReviewed, Reason: "excluded: lockfile"},
@@ -126,9 +144,9 @@ func TestReviewCoverageCountsEveryChangedFile(t *testing.T) {
 	if err != nil || got.Change != reviewChange("h1") || got.Lineage != "main@mb0" || !slices.Equal(got.Coverage, want) {
 		t.Fatalf("GetReviewRecord = %+v, %v", got, err)
 	}
-	all, _ := recordReview(t, s, alice, ReviewRecordInput{ChangedFiles: []string{"a.go"},
+	all, _ := recordReview(t, s, alice, ReviewRecordInput{ChangedFiles: changedFiles("a.go"),
 		Coverage: []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}}})
-	none, _ := recordReview(t, s, alice, ReviewRecordInput{ChangedFiles: []string{"a.go"}})
+	none, _ := recordReview(t, s, alice, ReviewRecordInput{ChangedFiles: changedFiles("a.go")})
 	if all.TerminalState != ReviewComplete || all.CoverageRate != 1 || none.TerminalState != ReviewSkipped || none.CoverageRate != 0 {
 		t.Fatalf("terminal states: %s %v, %s %v", all.TerminalState, all.CoverageRate, none.TerminalState, none.CoverageRate)
 	}
@@ -137,9 +155,9 @@ func TestReviewCoverageCountsEveryChangedFile(t *testing.T) {
 		"report twice":              {Coverage: []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}, {Path: "a.go", Status: CoverageReviewed}}},
 		"not_reviewed, no reason":   {Coverage: []ReviewCoverage{{Path: "a.go", Status: CoverageNotReviewed}}},
 		"waived is not a state":     {Coverage: []ReviewCoverage{{Path: "a.go", Status: "waived", Reason: "ok"}}},
-		"no changed files":          {ChangedFiles: []string{}},
-		"escaping changed file":     {ChangedFiles: []string{"../etc/passwd"}},
-		"changed file twice":        {ChangedFiles: []string{"a.go", "a.go"}},
+		"no changed files":          {ChangedFiles: []ReviewChangedFile{}},
+		"escaping changed file":     {ChangedFiles: changedFiles("../etc/passwd")},
+		"changed file twice":        {ChangedFiles: changedFiles("a.go", "a.go")},
 		"unknown producer":          {Producer: "bot"},
 		"producer human, no human":  {Producer: "human"}, // alice is of no kind
 		"unknown category":          {Findings: []ReviewFindingInput{with(unplaced("a.go"), func(f *ReviewFindingInput) { f.Category = "nit" })}},
@@ -156,7 +174,7 @@ func TestReviewCoverageCountsEveryChangedFile(t *testing.T) {
 		"a source without a digest": {Sources: []ReviewSource{{Kind: "findings_file", Ref: "f.json"}}},
 	} {
 		if in.ChangedFiles == nil {
-			in.ChangedFiles = []string{"a.go"}
+			in.ChangedFiles = changedFiles("a.go")
 		}
 		if in.Lineage == "" {
 			in.Lineage = "main@mb0"
@@ -416,7 +434,7 @@ func TestReviewLineageIsBoundAndTracksItsLatestHead(t *testing.T) {
 	} {
 		err := s.Update(ctx, func(tx Tx) error {
 			_, _, err := tx.RecordReview(ctx, ReviewRecordInput{WorkspaceID: "ws1", Lineage: "main@mb0", Change: c,
-				ChangedFiles: []string{"a.go"}, Producer: "agent"}, bob)
+				ChangedFiles: changedFiles("a.go"), Producer: "agent"}, bob)
 			return err
 		})
 		if !errors.Is(err, ErrConflict) {
@@ -599,5 +617,113 @@ func TestReviewFindingQueriesUseIndexes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The versioned verdict (WS-N10, OQ-N10): clean only when every changed file was reviewed,
+// incomplete when any was not, failed when the review's execution failed. An incomplete
+// record is never called clean, and a reviewer's `reviewed` on a file the review classified
+// as unreadable/oversized/excluded cannot launder it.
+func TestReviewVerdictIsCleanOnlyWithEveryFileReviewed(t *testing.T) {
+	s := openTestStore(t, newClock())
+	cases := []struct {
+		name  string
+		in    ReviewRecordInput
+		want  string
+		state string
+	}{
+		{"all reviewed", ReviewRecordInput{
+			ChangedFiles: changedFiles("a.go", "b.go"),
+			Coverage:     []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}, {Path: "b.go", Status: CoverageReviewed}}},
+			ReviewVerdictClean, ReviewComplete},
+		{"one left out", ReviewRecordInput{ChangedFiles: changedFiles("a.go", "b.go"),
+			Coverage: []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}}},
+			ReviewVerdictIncomplete, ReviewPartial},
+		{"none reported", ReviewRecordInput{ChangedFiles: changedFiles("a.go")},
+			ReviewVerdictIncomplete, ReviewSkipped},
+		{"unreadable, reviewer says reviewed", ReviewRecordInput{
+			ChangedFiles: classifiedChangedFiles(ReasonUnreadable, "a.go"),
+			Coverage:     []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}}},
+			ReviewVerdictIncomplete, ReviewSkipped},
+		{"oversized, reviewer says reviewed", ReviewRecordInput{
+			ChangedFiles: classifiedChangedFiles(ReasonOversized, "a.go"),
+			Coverage:     []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}}},
+			ReviewVerdictIncomplete, ReviewSkipped},
+		{"excluded (secret path)", ReviewRecordInput{
+			ChangedFiles: classifiedChangedFiles(ReasonExcluded, ".env"),
+			Coverage:     []ReviewCoverage{{Path: ".env", Status: CoverageReviewed}}},
+			ReviewVerdictIncomplete, ReviewSkipped},
+		{"execution failed", ReviewRecordInput{
+			ChangedFiles: changedFiles("a.go"),
+			Coverage:     []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}}, ExecutionFailure: "the reviewer crashed"},
+			ReviewVerdictFailed, ReviewComplete},
+	}
+	for _, c := range cases {
+		rec, _ := recordReview(t, s, alice, c.in)
+		v := rec.VerdictV2
+		if v == nil || v.Verdict != c.want || v.Schema != ReviewVerdictSchema || rec.TerminalState != c.state {
+			t.Errorf("%s: verdict %+v, legacy %s; want %s/%s", c.name, v, rec.TerminalState, c.want, c.state)
+		}
+		if c.in.ExecutionFailure == "" && rec.TerminalState == ReviewComplete && v.Verdict != ReviewVerdictClean {
+			t.Errorf("%s: a complete record is not clean: %+v", c.name, v)
+		}
+	}
+	// An unreadable file appears in not_reviewed with its closed reason, and its reviewer
+	// note is kept apart, never overriding the classification.
+	rec, _ := recordReview(t, s, bob, ReviewRecordInput{
+		ChangedFiles: classifiedChangedFiles(ReasonUnreadable, "a.go"),
+		Coverage:     []ReviewCoverage{{Path: "a.go", Status: CoverageReviewed}}})
+	if v := rec.VerdictV2; v == nil || len(v.NotReviewed) != 1 || v.NotReviewed[0] != (reviewVerdictNotFile{Path: "a.go", Reason: ReasonUnreadable}) {
+		t.Fatalf("not_reviewed = %+v", rec.VerdictV2)
+	}
+	if c := rec.Coverage[0]; c.Status != CoverageNotReviewed || c.Reason != ReasonUnreadable || c.DeclaredStatus != CoverageReviewed || c.Kind != ReasonUnreadable {
+		t.Fatalf("unreadable coverage = %+v", c)
+	}
+	for name, in := range map[string]ReviewRecordInput{
+		"unknown kind":       {ChangedFiles: classifiedChangedFiles("suspicious", "a.go")},
+		"unknown reason set": {ChangedFiles: classifiedChangedFiles(ReasonFailed, "a.go")}, // failed is record-wide, not a file kind
+	} {
+		in.WorkspaceID, in.Lineage, in.Change, in.Producer = "ws1", "main@mb0", reviewChange("h1"), "agent"
+		err := s.Update(context.Background(), func(tx Tx) error {
+			_, _, err := tx.RecordReview(context.Background(), in, alice)
+			return err
+		})
+		if !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v, want ErrInvalid", name, err)
+		}
+	}
+}
+
+// A failed record is never clean; a record read back keeps its versioned verdict.
+func TestReviewVerdictRoundTrips(t *testing.T) {
+	s := openTestStore(t, newClock())
+	rec, _ := recordReview(t, s, alice, ReviewRecordInput{ChangedFiles: changedFiles("a.go"), ExecutionFailure: "the model timed out"})
+	got, err := s.GetReviewRecord(context.Background(), "ws1", rec.ID)
+	if err != nil || got.VerdictV2 == nil || got.VerdictV2.Verdict != ReviewVerdictFailed ||
+		!strings.Contains(got.VerdictV2.Reason, "the model timed out") {
+		t.Fatalf("failed record = %+v, %v", got.VerdictV2, err)
+	}
+}
+
+// The closed reasons include the ones a review computes; a file cannot be classified with
+// the record-wide failed reason, and a coverage reason outside the set is refused.
+func TestReviewReasonsAreClosed(t *testing.T) {
+	for _, r := range []string{ReasonNotReported, ReasonUnreadable, ReasonOversized, ReasonExcluded, ReasonFailed} {
+		if !reviewReasons[r] {
+			t.Errorf("%q is not in the closed reason set", r)
+		}
+	}
+	for _, r := range []string{"binary", "waived", "too_large", ""} {
+		if reviewReasons[r] {
+			t.Errorf("%q is in the closed reason set", r)
+		}
+	}
+	for _, r := range []string{KindChanged, ReasonUnreadable, ReasonOversized, ReasonExcluded} {
+		if !reviewKinds[r] {
+			t.Errorf("%q is not a closed file kind", r)
+		}
+	}
+	if reviewKinds[ReasonFailed] {
+		t.Error("failed is a record verdict, not a file kind")
 	}
 }

@@ -399,3 +399,183 @@ func BenchmarkReviewRecord(b *testing.B) {
 	b.ReportMetric(float64(res.Record.Change.DiffBytes), "diff_bytes")
 	b.ReportMetric(float64(res.HeadReads.Bytes), "head_bytes")
 }
+
+// commitRepo commits every pending change of the review repository with one message.
+func commitRepo(t testing.TB, git func(args ...string) string, msg string) {
+	t.Helper()
+	git("add", "-A")
+	git("commit", "-q", "-m", msg)
+}
+
+// looseObjectPath is the loose-object path of one blob at HEAD:path.
+func looseObjectPath(t testing.TB, root string, git func(args ...string) string, path string) string {
+	t.Helper()
+	oid := git("rev-parse", "HEAD:"+path)
+	if len(oid) < 3 {
+		t.Fatalf("%s: no object id", path)
+	}
+	return filepath.Join(root, ".git", "objects", oid[:2], oid[2:])
+}
+
+// Every changed path appears exactly once in the denominator, and the versioned verdict is
+// clean only when the review classified every file as changed and the reviewer reported
+// each as reviewed (WS-N10).
+func TestReviewRecordClassifiesEveryChangedPathExactlyOnce(t *testing.T) {
+	dir, ws, root, git := reviewRepo(t)
+	defer func(n int64) { MaxReviewFileBytes = n }(MaxReviewFileBytes)
+	// A secret path, a gitlink and an oversized file: each classified before the reviewer
+	// is read. The oversized file is ordinary content over a lowered bound, so the test needs
+	// no huge fixture.
+	writeRepoFile(t, root, ".env", "TOKEN=hunter2\n")
+	writeRepoFile(t, root, "big.go", "package a\n\nvar Big = \""+strings.Repeat("x", 64)+"\"\n")
+	commitRepo(t, git, "a secret path and an oversized file")
+	// A gitlink enters the index directly (there is no working-tree path to add) and is
+	// committed as is, without `git add -A` dropping it.
+	git("update-index", "--add", "--cacheinfo", "160000,"+git("rev-parse", "HEAD")+",sub")
+	git("commit", "-q", "-m", "a submodule")
+	MaxReviewFileBytes = 50
+
+	// The reviewer reports every path as reviewed, claiming a clean review.
+	res := recordReviewOK(t, dir, ws, reviewer, ReviewSubmission{Coverage: []review.Coverage{
+		{Path: "a.go", Status: govstore.CoverageReviewed},
+		{Path: "b.go", Status: govstore.CoverageReviewed},
+		{Path: "big.go", Status: govstore.CoverageReviewed},
+		{Path: ".env", Status: govstore.CoverageReviewed},
+		{Path: "sub", Status: govstore.CoverageReviewed},
+	}})
+	rec := res.Record
+	seen := map[string]int{}
+	for _, c := range rec.Coverage {
+		seen[c.Path]++
+	}
+	for p, n := range seen {
+		if n != 1 {
+			t.Errorf("%s appears %d times in the denominator", p, n)
+		}
+	}
+	if len(rec.Coverage) != 5 || len(seen) != 5 {
+		t.Fatalf("coverage %+v", rec.Coverage)
+	}
+	want := map[string]string{"a.go": "reviewed", "b.go": "reviewed", "big.go": govstore.ReasonOversized, ".env": govstore.ReasonExcluded, "sub": govstore.ReasonExcluded}
+	for _, c := range rec.Coverage {
+		if c.Status == govstore.CoverageReviewed {
+			if want[c.Path] != "reviewed" {
+				t.Errorf("%s is reviewed, want not_reviewed(%s)", c.Path, want[c.Path])
+			}
+			continue
+		}
+		if c.Status != govstore.CoverageNotReviewed || c.Reason != want[c.Path] {
+			t.Errorf("%s = %s(%s), want not_reviewed(%s)", c.Path, c.Status, c.Reason, want[c.Path])
+		}
+		// The reviewer's claim is kept apart, never replacing the classification.
+		if c.DeclaredStatus != govstore.CoverageReviewed {
+			t.Errorf("%s declared %q, want the reviewer's reviewed", c.Path, c.DeclaredStatus)
+		}
+	}
+	if v := rec.VerdictV2; v == nil || v.Verdict != govstore.ReviewVerdictIncomplete || rec.TerminalState == govstore.ReviewComplete {
+		t.Fatalf("verdict %+v, terminal state %s", v, rec.TerminalState)
+	}
+	if v := rec.VerdictV2; len(v.NotReviewed) != 3 {
+		t.Fatalf("not_reviewed = %+v", v.NotReviewed)
+	}
+}
+
+// An unreadable changed file (a corrupt loose object) can never yield a clean record: it is
+// classified unreadable, and the corrupt diff that also fails the anchoring surfaces as an
+// invalid-input error rather than a clean record (WS-N10's acceptance).
+func TestReviewRecordUnreadableFileCannotBeClean(t *testing.T) {
+	dir, ws, root, git := reviewRepo(t)
+	writeRepoFile(t, root, "broken.go", "package a\n\nvar Broken = 1\n")
+	commitRepo(t, git, "a file that will be corrupted")
+	obj := looseObjectPath(t, root, git, "broken.go")
+	if err := os.Chmod(obj, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(obj, []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A record cannot be clean; the classification still names the file unreadable before
+	// any diff of the corrupt blob is needed.
+	changed, err := classifyChangedFiles(context.Background(), root, git("rev-parse", "main"), "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range changed {
+		if c.Path == "broken.go" {
+			found = true
+			if c.Kind != govstore.ReasonUnreadable {
+				t.Fatalf("broken.go classified %s, want unreadable", c.Kind)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("broken.go missing from %+v", changed)
+	}
+	// The full record now fails on the corrupt diff, never on a clean verdict.
+	if _, err := RecordReview(context.Background(), dir, ws, reviewer, ReviewSubmission{Coverage: []review.Coverage{
+		{Path: "a.go", Status: govstore.CoverageReviewed}, {Path: "b.go", Status: govstore.CoverageReviewed}, {Path: "broken.go", Status: govstore.CoverageReviewed}}}); err == nil {
+		t.Fatal("a corrupt diff produced a record")
+	}
+}
+
+// An execution failure the caller reports makes the record's verdict failed, whatever the
+// reviewer's coverage says, and it is scrubbed like the reviewer's other text.
+func TestReviewRecordExecutionFailureIsFailed(t *testing.T) {
+	dir, ws, _, _ := reviewRepo(t)
+	secret := "ghp_" + strings.Repeat("aB3dE5", 6)
+	res := recordReviewOK(t, dir, ws, reviewer, ReviewSubmission{
+		Coverage:         []review.Coverage{{Path: "a.go", Status: govstore.CoverageReviewed}, {Path: "b.go", Status: govstore.CoverageReviewed}},
+		ExecutionFailure: "the reviewer crashed; token " + secret,
+	})
+	v := res.Record.VerdictV2
+	if v == nil || v.Verdict != govstore.ReviewVerdictFailed || strings.Contains(v.Reason, secret) {
+		t.Fatalf("failed record verdict = %+v", v)
+	}
+	if res.Record.TerminalState != govstore.ReviewComplete { // the legacy state is coverage-only, unchanged
+		t.Fatalf("legacy terminal state = %s", res.Record.TerminalState)
+	}
+}
+
+// Raw changed-file entries are parsed exactly: every record yields one path, and a record
+// that cannot be read fails the parse rather than dropping a file from the denominator.
+func TestParseChangedEntries(t *testing.T) {
+	raw := ":100644 100644 788192 3e7576 M\x00a.go\x00:000000 100644 000000 3e7576 A\x00new.go\x00:100644 000000 788192 000000 D\x00gone.go\x00"
+	got, err := parseChangedEntries([]byte(raw))
+	if err != nil || len(got) != 3 {
+		t.Fatalf("entries = %+v, %v", got, err)
+	}
+	want := []struct {
+		oldMode, newMode, path string
+	}{{"100644", "100644", "a.go"}, {"000000", "100644", "new.go"}, {"100644", "000000", "gone.go"}}
+	for i, w := range want {
+		if got[i].oldMode != w.oldMode || got[i].newMode != w.newMode || got[i].path != w.path {
+			t.Errorf("entry %d = %+v, want %+v", i, got[i], w)
+		}
+	}
+	for name, bad := range map[string]string{
+		"no colon":       "100644 100644 788192 3e7576 M\x00a.go\x00",
+		"no path":        ":100644 100644 788192 3e7576 M",
+		"short record":   ":100644 100644 M\x00a.go\x00",
+		"unterminated":   ":100644 100644 788192 3e7576 M\x00a.go",
+		"trailing colon": "x",
+	} {
+		if _, err := parseChangedEntries([]byte(bad)); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%s: %v, want ErrInvalidInput", name, err)
+		}
+	}
+}
+
+// cutRunes never indexes past its string, so a bound at or beyond the length is a no-op
+// (the bug this fix closes: a bound equal to len crashed).
+func TestCutRunesAtTheBound(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		n    int
+		want string
+	}{{"abc", 3, "abc"}, {"abc", 5, "abc"}, {"abc", 0, ""}, {"héllo", 2, "h"}, {"héllo", 3, "hé"}} {
+		if got := cutRunes(c.s, c.n); got != c.want {
+			t.Errorf("cutRunes(%q, %d) = %q, want %q", c.s, c.n, got, c.want)
+		}
+	}
+}

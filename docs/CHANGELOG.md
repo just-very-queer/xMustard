@@ -10,6 +10,18 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Deterministic review coverage (WS-N10). A review record now classifies every changed
+  path itself before reading the reviewer's report: a secret path or a submodule is
+  `not_reviewed(excluded)`, a blob that is missing, corrupt or not a file is
+  `not_reviewed(unreadable)`, and a blob over 8 MiB is `not_reviewed(oversized)`,
+  whatever the reviewer claims, so a reviewer cannot shrink the denominator or turn such a
+  file into a `reviewed` one. Every record also carries a versioned `verdict_v2`
+  (`xmustard.review-verdict/v2`: `clean`, `incomplete` or `failed`, with `not_reviewed[]`)
+  beside the unchanged legacy `terminal_state`; it is `clean` only when every changed file
+  was reviewed, and an incomplete review is never called clean. The review diff and changed
+  file list are first-parent diffs from the merge base, so a merge head is diffed against
+  its first parent and the digest does not move with `diff.diffMerges`. Behind the review
+  build tag; the new field is additive and versioned, and no existing field changes meaning.
 - Canonical pipeline-run verdicts (WS-N26). Every recorded run outcome and every
   `xmustard-eval` run carries a versioned `verdict_v2` — `clean`, `incomplete` or
   `failed` — beside its legacy status, and an optional post-hoc

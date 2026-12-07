@@ -120,7 +120,7 @@ func oneLine(text string, n int) string {
 
 func cutRunes(s string, n int) string {
 	n = max(min(n, len(s)), 0)
-	for n > 0 && !utf8.RuneStart(s[n]) {
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
 		n--
 	}
 	return s[:n]

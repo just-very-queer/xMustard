@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"xmustard/api-go/internal/anchor"
+	"xmustard/api-go/internal/gitdiff"
 	"xmustard/api-go/internal/govstore"
 	"xmustard/api-go/internal/redact"
 	"xmustard/api-go/internal/review"
@@ -51,6 +52,11 @@ type ReviewSubmission struct {
 	Producer string
 	Batches  []*review.Batch
 	Coverage []review.Coverage
+	// ExecutionFailure, when set, records that the review's execution failed before it
+	// could assess the change: the record's versioned verdict is failed whatever the
+	// coverage report says (WS-N10). The message is scrubbed and bounded as a coverage
+	// reason is.
+	ExecutionFailure string
 }
 
 // ReviewReanchorReport counts how the lineage's earlier findings came to this change:
@@ -108,7 +114,8 @@ func ReviewActor(dataDir, workspaceID, raw string, roles ...string) (ContextActo
 
 // RecordReview records actor's review of the change from the merge base of sub.BaseRef
 // to sub.HeadRef. The findings are anchored against that change (WS-65), the coverage
-// denominator is every file it touches, the lineage's earlier findings are re-anchored to
+// denominator is every file it touches, classified by the review itself before the
+// reviewer's report is read (WS-N10), the lineage's earlier findings are re-anchored to
 // it, and then the store records and deduplicates.
 func RecordReview(ctx context.Context, dataDir, workspaceID string, actor ContextActor, sub ReviewSubmission) (*ReviewRecordResult, error) {
 	batch, sources, err := mergeBatches(sub.Batches)
@@ -122,7 +129,7 @@ func RecordReview(ctx context.Context, dataDir, workspaceID string, actor Contex
 	if change.MergeBase == change.Head {
 		return nil, fmt.Errorf("%s is already in %s; there is no change to review: %w", sub.HeadRef, sub.BaseRef, ErrInvalidInput)
 	}
-	files, err := reviewChangedFiles(ctx, change.Repository, change.MergeBase, change.Head)
+	changed, err := classifyChangedFiles(ctx, change.Repository, change.MergeBase, change.Head)
 	if err != nil {
 		return nil, err
 	}
@@ -133,11 +140,19 @@ func RecordReview(ctx context.Context, dataDir, workspaceID string, actor Contex
 	in := govstore.ReviewRecordInput{WorkspaceID: workspaceID, Lineage: lineage,
 		Change: govstore.ReviewChange{Repository: change.Repository, BaseRef: change.BaseRef, MergeBase: change.MergeBase,
 			Head: change.Head, DiffSHA256: change.DiffSHA256, DiffBytes: change.DiffBytes},
-		ChangedFiles: files, Producer: cmp.Or(sub.Producer, "agent"), Sources: sources}
+		Producer: cmp.Or(sub.Producer, "agent"), Sources: sources}
 	out := &ReviewRecordResult{Normalized: batch.Normalized, Label: ReviewRecordLabel}
 	var red ingestRedaction
 	for i := range out.Normalized {
 		red.scrub(&out.Normalized[i])
+	}
+	// The execution-failure note is the reviewer's text too: scrub it and cut it to the
+	// label bound before the store records the verdict.
+	red.scrub(&sub.ExecutionFailure)
+	in.ExecutionFailure = cutRunes(sub.ExecutionFailure, maxReviewNote)
+	in.ChangedFiles = make([]govstore.ReviewChangedFile, len(changed))
+	for i, c := range changed {
+		in.ChangedFiles[i] = govstore.ReviewChangedFile{Path: c.Path, Kind: c.Kind}
 	}
 	for _, c := range sub.Coverage {
 		red.scrub(&c.Reason)
@@ -411,11 +426,11 @@ func reanchorAt(ctx context.Context, root, commit string, fs []govstore.ReviewFi
 
 // reviewChangedFiles lists the files that differ between two commits, with the options
 // the attested diff pins (no renames, so a rename counts both paths; no relative paths;
-// submodules included), NUL-separated so no path is quoted.
+// submodules included), NUL-separated so no path is quoted, and with a merge head
+// rendered against its first parent (WS-N10).
 func reviewChangedFiles(ctx context.Context, root, from, to string) ([]string, error) {
 	var out bytes.Buffer
-	if err := reviewGit(ctx, root, &out, "diff", "--name-only", "-z", "--no-color", "--no-ext-diff", "--no-textconv",
-		"--no-renames", "--no-relative", "--ignore-submodules=none", from, to, "--"); err != nil {
+	if err := reviewGit(ctx, root, &out, gitdiff.ChangedFilesArgs(from, to)...); err != nil {
 		return nil, fmt.Errorf("changed files %s..%s: %w", from, to, err)
 	}
 	var files []string

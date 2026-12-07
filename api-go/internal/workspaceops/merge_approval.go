@@ -56,7 +56,8 @@ const reviewDiffTimeout = 2 * time.Minute
 
 // ReviewedChange is the change an attestation binds to. Repository is the workspace's
 // canonical root; MergeBase is the merge base of BaseRef and Head; DiffSHA256 digests
-// the hardened diff from MergeBase to Head (gitdiff.ReviewDiffArgs), DiffBytes is its size.
+// the hardened diff from MergeBase to Head (gitdiff.FirstParentDiffArgs, so a merge head is
+// diffed against its first parent), DiffBytes is its size.
 type ReviewedChange struct {
 	WorkspaceID string `json:"workspace_id"`
 	Repository  string `json:"repository"`
@@ -161,7 +162,9 @@ func observeChange(ctx context.Context, dataDir, workspaceID, baseRef, headRef s
 }
 
 // diffAt observes the change from the merge base of base (resolved from baseRef) and
-// head, both resolved commits. The diff text also goes to text when it is not nil.
+// head, both resolved commits, with the head's merge commits rendered against their first
+// parent (WS-N10): a merge's second-parent content is not a change of the head. The diff
+// text also goes to text when it is not nil.
 func diffAt(ctx context.Context, workspaceID, root, baseRef, base, head string, text io.Writer) (ReviewedChange, error) {
 	var mb bytes.Buffer
 	if err := reviewGit(ctx, root, &mb, "merge-base", base, head); err != nil {
@@ -174,7 +177,7 @@ func diffAt(ctx context.Context, workspaceID, root, baseRef, base, head string, 
 		sink = io.MultiWriter(h, text)
 	}
 	counted := &countingWriter{w: sink}
-	if err := reviewGit(ctx, root, counted, gitdiff.ReviewDiffArgs(c.MergeBase, head)...); err != nil {
+	if err := reviewGit(ctx, root, counted, gitdiff.FirstParentDiffArgs(c.MergeBase, head)...); err != nil {
 		return ReviewedChange{}, fmt.Errorf("diff %s..%s: %w", c.MergeBase, head, err)
 	}
 	c.DiffSHA256, c.DiffBytes = hex.EncodeToString(h.Sum(nil)), counted.n

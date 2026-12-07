@@ -130,6 +130,50 @@ func ReviewDiffArgs(from, to string) []string {
 	return append(args, "--end-of-options", from, to, "--")
 }
 
+// FirstParentDiffArgs is the review diff from a merge base to a head, with the head a
+// merge commit rendered against its first parent (WS-N10): `--diff-merges=first-parent`
+// makes Git a plain two-point diff, so a merge's second-parent content is never shown as
+// a change of the head. Without it, Git 2.31+ may render a merge as combined or
+// first-parent output depending on repository configuration (diff.diffMerges), which
+// would make the attestation's digest depend on the reviewer's config. Every other pin is
+// the review mode's, so the bytes stay byte-stable.
+func FirstParentDiffArgs(from, to string) []string {
+	args := append([]string{"diff"}, ReviewFlags...)
+	return append(args, "--diff-merges=first-parent", "--end-of-options", from, to, "--")
+}
+
+// ChangedFilesArgs lists the files one commit differs from another in, NUL-separated and
+// unrenamed (a rename counts both paths), with the head's merge commits rendered against
+// their first parent.
+func ChangedFilesArgs(from, to string) []string {
+	return []string{"diff", "--name-only", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+		"--no-relative", "--ignore-submodules=none", "--diff-merges=first-parent", "--end-of-options", from, to, "--"}
+}
+
+// ChangedEntriesArgs lists the files one commit differs from another in, with their old and
+// new modes: the raw format `:<oldmode> <newmode> <oldoid> <newoid> <status>` and the path,
+// NUL-separated, unrenamed, with the head's merge commits rendered against their first
+// parent. A mode of 000000 marks a file added (no old blob) or deleted (no new blob).
+func ChangedEntriesArgs(from, to string) []string {
+	return []string{"diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+		"--no-relative", "--ignore-submodules=none", "--diff-merges=first-parent", "--end-of-options", from, to, "--"}
+}
+
+// Object is what Git knows about one object id: its type and, for a blob, its size.
+type Object struct {
+	Type string
+	Size int64
+}
+
+// ObjectArgs is `git cat-file --batch-check`, which answers one object id per line with
+// "<oid> <type> <size>", a type without a size for anything but a blob, and
+// "<oid> missing" for an id the repository does not hold. A corrupt object reads as
+// missing with an error on stderr (Git's batch mode keeps going past it), so a caller that
+// must tell absent from corrupt reads the count of answers it got.
+func ObjectArgs() []string {
+	return []string{"cat-file", "--batch-check"}
+}
+
 // Env is the environment of a Git child: this process's, less the scrubbed variables,
 // plus the isolation variables.
 func Env() []string {

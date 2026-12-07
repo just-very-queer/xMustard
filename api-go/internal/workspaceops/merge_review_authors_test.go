@@ -23,7 +23,8 @@ func storeReviewRecord(t *testing.T, dir, ws string, author ContextActor) string
 		rec, _, err := tx.RecordReview(ctx, govstore.ReviewRecordInput{WorkspaceID: ws, Lineage: "main@" + change.MergeBase,
 			Change: govstore.ReviewChange{Repository: change.Repository, BaseRef: change.BaseRef, MergeBase: change.MergeBase,
 				Head: change.Head, DiffSHA256: change.DiffSHA256, DiffBytes: change.DiffBytes},
-			ChangedFiles: []string{"a.go", "b.go"}, Producer: "agent"}, author.storeActor(change.Repository))
+			ChangedFiles: []govstore.ReviewChangedFile{{Path: "a.go", Kind: govstore.KindChanged}, {Path: "b.go", Kind: govstore.KindChanged}},
+			Producer:     "agent"}, author.storeActor(change.Repository))
 		id = rec.ID
 		return err
 	})
