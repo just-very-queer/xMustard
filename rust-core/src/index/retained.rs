@@ -66,6 +66,7 @@
 //! numbers describe the Rust-side structures this row is about; the registry's own
 //! bookkeeping is deliberately untracked (see [`note_alloc`]).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -161,9 +162,16 @@ struct Inner {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Depth of `note_*` calls on this thread; a nested allocation (the registry's own
-/// growth) is ignored rather than re-entering the registry lock.
-static IN_HOOK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Depth of `note_*` calls on this thread; a nested allocation (the registry's own
+    /// growth) is ignored rather than re-entering the registry lock. It must be per
+    /// thread: a process-wide counter made every other thread's hooks skip while one
+    /// thread was inside a hook, so allocations and tree registrations were dropped at
+    /// random whenever two threads allocated at once (the parallel test harness did).
+    /// The `const` initializer and a `Cell` with no destructor keep the access free of
+    /// allocation and of thread-exit registration, so the global allocator can call it.
+    static IN_HOOK: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Test-only negative-check switch: bytes a simulated per-file leak holds from the edge
 /// phase until the run records. Zero (every shipped build's value) disables the hook.
@@ -235,11 +243,11 @@ pub fn active() -> bool {
 }
 
 fn busy() -> bool {
-    !ACTIVE.load(Ordering::Relaxed) || IN_HOOK.load(Ordering::Relaxed) > 0
+    !ACTIVE.load(Ordering::Relaxed) || IN_HOOK.with(|d| d.get() > 0)
 }
 
 fn enter() -> std::sync::MutexGuard<'static, Inner> {
-    IN_HOOK.fetch_add(1, Ordering::Relaxed);
+    IN_HOOK.with(|d| d.set(d.get() + 1));
     match registry().lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
@@ -247,7 +255,7 @@ fn enter() -> std::sync::MutexGuard<'static, Inner> {
 }
 
 fn leave() {
-    IN_HOOK.fetch_sub(1, Ordering::Relaxed);
+    IN_HOOK.with(|d| d.set(d.get() - 1));
 }
 
 fn live_bytes(live: &HashMap<usize, u64>) -> u64 {
