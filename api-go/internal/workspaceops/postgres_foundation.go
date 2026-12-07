@@ -223,6 +223,21 @@ func validatePostgresSchemaName(schema string) (string, error) {
 	return normalized, nil
 }
 
+// requirePostgresSchemaIdentifier validates schema for a caller that will interpolate
+// it into SQL as an identifier. It is the defence-in-depth twin of
+// validatePostgresSchemaName for the diagnostics and semantic SQL builders: the value
+// is either accepted when it matches the identifier rule or refused before any query
+// is built, and the refusal wraps sentinel so IsInvalidInput classifies it as 400.
+// Unlike pgx.Identifier{...}.Sanitize (which quotes), this refuses surprising input
+// outright and keeps the generated SQL readable.
+func requirePostgresSchemaIdentifier(schema string, sentinel error) (string, error) {
+	normalized, err := validatePostgresSchemaName(schema)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", sentinel, strings.TrimPrefix(err.Error(), errInvalidPostgresRequest.Error()+": "))
+	}
+	return normalized, nil
+}
+
 func redactPostgresDSN(dsn string) *string {
 	normalized := strings.TrimSpace(dsn)
 	if normalized == "" {

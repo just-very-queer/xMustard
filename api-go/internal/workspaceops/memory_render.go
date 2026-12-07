@@ -1,6 +1,7 @@
 package workspaceops
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -39,6 +40,7 @@ type RecallLine struct {
 	VotesNeeded    *int          `json:"votes_needed,omitempty"`
 	Quarantine     string        `json:"quarantine,omitempty"`
 	InjectionFlags []string      `json:"injection_flags,omitempty"`
+	RefsStale      []StaleRef    `json:"refs_stale,omitempty"`
 	Text           string        `json:"text"`
 	ScoreDetails   *ScoreDetails `json:"score_details,omitempty"`
 }
@@ -101,7 +103,7 @@ func mapRows[T any](es []ContextEntry, f func(ContextEntry) T) []T {
 func compactRow(e ContextEntry) RecallLine {
 	return RecallLine{ID: e.ID, Title: e.Title, Trust: e.Trust, State: e.State, Stale: e.Stale, Paths: e.Paths,
 		VotesNeeded: e.VotesNeeded, Quarantine: e.Quarantine, InjectionFlags: e.InjectionFlags,
-		Text: oneLine(e.Content, compactTextChars), ScoreDetails: e.ScoreDetails}
+		RefsStale: e.RefsStale, Text: oneLine(e.Content, compactTextChars), ScoreDetails: e.ScoreDetails}
 }
 
 func nameRow(e ContextEntry) RecallName {
@@ -145,7 +147,7 @@ func (c scoredEntry) label(explain bool) ContextEntry {
 
 // finishRecall pages the candidates, suppresses what the session was shown, renders
 // and budgets the page, and completes the result.
-func finishRecall(workspaceID string, req RecallRequest, res map[string]any, page recallPage) map[string]any {
+func finishRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequest, res map[string]any, page recallPage) map[string]any {
 	seenKey, session := recallSeenKey(workspaceID, req.Caller, req.SessionID)
 	var shown map[string]seenPrint
 	if session {
@@ -167,6 +169,19 @@ func finishRecall(workspaceID string, req RecallRequest, res map[string]any, pag
 		}
 		picked, at = append(picked, c.label(req.Explain)), append(at, pos)
 		prints[c.rank.ID] = c.seenPrint()
+	}
+	// recall names the memory a returned entry references that is retired, replaced or
+	// gone, with candidate entries it may have meant (PAR-RCL-09). The read fails open: a
+	// memory still returns when the pass cannot run, so a broken reference index never
+	// hides served memory; the result says so under refs_stale_unavailable.
+	if refs, err := recallRefs(ctx, dataDir, workspaceID, req.Caller, scopeRequestOf(req), picked); err != nil {
+		res["refs_stale_unavailable"] = err.Error()
+	} else {
+		for i := range picked {
+			if len(refs[picked[i].ID]) > 0 {
+				picked[i].RefsStale = refs[picked[i].ID]
+			}
+		}
 	}
 	pairs := pairConflicts(picked, page.claims) // T1 and T2, once; each build keeps those it returns
 	render := recallRenders[req.renderName()]

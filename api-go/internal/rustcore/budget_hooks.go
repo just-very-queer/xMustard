@@ -25,9 +25,12 @@ var childEnv = budget.ChildEnv
 
 // coreChildEnv is the environment for a rust-core child running sub: nil (inherit)
 // unless budget.ChildEnv adds the Linux allocator cap. Subcommands that run external
-// programs never get it: the core hands its environment unchanged to what it spawns,
-// and a language server or the user's verification and managed commands are external
-// processes (PARITY_REQUIREMENTS §7.6) that must run in the operator's environment.
+// programs never get it: a `run-*` child's environment is the core's own policy
+// (rust-core/src/childenv.rs, WS-21B), which builds it explicitly instead of inheriting
+// the core's, and a live LSP session or the operator's verification and managed
+// commands are external processes (PARITY_REQUIREMENTS §7.6) that must run in the
+// operator's environment. A Go-side cap on the core process says nothing about what the
+// core starts.
 //
 // The resident worker (serve) gets one arena instead of the default cap of two: its
 // queries run on a thread pool, and each arena kept its own high-water of query

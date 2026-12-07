@@ -506,7 +506,7 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 	if cfg.Fake {
 		m.ClientVersion = "fake:" + cfg.Driver
 	} else {
-		m.ClientVersion = clientVersion(binOr(cfg.client(), cfg.Driver))
+		m.ClientVersion = clientVersion(binOr(cfg.client(), defaultBin(cfg.Driver)))
 		if cfg.Driver == "codex" {
 			if ex.userServers, err = codexUserServers(binOr(cfg.client(), "codex")); err != nil {
 				return nil, err

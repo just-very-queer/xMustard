@@ -17,15 +17,16 @@ first release.
 |---|---|
 | Nothing listens beyond your machine by default | The API binds `127.0.0.1:8042`. A non-loopback bind stops startup unless `XMUSTARD_AUTH=required`, credentials are minted, and TLS is set (or `XMUSTARD_ALLOW_INSECURE_BIND=1` behind a TLS proxy). See [Exposure posture](#exposure-posture). |
 | Every route has a role | `gatedMux` refuses a route with no gate row, and a test keeps the [route gate table](#route-gate-table) generated from the code. |
-| Agents cannot vouch for their own memory | With tokens minted, promotion needs approvals from distinct principals other than the author, unless the operator turns on single-agent mode (`require_multi_agent_verification: false` in settings). The default threshold is 2. Open-mode writes are labelled `self_asserted_open_mode`, never peer-verified. |
+| Agents cannot vouch for their own memory | With tokens minted, promotion needs approvals from distinct principals other than the author, unless the operator turns on single-agent mode (`require_multi_agent_verification: false` in settings). The default threshold is 2. Open-mode writes are labelled `self_asserted_open_mode`, never peer-verified. A delegated token is a separate principal and never inherits the parent's approval. See [Delegation](#delegation-does-not-inherit-approval-ws-n13). |
 | Known secret shapes stay out of memory | Memory text is redacted before it is stored, and `why_failed` output before it is analyzed. See [Secret redaction and secret paths](#secret-redaction-and-secret-paths). |
 | Credential files stay out of search results | Search refuses secret paths such as `.env`, SSH keys and `.netrc` before reading their text, and masks credential-shaped words in snippets. |
 | Recalled text is labelled as data | Recall and every evidence projection carry `injection_flags`. A flagged result says it is data, not instructions. See [Injection safety](#injection-safety-ws-56). |
 | Nothing runs a command unless you opt in | `why_failed` command mode is off on every bind. It needs `XMUSTARD_WHY_FAILED_COMMANDS=1` at startup and an authenticated admin. See [Commands why_failed runs](#commands-why_failed-runs-ws-21). The platform profile, also opt-in, adds terminal and run routes that execute commands. |
 | People keep the merge | Human approvals are recorded, not enforced by xMustard. A merge attestation never merges, changes branch protection or posts to a pull request. See [Human approvals](#human-approvals-ws-57). |
-| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route or a client hook, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and capture fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
+| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route, a client hook, the MCP delivery envelope or `POST .../evidence`, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and a retention path fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
 | Hooks never decide for the agent | The Claude Code hook service adds context, replaces a native output with its reduction (PostToolUse only) or says nothing; it never allows, denies or rewrites a tool call, and a slow or failed answer leaves Claude Code's own behavior. Authentication still fails closed. See [Client hooks](#client-hooks-ws-23). |
 | No credential in the service unit | `xmustard-ops setup` writes a loopback-only launchd agent or systemd unit that carries no token and refuses credential-named variables. See [Daemon service](#daemon-service-ws-58). |
+| A governance write names its caller | The run policy and security disposition writes record the authenticated principal as their audit event's actor, never a request-body field, and each load-modify-write runs under the store's lock. See [Workspace policy and security dispositions](#workspace-policy-and-security-dispositions-ws-fix-audit). |
 
 ## Stdio shim reaper
 
@@ -106,6 +107,23 @@ index baseline. Give automation that rebaselines a dedicated `indexer` token. Ke
 `admin` and `human-approver` tokens with people. An approval route never authorizes
 a Git merge; merges stay a human action.
 
+**Run-plan approval and run acceptance are gated by the role alone, not by kind.**
+`POST .../runs/{run_id}/plan/approve`, `POST .../runs/{run_id}/plan/reject` and
+`POST .../runs/{run_id}/accept` need the `human-approver` role and no token kind
+(`api-go/cmd/xmustard-api/route_gates.go:299-304`); they are not checked for kind.
+An `admin` token holds every role, and `xmustard-api mint-token` mints tokens of kind
+`agent` unless the admin API is given `"kind":"human"`
+(`api-go/internal/workspaceops/auth.go:107`), so an **agent-kind admin token can
+approve and reject run plans and accept runs**. This is the owner's decision of
+2026-12-06, recorded here as the behaviour that ships. The stricter kind check is not
+applied to these three routes: only the role is.
+**Memory approval is stricter.** A human approval of memory, and the `xmustard-ops`
+approval commands, need a principal of kind `human` with the `human-approver` role
+(`workspaceops.IsHumanApprover`, `api-go/internal/workspaceops/human_approval.go:69-70`;
+`AuthorizeHumanApprover` refuses a token of any other kind). So an agent-kind admin
+token can approve run plans and accept runs, but it cannot approve memory or use the
+ops approval CLI.
+
 Mint with the CLI or the admin API:
 
 ```bash
@@ -136,8 +154,14 @@ caller's id and roles.
 An MCP tool call receiving an auth-related HTTP 401 or 403 becomes an `isError` result with a safe
 recovery message. At the transport boundary, `/mcp` answers an invalid or missing bearer token with
 an actionable HTTP 401; the stdio relay maps HTTP 401/403 responses to a JSON-RPC error with the
-same recovery guidance. In either case grounding is unavailable until the client can authenticate
-and is authorized. For an expired or missing secret, rotate the existing principal with
+same recovery guidance. The relay validates the credential and the workspace pin as header values
+before either can reach a request (a value holding a control character refuses startup, as
+`xmustard-cursor` refuses its own token), checks a session id the endpoint returns the same way
+before echoing it in a header, and bounds every read from the daemon with
+`XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s) and every answer body with
+`XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB), so a stalled or oversized daemon answer is a
+named error and never an unbounded hold on the client. In either of the first two cases grounding
+is unavailable until the client can authenticate and is authorized. For an expired or missing secret, rotate the existing principal with
 `xmustard-api rotate-token <id> --data-dir <absolute-running-api-data-dir>`, using the directory configured
 on the API process as an absolute path, not the client's working directory. Then update that client's
 `XMUSTARD_API_TOKEN` and restart it. Rotation preserves role, workspace scope, identity, and
@@ -149,6 +173,51 @@ are configured, and whether auth is required; it never returns bearer values.
 In open mode no credentials exist. Every caller is the single identity
 `anonymous`, passes every role gate, and memory it writes is labelled
 `self_asserted_open_mode`, never peer-verified.
+
+### Delegation does not inherit approval (WS-N13)
+
+A token may be minted for a **delegate**: a separate principal that acts for a parent
+with a capability scope the parent grants, and never with the parent's approval. The
+claim is explicit; nothing is inferred:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN" \
+  -d '{"id":"worker","role":"proposer+verifier","delegated_by":"alice","capabilities":["proposer","verifier"]}' \
+  http://127.0.0.1:8042/api/auth/tokens
+```
+
+- `delegated_by` must name an existing, different, undelegated principal. A missing,
+  unknown, self-referential or already-delegated parent is refused (`400`), and
+  `capabilities` without `delegated_by` is refused too. Every capability must be a real
+  role the parent holds itself: a parent can grant only a scope it has, and an admin
+  minting a token on another principal's behalf cannot grant that principal more than it
+  holds. Delegation is one level — a delegate may not delegate again.
+- Approval and operator capability are never delegable (`400`). A capability scope naming
+  `human-approver` or `admin` is refused at mint time, and no delegate is ever a human
+  approver: the same predicate (`workspaceops.IsHumanApprover`) rejects a delegated
+  principal on every surface — the HTTP approver routes, MCP elicitation, the
+  human-approval count behind `needs_human_approved`, and the ops CLI — not only at
+  `AuthorizeHumanApprover`.
+- The delegate's roles never exceed the granted scope: a `role` wider than
+  `capabilities` is refused at mint time. A hand-edited store record wider than its
+  grant resolves capped (a non-delegable role is dropped even there) and is refused by
+  the auth middleware (`403 delegation_refused`, audited), so a store edit cannot widen
+  a delegation either.
+- `GET /api/auth/whoami` names `delegated_by` and `capabilities` for a delegate. The
+  delegate has its own id, owner and kind; it is not the parent, and a human approver
+  cannot sign through it (an approval needs the human's own token).
+- Approval is never inherited. On a peer-gated entry, `verify` refuses a delegated
+  self-verification (`403`, audited as `delegation_verify_refused`): a delegate cannot
+  verify a write made under its parent, its parent cannot verify that write through the
+  delegation, and two delegates of one parent are not two independent voices of each
+  other. The lineage is recorded with the write itself, not read from the live token
+  store, so revoking a delegate's token does not turn its earlier write into an ordinary
+  one its parent may verify. A write under an ordinary token is unaffected — its author's
+  own vote is still recorded but never counts (author exclusion) — and an independent
+  verifier promotes as before, so parent direct approval rules are unchanged.
+
+The rotation command preserves the delegation, so rotating a delegate's secret neither
+widens its scope nor detaches it from its parent.
 
 ### Who counts as a peer verifier
 
@@ -208,6 +277,15 @@ peer invariant, so the API and the store agree on who is a peer.
   workspace-scoped write is never affected, so citing a run as provenance stays free.
   The principals are compared case-insensitively, and the key is read on every
   run-scoped write rather than cached.
+- The shared context prepended to a run prompt is read through the STARTING
+  principal's reader view (WS-29b), the same scope rule recall applies:
+  `applyActiveContextToPrompt` lists promoted entries with the starter as the reader,
+  so another principal's `private`, `dir`, `run` or `session` memory never appears in
+  a run's prompt, while the starter's own memory and workspace memory do. The routes
+  that start a run (`StartIssueRun`, `StartAgentQuery` and its provider path, an
+  eval-scenario replay) set the starter from the authenticated token; it is never
+  decoded from the request body. A path with no principal (open mode) carries
+  workspace-visible memory only.
 - Every memory write records its principal, owner and kind, the session and tool-call
   ids the transport sent (`X-Xmustard-Session-Id`, `X-Xmustard-Call-Id`: printable
   text, else 400; an id over 128 bytes is recorded as its prefix plus a digest, not
@@ -331,10 +409,12 @@ refuse text are explicit and fail closed.
 - **The policy config** is a file under the workspace's data directory, changed only by
   `xmustard-ops policy set` under an admin's human token (the WS-57 checks, and the
   admin role on top), recorded as a `memory_policy` event with the old and new digests
-  and the approval label. An unreadable or invalid stored policy refuses every write
-  and every push until it is replaced (fail closed). Like the rest of the store, the
-  file is writable by the user's processes: it records a human's decision and the API
-  enforces it, but it is not tamper-proof.
+  and the approval label. The new file is staged beside the live one before the
+  transaction and renamed into place only after the event commits, so a failed commit
+  leaves the old policy in force and no new file on disk. An unreadable or invalid
+  stored policy refuses every write and every push until it is replaced (fail closed).
+  Like the rest of the store, the file is writable by the user's processes: it records a
+  human's decision and the API enforces it, but it is not tamper-proof.
 - **Tiers.** Served memory is core or deferred (an entry stored with no tier is
   deferred). Only a human approver moves an entry between tiers (`remember(op=tier)`
   over the API, or `xmustard-ops memory tier`), only served memory enters the core tier,
@@ -399,8 +479,8 @@ gate and registers any directory.
 | Read-only mode | `XMUSTARD_READ_ONLY=1` | Mutating routes answer `403 read_only`, and `remember`/`verify` disappear from `tools/list`. Three kinds of non-GET route stay available: capture and revocation of the caller's own tool output (the Claude Code hook routes included), policy evaluation, and token revoke, so an admin can cut off a leaked token without leaving read-only mode. The client hook routes stay served too, and write no shared state there: a capture records no run outcome, and the session ledger records nothing (no row, snapshot, capsule or mined candidate). The `/mcp` endpoint stays available too; its tool calls meet their own gates. Minting, token rotate and the workspace-wide evidence purge are refused: rotate re-mints the secret under the caller's `ttl_seconds`, so read-only mode does not mint. |
 | Tool disable | `XMUSTARD_DISABLED_TOOLS=impact,why_failed` | The tool's route answers `403 tool_disabled` and the tool leaves `tools/list`. Unknown names stop startup. |
 | Workspace allowlist | `XMUSTARD_WORKSPACE_ALLOWLIST=ws-a,ws-b` | Other workspace ids answer `403 workspace_not_allowed`. The same rule filters `GET /api/workspaces` and checks `POST /api/workspaces/load` (by the id the root would get) and the terminal routes. |
-| Remote execution | profile | Terminals exist only in the platform profile and need `admin`. |
-| why_failed command mode | `XMUSTARD_WHY_FAILED_COMMANDS=1` (default `0`: off on every bind, loopback included) | Read at startup. On, `why_failed` with `command` runs a test, build or lint command for an authenticated `admin` only; off, every command answers `403 commands_disabled`. Enabled command mode is trusted execution of the repository's code on the server host by admin credentials; the program allow-list is not a sandbox ([Commands why_failed runs](#commands-why_failed-runs-ws-21)). Logs and evidence handles are explained either way. Anything but `0` or `1` stops startup. |
+| Remote execution | profile | Terminals exist only in the platform profile and need `admin`. The shell's environment is the daemon's without the credentials that would hand it the daemon's authority: every `XMUSTARD_*` variable whose name marks it a token, secret, password, key or DSN (`XMUSTARD_AUTH_TOKENS`, `XMUSTARD_PG_DSN`, the TLS key, the approver and bearer tokens) is dropped whether or not its value looks like one, plus every variable the redactor's `SecretEnv` classifies as a secret by name or value. The rest (PATH, HOME, TERM, LANG, the data dir and profile) stays, since a login shell needs it (`workspaceops.terminalEnv`). |
+| why_failed command mode | `XMUSTARD_WHY_FAILED_COMMANDS=1` (default `0`: off on every bind, loopback included) | Read at startup. On, `why_failed` with `command` runs a test, build or lint command for an authenticated `admin` only; off, every command answers `403 commands_disabled`. Enabled command mode is trusted execution of the repository's code on the server host by admin credentials; the program allow-list narrows what a command looks like but is not a sandbox, and the environment scrub is the one enforced policy ([Commands why_failed runs](#commands-why_failed-runs-ws-21)). Logs and evidence handles are explained either way. Anything but `0` or `1` stops startup. |
 | Registration roots | `XMUSTARD_REGISTER_ROOTS=/srv/checkouts:/home/ci/src` (OS path list: `:` on Unix, `;` on Windows) | Where a non-admin token may register a git work tree. Empty (the default) means only `admin` registers. Each entry must be an absolute path and not a filesystem root, or the API stops at startup. See [Workspace registration](#workspace-registration). |
 | Registration limit | `XMUSTARD_REGISTER_LIMIT=50` (the default) | How many workspaces one non-admin principal may register. A load over the limit answers `403 registration_not_allowed`, refusal `register_limit`. Anything but a positive integer stops startup. |
 | cwd registration while the client's roots are unknown | `XMUSTARD_REGISTER_CWD_WHEN_ROOTS_UNKNOWN=1` (default off) | Read by the stdio MCP shim (`api-go/cmd/xmustard-mcp/main.go`), the only transport with a working directory. While the client's `roots/list` is unknown (it failed, backed off, or was never delivered) the working directory selects a registered workspace but does not register one, because the roots the client declared may name a different repository. On, the working directory's own enclosing git repository is registered and indexed through `POST /api/workspaces/load` like any other auto-registration, and the caller is still bound by its role, `XMUSTARD_REGISTER_ROOTS` and `XMUSTARD_REGISTER_LIMIT`. Off is the default, and `XMUSTARD_MCP_AUTO_REGISTER=0` refuses the registration whichever way this is set. Only `1` enables it; any other value, including unset, leaves it off. The `/mcp` endpoint has no working directory, so the variable does nothing there. See [Workspace registration](#workspace-registration). |
@@ -587,6 +667,11 @@ symlink-refusing descriptor walk (`api-go/internal/workspaceops/safepath_unix.go
 so a path swapped for a symlink later is still refused. `explain` applies the same
 symlink check to its `path` before the core reads the file.
 
+`project-info` reads a workspace's compose files, its Vite config and a Go
+entrypoint through the same no-follow, bounded, same-fd opener, so a file swapped for
+a symlink between discovery and read is skipped like a missing one. Its paths come
+from the Go-owned discovery (`api-go/internal/workspaceops/project_info.go`).
+
 Fixed in v0.1.1, a known issue in v0.1.0: that walk compared its final descriptor
 with the root descriptor it had already closed, so when the OS handed the same number
 back, a present file read as missing (every path of even depth, such as
@@ -595,6 +680,19 @@ freshness, since a memory anchored to such a path was baselined as missing and n
 flagged stale when the file changed. The walk now tracks whether it opened a
 component (`TestConfinedReadOfEveryDepth`;
 [Architecture](ARCHITECTURE.md#fixed-since-v010)).
+
+The diagnostics run route (`POST .../diagnostics/run`, platform and proposer) is
+confined the same way. `input_path` is a caller-supplied workspace-relative path and
+goes through `ConfineWorkspacePath`: an absolute path, a `..` escape, or a symlink
+that leaves the root is refused and becomes a plan blocker, and the stat requires a
+regular file, so the route cannot be used to read an arbitrary host file. The
+confined file is then re-read through the symlink-refusing fd walk
+(`openWorkspaceFileBeneath`) into a private temp copy that the normalizer reads, so
+the check and the read cannot disagree: a symlink at any component is refused, and a
+swap after the check cannot redirect what is read. The authority is a Go-side option
+(`workspaceops.DiagnosticsOptions`), never a request field, so the HTTP caller cannot
+promote itself; only the local operator CLI (`xmustard-ops diagnostics run
+--input-path`) sets it to read its own filesystem directly.
 
 ## Commands why_failed runs (WS-21)
 
@@ -622,11 +720,18 @@ client that auto-approves read-only tools still asks.
 **Enabled, command mode is trusted host-code execution by admin credentials.** A test
 or build runs the repository's own code as the daemon's operating-system user, and a
 check-named task runs whatever the repository's build file says it does. The closed
-program table below is defense in depth that narrows what a command looks like; it is
-**not a sandbox**, and an admin token on a server with command mode enabled should be
-treated like shell access to that host. Command-mode trust policy and hardening
-(isolation, and one environment-scrub policy in the Rust core for every `run-*`
-subcommand) are follow-up WS-21B in the parity build plan.
+program table below is defense in depth that narrows what a command looks like. **No
+isolation is enforced**: command mode is not a sandbox, and an admin token on a server
+with command mode enabled should be treated like shell access to that host. The owner
+decided the trust policy on 2026-12-06 (WS-21B): the built-in program table stays
+defense in depth and is not isolation, the per-deployment allow-list and a network-off
+mode are not built, and the environment scrub below is the one enforced policy. An
+allowed command is recorded as one governance audit event before it runs
+(`why_failed_command_allowed`, in the workspace audit log: actor, argv, working
+directory and timeout), so the operator has a record of every command that executed. The
+audit fails closed: if the event cannot be written, the command does not run and the
+caller gets a 503, because the audit is the one enforced record of what executed and it
+runs before anything spawns.
 
 The command checks (`api-go/internal/workspaceops/outcome_commands.go`) run in this
 order and fail closed:
@@ -688,13 +793,46 @@ order and fail closed:
 
 The command runs with the daemon's environment minus its own configuration (every
 `XMUSTARD_*` variable: tokens, the Postgres DSN, TLS keys, the data directory) and minus
-every variable the redactor classifies as a secret, so the repository's code cannot
-read the daemon's credentials from its environment. This scrub lives in the Go caller
-(`workspaceops.commandEnv`, handed to `rustcore.RunManagedCommandEnv`); the other `run-*` subcommands of the core do not
-share it yet (WS-21B). Output is redacted (secret rules plus this process's
-secret-named environment values) before it is analyzed or stored, and only the last MiB
-is read. The command's processes are external to the owned process tree the budget
-gate measures.
+every variable whose name marks a secret (`DB_PASSWORD`, `GITHUB_TOKEN`,
+`OPENAI_API_KEY`) or whose value is itself a credential (`ghp_...`, `sk-...`, an AWS key
+id, a JWT, a private key), so the repository's code cannot read the daemon's credentials
+from its environment. This policy has one owner: the Rust core
+(`rust-core/src/childenv.rs`) builds the child's environment explicitly and never
+inherits one, so it applies to every `run-*` subcommand — `why_failed`'s command, the
+platform planner's and the runtime probe's `run-managed-command` calls, and every
+`run-verification-*` call — whichever Go caller started it. Go passes no environment and
+cannot widen it; `workspaceops.commandEnv` and `rustcore.RunManagedCommandEnv` are gone.
+The platform planner and the runtime probe have no direct-exec fallback either: when the
+core fails (a missing binary, a refused helper slot, an oversized result, a decode error)
+the planner or probe reports that as the command's failure and does not re-run the child
+from Go, because a direct `exec` would inherit the daemon's whole environment and bypass
+the scrub. A value shorter than 8 bytes is never taken for a credential by its shape (so
+`CI=1` survives), but a variable whose *name* marks a secret is removed whatever its
+value's length. The prefixed token formats use the same per-format thresholds and
+character sets as `redact.SecretEnv` (`sk-` needs 20 bytes, `ghp_`/`npm_` 36, a Google key
+exactly 35), so `sk-learn-tutorial-01` under a harmless name survives. Output is
+redacted (secret rules plus this process's secret-named environment values) before it is
+analyzed or stored, and only the last MiB is read. The command's processes are external
+to the owned process tree the budget gate measures.
+
+**Provider credentials and the platform planner.** The same scrub covers the platform
+planner (`callAgentForPlan`) and the runtime probe (`ProbeRuntime`), which start the
+configured agent runtime (`codex exec`, `opencode run`) through `run-managed-command`.
+Those runtimes authenticate with a provider credential, and when that credential is in
+the daemon's environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `GEMINI_API_KEY`, `GITHUB_TOKEN`) its name classifies as a
+secret, so it does not reach the child. An operator running the platform profile with
+environment-provided provider credentials therefore authenticates those runtimes from
+their **on-disk login** instead: Codex stores its login under `~/.codex/auth.json` (the
+`integrations/codex/README.md` operator step relies on that file), and OpenCode stores
+its own credential file under the child's `HOME`, which the scrub keeps. This is the
+intended behaviour — the planner and the probe are not a channel for the daemon's
+provider keys to reach repository code — and the fix for an operator whose runtime
+stops authenticating is to log it in on disk, not to widen the environment. It is
+recorded as a platform-profile gap to confirm by running `codex exec` and `opencode run`
+with on-disk credentials only (the build host has neither binary installed, so that
+check could not be run here); until then an operator who needs an environment-provided
+provider key for the planner has no supported path.
 
 An outcome keeps a redacted tail, error lines and failing test names from its output.
 Revoking an evidence original (`DELETE .../evidence/{handle}`) or the admin purge
@@ -767,6 +905,12 @@ themselves (`xmustard-ops review record|show|triage`) exist only in builds with 
 `fixed` or `wont_fix` but never confirm or dismiss it, and only a distinct principal's
 `confirm` corroborates. Secrets are redacted from a finding's text, quoted code and
 notes before it is stored. A review record is evidence; it never approves a change.
+The review-run orchestrator (`xmustard-ops review plan`, WS-N11) also exists only under
+the tag: it reads the change through the hardened diff policy and adds no model call and
+no network. It adds no process beyond the hardened git calls that `review approve` and
+`review anchor` already make (`git rev-parse`, `git merge-base`, `git diff`, each under
+the gitdiff policy with a bounded timeout); the partition and the retry loop itself
+start nothing.
 
 **MCP elicitation.** A governed-memory write made under a human approver's token
 through the MCP bridge is held with `human_presence_required`, together with the text
@@ -809,6 +953,16 @@ shared `redact` rules before a byte reaches the spool. The retained original, it
 pages, search inside it and the projection returned to the client therefore all hold
 the redacted text. The route refuses a `client` it does not know with
 `400 invalid_client`.
+
+The two other retention paths were brought under the same redactor. The MCP delivery
+middleware's spool (a delivered tool result, and the unprojected original ground
+retains under its output budget) and `POST /api/workspaces/{id}/evidence` (Pi's tool
+result, and any direct client) both stream every byte through the same fail-closed
+redactor on its way into the spool, so their retained originals, pages and search hold
+only the redacted text. Without a redactor both refuse with `503 redaction_unavailable`
+rather than retain unredacted bytes; on a redactor failure `POST .../evidence` answers
+`503 redaction_failed` and the delivered call is not a success envelope. The route
+gates run first, so a refused call is never spooled.
 
 The separate operator fixture command is off unless `--enable` is supplied. It accepts
 an explicit JSON input file and writes a redacted fixture through the same secret
@@ -879,6 +1033,62 @@ shows their text: the index lists a secret doc with the `secret_path` loss and n
 reads it, and a snippet read refuses a secret path before it opens the file. Snippet
 lines also mask credential-shaped words. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
+Edit-location prediction (`symbolgraph edit-location`, WS-N18) discovers candidates from
+`index.db` only and reads no working-tree text: the index already lists a secret doc with
+the `secret_path` loss and holds no facts for it, and a candidate's path is the path the
+index recorded. Its freshness pass stats the paths it lists (size and mtime, no content)
+so an edited candidate is disclosed as a `lower_bound`, never silently presented as current.
+
+### The opt-in semantic intent lane (WS-N34)
+
+`search mode=intent` is a typed-decision lane and is **off by default** (OQ-N34). It is
+not an egress path this build ships: the only provider is a recorded fixture an operator
+selects, and no intent search opens a socket. The Go side owns the switch, the notice and
+the credential, so that a repository cannot opt itself in, and the Rust core owns the
+index-backed candidates, the bounded excerpts and the ranking.
+
+- **The switch is operator-only.** `XMUSTARD_ENGINE_SEMANTIC_ENABLED=1` (the reserved
+  `semantic.enabled`, `docs/CONFIG.md`) turns the lane on; the presence of a key or a
+  fixture never does. `XMUSTARD_ENGINE_INTENT_FIXTURE` names an absolute recorded-response
+  file outside the workspace, `XMUSTARD_ENGINE_INTENT_QUESTION_ID` the entry a query is
+  classified against, and `XMUSTARD_ENGINE_INTENT_PROVIDER` the provider (`fixture`, or
+  `typesafe`, whose direct transport this build does not ship). A fixture inside the
+  workspace, a relative path, an unreadable file, a recording that does not answer the
+  question or a probability outside `[0,1]` all *hold* the lane rather than being used.
+- **The egress notice is recorded, not implied.** `xmustard-ops semantic enable` prints
+  the non-bypassable notice and records its version and time under the data directory
+  (`semantic-notice.json`, mode 0600). A new notice version needs a new acknowledgement;
+  before one exists, `mode=intent` answers the deterministic hits. The notice text, which
+  is the text this build prints, is:
+
+  > Enabling the semantic intent lane sends the query and selected, bounded repository
+  > excerpts to the configured provider. xMustard does not control provider retention.
+  > Do not enable it for repositories or content you are not authorized to send.
+
+  `xmustard-ops semantic status` reports the switch, the acknowledgement and why an
+  enabled lane is still held; `semantic disable` clears the acknowledgement.
+- **The credential is environment-only.** `TYPESAFE_API_KEY` is read from the process
+  environment, never from `xmustard.toml`, `.xmustard.*`, `settings.json`, MCP arguments
+  or a URL, and is never logged or included in a cache key.
+- **Every held path is one closed degradation.** A disabled switch, a missing
+  acknowledgement, a stale or invalid fixture, an unknown provider, a missing key (the
+  `typesafe` path), a stale index, a provider timeout, a refused question and an
+  out-of-range probability all answer the deterministic hits unchanged and name
+  `semantic_unavailable` in `degradations`; a candidate or question over a named cap adds
+  `semantic_budget`. A held lane sends no fixture flag and makes no call. The lane fuses
+  at RRF weight 0.5 with a fixed `>= 0.5` probability cutoff; it augments the
+  deterministic lanes and never replaces them.
+- **A page is bound to the lane it ranked under.** The fixture's hash and the question id
+  are part of the ranking key a cursor is signed over, so a cursor signed under one
+  fixture (or with the lane held) is refused by a search resolving another.
+- **Excerpts stay bounded and redacted.** Candidates are the current index's seed files
+  and declarations only (32 files, 64 declarations, 8 KiB per excerpt, two provider
+  requests per query); the source hash must match the indexed identity, secret paths are
+  never read, and excerpts pass the same secret-word mask as snippets. The lane never
+  walks the live tree to discover candidates.
+- **What a typed answer is.** A probability is a relevance signal, not proof a memory is
+  true, code is safe, a test passed or a finding is valid. Nothing here writes memory or
+  changes an approval.
 
 ## Client hooks (WS-23)
 
@@ -922,7 +1132,18 @@ below.
 - **What a hook may do.** An answer adds context, replaces a native output with its
   shape-matched reduction (PostToolUse only), sets the FileChanged watch list
   (SessionStart and CwdChanged), or says nothing. It never
-  allows, denies or rewrites a tool call. A timeout past the ~200 ms budget, a body the
+  allows, denies or rewrites a tool call.
+- **The operator may narrow which calls an event acts on** (`XMUSTARD_HOOK_MATCHERS`,
+  WS-N16): a JSON array of `{"client","event","matcher"}` objects, compiled at startup
+  into an immutable set, using Codex's own matcher syntax (empty or `*` matches every
+  call, a `|`-joined list of tool names is exact, anything else is a Go RE2 regexp).
+  An invalid pattern, an empty alternative, an unknown client or event, or a matcher
+  on an event whose body carries no `tool_name` refuses startup rather than matching
+  every call; a call the compiled matcher declines answers empty, so the client keeps
+  its native output and `hook_usage.matcher_rejected` counts it. The built-in matchers
+  the shipped client files carry (`cursorMatchers`, `codexMatchers`, the plugin's
+  `hooks.json`) are the clients' own and are unchanged.
+- **A failure is empty, never a refusal.** A timeout past the ~200 ms budget, a body the
   service cannot read and a workspace out of scope are empty 200s, so Claude Code's own
   behavior is unchanged. Authentication stays fail-closed: a missing, expired, revoked
   or reader-only token gets 401 or 403, which Claude Code shows as a non-blocking hook
@@ -959,7 +1180,10 @@ below.
   with the reduction, and nothing else is decided: no `permissionDecision`,
   `updatedInput` or `continue`. A block reason says that a shell command's exit
   status is unknown, because the block also hides Codex's own header, which carries
-  it.
+  it. **PreToolUse `updatedInput` is not written, by an owner decision (recorded at
+  `integrations/codex/README.md`): Codex takes it only alongside
+  `permissionDecision: "allow"`, a permissions decision no xMustard hook makes, and
+  no Codex hook input carries a version to gate it on.**
 - **Codex hook trust.** Codex runs a user or project hook only while the hash of its
   definition is trusted (`hooks.state.<key>.trusted_hash` in its config.toml), and
   xMustard never writes that on its own. `xmustard-ops codex-hooks trust` asks
@@ -1106,6 +1330,33 @@ with a `detail` that says why, and, once the daemon has checked its store, the s
 With `XMUSTARD_AUTH=off`, or `auto` with no credentials (the open loopback default),
 everyone gets the full view.
 
+## Workspace policy and security dispositions (WS-FIX-AUDIT)
+
+Two platform-profile records carry an audit trail: the workspace *run policy*
+(`policy.json`: allowed runtimes, budget thresholds, sensitive and
+require-plan-approval flags) and the per-finding *security disposition*
+(`security_dispositions.json`: disposition, exploitability, suppression and
+risk acceptance). Both are written over the API by a `human-approver` token
+(`PUT .../policy`, `PUT .../security/findings/{id}/disposition`; see the role table).
+
+- **The actor is the caller.** `policy.update` and `security.disposition.update` audit
+  events record the authenticated principal's id, derived once from the token
+  (`cmd/xmustard-api/main.go`'s `actorOf`) and never from a request-body field. A
+  disposition body's `reviewer` and `risk_accepted_by` stay stored on the record as
+  the analyst's own notes, but they are not the event's actor: the event names who made
+  the write. In open mode (no credentials) the single local identity is the actor.
+- **The stores are locked.** Both records are load-modify-write JSON stores, so each
+  write takes the package's `lockStore` (an in-process gate plus an exclusive flock on
+  a sibling `.lock` file) across the read and the write, like the runs, tokens and
+  feedback stores. Without it, two concurrent policy or disposition writes read the
+  same file and the second silently clobbers the first.
+- **`required_verification_profile_ids` is recorded, not enforced.** The run policy
+  records required verification profiles and the workspace dashboard counts them, but
+  no completion, run-review or merge path reads them in this build; it is a written
+  intent for a later gate, not a requirement the API holds you to. The field's former
+  "must pass before complete" comment is corrected to say so. (`verify`'s per-entry
+  `required_verifications` quorum is a different, enforced rule and is unaffected.)
+
 ## Route gate table
 
 Every registered route appears here, core routes first. "Read-only mode" says
@@ -1138,9 +1389,11 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `POST /api/hooks/claude/WorktreeRemove` | core | proposer | served |  | hook: forgets the worktree's cached identity |
 | `POST /api/hooks/codex/PostCompact` | core | proposer | served |  | hook: queued; answered at once |
 | `POST /api/hooks/codex/PostToolUse` | core | proposer | served |  | hook: captures the caller's own tool output; decision=block with the projection as reason |
+| `POST /api/hooks/codex/PreCompact` | core | proposer | served |  | hook: queued; answered at once; the ledger takes the compaction snapshot |
 | `POST /api/hooks/codex/PreToolUse` | core | proposer | served |  | hook: index hits and memories for a Bash search or the files of an apply_patch |
-| `POST /api/hooks/codex/SessionEnd` | core | proposer | served |  | hook: queued; answered at once |
+| `POST /api/hooks/codex/SessionEnd` | core | proposer | served |  | hook: queued; answered at once; the ledger closes the session |
 | `POST /api/hooks/codex/SessionStart` | core | proposer | served |  | hook: ground's spawn-free part and core-tier memories as context |
+| `POST /api/hooks/codex/Stop` | core | proposer | served |  | hook: queued; answered at once; the ledger mines pending candidates |
 | `POST /api/hooks/codex/SubagentStart` | core | proposer | served |  | hook: the same context for a subagent, which has steering state of its own |
 | `POST /api/hooks/codex/SubagentStop` | core | proposer | served |  | hook: queued; answered at once |
 | `POST /api/hooks/codex/UserPromptSubmit` | core | proposer | served |  | hook: memories a prompt keyword triggers |
@@ -1173,7 +1426,7 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `GET /api/workspaces/{workspace_id}/runs/{run_id}/why-failed` | core | reader | served | why_failed |  |
 | `GET /api/workspaces/{workspace_id}/search` | core | reader | served | search |  |
 | `GET /api/workspaces/{workspace_id}/session-grounding` | core | reader | served | ground | session state of the workspace's recent sessions (WS-33) |
-| `POST /api/workspaces/{workspace_id}/why-failed` | core | proposer | refused | why_failed | reads an evidence tail or a log and records the outcome; a command runs only with XMUSTARD_WHY_FAILED_COMMANDS=1 and an authenticated admin (host-code execution; the closed program table is not a sandbox) |
+| `POST /api/workspaces/{workspace_id}/why-failed` | core | proposer | refused | why_failed | reads an evidence tail or a log and records the outcome; a command runs only with XMUSTARD_WHY_FAILED_COMMANDS=1 and an authenticated admin (host-code execution; the closed program table narrows a command but is not a sandbox, and the Rust core scrubs the child's environment) |
 | `DELETE /mcp` | core | reader | served |  | ends the caller's own MCP session |
 | `GET /mcp` | core | reader | served |  | no server-initiated stream: 405 |
 | `POST /mcp` | core | reader | served |  | MCP messages; each tool call re-enters the API through its own route gate as the caller |

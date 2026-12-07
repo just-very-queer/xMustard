@@ -41,8 +41,15 @@ func TestHealthFullViewIsForOperatorsOnly(t *testing.T) {
 		return budget.TreeSample{At: time.Now().Add(-time.Hour), Supported: true, Processes: 1, RSSBytes: 1 << 20, SelfRSSBytes: 1 << 20}, nil
 	}})
 	t.Cleanup(func() { budget.Gov = prev })
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
-	defer srv.Close()
+	// reload rebuilds the server from the current environment (a mode change below),
+	// since the API reads its configuration once at startup.
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+	t.Cleanup(srv.Close)
+	reload := func() {
+		srv.Close()
+		srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+		t.Cleanup(srv.Close)
+	}
 	health := func(token string) map[string]any {
 		t.Helper()
 		req, _ := http.NewRequest("GET", srv.URL+"/api/health", nil)
@@ -140,6 +147,7 @@ func TestHealthFullViewIsForOperatorsOnly(t *testing.T) {
 	want := map[string]bool{"admin": true, "agent": true, "indexer": true}
 	for _, mode := range []string{"auto", "required"} {
 		t.Setenv("XMUSTARD_AUTH", mode)
+		reload()
 		for who, tok := range tokens {
 			time.Sleep(300 * time.Millisecond) // past the health sample cache
 			release := func() {}
@@ -206,6 +214,7 @@ func TestHealthFullViewIsForOperatorsOnly(t *testing.T) {
 		busy()
 	}
 	t.Setenv("XMUSTARD_AUTH", "off")
+	reload()
 	off := holdSlot(t)
 	fullOff := isFull(t, health(""))
 	off()
@@ -298,7 +307,8 @@ esac
 	prev := budget.Gov
 	budget.Gov = budget.NewProcessGovernor(budget.GovernorConfig{SoftCeilingBytes: 1 << 40, HeavyWait: 300 * time.Millisecond})
 	t.Cleanup(func() { budget.Gov = prev })
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
+	cfg := loadConfig()
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(cfg, newAPIHandler())))
 	defer srv.Close()
 	post := func() (int, http.Header) {
 		resp, err := testClient.Post(srv.URL+"/api/workspaces/wsIdx/index", "application/json", nil)

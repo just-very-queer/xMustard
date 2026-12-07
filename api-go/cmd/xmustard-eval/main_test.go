@@ -149,7 +149,7 @@ func findRec(recs []RunRecord, task, arm string) *RunRecord {
 // TestFakeDriverEndToEnd runs arms through the whole pipeline with each client
 // emulation: canned stream output is parsed, xMustard tools are reached through the
 // arm's wiring, worktrees are detached and removed, and the report is written. The
-// full arm matrix runs under claude; codex and pi run the arms whose wiring differs.
+// full arm matrix runs under claude; codex, pi and opencode run the arms whose wiring differs.
 func TestFakeDriverEndToEnd(t *testing.T) {
 	corpusPath := writeFixtureCorpus(t, nil)
 	for _, drv := range driverNames {

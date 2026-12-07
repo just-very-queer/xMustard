@@ -30,14 +30,14 @@ This repository contains xMustard: shared, verified memory and repository intell
 
 ## Repository Structure
 
-- `api-go/`: Go module. `cmd/` holds `xmustard-api` (HTTP API, `/mcp` and the Claude Code hook routes), `xmustard-ops` (operator CLI, service setup, store backup), `xmustard-mcp` (older stdio shim), `xmustard-hook` (static hook client) and `xmustard-eval` (outcome executor). `internal/` holds `mcpserver`, `govstore` (SQLite governance store), `workspaceops`, `evidence`, `hooks`, `daemon`, `injection`, `redact`, `rustcore` (core bridge and worker supervisor), `budget`, `groundbudget`, `toolcompat`, `dedupe` (memory duplicate detection), `gitdiff` (the hardened Git diff policy), `anchor` (quoted-code placement for memory anchors and review findings) and `review` (review build tag only)
+- `api-go/`: Go module. `cmd/` holds `xmustard-api` (HTTP API, `/mcp` and the Claude Code hook routes), `xmustard-ops` (operator CLI, service setup, store backup), `xmustard-mcp` (older stdio shim), `xmustard-hook` (static hook client) and `xmustard-eval` (outcome executor). `internal/` holds `mcpserver`, `mcpschema` (the generated MCP tool contract and its drift check; regenerate with `go generate ./api-go/internal/mcpserver`), `govstore` (SQLite governance store), `workspaceops`, `evidence`, `hooks`, `daemon`, `injection`, `redact`, `rustcore` (core bridge and worker supervisor), `budget`, `groundbudget`, `toolcompat`, `dedupe` (memory duplicate detection), `gitdiff` (the hardened Git diff policy), `anchor` (quoted-code placement for memory anchors and review findings) and `review` (review build tag only)
 - `rust-core/`: Rust core — scanner, repo map, verification, diagnostics, lsp, goal runtime, the code index (`src/index/`: `index.db`, language packs, resolver, BM25 search), the resident worker (`serve.rs`) with its watcher (`src/index/watch.rs`), and the binaries `xmustard-core` and `xmustard-relay`
 - `integrations/pi/`: Pi extension, pinned to its runtime version
 - `integrations/claude-code/`: Claude Code plugin (hooks and MCP entry)
 - `scripts/bench/`: retrieval gate and budget gate v2; `scripts/e2e/`: end-to-end harnesses
 - `eval/tasks/`: the task corpus schema, seed tasks and fixtures for `xmustard-eval`
 - `packaging/homebrew/`: Homebrew formula and its bump helper (`bump.sh`)
-- `.github/workflows/check.yml`: CI for backend checks, the Pi check and both gates; `release.yml`: the tag-triggered release (`make release` per platform, a draft GitHub release)
+- `.github/workflows/check.yml`: CI for backend checks, the Pi and OpenCode checks and both gates; `release.yml`: the tag-triggered release (`make release` per platform, a draft GitHub release)
 - `backend/`: runtime `data/` + `sql/` only (Python retired to `archive/`)
 - `frontend/src/`: React app, queue views, detail panes, and shared client types
 - `docs/`: vision, status, architecture, security, release notes, plans, benchmarks, audits, and indexed history (map: `docs/README.md`)
@@ -46,7 +46,7 @@ This repository contains xMustard: shared, verified memory and repository intell
 
 ## Preferred Checks
 
-Every check below runs on your own machine, macOS or Linux, with no Docker and no remote host. CI (`.github/workflows/check.yml`) runs the backend checks, both gates and the Pi check on Linux for every pull request.
+Every check below runs on your own machine, macOS or Linux, with no Docker and no remote host. CI (`.github/workflows/check.yml`) runs the backend checks, both gates and the Pi and OpenCode checks on Linux for every pull request.
 
 Prerequisites: Go 1.26, stable Rust with clippy, and `python3`. `make check-backend` also needs pytest, because one `xmustard-ops` test runs `python3 -m pytest`. The Pi check needs Node 22.19 or newer, the floor of the pinned Pi runtime.
 
@@ -54,6 +54,7 @@ Backend work:
 
 `make check-backend` runs these checks:
 
+- `python3 scripts/test_check_peer_registry.py` and `python3 scripts/check-status-merges.py`
 - `cd api-go && go test ./...`
 - `cd api-go && go build ./...`
 - `cd api-go && go vet -tags review ...` and `go test -tags review -run 'Review|Merge' ...` on `cmd/xmustard-ops` and `internal/workspaceops` (the review build tag, off in the default build)
@@ -70,6 +71,7 @@ Gates and adapters:
 - `make bench-retrieval`: retrieval gate, when search or indexing changes
 - `make bench-gate`: budget gate v2 (CI suite), when a change can move memory or add processes
 - `cd integrations/pi && npm ci && npm run check`: when the Pi extension or the tool schemas change
+- `cd integrations/opencode && npm ci && npm run check`: when the OpenCode plugin changes
 
 Frontend work:
 

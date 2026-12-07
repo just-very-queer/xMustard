@@ -661,7 +661,8 @@ fn identity_flag(args: Args) -> (Option<String>, Args) {
 fn search(args: Args) -> CmdResult {
     let usage = "xmustard-core search [--identity-key=K] [--offset=N] [--path-glob=GLOB] \
                  [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--max-lines=N] [--max-bytes=N] \
-                 [--timeout-ms=N] <root> <workspace_id> <query> [limit] [seed]";
+                 [--timeout-ms=N] [--intent-fixture=PATH] [--intent-question=ID] \
+                 <root> <workspace_id> <query> [limit] [seed]";
     let (key, args) = identity_flag(args);
     // `--name=value` flags lead; the first other argument ends them, so a query or seed
     // symbol that looks like a flag is never read as one.
@@ -671,6 +672,7 @@ fn search(args: Args) -> CmdResult {
     let (mut offset, mut path_glob) = (0usize, None::<String>);
     let (mut lang, mut mode) = (None::<String>, None::<String>);
     let (mut max_lines, mut max_bytes, mut timeout_ms) = (0usize, 0u64, 0u64);
+    let (mut intent_fixture, mut intent_question) = (None::<String>, None::<String>);
     for flag in flags {
         match flag.split_once('=') {
             Some(("--offset", n)) => {
@@ -681,6 +683,8 @@ fn search(args: Args) -> CmdResult {
             Some(("--path-glob", g)) => path_glob = Some(g.to_string()),
             Some(("--lang", l)) => lang = Some(l.to_string()),
             Some(("--mode", m)) => mode = Some(m.to_string()),
+            Some(("--intent-fixture", p)) => intent_fixture = Some(p.to_string()),
+            Some(("--intent-question", q)) => intent_question = Some(q.to_string()),
             Some(("--max-lines", n)) => {
                 max_lines = n.parse().map_err(|_| {
                     CmdError::new(2, format!("search: bad --max-lines {n}\n{usage}"))
@@ -726,6 +730,33 @@ fn search(args: Args) -> CmdResult {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(25);
     let seed = args.next().filter(|s| !s.trim().is_empty());
+    // The provider the Go side selected (WS-N34). `--intent-fixture` names a recorded
+    // decision file and `--intent-question` the fixture entry (the question text is the
+    // query). Go resolves the switch, the notice, the secret and the fixture's location
+    // and bounds; this binary only reads a file it was told is operator-approved. A bad
+    // fixture is refused here and answered as `semantic_unavailable` by the library's
+    // provider-failure path, never as a refusal of the search: the deterministic hits
+    // still stand. With no fixture the lane is the untouched `intent_provider: None`.
+    let fixture_provider = match (&intent_fixture, &intent_question) {
+        (Some(path), Some(id)) => {
+            if id.trim().is_empty() || id.len() > 64 {
+                None
+            } else {
+                xmustard_core::intent::FixtureProvider::from_file(Path::new(path)).ok()
+            }
+        }
+        _ => None,
+    };
+    let intent_question = fixture_provider
+        .as_ref()
+        .map(|_| xmustard_core::intent::Question {
+            id: intent_question.clone().unwrap_or_default(),
+            text: query.clone(),
+        });
+    // The row's wall-clock bound (WS-N34) is enforced around the provider for one query.
+    let deadline_provider = fixture_provider.as_ref().map(|provider| {
+        xmustard_core::intent::DeadlineProvider::new(provider, INTENT_QUERY_BUDGET)
+    });
     json(&xmustard_core::search::search(
         &PathBuf::from(root),
         &ws,
@@ -747,11 +778,17 @@ fn search(args: Args) -> CmdResult {
             // the struct and to the library tests left THIS binary uncompilable, and only
             // a `--lib` test run had been green.
             scan_slice: None,
-            intent_provider: None,
-            intent_question: None,
+            intent_provider: deadline_provider
+                .as_ref()
+                .map(|p| p as &dyn xmustard_core::intent::DecisionProvider),
+            intent_question: intent_question.as_ref(),
         },
     ))
 }
+
+/// The wall-clock bound on one intent query's provider calls (WS-N34). A provider that
+/// answers past it is discarded and the lane degrades, never blocking the search.
+const INTENT_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_millis(2_000);
 
 fn repo_key(mut args: Args) -> CmdResult {
     // The repaired source identity (same key as graph-cache invalidation), plus the
@@ -1011,16 +1048,17 @@ fn run_changetrack_command(mut args: Args) -> CmdResult {
 /// `symbolgraph <build|hotspots|blast-radius|...> ...` — the semantic symbol graph.
 /// The read-only queries run on the code index's snapshot when the root has an index
 /// (resident when serving) and on the legacy graph otherwise (see
-/// `symbolgraph::query_source`); impact, impact-file, trace, changes and cluster-of carry
-/// freshness and coverage. `--name=value` flags lead the positional arguments (after
-/// `--identity-key`), so a symbol that looks like a flag is never read as one.
+/// `symbolgraph::query_source`); impact, impact-file, trace, changes, cluster-of and
+/// edit-location carry freshness and coverage. `--name=value` flags lead the positional
+/// arguments (after `--identity-key`), so a symbol that looks like a flag is never read
+/// as one.
 fn run_symbolgraph_command(mut args: Args) -> CmdResult {
     use xmustard_core::index::{detect_changes, impact, trace};
     use xmustard_core::symbolgraph as sg;
 
     let sub = need(
         &mut args,
-        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|trace|changes|resolve|blast-radius|find-symbol|overview|context> [--identity-key=K] [--name=value ...] ...",
+        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|plan|trace|changes|resolve|blast-radius|find-symbol|overview|context|edit-location> [--identity-key=K] [--name=value ...] ...",
     )?;
     let (key, args) = identity_flag(args);
     let mut rest: Vec<String> = args.collect();
@@ -1037,7 +1075,15 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
     let bad_flag = |e: String| CmdError::new(2, format!("symbolgraph {sub}: {e}"));
     let takes_flags = matches!(
         sub.as_str(),
-        "impact" | "trace" | "changes" | "find-symbol" | "overview" | "context" | "occurrences"
+        "impact"
+            | "trace"
+            | "changes"
+            | "find-symbol"
+            | "overview"
+            | "context"
+            | "occurrences"
+            | "plan"
+            | "edit-location"
     );
     if !takes_flags && !flags.is_empty() {
         return Err(bad_flag(format!(
@@ -1069,12 +1115,21 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                 Some(Err(e)) => serde_json::json!({ "error": e }),
                 None => serde_json::Value::Null,
             };
+            // one index-status payload (WS-N20): files/chunks/symbols for the generation
+            // that answered, with provenance and observed_at, unknown as null. Advisory
+            // when the legacy graph answered, whose symbol counts are its own build's,
+            // not an indexed generation's. Built before `cov` moves out of `src`.
+            let index_status = match src.index() {
+                Some(opened) => xmustard_core::index::status::for_opened(opened),
+                None => xmustard_core::index::status::advisory(),
+            };
             let cov = src.coverage;
             json(&serde_json::json!({
                 "complete": cov.complete,
                 "languages": cov.languages,
                 "import_cycles": cycles,
                 "freshness": freshness,
+                "index_status": index_status,
             }))
         }
         "clusters" => {
@@ -1259,6 +1314,19 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                 .map_err(|e| CmdError::new(2, e))?,
             )
         }
+        "edit-location" => {
+            // issue-to-edit-location prediction (WS-N18, PAR-RET-10): the ranked,
+            // capped, deterministic candidates over the code index for one issue text
+            use xmustard_core::index::editloc;
+            let u = usage(" <issue_text> (flag: limit)");
+            let parsed = NavFlags::parse(&flags, &["limit"], &u)?;
+            let root = need(&mut args, &u)?;
+            let ws = need(&mut args, &u)?;
+            let issue_text = need(&mut args, &u)?;
+            let limit = parsed.num("limit", editloc::MAX_CANDIDATES as u32, &u)? as usize;
+            let src = source(&root, &ws);
+            json(&editloc::answer(&src, &ws, &issue_text, limit).map_err(|e| CmdError::new(2, e))?)
+        }
         "occurrences" => {
             // impact op= (WS-59d, PAR-IMP-03): the symbol-level occurrences of a name
             use xmustard_core::index::occurrences;
@@ -1270,6 +1338,18 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             q.apply_flags(flags).map_err(bad_flag)?;
             let src = source(&root, &ws);
             json(&occurrences::answer(&src, &ws, &q).map_err(|e| CmdError::new(2, e))?)
+        }
+        "plan" => {
+            // impact op=rename|delete (WS-59f, PAR-IMP-09): a read-only refactor plan
+            use xmustard_core::index::plan;
+            let u = usage(" <name_path|uid> (flags: op, new-name, limit, cursor)");
+            let root = need(&mut args, &u)?;
+            let ws = need(&mut args, &u)?;
+            let target = need(&mut args, &u)?;
+            let mut q = plan::Query::new(&target, "rename");
+            q.apply_flags(flags).map_err(bad_flag)?;
+            let src = source(&root, &ws);
+            json(&plan::answer(&src, &ws, &q).map_err(|e| CmdError::new(2, e))?)
         }
         "resolve" => {
             // memory anchors (WS-27): the declarations of the names a memory mentions,
@@ -1396,6 +1476,7 @@ mod tests {
         ("symbolgraph", &["find-symbol"]),
         ("symbolgraph", &["overview"]),
         ("symbolgraph", &["context"]),
+        ("symbolgraph", &["edit-location"]),
         ("symbolgraph", &["resolve"]),
         ("changetrack", &["fingerprint"]),
         ("changetrack", &["drift"]),

@@ -163,7 +163,7 @@ func TestCodexCommandsRoundTrip(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"xmustard-hook codex PostToolUse; rm -rf ~", "xmustard-hook codex PostToolUse && curl x", "evil codex PostToolUse",
-		"xmustard-hook claude PostToolUse", "xmustard-hook codex Stop", "xmustard-hook codex PostToolUse --workspace",
+		"xmustard-hook claude PostToolUse", "xmustard-hook codex Interrupt", "xmustard-hook codex PostToolUse --workspace",
 		"xmustard-hook codex PostToolUse --other ws", "xmustard-hook codex PostToolUse --workspace ws extra",
 		"'xmustard-hook codex PostToolUse", "$(which xmustard-hook) codex PostToolUse", "xmustard-hook codex $EVENT",
 		"bin/xmustard-hook codex PostToolUse", "./xmustard-hook codex SessionStart", "PATH=bin/xmustard-hook codex SessionStart",
@@ -186,8 +186,16 @@ func TestCodexCommandsRoundTrip(t *testing.T) {
 }
 
 // hooks.json is a Codex HooksFile (only description and hooks at the top, command
-// handlers with whole-second timeouts) that registers every routed event once.
+// handlers with whole-second timeouts) that registers every routed event once. Stop and
+// PreCompact are routed as queued events: WS-33 gives both ledger work (a compaction
+// snapshot and candidate mining), so an empty answer still records their boundary.
 func TestCodexHooksJSONRegistersEveryRoutedEvent(t *testing.T) {
+	for _, name := range []string{"Stop", "PreCompact"} {
+		ev, ok := Codex.Event(name)
+		if !ok || ev.Mode != Enqueue || ev.Context || ev.Replaces || ev.WatchPaths {
+			t.Errorf("%s: routed %v as %+v, want a queued event", name, ok, ev)
+		}
+	}
 	raw := CodexHooksJSON("/opt/xm/xmustard-hook", "ws1")
 	var file struct {
 		Description string `json:"description"`

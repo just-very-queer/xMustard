@@ -288,7 +288,10 @@ func TestHookCapsulePathsAreFramedAndScanned(t *testing.T) {
 func TestRecallSessionsRouteReturnsLabelledRawExcerpts(t *testing.T) {
 	f := newHookFixture(t)
 	store := t.TempDir()
-	line := `{"type":"user","sessionId":"imp1","cwd":"` + f.root + `","timestamp":"2026-09-01T10:00:00Z","message":{"role":"user","content":"why is the invoice rounding wrong"}}` + "\n"
+	// dated relative to the wall clock: a fixed date would fall out of the importer's
+	// 90-day transcript retention horizon once the constant aged.
+	at := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	line := `{"type":"user","sessionId":"imp1","cwd":"` + f.root + `","timestamp":"` + at + `","message":{"role":"user","content":"why is the invoice rounding wrong"}}` + "\n"
 	if err := os.MkdirAll(filepath.Join(store, "p"), 0o755); err != nil {
 		t.Fatal(err)
 	}
