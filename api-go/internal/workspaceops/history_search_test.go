@@ -3,7 +3,12 @@ package workspaceops
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"strings"
 	"testing"
@@ -724,6 +729,98 @@ func TestHistoryDiffMasksACommittedCredential(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the page must name the redaction count in degradations: %v", page.Degradations)
+	}
+}
+
+// A private key committed under a name the secret-path table does not cover
+// (certs/server.key) is masked in a mode=diff patch. The redactor's PEM rule needs the
+// BEGIN line and the body together, so masking one hunk line at a time returned every
+// body line in clear; each hunk side is now scanned as the text the file held.
+func TestHistoryDiffMasksAMultiLinePrivateKey(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	var body []string
+	for _, l := range strings.Split(strings.TrimSpace(block), "\n") {
+		if !strings.HasPrefix(l, "-----") {
+			body = append(body, l)
+		}
+	}
+	if len(body) < 2 {
+		t.Fatalf("the generated key must span several body lines: %q", block)
+	}
+
+	dataDir, ws, root, git := historyRepo(t)
+	writeRepoFile(t, root, "certs/server.key", block)
+	git("add", ".")
+	git("commit", "-q", "-m", "chore: add the dev certificate")
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeDiff, Query: "dev certificate", Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total == 0 {
+		t.Fatalf("the message search must find the commit: %+v", page)
+	}
+	sawMasked, added := false, 0
+	for _, c := range page.Commits {
+		for _, line := range c.Diff {
+			for _, b := range body {
+				if strings.Contains(line, b) {
+					t.Fatalf("a private key body line leaked in the patch: %q", line)
+				}
+			}
+			if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ ") {
+				added++
+			}
+			if strings.Contains(line, "[REDACTED:") {
+				sawMasked = true
+			}
+		}
+	}
+	if !sawMasked {
+		t.Fatalf("the patch must carry the redaction marker: %+v", page.Commits)
+	}
+	if want := len(body) + 2; added != want {
+		t.Fatalf("masking must keep every added line in place: %d added lines, want %d", added, want)
+	}
+}
+
+// Masking keeps a hunk's line structure: a value spanning lines is masked inside each
+// line it covers, prefixes stay, a context-line value is counted once although it is on
+// both sides, and lines it does not cover are untouched.
+func TestMaskPatchLinesMasksAcrossLinesInPlace(t *testing.T) {
+	token := "ghp_" + strings.Repeat("Q1w2E3r4", 5)
+	lines := []string{
+		"diff --git a/notes.txt b/notes.txt",
+		"@@ -1,3 +1,3 @@",
+		" context " + token,
+		"-old",
+		"+new",
+		" tail",
+	}
+	var redacted int
+	got := maskPatchLines(append([]string(nil), lines...), &redacted)
+	if len(got) != len(lines) {
+		t.Fatalf("line count changed: %d, want %d", len(got), len(lines))
+	}
+	if !strings.HasPrefix(got[2], " context ") || strings.Contains(got[2], token) || !strings.Contains(got[2], "[REDACTED:") {
+		t.Fatalf("the context line must keep its prefix and lose the value: %q", got[2])
+	}
+	for _, i := range []int{0, 1, 3, 4, 5} {
+		if got[i] != lines[i] {
+			t.Fatalf("line %d must be untouched: %q", i, got[i])
+		}
+	}
+	if redacted != 1 {
+		t.Fatalf("a value in a context line is one value, counted %d times", redacted)
 	}
 }
 

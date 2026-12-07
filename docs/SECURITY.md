@@ -891,7 +891,11 @@ decouples a path from the repository root the filter was checked against, and a 
 exclusions the page appends. The hunk lines a `mode=diff` page does keep are masked for
 credential-shaped words through `redact.Default()`, as the hybrid lane's snippets are, and
 the page names the count in `degradations`: without it a constant such as a `ghp_` token
-committed into an ordinary source file would be returned in clear. `rev=` reads through the
+committed into an ordinary source file would be returned in clear. Each hunk side (context
+plus added lines, context plus removed lines) is scanned as the text the file held, so a
+value that spans lines, such as a PEM private key committed as `certs/server.key` (a name the
+secret-path table does not cover), is found and masked in every line it covers; each line
+keeps its place and prefix. `rev=` reads through the
 object database and refuses a secret path too. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
 

@@ -757,46 +757,139 @@ func commitDiff(ctx context.Context, root, sha string) (files, lines []string, c
 	return files, maskPatchLines(kept, &redacted), clipped, lineCut, secrets, redacted, nil
 }
 
-// maskPatchLines runs every kept hunk line through the default redactor and counts the
-// values it replaced, so a committed credential in an ordinary file is masked on its way
-// out of `mode=diff`. It masks line by line so the count names values rather than lines;
-// a line that needs no redaction is returned as it came (the redactor returns its input
-// when it finds nothing, and the line is not copied).
+// maskPatchLines masks credentials in kept hunk content and counts the values it
+// masked, so a committed credential in an ordinary file is masked on its way out of
+// `mode=diff`.
+//
+// A hunk is scanned per side, not per line: the new side (context and added lines)
+// and the old side (context and removed lines) are each joined back into the text the
+// file held, so a value that spans lines — a PEM private key committed as
+// certs/server.key, which the secret-path table does not name — is found the way the
+// redactor finds it in a file. Scanning one line at a time could not: the BEGIN line
+// alone has no body, and the body lines have no BEGIN. Each finding's byte range is
+// then masked inside the lines it covers, each covered part replaced by the rule's
+// marker, so every line keeps its place and its `+`, `-` or space prefix. A value in a
+// context line is on both sides and is counted once.
 //
 // Only hunk content is touched. The `diff --git`, `index`, mode, rename and `---`/`+++`
 // lines name paths, which the secret-path rule already governs, and redacting a name
 // would make the header disagree with the file list. Whether a line is content is read
 // from the stream's own structure — a `diff --git` header starts a file, `@@` starts a
-// hunk, and past it a line beginning with `-`, `+`, ` ` or `\` is content — rather than
-// from its prefix alone, because a hunk can add a line that itself begins with `+++ `.
+// hunk, and past it a line beginning with `-`, `+` or ` ` is content (a `\` marker is
+// neither side's text) — rather than from its prefix alone, because a hunk can add a
+// line that itself begins with `+++ `.
 func maskPatchLines(lines []string, count *int) []string {
 	if len(lines) == 0 {
 		return lines
 	}
 	r := redact.Default()
 	inHunk := false
+	var hunk []int // indices of the current hunk's content lines
+	flush := func() {
+		maskHunk(r, lines, hunk, count)
+		hunk = hunk[:0]
+	}
 	for i, line := range lines {
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
+			flush()
 			inHunk = false
+			continue
 		case strings.HasPrefix(line, "@@ "):
+			flush()
 			inHunk = true
+			continue
 		}
 		if !inHunk || line == "" {
 			continue
 		}
 		switch line[0] {
-		case ' ', '+', '-', '\\':
-		default:
-			continue
-		}
-		masked, rep := r.String(line)
-		if rep.Count > 0 {
-			*count += rep.Count
-			lines[i] = masked
+		case ' ', '+', '-':
+			hunk = append(hunk, i)
 		}
 	}
+	flush()
 	return lines
+}
+
+// maskSpan is a byte range [from, to) of one line's content (the text after its
+// prefix) and the rule that matched it.
+type maskSpan struct {
+	from, to int
+	rule     string
+}
+
+// maskHunk masks the findings of one hunk's two sides in place; idx lists the hunk's
+// content lines in order.
+func maskHunk(r *redact.Redactor, lines []string, idx []int, count *int) {
+	if len(idx) == 0 {
+		return
+	}
+	spans := map[int][]maskSpan{}
+	seen := map[[2]int]bool{} // (line, column) where a finding starts, so a context-line value counts once
+	for _, side := range []byte{'+', '-'} {
+		var members []int
+		var text strings.Builder
+		var starts []int
+		for _, i := range idx {
+			if c := lines[i][0]; c != ' ' && c != side {
+				continue
+			}
+			if len(members) > 0 {
+				text.WriteByte('\n')
+			}
+			starts = append(starts, text.Len())
+			members = append(members, i)
+			text.WriteString(lines[i][1:])
+		}
+		if len(members) == 0 {
+			continue
+		}
+		for _, f := range r.Findings(text.String()) {
+			end := f.Offset + f.Length
+			first := true
+			for k, i := range members {
+				lineFrom := starts[k]
+				lineTo := lineFrom + len(lines[i]) - 1
+				from, to := max(f.Offset, lineFrom), min(end, lineTo)
+				if from >= to {
+					continue
+				}
+				if first {
+					first = false
+					key := [2]int{i, from - lineFrom}
+					if !seen[key] {
+						seen[key] = true
+						*count++
+					}
+				}
+				spans[i] = append(spans[i], maskSpan{from - lineFrom, to - lineFrom, f.Rule})
+			}
+		}
+	}
+	for i, ss := range spans {
+		lines[i] = lines[i][:1] + applyMaskSpans(lines[i][1:], ss)
+	}
+}
+
+// applyMaskSpans replaces each span of content with its rule's marker. Overlapping or
+// touching spans (one value found from both sides of a context line, or two rules on
+// one value) merge into one marker, named by the first span's rule.
+func applyMaskSpans(content string, ss []maskSpan) string {
+	slices.SortFunc(ss, func(a, b maskSpan) int { return a.from - b.from })
+	var out strings.Builder
+	pos := 0
+	for k := 0; k < len(ss); {
+		from, to, rule := ss[k].from, ss[k].to, ss[k].rule
+		for k++; k < len(ss) && ss[k].from <= to; k++ {
+			to = max(to, ss[k].to)
+		}
+		out.WriteString(content[pos:from])
+		out.WriteString(redact.Marker(rule))
+		pos = to
+	}
+	out.WriteString(content[pos:])
+	return out.String()
 }
 
 // diffHeaderPath reads the path from a `diff --git a/<path> b/<path>` header. With

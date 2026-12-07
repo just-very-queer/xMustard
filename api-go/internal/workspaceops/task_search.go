@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"xmustard/api-go/internal/rustcore"
 )
@@ -295,6 +296,14 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 		ans.Ranges = ans.Ranges[:limit]
 	}
 	ans.Total = len(ans.Ranges) + ans.Omitted
+	// A stale memory's invalidating commits come from Git through the helper-child
+	// pool, one call per path, each of which may wait for a slot. They share one
+	// bounded budget per answer, so a busy pool costs the page at most
+	// taskStaleCommitsBudget instead of a pool wait per path; what the budget cuts is
+	// named in degradations.
+	staleCtx, cancelStale := context.WithTimeout(ctx, taskStaleCommitsBudget)
+	defer cancelStale()
+	staleCut := false
 	for i := range ans.Ranges {
 		paths := []string{ans.Ranges[i].Path}
 		key, v := anchoredMemories(ctx, dataDir, workspaceID, "", ans.Ranges[i].Name, paths)
@@ -315,13 +324,25 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 				continue
 			}
 			if m.Stale != "" {
-				m.InvalidatedBy = stalePathsCommits(ctx, root, e.paths)
+				m.InvalidatedBy = stalePathsCommits(staleCtx, root, e.paths)
+				if staleCtx.Err() != nil && ctx.Err() == nil {
+					staleCut = true
+				}
 			}
 			ans.Ranges[i].Memories = append(ans.Ranges[i].Memories, m)
 		}
 	}
+	if staleCut {
+		ans.Degradations = append(ans.Degradations, fmt.Sprintf(
+			"invalidating commits for stale memories were cut at the %s budget; a stale memory may list fewer than touched its paths",
+			taskStaleCommitsBudget))
+	}
 	return ans, nil
 }
+
+// taskStaleCommitsBudget bounds, per answer, the time spent listing stale memories'
+// invalidating commits (see TaskSearch).
+const taskStaleCommitsBudget = 3 * time.Second
 
 // taskMemoryEntry is a compact recall row the task answer reads: the identifiable
 // fields and the memory's own anchored paths.
