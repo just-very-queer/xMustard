@@ -884,7 +884,14 @@ and a `-S`/`-G` pickaxe — which answers whether a string occurs or a regex mat
 changed line, and would otherwise read a committed `.env` one character at a time — always
 excludes every secret path, whatever the caller's pathspec (the `.env.example`,
 `.env.sample` and `.env.template` templates stay readable, and `redact`'s trailing
-dot/space fold is covered to a run of 8 characters). `rev=` reads through the
+dot/space fold is covered to a run of 8 characters). A history path filter that carries Git
+pathspec magic (`:(top)`, `:/`, `:(glob)`, `:(icase)`, `:(exclude)`, `:!`) is a 400: magic
+decouples a path from the repository root the filter was checked against, and a caller's own
+`:(exclude)` is applied after every include, so it can narrow the reach of the secret
+exclusions the page appends. The hunk lines a `mode=diff` page does keep are masked for
+credential-shaped words through `redact.Default()`, as the hybrid lane's snippets are, and
+the page names the count in `degradations`: without it a constant such as a `ghp_` token
+committed into an ordinary source file would be returned in clear. `rev=` reads through the
 object database and refuses a secret path too. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
 

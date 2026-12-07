@@ -126,9 +126,14 @@ const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over th
 	"`degradations`, its path is never listed, and a `path_glob` naming one is a 400. A `-S`/`-G` pickaxe always excludes every secret " +
 	"path (the templates `.env.example`, `.env.sample` and `.env.template` stay readable), whether or not a `path_glob` was sent, and " +
 	"the page says so in `degradations`: the pickaxe answers whether a string or regex occurs in a changed line, so without the " +
-	"exclusion its commit-or-not answer would read a secret file's content one character at a time. A merge commit shows its first " +
+	"exclusion its commit-or-not answer would read a secret file's content one character at a time. A path filter carrying Git " +
+	"pathspec magic (`:(top)`, `:/`, `:(glob)`, `:(icase)`, `:(exclude)`, `:!`) is a 400: magic decouples a path from the " +
+	"repository root the filter was checked against, and a caller's own `:(exclude)` is applied after every include and can narrow " +
+	"the secret exclusions' reach. A `mode=diff` patch line is masked for credential-shaped words (a `ghp_` or `AKIA` committed into " +
+	"an ordinary file) as the hybrid lane's snippets are, and the page names the count in `degradations`. A merge commit shows its first " +
 	"parent's diff. The children run under the hardened diff policy (no hooks, no fsmonitor, no repository configuration, `GIT_*` and " +
-	"`XMUSTARD_*` scrubbed). A stale memory attaches the commits that touched its own paths the same way.\n"
+	"`XMUSTARD_*` scrubbed), each one admitted through the helper-child limit and run in its own process group. A stale memory attaches " +
+	"the commits that touched its own paths the same way.\n"
 
 // taskSearchDoc documents search mode=task (WS-52, PAR-RET-07).
 const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes deterministically (no model) into `identifiers` " +

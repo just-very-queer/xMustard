@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/redact"
 	"xmustard/api-go/internal/toolbudget"
 )
@@ -531,15 +534,30 @@ func TestHistoryPickaxeNeverReadsSecretPaths(t *testing.T) {
 
 // The path refusal names the secret: a caller cannot point any history lane at one, so
 // the pickaxe oracle's inputs are refused before a child runs, not silently dropped.
+// Pathspec magic is refused as well: `:(top)` and `:/` would read from the repository's
+// top level whatever the caller's cwd, and a caller's own `:(exclude)` would be applied
+// after every include and narrow the reach of the secret exclusions this page appends.
 func TestHistoryRefusesASecretPathspec(t *testing.T) {
 	dataDir, ws, _, _ := historyRepo(t)
-	for _, glob := range []string{".env", "config/.ssh/config", "**/.npmrc", "a,.netrc", ".env.example.bak"} {
+	for _, glob := range []string{
+		".env", "config/.ssh/config", "**/.npmrc", "a,.netrc", ".env.example.bak",
+		// a magic prefix names the path behind it; the secret check reads that path
+		":(icase).env", ":(glob)**/.env", "a,:(exclude).env",
+		// pathspec magic on its own is refused, secret or not
+		":(top)README.md", ":/README.md", ":!README.md", ":(glob)**/*.go",
+	} {
 		_, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
 			Mode: HistoryModeCommits, Query: "x", PathGlob: glob, Limit: 5,
 		})
 		if !IsInvalidInput(err) {
-			t.Errorf("path_glob=%q must be refused as a secret path, got %v", glob, err)
+			t.Errorf("path_glob=%q must be refused, got %v", glob, err)
 		}
+	}
+	// the exported Paths list is the same guard as PathGlob, not a second path
+	if _, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "x", Paths: []string{":(top).env"}, Limit: 5,
+	}); !IsInvalidInput(err) {
+		t.Errorf("a magic Paths entry must be refused, got %v", err)
 	}
 	// a template is not a secret path and is not refused
 	if _, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
@@ -661,5 +679,109 @@ func TestRunGitStreamFailsOnNonZeroExitAndBoundsStderr(t *testing.T) {
 	}
 	if len(stderr) == 0 {
 		t.Fatalf("a failing child must carry its diagnosis")
+	}
+}
+
+// A credential committed into an ordinary file is masked in a mode=diff patch, and the
+// page counts the redactions in degradations instead of hiding the edit. The hybrid lane
+// masks credential-shaped words in its snippets; before this, mode=diff was the one lane
+// that returned a committed token in clear.
+func TestHistoryDiffMasksACommittedCredential(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	// built at runtime so the shape never sits in the source as a literal
+	token := "ghp_" + strings.Repeat("A1b2C3d4", 5)
+	writeRepoFile(t, root, "src/config.go", "package src\n\nconst clientToken = \""+token+"\"\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "feat: wire the client")
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeDiff, Query: "wire the client", Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total == 0 {
+		t.Fatalf("the message search must find the commit: %+v", page)
+	}
+	sawMasked := false
+	for _, c := range page.Commits {
+		for _, line := range c.Diff {
+			if strings.Contains(line, token) {
+				t.Fatalf("a committed credential leaked in the patch: %q", line)
+			}
+			if strings.Contains(line, "[REDACTED:") {
+				sawMasked = true
+			}
+		}
+	}
+	if !sawMasked {
+		t.Fatalf("the patch must carry the redaction marker: %+v", page.Commits)
+	}
+	found := false
+	for _, d := range page.Degradations {
+		if strings.Contains(d, "credential-shaped") && strings.Contains(d, "masked") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the page must name the redaction count in degradations: %v", page.Degradations)
+	}
+}
+
+// Diff metadata is left alone: the secret-path rule governs names, and masking a path
+// would make a `diff --git` header disagree with the file list. Only hunk content is
+// masked — including an added line that itself starts with `+++ `, which a prefix table
+// would have mistaken for a header.
+func TestMaskPatchLinesLeavesMetadataAlone(t *testing.T) {
+	token := "ghp_" + strings.Repeat("Z9y8X7w6", 5)
+	lines := []string{
+		"diff --git a/" + token + ".txt b/" + token + ".txt",
+		"index 0000000..1111111 100644",
+		"--- a/" + token + ".txt",
+		"+++ b/" + token + ".txt",
+		"@@ -1 +1 @@",
+		"-old line",
+		"+" + token,
+		"+++ " + token,
+		"\\ No newline at end of file",
+	}
+	var redacted int
+	got := maskPatchLines(lines, &redacted)
+	for i := 0; i < 7; i++ {
+		if i == 6 {
+			if strings.Contains(got[i], token) || !strings.Contains(got[i], "[REDACTED:") {
+				t.Errorf("hunk content must be masked: %q", got[i])
+			}
+			continue
+		}
+		if got[i] != lines[i] {
+			t.Errorf("metadata line %d must be untouched: %q", i, got[i])
+		}
+	}
+	if strings.Contains(got[7], token) || !strings.Contains(got[7], "[REDACTED:") {
+		t.Errorf("an added line beginning with +++ must be masked as content: %q", got[7])
+	}
+	if got[5] != lines[5] {
+		t.Errorf("a clean hunk line must be returned unchanged: %q", got[5])
+	}
+	if redacted == 0 {
+		t.Errorf("the count must name the masked value(s)")
+	}
+}
+
+// Every history child is admitted through the helper-child pool: past the limit the call
+// answers an overload instead of starting an unaccounted Git process.
+func TestRunGitStreamTakesAHelperChildSlot(t *testing.T) {
+	_, _, root, _ := historyRepo(t)
+	saved := budget.Children
+	budget.Children = budget.NewChildLimit(1, 50*time.Millisecond)
+	defer func() { budget.Children = saved }()
+	release, err := budget.Children.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, _, _, err = runGitStream(context.Background(), root, []string{"log", "-n", "1"}, 4096)
+	if !errors.Is(err, budget.ErrOverloaded) {
+		t.Fatalf("a history child past the helper-child limit must be refused as overloaded, got %v", err)
 	}
 }

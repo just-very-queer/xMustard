@@ -18,6 +18,15 @@ package workspaceops
 // daemon's price for this answer and is recorded on the go_daemon line of the budget
 // ledger, not the rust service line. The page's own bytes are capped at
 // `HistoryMaxBytes` in total, so the answer never holds 50 per-commit patches.
+//
+// Admission and isolation. Every child is admitted through `budget.Children` (the same
+// helper-child slot ast-grep and the core bridge take) and runs as the leader of its own
+// process group, killed as a group when the call returns, so a Git child that spawns a
+// descendant (a pager it inherited from configuration, a hook Git should not run) cannot
+// outlive the answer or escape the daemon's process bound. `InvalidatingCommits` is
+// called once per stale memory path from `TaskSearch`, so it is admitted the same way:
+// N concurrent history pages queue on the same slot pool instead of running N x 51
+// unadmitted processes.
 
 import (
 	"bytes"
@@ -30,8 +39,10 @@ import (
 	"sync"
 	"time"
 
+	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/gitdiff"
 	"xmustard/api-go/internal/redact"
+	"xmustard/api-go/internal/rustcore"
 )
 
 // The history search's bounds. Each is enforced as the child streams, so the caps are
@@ -203,12 +214,31 @@ func (r HistoryRequest) validate() error {
 	return historyPathSpecsAreRepoRelative(r)
 }
 
-// historyPathSpecsAreRepoRelative refuses a pathspec that escapes the workspace or names
-// a secret path before Git sees it: an absolute path, a `..` step or a scheme would read
-// another tree, and a secret path is the one class of path a content pickaxe must never
-// be pointed at. It is a guard, not a tidy-up.
+// historyPathSpecsAreRepoRelative refuses a pathspec that escapes the workspace, names
+// a secret path or carries pathspec magic before Git sees it: an absolute path, a `..`
+// step or a scheme would read another tree, and a secret path is the one class of path a
+// content pickaxe must never be pointed at. It is a guard, not a tidy-up.
+//
+// Pathspec magic is refused outright. Git reads `:(top)` and `:/` as "match from the
+// repository's top level whatever the caller's cwd", and `:(glob)`, `:(icase)`,
+// `:(exclude)` and their short forms as declaring a pathspec rather than a path. A
+// caller's own `:(exclude)` would be applied after every include, so it can narrow the
+// reach of the secret exclusions this page appends (the exclusions stop matching a
+// removed pattern), and `:(top)` decouples the path from the root the caller validated.
+// Refusing the whole form is the only guard whose meaning does not depend on how Git
+// compiles the rest. The secret check below still strips a magic prefix first, so a
+// path that survives a future relaxation (or is constructed with magic inside it) is
+// checked as the path it names.
 func historyPathSpecsAreRepoRelative(r HistoryRequest) error {
 	for _, p := range historyPaths(r) {
+		// the secret check reads the path the magic applies to, so `:(icase).env` is
+		// refused as the secret path it names rather than only as unimplemented magic
+		if redact.IsSecretPath(stripPathspecMagic(p)) {
+			return fmt.Errorf("path %q is a secret path and is never searched: %w", p, ErrInvalidInput)
+		}
+		if strings.HasPrefix(p, ":") {
+			return fmt.Errorf("path %q uses Git pathspec magic, which is not accepted: %w", p, ErrInvalidInput)
+		}
 		if strings.HasPrefix(p, "/") || strings.Contains(p, "://") {
 			return fmt.Errorf("path %q must be repo-relative: %w", p, ErrInvalidInput)
 		}
@@ -217,11 +247,33 @@ func historyPathSpecsAreRepoRelative(r HistoryRequest) error {
 				return fmt.Errorf("path %q escapes the workspace: %w", p, ErrInvalidInput)
 			}
 		}
-		if redact.IsSecretPath(p) {
-			return fmt.Errorf("path %q is a secret path and is never searched: %w", p, ErrInvalidInput)
-		}
 	}
 	return nil
+}
+
+// stripPathspecMagic removes a leading Git pathspec magic prefix — the long form
+// `:(magic,...)` and the short forms `:/`, `:!`, `:^`, `::` — so the secret-path check
+// reads the path the magic applies to rather than the magic itself: `:(icase).env` names
+// `.env`, and a check on the raw string would not see it. A string with no magic is
+// returned unchanged; one this cannot parse (an unterminated long form) is returned
+// unchanged, and the caller refuses it as magic anyway.
+func stripPathspecMagic(p string) string {
+	rest, ok := strings.CutPrefix(p, ":")
+	if !ok {
+		return p
+	}
+	if inner, long := strings.CutPrefix(rest, "("); long {
+		if _, path, closed := strings.Cut(inner, ")"); closed {
+			return path
+		}
+		return p
+	}
+	// a short form is one magic character followed by the path; `::` carries none at
+	// all, and `:/` carries the top-level marker with an empty path
+	if rest == "" || rest == ":" {
+		return ""
+	}
+	return rest[1:]
 }
 
 // HistorySearch runs the bounded log and returns its page. The Git child streams under
@@ -289,7 +341,7 @@ func HistorySearch(ctx context.Context, dataDir, workspaceID string, req History
 				page.Truncated, page.Cut = true, "bytes"
 				break
 			}
-			files, patch, childClipped, lineCut, secrets, err := commitDiff(ctx, root, c.SHA)
+			files, patch, childClipped, lineCut, secrets, redacted, err := commitDiff(ctx, root, c.SHA)
 			if err != nil {
 				page.Degradations = append(page.Degradations, fmt.Sprintf(
 					"commit %s: its patch could not be read and is omitted", shortSHA(c.SHA)))
@@ -306,6 +358,11 @@ func HistorySearch(ctx context.Context, dataDir, workspaceID string, req History
 			if note := secretRefusalNote(secrets); note != "" && note != secretNote {
 				secretNote = note
 				page.Degradations = append(page.Degradations, note)
+			}
+			if redacted > 0 {
+				page.Degradations = append(page.Degradations, fmt.Sprintf(
+					"commit %s: %d credential-shaped %s in its patch %s masked",
+					shortSHA(c.SHA), redacted, plural(redacted, "value", "values"), plural(redacted, "was", "were")))
 			}
 			commit.Paths = files
 			commit.Diff, pageBytes = fitPatchToBudget(patch, pageBytes)
@@ -647,14 +704,25 @@ func commitFiles(ctx context.Context, root, sha string) ([]string, bool, bool, e
 // paths whose patch was withheld. A secret file's `diff --git` header and every hunk
 // line under it are dropped, and its path is left out of the file list: the patch of a
 // `.env` or a key file is never returned.
-func commitDiff(ctx context.Context, root, sha string) (files, lines []string, clipped, lineCut bool, secrets []string, err error) {
+//
+// The lines it does keep are masked before they leave: a token committed into an
+// ordinary source file (a `ghp_` in a fixture, an `AKIA` in a test) is exactly what
+// `chunks::mask_secret_words` masks on the hybrid lane's snippets and what the history
+// lane's secret-path rule does not reach, so `search mode=diff` would otherwise be the
+// one lane that returns committed credentials in clear. Each kept hunk line goes through
+// `redact.Default()` in `maskPatchLines` — deterministic, with no environment input — and
+// the count of redactions is returned so the page can say so in `degradations` instead of
+// hiding the edit. (`OutputRedactor` also knows the values of secret-named environment
+// variables, but a committed credential is the finding here, and masking a process's own
+// environment values would make the page depend on how the daemon was started.)
+func commitDiff(ctx context.Context, root, sha string) (files, lines []string, clipped, lineCut bool, secrets []string, redacted int, err error) {
 	// `-m --first-parent` prints a merge commit's patch against its first parent (a
 	// merge otherwise prints none), and `--no-renames` keeps one file per hunk.
 	args := []string{"show", "--no-color", "--no-ext-diff", "--no-textconv", "--format=", "-U0",
 		"-m", "--first-parent", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", sha}
 	out, clipped, stderr, err := runGitStream(ctx, root, args, historyPatchBytes)
 	if err != nil {
-		return nil, nil, false, false, nil, historyGitError("git show", err, stderr)
+		return nil, nil, false, false, nil, 0, historyGitError("git show", err, stderr)
 	}
 	var kept []string
 	withholding := false
@@ -686,7 +754,49 @@ func commitDiff(ctx context.Context, root, sha string) (files, lines []string, c
 		}
 		kept = append(kept, raw)
 	}
-	return files, kept, clipped, lineCut, secrets, nil
+	return files, maskPatchLines(kept, &redacted), clipped, lineCut, secrets, redacted, nil
+}
+
+// maskPatchLines runs every kept hunk line through the default redactor and counts the
+// values it replaced, so a committed credential in an ordinary file is masked on its way
+// out of `mode=diff`. It masks line by line so the count names values rather than lines;
+// a line that needs no redaction is returned as it came (the redactor returns its input
+// when it finds nothing, and the line is not copied).
+//
+// Only hunk content is touched. The `diff --git`, `index`, mode, rename and `---`/`+++`
+// lines name paths, which the secret-path rule already governs, and redacting a name
+// would make the header disagree with the file list. Whether a line is content is read
+// from the stream's own structure — a `diff --git` header starts a file, `@@` starts a
+// hunk, and past it a line beginning with `-`, `+`, ` ` or `\` is content — rather than
+// from its prefix alone, because a hunk can add a line that itself begins with `+++ `.
+func maskPatchLines(lines []string, count *int) []string {
+	if len(lines) == 0 {
+		return lines
+	}
+	r := redact.Default()
+	inHunk := false
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			inHunk = false
+		case strings.HasPrefix(line, "@@ "):
+			inHunk = true
+		}
+		if !inHunk || line == "" {
+			continue
+		}
+		switch line[0] {
+		case ' ', '+', '-', '\\':
+		default:
+			continue
+		}
+		masked, rep := r.String(line)
+		if rep.Count > 0 {
+			*count += rep.Count
+			lines[i] = masked
+		}
+	}
+	return lines
 }
 
 // diffHeaderPath reads the path from a `diff --git a/<path> b/<path>` header. With
@@ -741,10 +851,26 @@ func parseHistoryLog(out []byte, limit int) []HistoryCommit {
 // path is returned as UTF-8 rather than `\NNN`-quoted (the review flags keep quoting for
 // the attestation digests; these children never feed a digest).
 //
+// The child is admitted before it starts (one `budget.Children` slot, the same pool
+// ast-grep and the core bridge take; a refused or expired wait is returned as
+// `budget.ErrOverloaded`/the context's error, which the route answers as 503), and it
+// runs as the leader of its own process group: whatever it spawns (a pager or a hook a
+// repository's configuration would have run, though the policy pins those off, or a
+// subprocess of a future child) is killed with it when the call returns, and it is
+// tracked for shutdown like every other helper child. Without that, a descendant that
+// inherited stdout would keep `cmd.Wait` past `historyTimeout` (Go's `WaitDelay` closes
+// the pipes, but the descendant survives the answer and is invisible to the budget
+// gate).
+//
 // A non-zero exit is an error even when the child printed something: a child killed at
 // the timeout after streaming part of its output is a clipped child, not a complete
 // answer, and the caller states that rather than reporting a prefix as the page.
 func runGitStream(ctx context.Context, root string, args []string, cap int) ([]byte, bool, string, error) {
+	release, err := budget.Children.Acquire(ctx)
+	if err != nil {
+		return nil, false, "", err
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, historyTimeout)
 	defer cancel()
 	var buf bytes.Buffer
@@ -756,8 +882,22 @@ func runGitStream(ctx context.Context, root string, args []string, cap int) ([]b
 	cmd.Stdout = limited
 	var stderr bytes.Buffer
 	cmd.Stderr = &boundedWriter{buf: &stderr, max: 4 << 10}
-	if err := cmd.Run(); err != nil {
-		return buf.Bytes(), clipped, stderr.String(), fmt.Errorf("git %s: %w", args[0], err)
+	// the child is a process-group leader and cancellation kills the whole group.
+	// IsolateProcessTree needs a command built by exec.CommandContext (it replaces
+	// Cancel), which gitdiff.Command is.
+	rustcore.IsolateProcessTree(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, false, "", fmt.Errorf("git %s: %w", args[0], err)
+	}
+	noteGitSpawn()
+	untrack := rustcore.TrackChild(cmd)
+	runErr := cmd.Wait()
+	untrack()
+	// reap any descendant the child left in its group, on exit as on timeout: the
+	// owned tree ends with the call
+	rustcore.KillProcessTree(cmd)
+	if runErr != nil {
+		return buf.Bytes(), clipped, stderr.String(), fmt.Errorf("git %s: %w", args[0], runErr)
 	}
 	return buf.Bytes(), clipped, stderr.String(), nil
 }
