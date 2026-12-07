@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"xmustard/api-go/internal/runverdict"
 )
 
 // ExplainRunFailure produces a concise, grounded "why did this run fail" answer
@@ -19,16 +21,19 @@ import (
 // likely cause and where to look instead of re-reading the whole log.
 
 type FailureExplanation struct {
-	RunID           string   `json:"run_id"`
-	Failed          bool     `json:"failed"`
-	Status          string   `json:"status"`
-	ExitCode        *int     `json:"exit_code,omitempty"`
-	Signals         []string `json:"signals"`          // detected failure markers
-	ErrorLines      []string `json:"error_lines"`      // salient lines pulled from output
-	ImplicatedPaths []string `json:"implicated_paths"` // paths named in output that also changed
-	ChangedFiles    []string `json:"changed_files"`    // current working-tree changes
-	Summary         string   `json:"summary"`
-	GeneratedAt     string   `json:"generated_at"`
+	RunID  string `json:"run_id"`
+	Failed bool   `json:"failed"`
+	Status string `json:"status"`
+	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status and
+	// exit code. It is optional so a response from an older build still decodes.
+	VerdictV2       *runverdict.V2 `json:"verdict_v2,omitempty"`
+	ExitCode        *int           `json:"exit_code,omitempty"`
+	Signals         []string       `json:"signals"`          // detected failure markers
+	ErrorLines      []string       `json:"error_lines"`      // salient lines pulled from output
+	ImplicatedPaths []string       `json:"implicated_paths"` // paths named in output that also changed
+	ChangedFiles    []string       `json:"changed_files"`    // current working-tree changes
+	Summary         string         `json:"summary"`
+	GeneratedAt     string         `json:"generated_at"`
 
 	// Run-independent outcomes and the bounded read (WS-21; PAR-HAR-06, PAR-RT-11).
 	// Source is run (a platform run), command, evidence, log or capture.
@@ -89,9 +94,11 @@ func ExplainRunFailureCtx(ctx context.Context, dataDir, workspaceID, runID strin
 		}
 	}
 
+	verdict := platformRunVerdict(run)
 	exp := &FailureExplanation{
 		RunID:       runID,
 		Status:      run.Status,
+		VerdictV2:   &verdict,
 		ExitCode:    run.ExitCode,
 		Signals:     detectPatchIssues(run, output),
 		GeneratedAt: nowUTC(),

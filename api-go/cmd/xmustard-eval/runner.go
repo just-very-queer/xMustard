@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"xmustard/api-go/internal/runverdict"
 )
 
 // Run status values. Only "completed" runs enter the paired statistics; the others
@@ -348,17 +350,27 @@ type Isolation struct {
 
 // RunRecord is one line of runs.jsonl.
 type RunRecord struct {
-	Schema       string         `json:"schema"`
-	TaskID       string         `json:"task_id"`
-	TaskClass    string         `json:"task_class"`
-	Arm          string         `json:"arm"`
-	Rep          int            `json:"rep"`
-	Driver       string         `json:"driver"`
-	Fake         bool           `json:"fake,omitempty"`
-	Model        string         `json:"model,omitempty"`
-	RepoSHA      string         `json:"repo_sha,omitempty"`
-	Status       string         `json:"status"`
-	Reason       string         `json:"reason,omitempty"`
+	Schema    string `json:"schema"`
+	TaskID    string `json:"task_id"`
+	TaskClass string `json:"task_class"`
+	Arm       string `json:"arm"`
+	Rep       int    `json:"rep"`
+	Driver    string `json:"driver"`
+	Fake      bool   `json:"fake,omitempty"`
+	Model     string `json:"model,omitempty"`
+	RepoSHA   string `json:"repo_sha,omitempty"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+	// VerdictV2 is the canonical pipeline-run verdict (WS-N26), published beside the
+	// legacy status. Absent on a record written before the field existed; the report
+	// derives it then. It never changes status, exit_code or a denominator.
+	VerdictV2 *runverdict.V2 `json:"verdict_v2,omitempty"`
+	// UnreadableInputs names corpus inputs this run was meant to assess but could not
+	// read (an unreadable oracle source or reference patch). One of them makes the run
+	// incomplete. Empty on a run whose inputs were all readable.
+	UnreadableInputs []string `json:"unreadable_inputs,omitempty"`
+	// outDir is where the run's artifacts and logs live; it is not published.
+	outDir       string         `json:"-"`
 	Resolved     bool           `json:"resolved"`
 	PromptSHA256 string         `json:"prompt_sha256,omitempty"`
 	Client       *ClientExit    `json:"client,omitempty"`
@@ -502,7 +514,8 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 	defer ex.runsFile.Close()
 
 	type source struct {
-		repo, sha, err string
+		repo, sha string
+		err       error
 	}
 	repos := map[string]source{}
 	var tasks []*Task
@@ -515,7 +528,7 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 		repo, sha, err := prepareRepo(corpus, t, filepath.Join(workRoot, "repos"))
 		p := source{repo: repo, sha: sha}
 		if err != nil {
-			p.err = err.Error()
+			p.err = err
 		}
 		repos[t.ID] = p
 	}
@@ -532,11 +545,21 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 				}
 				p := repos[t.ID]
 				var rec RunRecord
-				if p.err != "" {
+				if p.err != nil {
 					rec = ex.baseRecord(t, arm, rep, p.sha)
-					rec.Status, rec.Reason = StatusError, "prepare repository: "+p.err
+					rec.Status, rec.Reason = StatusError, "prepare repository: "+p.err.Error()
+					if errors.Is(p.err, ErrUnreadableInput) {
+						// The input the run needed could not be read: classify it as an
+						// unreadable input, so the verdict is incomplete, not failed.
+						rec.UnreadableInputs = append(rec.UnreadableInputs, p.err.Error())
+					}
 				} else {
 					rec = ex.runOne(ctx, t, arm, rep, p.repo, p.sha)
+				}
+				v := classifyRun(&rec)
+				rec.VerdictV2 = &v
+				if rec.VerdictV2.InfraFailure == nil && rec.Status != StatusSkipped {
+					rec.VerdictV2.InfraFailure = classifyInfra(&rec)
 				}
 				if err := ex.appendRecord(rec); err != nil {
 					return nil, err
@@ -593,7 +616,7 @@ func (ex *executor) appendRecord(rec RunRecord) error {
 
 func (ex *executor) baseRecord(t *Task, arm Arm, rep int, sha string) RunRecord {
 	return RunRecord{Schema: RunSchema, TaskID: t.ID, TaskClass: t.Class, Arm: arm.Name, Rep: rep,
-		Driver: ex.cfg.Driver, Fake: ex.cfg.Fake, Model: ex.cfg.Model, RepoSHA: sha}
+		Driver: ex.cfg.Driver, Fake: ex.cfg.Fake, Model: ex.cfg.Model, RepoSHA: sha, outDir: ex.cfg.outDir}
 }
 
 func armDir(name string) string { return strings.ReplaceAll(name, ":", "-") }

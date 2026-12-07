@@ -17,6 +17,7 @@ import (
 
 	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/govstore"
+	"xmustard/api-go/internal/runverdict"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -516,3 +517,126 @@ func BenchmarkAnalyzedOutput(b *testing.B) {
 		analyzedOutput(text, int64(len(text)))
 	}
 }
+
+// A recorded outcome carries the canonical verdict beside its legacy status (WS-N26):
+// a passing command is clean, a failing one is failed, a timed-out one is failed, and
+// the exit code and the failure flag are unchanged.
+func TestRunOutcomeCarriesTheVerdict(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	one, zero := 1, 0
+	stubRunner(t, &rustcore.ManagedCommandResult{ExitCode: &one, StdoutExcerpt: "--- FAIL: TestThing (0.00s)\n"})
+	fail, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fail.VerdictV2 == nil || fail.VerdictV2.Verdict != runverdict.Failed || fail.Status != govstore.RunFailed || fail.ExitCode == nil || *fail.ExitCode != 1 {
+		t.Fatalf("failed outcome verdict = %+v", fail)
+	}
+	runCheckCommand = func(_ context.Context, dir string, timeout int, argv, env []string) (*rustcore.ManagedCommandResult, error) {
+		return &rustcore.ManagedCommandResult{ExitCode: &zero, Success: true, StdoutExcerpt: "ok"}, nil
+	}
+	pass, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./x"}, Permit: permitted, Actor: agent})
+	if err != nil || pass.VerdictV2 == nil || pass.VerdictV2.Verdict != runverdict.Clean || pass.Status != govstore.RunPassed {
+		t.Fatalf("passing outcome verdict = %+v, %v", pass, err)
+	}
+	// The stored row and the list summary carry it too.
+	list, err := ListRunOutcomes(context.Background(), dataDir, ws, false, 0)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	seen := map[string]string{}
+	for _, o := range list {
+		seen[o.Status] = o.VerdictV2
+	}
+	if seen[govstore.RunFailed] != string(runverdict.Failed) || seen[govstore.RunPassed] != string(runverdict.Clean) {
+		t.Fatalf("list verdicts = %v", seen)
+	}
+}
+
+// A timed-out command is failed, and its verdict never reads clean.
+func TestTimedOutOutcomeVerdictIsFailed(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	stubRunner(t, &rustcore.ManagedCommandResult{TimedOut: true, StdoutExcerpt: "partial\n"})
+	exp, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, TimeoutSeconds: 5, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.VerdictV2 == nil || exp.VerdictV2.Verdict != runverdict.Failed || exp.Status != govstore.RunTimedOut || !exp.TimedOut {
+		t.Fatalf("timeout verdict = %+v", exp)
+	}
+}
+
+// A pasted log's text classifies an infrastructure fault post-hoc: environment for an
+// OOM kill, ambiguous for a missing module, and no fault for a genuine test failure.
+func TestPastedLogClassifiesInfrastructurePostHoc(t *testing.T) {
+	cases := []struct{ log, tier, reason string }{
+		{"Killed\n", govstore.InfraTierEnvironment, "out_of_memory"},
+		{"Error: Cannot find module 'x'\n", govstore.InfraTierAmbiguous, "missing_module"},
+		{"--- FAIL: TestX (0.00s)\n    want 3, got 4\n", "", ""},
+	}
+	for _, c := range cases {
+		dataDir, ws, _ := seedOutcomeWorkspace(t)
+		exp, err := RecordFailureOutcome(context.Background(), dataDir, ws, FailureRequest{Log: c.log, Actor: agent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exp.VerdictV2 == nil || exp.VerdictV2.Verdict != runverdict.Failed {
+			t.Fatalf("%q: a pasted log records failed: %+v", c.log, exp)
+		}
+		gotTier, gotReason := "", ""
+		if exp.VerdictV2.InfraFailure != nil {
+			gotTier, gotReason = exp.VerdictV2.InfraFailure.Tier, exp.VerdictV2.InfraFailure.Reason
+		}
+		if gotTier != c.tier || gotReason != c.reason {
+			t.Fatalf("%q: infra = %q/%q, want %q/%q", c.log, gotTier, gotReason, c.tier, c.reason)
+		}
+	}
+}
+
+// An ambiguous infrastructure fault is never reported as environment on the read path.
+func TestAmbiguousInfraIsNeverEnvironment(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	exp, err := RecordFailureOutcome(context.Background(), dataDir, ws, FailureRequest{Log: "ModuleNotFoundError: no module named x\n", Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.VerdictV2 == nil || exp.VerdictV2.InfraFailure == nil || exp.VerdictV2.InfraFailure.IsEnvironment() {
+		t.Fatalf("ambiguous must not be environment: %+v", exp.VerdictV2)
+	}
+	// The stored read path agrees.
+	again, err := ExplainRunOutcome(context.Background(), dataDir, ws, exp.RunID)
+	if err != nil || again.VerdictV2 == nil || again.VerdictV2.InfraFailure == nil || again.VerdictV2.InfraFailure.Tier != govstore.InfraTierAmbiguous {
+		t.Fatalf("stored read = %+v, %v", again, err)
+	}
+}
+
+// The platform-run why_failed path publishes the canonical verdict too: a completed
+// run with output is clean, a failed run is failed, and a cancelled one is incomplete.
+func TestPlatformRunVerdict(t *testing.T) {
+	succeeded, one := "succeeded", 1
+	output := "/tmp/run-output.log"
+	cases := []struct {
+		status string
+		exit   *int
+		output string
+		err    *string
+		want   runverdict.Verdict
+	}{
+		{"completed", &zeroInt, output, nil, runverdict.Clean},
+		{"succeeded", &zeroInt, output, nil, runverdict.Clean},
+		{"completed", &one, output, nil, runverdict.Failed},
+		{"failed", &one, output, nil, runverdict.Failed},
+		{"completed", &zeroInt, "", nil, runverdict.Failed},
+		{"cancelled", nil, "", nil, runverdict.Incomplete},
+		{"queued", nil, "", nil, runverdict.Incomplete},
+		{"completed", &zeroInt, output, &succeeded, runverdict.Failed},
+	}
+	for _, c := range cases {
+		run := runRecord{RunID: "r1", Status: c.status, ExitCode: c.exit, OutputPath: c.output, Error: c.err}
+		if got := platformRunVerdict(&run); got.Verdict != c.want {
+			t.Errorf("%+v: verdict %q, want %q", c, got.Verdict, c.want)
+		}
+	}
+}
+
+var zeroInt = 0

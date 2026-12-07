@@ -41,6 +41,9 @@ var whyFailedTool = &Tool{
 	Annotations: Annotations{Title: "Explain a failure", Destructive: true},
 	Output: map[string]string{
 		"run_id": "string", "failed": "boolean", "status": "string", "summary": "string", "generated_at": "string",
+		// verdict_v2 is published in the result but not declared here: outputSchema is
+		// open, and declaring it would grow tools/list past its byte cap for a member a
+		// client discovers by reading the result.
 	},
 	MaxResultChars: boundedResultChars,
 	Build: func(a map[string]string) (string, string, string) {

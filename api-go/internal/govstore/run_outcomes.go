@@ -26,6 +26,22 @@ const (
 	RunFailed   = "failed"
 	RunTimedOut = "timed_out"
 
+	// The canonical pipeline-run verdict (WS-N26), stored beside the legacy status. It
+	// is derived by workspaceops and never replaces the status, the exit code or a
+	// denominator. VerdictUnclassified is the stored value of a row written before the
+	// column existed; a reader derives the verdict for it rather than reading it clean.
+	VerdictClean        = "clean"
+	VerdictIncomplete   = "incomplete"
+	VerdictFailed       = "failed"
+	VerdictUnclassified = ""
+
+	// Infrastructure-failure tiers (WS-N26). Environment cannot plausibly be caused by
+	// the change under test; ambiguous can, so an ambiguous fault is never reported as
+	// environment.
+	InfraTierEnvironment = "environment"
+	InfraTierAmbiguous   = "ambiguous"
+	InfraTierNone        = ""
+
 	// RunOutcomePrefix starts every run outcome id, so a run id names either a platform
 	// run or a run outcome without a lookup.
 	RunOutcomePrefix = "oc_"
@@ -34,6 +50,11 @@ const (
 var (
 	validRunSources  = set(RunSourceCommand, RunSourceEvidence, RunSourceLog, RunSourceCapture)
 	validRunStatuses = set(RunPassed, RunFailed, RunTimedOut)
+	// verdicts and tiers accepted from a writer. An empty verdict stores a row as
+	// unclassified, exactly as every row written before the column existed; a reader
+	// derives the verdict for such a row rather than reading it clean.
+	validRunVerdicts = set(VerdictUnclassified, VerdictClean, VerdictIncomplete, VerdictFailed)
+	validInfraTiers  = set(InfraTierNone, InfraTierEnvironment, InfraTierAmbiguous)
 )
 
 // Bounds on the stored text of one outcome.
@@ -45,12 +66,21 @@ const (
 
 // RunOutcome is one stored outcome.
 type RunOutcome struct {
-	ID             string          `json:"id"`
-	WorkspaceID    string          `json:"workspace_id"`
-	Source         string          `json:"source"`
-	SubjectKey     string          `json:"subject_key,omitempty"`
-	Status         string          `json:"status"`
-	Failed         bool            `json:"failed"`
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Source      string `json:"source"`
+	SubjectKey  string `json:"subject_key,omitempty"`
+	Status      string `json:"status"`
+	Failed      bool   `json:"failed"`
+	// VerdictV2 is the canonical pipeline-run verdict (WS-N26). "" on a row written
+	// before the column existed; a reader derives it for such a row. It never changes
+	// Status, ExitCode or a denominator.
+	VerdictV2 string `json:"verdict_v2,omitempty"`
+	// InfraReason and InfraTier are the optional post-hoc infrastructure classification,
+	// set together or not at all. The tier is environment or ambiguous; ambiguous is
+	// never reported as environment.
+	InfraReason    string          `json:"infra_reason,omitempty"`
+	InfraTier      string          `json:"infra_tier,omitempty"`
 	ExitCode       *int            `json:"exit_code,omitempty"`
 	Command        string          `json:"command,omitempty"`
 	Cwd            string          `json:"cwd,omitempty"`
@@ -72,11 +102,19 @@ type RunOutcome struct {
 // RunOutcomeInput records one outcome. SourceKey makes the write idempotent within a
 // workspace; SubjectKey, when set, resolves earlier open failures of the same subject.
 type RunOutcomeInput struct {
-	WorkspaceID    string
-	Source         string
-	SourceKey      string
-	SubjectKey     string
-	Status         string
+	WorkspaceID string
+	Source      string
+	SourceKey   string
+	SubjectKey  string
+	Status      string
+	// VerdictV2 is the optional canonical verdict: clean, incomplete or failed, or ""
+	// for an unclassified row (which a reader derives). It is stored beside the status
+	// and changes neither it nor the exit code.
+	VerdictV2 string
+	// InfraReason and InfraTier are the optional post-hoc classification; both or
+	// neither, and the tier must be environment or ambiguous.
+	InfraReason    string
+	InfraTier      string
 	ExitCode       *int
 	Command        string
 	Cwd            string
@@ -121,7 +159,16 @@ type RunOutcomeWriter interface {
 
 const runOutcomeColumns = `id, workspace_id, source, subject_key, status, failed, exit_code, command, cwd, tool,
 	evidence_handle, output_bytes, analyzed_bytes, output_sha256, analysis, tail, principal, session_id, head_sha,
-	created_at, resolved_by, coalesce(resolved_at, '')`
+	created_at, resolved_by, coalesce(resolved_at, ''), coalesce(verdict_v2, ''), infra_reason, infra_tier`
+
+// nullIfEmpty stores "" as SQL NULL, so an unclassified verdict is distinguishable
+// from the empty string a writer could not otherwise supply.
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
 
 func scanRunOutcome(row interface{ Scan(...any) error }) (RunOutcome, error) {
 	var o RunOutcome
@@ -129,7 +176,7 @@ func scanRunOutcome(row interface{ Scan(...any) error }) (RunOutcome, error) {
 	var analysis string
 	err := row.Scan(&o.ID, &o.WorkspaceID, &o.Source, &o.SubjectKey, &o.Status, &o.Failed, &exit, &o.Command, &o.Cwd,
 		&o.Tool, &o.EvidenceHandle, &o.OutputBytes, &o.AnalyzedBytes, &o.OutputSHA256, &analysis, &o.Tail, &o.Principal,
-		&o.SessionID, &o.HeadSHA, &o.CreatedAt, &o.ResolvedBy, &o.ResolvedAt)
+		&o.SessionID, &o.HeadSHA, &o.CreatedAt, &o.ResolvedBy, &o.ResolvedAt, &o.VerdictV2, &o.InfraReason, &o.InfraTier)
 	if err != nil {
 		return RunOutcome{}, err
 	}
@@ -201,6 +248,12 @@ func (in RunOutcomeInput) validate() error {
 		return fmt.Errorf("%w: run outcome source %q", ErrInvalid, in.Source)
 	case !validRunStatuses[in.Status]:
 		return fmt.Errorf("%w: run outcome status %q", ErrInvalid, in.Status)
+	case !validRunVerdicts[in.VerdictV2]:
+		return fmt.Errorf("%w: run outcome verdict_v2 %q (want clean, incomplete, failed or empty)", ErrInvalid, in.VerdictV2)
+	case !validInfraTiers[in.InfraTier]:
+		return fmt.Errorf("%w: run outcome infra tier %q", ErrInvalid, in.InfraTier)
+	case (in.InfraReason == "") != (in.InfraTier == ""):
+		return fmt.Errorf("%w: run outcome infra reason and tier are set together", ErrInvalid)
 	case strings.TrimSpace(in.SourceKey) == "" || len(in.SourceKey) > maxPathLen || len(in.SubjectKey) > maxPathLen:
 		return fmt.Errorf("%w: run outcome source or subject key", ErrInvalid)
 	case len(in.Command) > maxRunCommand || len(in.Cwd) > maxPathLen || len(in.Tool) > maxNameLen || len(in.EvidenceHandle) > maxNameLen:
@@ -235,11 +288,13 @@ func (t *txn) RecordRunOutcome(ctx context.Context, in RunOutcomeInput, actor Ac
 	id, now := newID(RunOutcomePrefix), t.nowText()
 	res, err := t.exec(ctx, `INSERT INTO run_outcomes (id, workspace_id, source, source_key, subject_key, status, failed,
 		exit_code, command, cwd, tool, evidence_handle, output_bytes, analyzed_bytes, output_sha256, analysis, tail,
-		principal, session_id, head_sha, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		principal, session_id, head_sha, created_at, verdict_v2, infra_reason, infra_tier)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (workspace_id, source_key) DO NOTHING`,
 		id, in.WorkspaceID, in.Source, in.SourceKey, in.SubjectKey, in.Status, boolInt(in.Status != RunPassed), exit,
 		in.Command, in.Cwd, in.Tool, in.EvidenceHandle, in.OutputBytes, in.AnalyzedBytes, in.OutputSHA256, analysis,
-		in.Tail, strings.TrimSpace(actor.Principal), actor.SessionID, actor.HeadSHA, now)
+		in.Tail, strings.TrimSpace(actor.Principal), actor.SessionID, actor.HeadSHA, now,
+		nullIfEmpty(in.VerdictV2), in.InfraReason, in.InfraTier)
 	if err != nil {
 		return RunOutcome{}, false, err
 	}

@@ -179,10 +179,15 @@ func IsRunOutcomeID(id string) bool { return strings.HasPrefix(id, govstore.RunO
 
 // RunOutcomeSummary is one row of the outcome list: the outcome without its analysis.
 type RunOutcomeSummary struct {
-	ID          string `json:"id"`
-	Source      string `json:"source"`
-	Status      string `json:"status"`
-	Failed      bool   `json:"failed"`
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Status string `json:"status"`
+	Failed bool   `json:"failed"`
+	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status.
+	VerdictV2 string `json:"verdict_v2,omitempty"`
+	// Infra failure classification, when one was recorded.
+	InfraReason string `json:"infra_reason,omitempty"`
+	InfraTier   string `json:"infra_tier,omitempty"`
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	Command     string `json:"command,omitempty"`
 	Tool        string `json:"tool,omitempty"`
@@ -211,6 +216,7 @@ func ListRunOutcomes(ctx context.Context, dataDir, workspaceID string, open bool
 	out := make([]RunOutcomeSummary, 0, len(recs))
 	for _, o := range recs {
 		out = append(out, RunOutcomeSummary{ID: o.ID, Source: o.Source, Status: o.Status, Failed: o.Failed,
+			VerdictV2: o.VerdictV2, InfraReason: o.InfraReason, InfraTier: o.InfraTier,
 			ExitCode: o.ExitCode, Command: o.Command, Tool: o.Tool, Principal: o.Principal, HeadSHA: o.HeadSHA,
 			RecordedAt: o.CreatedAt, ResolvedBy: o.ResolvedBy, ResolvedAt: o.ResolvedAt, OutputBytes: o.OutputBytes})
 	}
@@ -621,8 +627,9 @@ func explainOutcome(ctx context.Context, dataDir, workspaceID string, rec govsto
 		log.Printf("why_failed: outcome %s has an unreadable analysis: %v", rec.ID, err)
 	}
 	root := contextRoot(dataDir, workspaceID)
+	verdict := outcomeVerdict(rec)
 	exp := &FailureExplanation{
-		RunID: rec.ID, Failed: rec.Failed, Status: rec.Status, ExitCode: rec.ExitCode,
+		RunID: rec.ID, Failed: rec.Failed, Status: rec.Status, VerdictV2: &verdict, ExitCode: rec.ExitCode,
 		Signals: nonNil(a.Signals), ErrorLines: nonNil(a.ErrorLines), ChangedFiles: nonNil(changed),
 		GeneratedAt: nowUTC(), Source: rec.Source, Command: rec.Command, Cwd: rec.Cwd, TimedOut: a.TimedOut,
 		FailingTests: a.FailingTests, EvidenceHandle: rec.EvidenceHandle, RecordedAt: rec.CreatedAt,
@@ -693,6 +700,9 @@ func recentRunOutcomes(ctx context.Context, dataDir, workspaceID string) ([]govs
 
 // storeRunOutcome records out with its analysis, which it keeps typed until here.
 func storeRunOutcome(ctx context.Context, dataDir, workspaceID string, out *collectedOutput, actor govstore.Actor) (govstore.RunOutcome, bool, error) {
+	// The verdict is derived here, once, from the finalized status, exit code and
+	// analyzed output, and stored beside them (WS-N26).
+	classifiedOutcome(out)
 	analysis, err := json.Marshal(out.analysis)
 	if err != nil {
 		return govstore.RunOutcome{}, false, err

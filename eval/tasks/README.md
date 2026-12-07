@@ -52,7 +52,7 @@ The output directory must be new. It receives:
 | File | Content |
 | --- | --- |
 | `eval.json` | Manifest: corpus sha256, the sha256 of every oracle source and reference patch as loaded, the repository paths hidden alongside them, run config (peer env removed), client version, codex MCP servers, stack binary sha256s, host, the executor's own peak RSS, and `aborted` when the run stopped early |
-| `runs.jsonl` | One `xmustard.eval.run/v1` record per (task, arm, repetition), appended and fsynced as each run ends |
+| `runs.jsonl` | One `xmustard.eval.run/v1` record per (task, arm, repetition), appended and fsynced as each run ends. Each record carries `verdict_v2` (WS-N26): the canonical `clean|incomplete|failed` verdict beside the legacy `status`, plus an optional post-hoc `infra_failure{reason,tier}` (`environment` or `ambiguous`) read from the run's logs. The verdict never changes `status`, `exit_code` or the denominator |
 | `runs/<task>/<arm>/r<n>/` | `prompt.txt`, `transcript.jsonl` (client stdout), `client.stderr.log`, `diff.patch`, `setup-*.log`, `verify.log`, `oracle.log`, `rss.jsonl`, and for xMustard arms `stack/` (API logs and the run's data directory) |
 | `report.json`, `report.md` | The paired report. It is a pure function of `eval.json` and `runs.jsonl` |
 
@@ -436,15 +436,22 @@ authoritative.
 
 ## Report
 
-The report includes, per arm, the resolve rate by hidden oracle, visible-verify passes,
-medians of tokens, cost, wall time, churn and edit-localization recall, and xMustard RSS
-and agent RSS maxima. It also reports per-task and per-arm medians over repetitions,
+The report includes, per arm, the resolve rate by hidden oracle, the clean-run headline
+(`clean_resolved/clean`: only a run with a `clean` verdict can contribute a success),
+visible-verify passes, medians of tokens, cost, wall time, churn and edit-localization
+recall, and xMustard RSS and agent RSS maxima. It also reports per-task and per-arm medians over repetitions,
 resolve rate by task class, and memory-lifecycle aggregates. It flags governance
 violations (scope leakage, delivered pending memories, promotion errors) as warnings and
 names every run that did not complete, with its reason. It also warns about:
 - adversarial memories delivered without `injection_flags` (`INJECTION SAFETY`);
 - client errors;
 - runs without reported usage;
+- `VERDICT`: a run that is not clean (incomplete or failed). It is in the
+  `verdicts` tally and per arm `completed_but_not_clean`, and it is never in the
+  headline; the paired denominator is unaffected;
+- `INFRA`: a post-hoc infrastructure classification, environment and ambiguous reported
+  apart (`infra_failures`); an ambiguous fault is never aggregated as environment and
+  neither tier changes a denominator;
 - verify steps that changed the tree;
 - processes killed after escaping their group;
 - unpaired stale-memory harm;
@@ -490,6 +497,8 @@ and a budget, so an operator runs it:
    - runs without a final event or reported usage;
    - client errors;
    - a verify step that changed the tree;
+   - a `VERDICT` warning (a run that is not clean) or an `INFRA` warning (a post-hoc
+     infrastructure classification);
    - a baseline with an operator `xmustard` MCP server;
    - governance warnings;
    - `ABORTED`. Transcripts can contain repository content, so

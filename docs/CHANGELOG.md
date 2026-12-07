@@ -10,6 +10,17 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Canonical pipeline-run verdicts (WS-N26). Every recorded run outcome and every
+  `xmustard-eval` run carries a versioned `verdict_v2` — `clean`, `incomplete` or
+  `failed` — beside its legacy status, and an optional post-hoc
+  `infra_failure{reason,tier}` whose tier is `environment` or `ambiguous`. The verdict
+  is additive: it never replaces the status, the exit code or an evaluation
+  denominator, and only clean eval runs contribute the success headline. An ambiguous
+  infrastructure fault is reported separately and never aggregated as an environment
+  one. Outcomes store their verdict in `governance.db` (migration 6); a row written
+  before the column existed reads back derived, never clean-by-default. The
+  `why_failed` response and the outcome list publish it; the eval report gains
+  `verdicts`, `infra_failures`, a clean-run headline and a verdict per incomplete run.
 - The Cursor adapter (WS-40c, PAR-ADP-10, PAR-HAR-12). The daemon answers Cursor's
   four events — `sessionStart`, `preToolUse`, `postToolUse` and `preCompact` — in
   Cursor's own schema on `/api/hooks/cursor/<event>`, one gate row each. The command
