@@ -1319,6 +1319,8 @@ impl Serve {
             // as the Go supervisor starts the resident worker (rustcore.coreChildEnv):
             // one glibc arena on Linux, no effect elsewhere
             .env("MALLOC_ARENA_MAX", "1")
+            // and the fixed mmap threshold (rustcore.serveMmapThreshold), as production does
+            .env("MALLOC_MMAP_THRESHOLD_", "131072")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
