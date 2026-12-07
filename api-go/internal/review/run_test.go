@@ -150,6 +150,10 @@ func TestRunBoundsATransientFailure(t *testing.T) {
 	if got := (Policy{Attempts: 10}).withDefaults().Attempts; got != MaxChunkAttempts {
 		t.Fatalf("attempts clamped to %d, want %d", got, MaxChunkAttempts)
 	}
+	// Nor can a caller raise a wait past the documented 2 s bound.
+	if p := (Policy{Attempts: 3, Backoff: time.Hour, MaxBackoff: 2 * time.Hour}).withDefaults(); p.Backoff != MaxChunkBackoff || p.MaxBackoff != MaxChunkBackoff || p.backoffFor(1) != MaxChunkBackoff {
+		t.Fatalf("an oversized backoff: %+v, first wait %v", p, p.backoffFor(1))
+	}
 	// The backoff doubles between retries and stops at the cap.
 	p := Policy{Attempts: 4, Backoff: 100 * time.Millisecond, MaxBackoff: 300 * time.Millisecond}.withDefaults()
 	for retry, want := range map[int]time.Duration{1: 100 * time.Millisecond, 2: 200 * time.Millisecond, 3: 300 * time.Millisecond, 4: 300 * time.Millisecond} {

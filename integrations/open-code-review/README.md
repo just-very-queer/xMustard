@@ -29,11 +29,16 @@ approval or a verified memory. Keep the OCR run and its model/provider accountin
 line; xMustard receives only the permitted read-only MCP calls.
 
 For a large change, `xmustard-ops review plan <workspace_id> --base <base-ref>` (same
-`review` build) seals the change and partitions it at whole-file boundaries into
-deterministic chunks. It exists for a caller that wants the chunk plan, and runs no
-model itself: a chunk that fails transiently is retried once under a bounded backoff,
-a chunk that cannot fit is terminal and never retried, and the plan's verdict is
-complete only when every chunk succeeds.
+`review` build) seals the change and prints the chunk plan: it partitions the diff at
+whole-file boundaries into deterministic chunks and checks each against the per-chunk
+budget (`--chunk-bytes`, `--chunk-lines`). It runs no model and starts no reviewer
+of its own. A single diff section over the budget is reported `cannot_fit` and fails
+the run, and a change whose diff holds a part no chunk can carry is refused the same
+way, so a complete verdict means every chunk of the sealed change was in the plan.
+The retry classes apply to a step a caller passes to the workspaceops helper: there,
+a chunk that fails transiently (`ErrTransient`) is retried under the bounded policy,
+a chunk that cannot fit (`ErrCannotFit`) is terminal and never retried, and the run's
+verdict is complete only when every chunk succeeds.
 
 The authenticated MCP e2e in `scripts/e2e/mcp_concurrency.py` exercises eight independent
 Streamable HTTP clients against one API, verifies that a reader token can use the

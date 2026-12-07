@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -35,7 +37,7 @@ func TestReviewRunPlansTheSealedChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Change.DiffSHA256 != change.DiffSHA256 || first.Change.Head != change.Head || first.Label != ReviewEvidenceLabel || !first.Run.Complete() {
+	if first.Change.DiffSHA256 != change.DiffSHA256 || first.Change.Head != change.Head || first.Label != ReviewRunLabel || !first.Run.Complete() {
 		t.Fatalf("change %+v, label %q, verdict %q", first.Change, first.Label, first.Run.Verdict)
 	}
 	// One chunk per changed file, in diff order; the step sees each file's own chunk.
@@ -149,5 +151,72 @@ func TestReviewRunPolicyClamps(t *testing.T) {
 	}
 	if want := len(chunks) * review.MaxChunkAttempts; calls != want {
 		t.Fatalf("calls %d, want %d (%d chunks x %d attempts)", calls, want, len(chunks), review.MaxChunkAttempts)
+	}
+}
+
+// A seal failure keeps the class it already carries: invalid input (a typo'd or
+// option-shaped ref, an unknown workspace) and cancellation are never reported as the
+// retryable class, while a git failure is.
+func TestReviewRunKeepsInputAndWorldClassesApart(t *testing.T) {
+	dir, ws, _, _ := reviewRepo(t)
+	limits := ReviewChunkLimits{Bytes: 1, Lines: 1}
+	for name, err := range map[string]error{
+		"a typo'd ref":         PlanError(t, dir, ws, "main", "nope", limits),
+		"an option-shaped ref": PlanError(t, dir, ws, "main", "--force", limits),
+		"an unknown workspace": PlanError(t, dir, "wsMissing", "main", "HEAD", limits),
+	} {
+		if errors.Is(err, review.ErrTransient) || errors.Is(err, review.ErrCannotFit) {
+			t.Errorf("%s took a retryable class: %v", name, err)
+		}
+	}
+	if err := PlanError(t, dir, ws, "main", "nope", limits); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("a typo'd ref is not invalid input: %v", err)
+	}
+	if err := PlanError(t, dir, "wsMissing", "main", "HEAD", limits); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an unknown workspace: %v", err)
+	}
+	if err := PlanError(t, dir, ws, "main", "--force", limits); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("an option-shaped ref is not invalid input: %v", err)
+	}
+
+	// A git failure while sealing (a needed object is gone) is transient.
+	dir, ws, root, git := reviewRepo(t)
+	blob := git("rev-parse", "HEAD:a.go")
+	if err := os.Remove(filepath.Join(root, ".git", "objects", blob[:2], blob[2:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := PlanError(t, dir, ws, "main", "HEAD", limits); !errors.Is(err, review.ErrTransient) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("a git failure while sealing: %v", err)
+	}
+}
+
+// PlanError runs PlanReviewChunks and returns its (non-nil) error.
+func PlanError(t testing.TB, dir, ws, base, head string, limits ReviewChunkLimits) error {
+	t.Helper()
+	_, _, err := PlanReviewChunks(context.Background(), dir, ws, base, head, limits)
+	if err == nil {
+		t.Fatalf("%s..%s: no error", base, head)
+	}
+	return err
+}
+
+// A part of the diff no chunk can carry (a section whose path cannot be read, or text
+// before the first section) fails the plan as cannot-fit, so a complete verdict never
+// hides an unreviewed part of the change. A clean diff partitions as before.
+func TestReviewRunRefusesADiffPartNoChunkCarries(t *testing.T) {
+	// SplitDiff cannot read this section: it has no ---/+++ lines (a binary change),
+	// and its header's two names differ, so headerPath gives nothing back.
+	dropped := "diff --git a/odd path b/other path\nindex 0000000..1234567\n" +
+		"Binary files a/odd path and b/other path differ\n"
+	if _, err := partitionReviewDiff(dropped, review.Limits{Bytes: 1, Lines: 1}); !errors.Is(err, review.ErrCannotFit) {
+		t.Fatalf("a dropped section: %v", err)
+	}
+	if _, err := partitionReviewDiff("leading text\n"+dropped, review.Limits{Bytes: 1, Lines: 1}); !errors.Is(err, review.ErrCannotFit) {
+		t.Fatalf("a preamble: %v", err)
+	}
+	clean := "diff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-a\n+b\n"
+	chunks, err := partitionReviewDiff(clean, review.Limits{Bytes: 1, Lines: 1})
+	if err != nil || len(chunks) != 1 || !slices.Equal(chunks[0].Paths, []string{"x.go"}) {
+		t.Fatalf("a clean diff: %+v, %v", chunks, err)
 	}
 }

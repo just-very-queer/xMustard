@@ -67,8 +67,11 @@ option. It ships no NOTICE file and is a dependency of signal-hook, not a transl
 Design references (ideas only; no code, text or tests are copied from them):
 
   pr-agent (https://github.com/qodo-ai/pr-agent), licensed under the MIT License.
-  Its FallbackEligibleError — separating a chunk that "won't fit" from one that
-  failed — informed the proposed deterministic chunk retry (WS-N11). The design is
+  Its FallbackEligibleError — a model-specific fit or output failure that another
+  model may resolve — is the design reference for naming an explicit
+  fallback-eligible chunk class in the implemented deterministic chunk retry
+  (WS-N11). xMustard departs from it: a chunk that cannot fit the review budget is
+  terminal and never retried, and only a transient failure is. The design is
   expressed independently in api-go/internal/review/run.go; no code, text, prompts
   or fixtures are copied, and pr-agent is not an xMustard runtime dependency.
 

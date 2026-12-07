@@ -191,11 +191,14 @@ func (p Policy) withDefaults() Policy {
 	if p.Backoff <= 0 {
 		p.Backoff = DefaultChunkBackoff
 	}
-	if p.MaxBackoff <= 0 {
-		p.MaxBackoff = MaxChunkBackoff
+	// The cap holds from above whatever the caller passes, so no retry waits longer
+	// than MaxChunkBackoff ("doubling backoff bounded at 2 s" is the contract).
+	if p.Backoff > MaxChunkBackoff {
+		p.Backoff = MaxChunkBackoff
 	}
-	if p.MaxBackoff < p.Backoff {
-		p.MaxBackoff = p.Backoff
+	// Both bounds are clamped from above, so MaxBackoff >= Backoff holds after this.
+	if p.MaxBackoff <= 0 || p.MaxBackoff > MaxChunkBackoff {
+		p.MaxBackoff = MaxChunkBackoff
 	}
 	return p
 }

@@ -19,8 +19,23 @@ const gitHeader = "diff --git "
 // C-quoted name is decoded and the tab git adds after a name with a space is dropped. A
 // file without those lines (binary, mode or submodule only) takes its path from the
 // diff --git line; one whose path cannot be read there is left out, since it has no
-// hunk to anchor in either.
+// hunk to anchor in either. SplitDiffReport also names what was left out.
 func SplitDiff(text string) []Section {
+	return SplitDiffReport(text).Sections
+}
+
+// DiffSplit is a diff's parsed sections and the text no section covers: Preamble is the
+// bytes before the first "diff --git" line, and Unparsed holds the header line of each
+// section whose path could not be read from it.
+type DiffSplit struct {
+	Sections []Section
+	Preamble int
+	Unparsed []string
+}
+
+// SplitDiffReport splits a diff like SplitDiff and reports the parts no section covers,
+// so a caller can require that every byte of a change was placed in a section.
+func SplitDiffReport(text string) DiffSplit {
 	var starts []int
 	for off := 0; off < len(text); {
 		if strings.HasPrefix(text[off:], gitHeader) {
@@ -32,15 +47,23 @@ func SplitDiff(text string) []Section {
 		}
 		off += nl + 1
 	}
-	var out []Section
+	var out DiffSplit
+	if len(starts) == 0 {
+		out.Preamble = len(text)
+		return out
+	}
+	out.Preamble = starts[0]
 	for i, s := range starts {
 		end := len(text)
 		if i+1 < len(starts) {
 			end = starts[i+1]
 		}
 		if sec, ok := parseSection(text[s:end]); ok {
-			out = append(out, sec)
+			out.Sections = append(out.Sections, sec)
+			continue
 		}
+		header, _, _ := strings.Cut(text[s:end], "\n")
+		out.Unparsed = append(out.Unparsed, strings.TrimSuffix(header, "\r"))
 	}
 	return out
 }

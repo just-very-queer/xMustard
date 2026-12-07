@@ -768,9 +768,11 @@ themselves (`xmustard-ops review record|show|triage`) exist only in builds with 
 `confirm` corroborates. Secrets are redacted from a finding's text, quoted code and
 notes before it is stored. A review record is evidence; it never approves a change.
 The review-run orchestrator (`xmustard-ops review plan`, WS-N11) also exists only under
-the tag: it reads the change through the hardened diff policy and runs no model, no
-network and no child process, so its partition and retry classes add no new data path
-and no new process.
+the tag: it reads the change through the hardened diff policy and adds no model call and
+no network. It adds no process beyond the hardened git calls that `review approve` and
+`review anchor` already make (`git rev-parse`, `git merge-base`, `git diff`, each under
+the gitdiff policy with a bounded timeout); the partition and the retry loop itself
+start nothing.
 
 **MCP elicitation.** A governed-memory write made under a human approver's token
 through the MCP bridge is held with `human_presence_required`, together with the text
