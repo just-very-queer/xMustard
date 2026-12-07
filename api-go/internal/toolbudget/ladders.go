@@ -179,7 +179,61 @@ var searchLadders = []*Ladder{
 		},
 		More: "next_cursor continues; a narrower path_glob or a smaller max_bytes scans less",
 	},
+	historyLadder(),
+	taskLadder(),
 	fallback,
+}
+
+// historyLadder reduces a search mode=commits|diff page (WS-52): each commit keeps its
+// sha and subject first, then its file list and patch lines go, then the page keeps fewer
+// commits, then the count. A CLIPPED page is a signal, not a list, so it survives every
+// rung as `truncated`.
+func historyLadder() *Ladder {
+	return &Ladder{
+		Shape:   "commits|diff (commits)",
+		Match:   "commits",
+		Lists:   []List{{Member: "commits", GroupBy: "mode"}},
+		Signals: []string{"truncated", "degradations"},
+		Rungs: []Rung{
+			{Name: "no_diff", List: "commits", Drop: []string{"diff"},
+				Doc: "each commit keeps its files; the patch lines go (mode=diff)"},
+			signalCounts,
+			signalFlags,
+			{Name: "brief", List: "commits", Drop: []string{"paths"},
+				Doc: "commits lose their file list; sha, subject, author and date stay"},
+			{Name: "trimmed", Op: opFit, List: "commits",
+				Doc: "fewer commits, newest first; a smaller limit asks for fewer"},
+			{Name: "counts", Op: opCount, List: "commits", Doc: "commits become commits_by_mode"},
+			{Name: "total", Op: opTotal, List: "commits", Doc: "only total remains"},
+		},
+		More: "a smaller limit or a narrower path_glob asks for fewer commits; max_chars up to 65536",
+	}
+}
+
+// taskLadder reduces a task-shaped page (WS-52): each range keeps its path, lines and
+// why first, then its attached memories and lanes go, then the page keeps fewer ranges,
+// then the count. `decomposition` is a signal, so the task's own words survive every
+// rung as counts.
+func taskLadder() *Ladder {
+	return &Ladder{
+		Shape:   "task (ranges)",
+		Match:   "ranges",
+		Lists:   []List{{Member: "ranges", GroupBy: "kind"}},
+		Signals: []string{"decomposition", "degradations"},
+		Rungs: []Rung{
+			{Name: "no_memories", List: "ranges", Drop: []string{"memories"},
+				Doc: "each range keeps its why; the attached memories (and their invalidating commits) go"},
+			signalCounts,
+			signalFlags,
+			{Name: "brief", List: "ranges", Drop: []string{"lanes"},
+				Doc: "ranges lose their lane list; the why still names it"},
+			{Name: "trimmed", Op: opFit, List: "ranges",
+				Doc: "fewer ranges, identifier lane first; a smaller limit asks for fewer"},
+			{Name: "counts", Op: opCount, List: "ranges", Doc: "ranges become ranges_by_kind"},
+			{Name: "total", Op: opTotal, List: "ranges", Doc: "only total and omitted remain"},
+		},
+		More: "a smaller limit asks for fewer ranges; max_chars up to 65536",
+	}
 }
 
 var explainLadders = []*Ladder{

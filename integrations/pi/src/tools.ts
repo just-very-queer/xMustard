@@ -407,11 +407,11 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 	{
 		name: "search",
 		description:
-			"Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
+			"Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
 		args: [
 			workspaceArg,
 			{ name: "q", type: "string", required: true, desc: "the query" },
-			{ name: "mode", type: "string", enum: ["hybrid", "text", "exact", "regex", "pattern", "symbol", "intent"], desc: "see DocsURI" },
+			{ name: "mode", type: "string", enum: ["hybrid", "text", "exact", "regex", "pattern", "symbol", "intent", "commits", "diff", "task"], desc: "see DocsURI" },
 			{ name: "lang", type: "string", maxLength: 256, desc: "pattern: ast-grep hint; else a filter" },
 			{ name: "seed", type: "string", desc: "proximity seed" },
 			{ name: "limit", type: "integer", minimum: 1, maximum: 50, desc: "max hits" },
@@ -430,6 +430,12 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "max_lines", type: "integer", minimum: 1, maximum: 200, desc: "exact/regex: spans to report" },
 			{ name: "max_bytes", type: "integer", minimum: 1, maximum: 4194304, desc: "exact/regex: bytes to scan" },
 			{ name: "timeout_ms", type: "integer", minimum: 1, maximum: 2000, desc: "exact/regex: time budget" },
+			// WS-52: the history search's filters and a revision read
+			{ name: "pickaxe", type: "string", enum: ["message", "string", "regex"] },
+			{ name: "author", type: "string", maxLength: 256 },
+			{ name: "since", type: "string", maxLength: 64 },
+			{ name: "until", type: "string", maxLength: 64 },
+			{ name: "rev", type: "string", maxLength: 256 },
 		],
 		build: (a) => ({
 			method: "GET",
@@ -453,6 +459,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "depth", type: "integer", minimum: 0, maximum: 3, desc: "outline child levels" },
 			{ name: "chain_depth", type: "integer", minimum: 0, maximum: 3, desc: "symbol=: extra edge layers" },
 			{ name: "include_content", type: "boolean", desc: "symbol=: add its body" },
+			{ name: "rev", type: "string", maxLength: 256 },
 			maxCharsArg(EXPLAIN_DEFAULT_MAX_CHARS),
 			...pagingArgs,
 		],

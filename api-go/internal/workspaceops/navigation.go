@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"xmustard/api-go/internal/gitdiff"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -152,6 +153,11 @@ type ExplainRequest struct {
 	// ChainDepth adds layers past a symbol's direct edges.
 	ChainDepth     int
 	IncludeContent bool
+	// Rev reads the path at a commit through Git's object database (WS-52), never the
+	// working tree. Empty is the working tree. A rev= answer is a file read only: the
+	// outline, cluster, symbol context and attached memory need the index, which
+	// describes the working tree.
+	Rev string
 	// Caller is the principal asking, for the memory a symbol's context attaches.
 	Caller string
 }
@@ -176,6 +182,12 @@ func ExplainCtx(ctx context.Context, dataDir, workspaceID string, req ExplainReq
 			return nil, err
 		}
 	}
+	if req.Rev != "" {
+		if req.Path == "" {
+			return nil, fmt.Errorf("rev= takes path=, not symbol= or uid=: %w", ErrInvalidInput)
+		}
+		return explainAtRevision(ctx, dataDir, workspaceID, req)
+	}
 	if req.Path == "" {
 		return explainSymbol(ctx, dataDir, workspaceID, req)
 	}
@@ -195,6 +207,40 @@ func ExplainCtx(ctx context.Context, dataDir, workspaceID string, req ExplainReq
 		return overviewOf(ctx, root, workspaceID, rel, depthOr(req.Depth, 0))
 	}
 	return explainFile(ctx, dataDir, workspaceID, req.Caller, root, rel, depthOr(req.Depth, 1))
+}
+
+// explainAtRevision reads the path at a commit through Git's object database (WS-52):
+// its role, line count and declaration names, plus the revision and commit it read. It
+// reads no outline, cluster or symbol context, because those need the index, which
+// describes the working tree, and it says so.
+func explainAtRevision(ctx context.Context, dataDir, workspaceID string, req ExplainRequest) (json.RawMessage, error) {
+	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := ConfineWorkspacePath(root, req.Path)
+	if err != nil {
+		return nil, err
+	}
+	if err := gitdiff.CheckRef(req.Rev); err != nil {
+		return nil, fmt.Errorf("rev %q: %w", req.Rev, ErrInvalidInput)
+	}
+	out, err := rustcore.ExplainPathRevision(ctx, workspaceID, root, rel, req.Rev)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	var res map[string]json.RawMessage
+	if json.Unmarshal(body, &res) != nil {
+		return body, nil
+	}
+	res["degradations"], _ = json.Marshal([]string{
+		"a rev= explain reads the file at the revision; its outline, cluster and symbol context need the index, which describes the working tree",
+	})
+	return json.Marshal(res)
 }
 
 func depthOr(depth, fallback int) int {
@@ -378,7 +424,7 @@ var explainCursors = cursorCodec{kind: "e1", fields: 1, maxLen: maxSearchCursorL
 // explainRanking names the list an explain cursor pages: the workspace and every
 // argument that selects or shapes it.
 func explainRanking(workspaceID string, q url.Values) []byte {
-	b, _ := json.Marshal([]string{workspaceID, q.Get("path"), q.Get("symbol"), q.Get("uid"), q.Get("depth")})
+	b, _ := json.Marshal([]string{workspaceID, q.Get("path"), q.Get("symbol"), q.Get("uid"), q.Get("rev"), q.Get("depth")})
 	return b
 }
 
@@ -502,7 +548,7 @@ func ParseSymbolSearch(q url.Values, limit int) (SymbolSearchRequest, error) {
 
 // ParseExplain reads explain's arguments, rejecting malformed ones.
 func ParseExplain(q url.Values, caller string) (ExplainRequest, error) {
-	req := ExplainRequest{Path: q.Get("path"), Symbol: q.Get("symbol"), UID: q.Get("uid"), Depth: -1, Caller: caller}
+	req := ExplainRequest{Path: q.Get("path"), Symbol: q.Get("symbol"), UID: q.Get("uid"), Rev: q.Get("rev"), Depth: -1, Caller: caller}
 	var err error
 	if q.Has("depth") {
 		if req.Depth, err = intParam(q, "depth"); err != nil {

@@ -66,6 +66,7 @@ pub mod reader;
 pub mod refresh_queue;
 pub mod rerank;
 pub mod resolve;
+pub mod revision;
 pub mod scan;
 pub mod schema;
 pub mod trace;

@@ -5,11 +5,14 @@ import "xmustard/api-go/internal/workspaceops"
 // maxSearchLimit bounds the hits one search returns.
 const maxSearchLimit = 50
 
+// maxRevArg bounds a revision argument (gitdiff.MaxRefLen).
+const maxRevArg = 256
+
 // searchQueryArgs are the search arguments that travel as query parameters under
 // their own names.
 var searchQueryArgs = []string{"q", "mode", "lang", "seed", "limit", "cursor", "path_glob",
 	"kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes",
-	"timeout_ms"}
+	"timeout_ms", "rev", "pickaxe", "author", "since", "until"}
 
 var searchTool = &Tool{
 	Name: "search",
@@ -26,11 +29,13 @@ var searchTool = &Tool{
 	// "exact/regex (spans)", "symbol: name path", "snippets"), which the `mode` enum's own
 	// values and `xmustard://docs/tools` already carry; `Doc` is not rendered in
 	// tools/list, so moving text there costs nothing there.
-	Description: "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
+	Description: "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
 	Args: []Arg{
 		workspaceArg,
 		{Name: "q", Type: typeString, Required: true, Desc: "the query"},
-		{Name: "mode", Type: typeString, Enum: []string{"hybrid", "text", "exact", "regex", "pattern", "symbol", "intent"}, Desc: "see DocsURI"},
+		// The history modes (commits, diff) and task decomposition (WS-52) are part of
+		// the closed set, so the lean enum names them; their arguments are Advanced.
+		{Name: "mode", Type: typeString, Enum: []string{"hybrid", "text", "exact", "regex", "pattern", "symbol", "intent", "commits", "diff", "task"}, Desc: "see DocsURI"},
 		{Name: "lang", Type: typeString, MaxLen: 256, Desc: "pattern: ast-grep hint; else a filter"},
 		{Name: "seed", Type: typeString, Desc: "proximity seed"},
 		{Name: "limit", Type: typeInteger, Min: 1, Max: maxSearchLimit, Desc: "max hits"},
@@ -49,8 +54,16 @@ var searchTool = &Tool{
 		{Name: "max_lines", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanMaxLines, Desc: "exact/regex: spans to report"},
 		{Name: "max_bytes", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanMaxBytes, Desc: "exact/regex: bytes to scan"},
 		{Name: "timeout_ms", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanTimeoutMS, Desc: "exact/regex: time budget"},
+		// History search (WS-52): mode=commits|diff answers one bounded git log, and
+		// rev= reads a committed tree. Both are Advanced (documented at DocsURI), so the
+		// lean schema's byte cap does not move.
+		{Name: "pickaxe", Type: typeString, Enum: []string{"message", "string", "regex"}},
+		{Name: "author", Type: typeString, MaxLen: workspaceops.HistoryMaxAuthorLen},
+		{Name: "since", Type: typeString, MaxLen: workspaceops.HistoryMaxDateLen},
+		{Name: "until", Type: typeString, MaxLen: workspaceops.HistoryMaxDateLen},
+		{Name: "rev", Type: typeString, MaxLen: maxRevArg},
 	}, budgetArgs("search")...),
-	Doc: modesDoc + "\n" + symbolSearchDoc + "\n" + scanSearchDoc + "\n" + budgetSpec("search").Markdown(),
+	Doc: modesDoc + "\n" + symbolSearchDoc + "\n" + scanSearchDoc + "\n" + historySearchDoc + "\n" + taskSearchDoc + "\n" + budgetSpec("search").Markdown(),
 	// Claude Code drops a tool argument named exactly "query" (see recall).
 	Aliases:     map[string]string{"query": "q"},
 	Annotations: Annotations{Title: "Search code", ReadOnly: true},
@@ -101,6 +114,24 @@ const scanSearchDoc = "### mode=exact|regex\n\n`q` is matched against the workin
 	"lines, and `^`/`$` anchor the file unless `(?m)` is set. When a cap stops the scan inside a file, every listed " +
 	"span is still the whole file's own, and `degradations` names that file and the byte from which its " +
 	"occurrences are not listed."
+
+// historySearchDoc documents search mode=commits|diff (WS-52, PAR-RET-08).
+const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over the workspace: `commits` lists commits whose message " +
+	"matches (`pickaxe=message`, the default: `--grep`) or whose change matches (`pickaxe=string` for `-S`, `regex` for `-G`); " +
+	"`diff` lists commits' patches. `path_glob` (comma-separated paths) scopes the log, `author`, `since`, `until` and `rev` " +
+	"narrow it, and `limit` is the most commits (at most 50). Each commit carries its `sha`, `subject`, `author` and `date`, " +
+	"its `paths`, and for `diff` up to 400 patch lines. The child runs under the hardened diff policy (no hooks, no " +
+	"fsmonitor, no repository configuration, `GIT_*` and `XMUSTARD_*` scrubbed) with a 4 MiB output cap; a page clipped by " +
+	"it sets `truncated` and names the cap in `degradations`. A stale memory attaches the commits that touched its path " +
+	"the same way.\n"
+
+// taskSearchDoc documents search mode=task (WS-52, PAR-RET-07).
+const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes deterministically (no model) into `identifiers` " +
+	"(declaration-shaped names), `paths` (path-shaped tokens a file answers) and `concepts` (the rest, stop words dropped), " +
+	"under `decomposition`. At most `limit` (default 5, at most 10) `ranges` answer, each with `kind` (symbol or file), " +
+	"`path`, `lines`, and a `why` naming its lane (`identifier`, `path`, `concept`) and the matched words, plus the served " +
+	"`memories` that name its path. An identifier's own symbol outranks a concept's rank, so a task naming three functions " +
+	"yields three ranges even when a common word ranks higher. mode=task takes no `rev=`: the index describes the working tree.\n"
 
 // modesDoc carries what search's lean schema no longer has room for (WS-59c): the
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean

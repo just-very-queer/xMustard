@@ -8,7 +8,7 @@ const maxPathArg = 4096
 
 // explainQueryArgs are the explain arguments that travel as query parameters under
 // their own names.
-var explainQueryArgs = []string{"path", "symbol", "uid", "depth", "chain_depth", "include_content"}
+var explainQueryArgs = []string{"path", "symbol", "uid", "depth", "chain_depth", "include_content", "rev"}
 
 var explainTool = &Tool{
 	Name:        "explain",
@@ -25,6 +25,8 @@ var explainTool = &Tool{
 		{Name: "depth", Type: typeInteger, Min: 0, Max: workspaceops.NavMaxDepth, Desc: "outline child levels"},
 		{Name: "chain_depth", Type: typeInteger, Min: 0, Max: workspaceops.NavMaxChainDepth, Desc: "symbol=: extra edge layers"},
 		{Name: "include_content", Type: typeBoolean, Desc: "symbol=: add its body"},
+		// A revision read (WS-52): the file at a commit, through Git's object database.
+		{Name: "rev", Type: typeString, MaxLen: maxRevArg},
 	}, budgetArgs("explain")...),
 	Doc:         explainDoc + "\n" + budgetSpec("explain").Markdown(),
 	PathArg:     "path",

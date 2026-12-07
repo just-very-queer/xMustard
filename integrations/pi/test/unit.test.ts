@@ -122,7 +122,7 @@ describe("tool specs mirror the MCP server", () => {
 			properties: {
 				workspace_id: { type: "string", description: "workspace id; auto-resolved if omitted" },
 				q: { type: "string", description: "the query" },
-				mode: { type: "string", description: "see DocsURI", enum: ["hybrid", "text", "exact", "regex", "pattern", "symbol", "intent"] },
+				mode: { type: "string", description: "see DocsURI", enum: ["hybrid", "text", "exact", "regex", "pattern", "symbol", "intent", "commits", "diff", "task"] },
 				lang: { type: "string", description: "pattern: ast-grep hint; else a filter", maxLength: 256 },
 				seed: { type: "string", description: "proximity seed" },
 				limit: { type: "integer", description: "max hits", minimum: 1, maximum: 50 },
@@ -223,7 +223,7 @@ describe("tool specs mirror the MCP server", () => {
 	});
 	test("explain's Advanced arguments are sendable, with its paging", () => {
 		const full = toJsonSchema(spec("explain"), "full") as { properties: Record<string, Record<string, unknown>> };
-		for (const name of ["symbol", "uid", "depth", "chain_depth", "include_content", "max_chars", "limit", "cursor"]) {
+		for (const name of ["symbol", "uid", "depth", "chain_depth", "include_content", "rev", "max_chars", "limit", "cursor"]) {
 			assert.ok(name in full.properties, `explain is missing Advanced argument ${name}`);
 		}
 		assert.equal(full.properties.symbol.maxLength, 4096);

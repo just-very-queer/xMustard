@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -40,10 +42,21 @@ func search(w http.ResponseWriter, r *http.Request) {
 	limit := queryInt(r, "limit", workspaceops.DefaultSearchLimit)
 	dd, ws := dataDir(), r.PathValue("workspace_id")
 	var result json.RawMessage
-	// `pattern` and `symbol` answer from their own surfaces, so they are dispatched
-	// first. The lexical modes share one request. A mode the tool does not advertise is
-	// bad input, not the hybrid by default.
+	// `pattern` and `symbol` answer from their own surfaces, and `commits`/`diff` and
+	// `task` from their own, so they are dispatched first. The lexical modes share one
+	// request. A mode the tool does not advertise is bad input, not the hybrid by
+	// default.
 	switch mode := q.Get("mode"); {
+	case workspaceops.IsHistoryMode(mode):
+		// bounded commit/diff history (WS-52): one git log under the diff policy
+		result, err = historySearch(r.Context(), dd, ws, q, mode)
+	case mode == "task":
+		// deterministic task-shaped retrieval (WS-52): identifiers, path hints,
+		// concepts and the memories that name paths, at most `limit` ranges
+		var ans *workspaceops.TaskAnswer
+		if ans, err = workspaceops.TaskSearch(r.Context(), dd, ws, query, limit, q.Get("rev")); err == nil {
+			result, err = json.Marshal(ans)
+		}
 	case mode == "symbol":
 		// name-path lookup over the code index (WS-36): q is a name path.
 		var req workspaceops.SymbolSearchRequest
@@ -97,11 +110,49 @@ func search(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err = workspaceops.WorkspaceSearchPage(r.Context(), dd, ws, workspaceops.SearchRequest{
 			Query: query, Seed: q.Get("seed"), PathGlob: q.Get("path_glob"), Lang: q.Get("lang"),
-			Mode: q.Get("mode"), Cursor: q.Get("cursor"), Limit: limit,
+			Mode: q.Get("mode"), Rev: q.Get("rev"), Cursor: q.Get("cursor"), Limit: limit,
 			ScanLines: maxLines, ScanBytes: maxBytes, ScanTimeoutMS: timeoutMS,
 		})
 	}
 	reply(w, result, err, respondError)
+}
+
+// historySearch runs search mode=commits|diff (WS-52) from the route's already-read
+// query: one bounded git log over the workspace, with `pickaxe` (`message`, `string`,
+// `regex`), `rev`, `author`, `since`, `until` and `path_glob` narrowing it.
+func historySearch(ctx context.Context, dd, ws string, q url.Values, mode string) (json.RawMessage, error) {
+	limit, err := historyLimit(q)
+	if err != nil {
+		return nil, err
+	}
+	page, err := workspaceops.HistorySearch(ctx, dd, ws, workspaceops.HistoryRequest{
+		Mode:     mode,
+		Query:    q.Get("q"),
+		Pickaxe:  q.Get("pickaxe"),
+		Rev:      q.Get("rev"),
+		PathGlob: q.Get("path_glob"),
+		Author:   q.Get("author"),
+		Since:    q.Get("since"),
+		Until:    q.Get("until"),
+		Limit:    limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return workspaceops.MarshalHistoryPage(page)
+}
+
+// historyLimit reads limit=, refusing a value the history page cannot hold rather than
+// clamping it: a cap the caller believes is in force and is not is worse than an error.
+func historyLimit(q url.Values) (int, error) {
+	if !q.Has("limit") {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	if err != nil || n < 1 || n > workspaceops.HistoryMaxCommits {
+		return 0, fmt.Errorf("limit must be 1 to %d: %w", workspaceops.HistoryMaxCommits, workspaceops.ErrInvalidInput)
+	}
+	return n, nil
 }
 
 // strictQuery is the request's query string, or a 400 when it does not parse. URL.Query()

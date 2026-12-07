@@ -227,11 +227,40 @@ fn syntax_check(mut args: Args) -> CmdResult {
     ))
 }
 
-fn explain_path(mut args: Args) -> CmdResult {
-    let usage = "xmustard-core explain-path <workspace_id> <root_path> <relative_path>";
+fn explain_path(args: Args) -> CmdResult {
+    let usage = "xmustard-core explain-path [--rev=R] <workspace_id> <root_path> <relative_path>";
+    // an optional leading --rev= reads the file at a revision (WS-52); without it the
+    // working-tree explain answers
+    let mut rev = None;
+    let mut leading: Vec<String> = args.collect();
+    while let Some(first) = leading.first() {
+        let Some(r) = first.strip_prefix("--rev=") else {
+            break;
+        };
+        rev = Some(r.to_string());
+        leading.remove(0);
+    }
+    let mut args = leading.into_iter();
     let workspace_id = need(&mut args, usage)?;
     let root = need(&mut args, usage)?;
     let relative_path = need(&mut args, usage)?;
+    if let Some(rev) = rev.filter(|r| !r.trim().is_empty()) {
+        return match xmustard_core::index::revision::explain_at(
+            &PathBuf::from(&root),
+            &workspace_id,
+            &rev,
+            &relative_path,
+        ) {
+            Ok(Some(result)) => json(&result),
+            Ok(None) => Err(CmdError::new(
+                4,
+                format!("{relative_path} is not in the tree at {rev}"),
+            )),
+            Err(err) => Err(CmdError::failed(format!(
+                "explain-path --rev failed: {err}"
+            ))),
+        };
+    }
     match xmustard_core::repomap::explain_path(&PathBuf::from(root), &workspace_id, &relative_path)
     {
         Ok(result) => json(&result),
@@ -660,8 +689,8 @@ fn identity_flag(args: Args) -> (Option<String>, Args) {
 
 fn search(args: Args) -> CmdResult {
     let usage = "xmustard-core search [--identity-key=K] [--offset=N] [--path-glob=GLOB] \
-                 [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--max-lines=N] [--max-bytes=N] \
-                 [--timeout-ms=N] <root> <workspace_id> <query> [limit] [seed]";
+                 [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--rev=R] \
+                 [--max-lines=N] [--max-bytes=N] [--timeout-ms=N] <root> <workspace_id> <query> [limit] [seed]";
     let (key, args) = identity_flag(args);
     // `--name=value` flags lead; the first other argument ends them, so a query or seed
     // symbol that looks like a flag is never read as one.
@@ -671,6 +700,7 @@ fn search(args: Args) -> CmdResult {
     let (mut offset, mut path_glob) = (0usize, None::<String>);
     let (mut lang, mut mode) = (None::<String>, None::<String>);
     let (mut max_lines, mut max_bytes, mut timeout_ms) = (0usize, 0u64, 0u64);
+    let mut rev = None::<String>;
     for flag in flags {
         match flag.split_once('=') {
             Some(("--offset", n)) => {
@@ -681,6 +711,7 @@ fn search(args: Args) -> CmdResult {
             Some(("--path-glob", g)) => path_glob = Some(g.to_string()),
             Some(("--lang", l)) => lang = Some(l.to_string()),
             Some(("--mode", m)) => mode = Some(m.to_string()),
+            Some(("--rev", r)) => rev = Some(r.to_string()),
             Some(("--max-lines", n)) => {
                 max_lines = n.parse().map_err(|_| {
                     CmdError::new(2, format!("search: bad --max-lines {n}\n{usage}"))
@@ -726,6 +757,31 @@ fn search(args: Args) -> CmdResult {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(25);
     let seed = args.next().filter(|s| !s.trim().is_empty());
+    // `rev=` reads a committed tree through Git's object database, never the worktree
+    if let Some(rev) = rev.as_deref().filter(|r| !r.trim().is_empty()) {
+        let out = if mode.is_scan() {
+            let limits = xmustard_core::exactscan::limits(max_lines, max_bytes, timeout_ms)
+                .map_err(|e| CmdError::new(2, format!("search: {e}\n{usage}")))?;
+            xmustard_core::index::revision::scan_at(
+                &PathBuf::from(&root),
+                &ws,
+                rev,
+                &query,
+                mode.matcher(),
+                &limits,
+                path_glob.as_deref(),
+            )
+        } else {
+            xmustard_core::index::revision::search_at(
+                &PathBuf::from(&root),
+                &ws,
+                rev,
+                offset,
+                limit,
+            )
+        };
+        return json(&out);
+    }
     json(&xmustard_core::search::search(
         &PathBuf::from(root),
         &ws,
