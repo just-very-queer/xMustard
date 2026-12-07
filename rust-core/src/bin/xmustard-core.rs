@@ -788,6 +788,28 @@ fn run_goal_command(mut args: Args) -> CmdResult {
         })
     }
 
+    /// Read a request from standard input. The approval request carries the
+    /// approver's raw bearer token, so it is never written to a file: a temp file
+    /// another process of the same user can read, or a file a crash leaves behind,
+    /// would break the WS-57 guarantee that a presence-only token stays out of
+    /// anything an agent process can read (WS-N27).
+    fn read_json_stdin<T: serde::de::DeserializeOwned>(what: &str) -> Result<T, CmdError> {
+        use std::io::Read;
+        let mut content = String::new();
+        std::io::stdin()
+            .read_to_string(&mut content)
+            .map_err(|err| {
+                CmdError::failed(format!(
+                    "goal: failed to read the {what} request from stdin: {err}"
+                ))
+            })?;
+        serde_json::from_str::<T>(&content).map_err(|err| {
+            CmdError::failed(format!(
+                "goal: failed to decode the {what} request from stdin: {err}"
+            ))
+        })
+    }
+
     let sub = need(
         &mut args,
         "xmustard-core goal <list|get|create|iterate|status|approve|ledger|context|lint> ...",
@@ -841,13 +863,14 @@ fn run_goal_command(mut args: Args) -> CmdResult {
             // The approver is authenticated from a bearer token, never asserted as a
             // name: a plain string was a second, unchecked path to `complete`
             // (WS-N27). The request JSON is `{"token": "...", "token_source":
-            // "file|terminal|environment|bearer", "note": "..."}`.
-            let usage = "xmustard-core goal approve <data_dir> <workspace_id> <goal_id> <approval_json_path>";
+            // "file|terminal|environment|bearer", "note": "..."}` read from standard
+            // input: it holds a raw token, so it never goes through a file another
+            // process could read or a crash could leave behind.
+            let usage = "xmustard-core goal approve <data_dir> <workspace_id> <goal_id> (request JSON on stdin)";
             let data_dir = need(&mut args, usage)?;
             let workspace_id = need(&mut args, usage)?;
             let goal_id = need(&mut args, usage)?;
-            let approval_path = need(&mut args, usage)?;
-            let request: serde_json::Value = read_json_request(&approval_path)?;
+            let request: serde_json::Value = read_json_stdin("approval")?;
             let token = request
                 .get("token")
                 .and_then(|v| v.as_str())
@@ -1591,6 +1614,31 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn approve_reads_its_request_from_stdin_and_takes_no_path() {
+        // The approval request holds a raw bearer token, so it must not be a file
+        // argument (WS-N27 review, round 4). With the three positionals missing, the
+        // usage names standard input rather than a request path.
+        let entry = dispatch::find(COMMANDS, "goal").unwrap();
+        let err = (entry.run)(strings(&["approve"]).into_iter()).unwrap_err();
+        assert_eq!(err.code, 2, "{}", err.message);
+        assert!(
+            err.message.starts_with("usage: xmustard-core goal approve"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("stdin"),
+            "the usage must name standard input: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("_path"),
+            "the request is not a path argument: {}",
+            err.message
+        );
     }
 
     #[test]

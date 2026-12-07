@@ -85,10 +85,12 @@ type VerificationProfileResult struct {
 
 // NormalizeVerificationOutcome maps a stored outcome to the closed vocabulary. A
 // known outcome passes through, with a timeout demoted to unverified. A record with
-// no outcome derives it from its success flag, because a preserved older record that
-// recorded a zero exit is positive evidence that step ran; a timeout always reads
-// unverified regardless. An unknown string is never a pass.
-func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool) string {
+// no outcome derives it from its flags, because a preserved older record that
+// recorded a zero exit is positive evidence that step ran: success at no exit code or
+// with a zero exit is a pass, a success-false record with no exit code and no timeout
+// never started and is unverified, and any other recorded failure is a fail. A
+// timeout always reads unverified regardless. An unknown string is never a pass.
+func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool, exitCode *int) string {
 	switch strings.ToLower(strings.TrimSpace(outcome)) {
 	case VerificationOutcomePass:
 		if timedOut {
@@ -110,6 +112,11 @@ func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool) s
 	}
 	if success {
 		return VerificationOutcomePass
+	}
+	// A step that failed with no exit code never reported a decisive failure: the
+	// program could not start (WS-N27), so it is unverified, not a fail.
+	if exitCode == nil {
+		return VerificationOutcomeUnverified
 	}
 	return VerificationOutcomeFail
 }

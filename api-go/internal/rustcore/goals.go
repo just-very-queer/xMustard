@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -22,9 +24,24 @@ var ErrGoalNotFound = errors.New("rust-core goal: not found")
 // other non-zero exits (validation, slop, or completion-gate refusals) carry
 // the Rust stderr message.
 func RunGoalCommand(args ...string) ([]byte, error) {
+	return runGoalCommand(nil, args...)
+}
+
+// RunGoalCommandWithStdin is RunGoalCommand with stdin as the child's standard
+// input. A goal approval's request holds the approver's raw bearer token, so it
+// reaches the core this way rather than through a temp file another process of
+// the same user could read (WS-N27; see ApproveGoal).
+func RunGoalCommandWithStdin(stdin string, args ...string) ([]byte, error) {
+	return runGoalCommand(strings.NewReader(stdin), args...)
+}
+
+func runGoalCommand(stdin io.Reader, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), goalCommandTimeout)
 	defer cancel()
 	cmd := coreCommandContext(ctx, "goal", args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 
 	stdout, stderr, over, err := runBoundedCmd(cmd)
 	if err != nil {

@@ -95,13 +95,15 @@ func goalStatusCall() http.HandlerFunc {
 			p := principalFromContext(r.Context())
 			if p == nil || !workspaceops.IsHumanApprover(p) || workspaceops.IsOpenModeIdentity(p.ID) {
 				// A withheld approval is a denied transition, so it is audited like the
-				// other human-approval refusals (WS-N27).
+				// other human-approval refusals (WS-N27). It uses its own action rather
+				// than the throttled "denied", so no other denial in the same second can
+				// mask it.
 				actor := "anonymous"
 				if p != nil {
 					actor = p.ID
 				}
 				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
-					Action:     "denied",
+					Action:     workspaceops.AuthAuditApprovalDenied,
 					Actor:      actor,
 					Path:       r.URL.Path,
 					Method:     r.Method,
@@ -134,9 +136,11 @@ func goalStatusCall() http.HandlerFunc {
 				})
 			} else {
 				// A refused approval is a denied transition too, whether the refusal is
-				// self-approval, a red suite or an unknown goal (WS-N27).
+				// self-approval, a red suite or an unknown goal (WS-N27). Its own action
+				// keeps it out of the throttled "denied" stream, so every refusal leaves
+				// an event even beside another denial in the same second.
 				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
-					Action:     "denied",
+					Action:     workspaceops.AuthAuditApprovalDenied,
 					Actor:      p.ID,
 					Role:       p.Role,
 					Path:       r.URL.Path,

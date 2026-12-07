@@ -26,14 +26,18 @@ type FailureExplanation struct {
 	Status string `json:"status"`
 	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status and
 	// exit code. It is optional so a response from an older build still decodes.
-	VerdictV2       *runverdict.V2 `json:"verdict_v2,omitempty"`
-	ExitCode        *int           `json:"exit_code,omitempty"`
-	Signals         []string       `json:"signals"`          // detected failure markers
-	ErrorLines      []string       `json:"error_lines"`      // salient lines pulled from output
-	ImplicatedPaths []string       `json:"implicated_paths"` // paths named in output that also changed
-	ChangedFiles    []string       `json:"changed_files"`    // current working-tree changes
-	Summary         string         `json:"summary"`
-	GeneratedAt     string         `json:"generated_at"`
+	VerdictV2 *runverdict.V2 `json:"verdict_v2,omitempty"`
+	// Outcome is the closed pass|fail|unverified verification verdict beside the
+	// status (WS-N27). A timed-out step or one that could not start is unverified,
+	// never a decisive failure. Optional, so an older response still decodes.
+	Outcome         string   `json:"outcome,omitempty"`
+	ExitCode        *int     `json:"exit_code,omitempty"`
+	Signals         []string `json:"signals"`          // detected failure markers
+	ErrorLines      []string `json:"error_lines"`      // salient lines pulled from output
+	ImplicatedPaths []string `json:"implicated_paths"` // paths named in output that also changed
+	ChangedFiles    []string `json:"changed_files"`    // current working-tree changes
+	Summary         string   `json:"summary"`
+	GeneratedAt     string   `json:"generated_at"`
 
 	// Run-independent outcomes and the bounded read (WS-21; PAR-HAR-06, PAR-RT-11).
 	// Source is run (a platform run), command, evidence, log or capture.

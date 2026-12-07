@@ -250,16 +250,26 @@ func TestVerificationOutcomeTimedOutIsUnverified(t *testing.T) {
 
 	// An older record with no outcome field derives unverified from its flags:
 	// never a pass, and a timeout reads unverified even if success was recorded.
-	if got := rustcore.NormalizeVerificationOutcome("", false, true); got != rustcore.VerificationOutcomeUnverified {
+	zero := 0
+	if got := rustcore.NormalizeVerificationOutcome("", false, true, nil); got != rustcore.VerificationOutcomeUnverified {
 		t.Fatalf("empty outcome with a timeout should be unverified, got %q", got)
 	}
-	if got := rustcore.NormalizeVerificationOutcome("", true, false); got != rustcore.VerificationOutcomePass {
+	if got := rustcore.NormalizeVerificationOutcome("", true, false, &zero); got != rustcore.VerificationOutcomePass {
 		t.Fatalf("empty outcome with success should derive pass, got %q", got)
 	}
-	if got := rustcore.NormalizeVerificationOutcome("bogus", true, false); got != rustcore.VerificationOutcomeUnverified {
+	if got := rustcore.NormalizeVerificationOutcome("bogus", true, false, &zero); got != rustcore.VerificationOutcomeUnverified {
 		t.Fatalf("an unknown outcome must never read as pass, got %q", got)
 	}
-	if got := rustcore.NormalizeVerificationOutcome("pass", true, true); got != rustcore.VerificationOutcomeUnverified {
+	if got := rustcore.NormalizeVerificationOutcome("pass", true, true, &zero); got != rustcore.VerificationOutcomeUnverified {
 		t.Fatalf("a timed-out pass must read unverified, got %q", got)
+	}
+	// A step that failed with no exit code never reported a decisive failure (its
+	// program could not start): it reads unverified, the core's own vocabulary, not
+	// failed (WS-N27).
+	if got := rustcore.NormalizeVerificationOutcome("", false, false, nil); got != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a failed record with no exit code should read unverified, got %q", got)
+	}
+	if got := rustcore.NormalizeVerificationOutcome("", false, false, intPtr(1)); got != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a failed record with a nonzero exit should read fail, got %q", got)
 	}
 }

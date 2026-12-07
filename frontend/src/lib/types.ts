@@ -653,6 +653,8 @@ export type VerificationCommandResult = {
   exit_code?: number | null
   success: boolean
   timed_out: boolean
+  /** Closed pass|fail|unverified verdict (WS-N27); absent on records written before it. */
+  outcome?: 'pass' | 'fail' | 'unverified'
   duration_ms: number
   stdout_excerpt: string
   stderr_excerpt: string
@@ -677,6 +679,8 @@ export type VerificationProfileExecutionResult = {
   attempts: VerificationCommandResult[]
   attempt_count: number
   success: boolean
+  /** Closed pass|fail|unverified verdict (WS-N27); absent on older records. */
+  outcome?: 'pass' | 'fail' | 'unverified'
   coverage_command_result?: VerificationCommandResult | null
   coverage_result?: CoverageResult | null
   checklist_results: VerificationChecklistResult[]

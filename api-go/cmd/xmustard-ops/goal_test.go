@@ -15,13 +15,16 @@ import (
 // with one; the asserted-name path is gone.
 func TestGoalApproveRequiresAHumanApproverToken(t *testing.T) {
 	// The goal runtime is the Rust core; skip when no release binary is built, like
-	// the other goal tests do.
+	// the other goal tests do. An explicit XMUSTARD_CORE_BIN must exist, so pointing
+	// it at a build cannot silently skip this test (WS-N27 review).
 	core := os.Getenv("XMUSTARD_CORE_BIN")
 	if core == "" {
 		core = filepath.Join("..", "..", "..", "rust-core", "target", "release", "xmustard-core")
-	}
-	if _, err := os.Stat(core); err != nil {
-		t.Skipf("rust core binary not built (%s)", core)
+		if _, err := os.Stat(core); err != nil {
+			t.Skipf("rust core binary not built (%s)", core)
+		}
+	} else if _, err := os.Stat(core); err != nil {
+		t.Fatalf("XMUSTARD_CORE_BIN=%s does not exist: build the core or unset it", core)
 	}
 	dir, ws := t.TempDir(), "ws"
 	writeOpsGoalSnapshot(t, dir, ws)

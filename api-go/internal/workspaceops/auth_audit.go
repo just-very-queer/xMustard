@@ -63,6 +63,13 @@ type AuthAuditEvent struct {
 	CreatedAt  string `json:"created_at"`
 }
 
+// AuthAuditApprovalDenied is the action for a refused goal approval. A goal approval
+// is a discrete human decision, not a request flood, so its refusal is recorded under
+// its own action rather than the throttled "denied": every refused approval leaves an
+// event even when another denied request was recorded in the same second, and a caller
+// cannot mask it with other denials (WS-N27).
+const AuthAuditApprovalDenied = "approval_denied"
+
 func authAuditPath(dataDir string) string {
 	return filepath.Join(dataDir, "auth_audit.json")
 }

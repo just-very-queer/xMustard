@@ -722,7 +722,9 @@ curl -H "Authorization: Bearer $ADMIN" \
 `presence_only` is optional. A presence-only token is accepted only when typed at the
 `xmustard-ops` prompt: the API refuses it as a bearer token (`401
 presence_only_token`), and `xmustard-ops` refuses it from a file or the environment.
-Both refusals are audited.
+Both refusals are audited. `xmustard-ops goal approve` hands the token to the core on
+standard input, never through a temp file, so a same-user agent process cannot read it
+from the system temp dir and a crash cannot leave it there.
 
 **The CLI.** `xmustard-ops` reads the approver's token from `--token-file`, then from
 `XMUSTARD_APPROVER_TOKEN`, and otherwise prompts at the terminal with echo off.

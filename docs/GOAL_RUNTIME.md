@@ -75,7 +75,14 @@ token, never asserted as a name, and the check runs twice: the delivery layer
 approver commands do (`workspaceops.AuthorizeHumanApprover`), and the core
 re-authenticates the same token against the data dir's token store before it
 records anything. That is why `xmustard-core goal approve` takes a token, not an
-approver name: it is a transport, not a second, unchecked way in.
+approver name: it is a transport, not a second, unchecked way in. The request
+carries a raw token, so it reaches the core on standard input
+(`xmustard-core goal approve <data_dir> <workspace_id> <goal_id>` reads
+`{"token","token_source","note"}` from stdin), never through a temp file: a temp
+file under the system temp dir is readable by any process of the same user for
+the duration of the call, and a crash between the write and the cleanup would
+leave the token behind, which breaks the WS-57 rule that a presence-only token
+stays out of anything an agent process reads.
 
 The approval decision is stored in its own `approvals` field on the goal, with
 `authenticated: true`; only such a record is an approval basis, so a hand-edited
@@ -95,7 +102,10 @@ PATH]`, which reads the token typed at the terminal, from the file or from
 
 Every withheld approval is recorded: the core appends an "Approval withheld"
 `goal-audit` item for a self-approval or a red suite, and the HTTP route records
-an auth audit event (action `denied`) for any refusal, an unknown goal included.
+an auth audit event (action `approval_denied`) for any refusal, an unknown goal
+included. The refusal uses its own action rather than the throttled `denied`, so
+another denied request in the same second cannot suppress it, and a recorded
+approval is audited as `approve`.
 
 A skipped goal's `complete` request is answered 200 with the goal still `blocked`
 and unverified, and the returned record carries `withheld: true` so a client that
@@ -103,7 +113,15 @@ only checks the status code does not read it as done. An archived goal is not
 demoted by a refused request. A goal completed before this gate existed, with
 neither a passing step nor an approval, reads in the ledger as "Complete
 (legacy): no passing step or approval recorded" and is reported for review rather
-than described as approved.
+than described as approved; `xmustard-core goal lint` reports such a goal with the
+`legacy-completion-without-verification` warning, since existing records are
+never rewritten.
+
+A goal written before `verification_status` existed has an empty field. The
+ledger and context packet derive the label from the goal's evidence
+(`summarize_verification`) in that case, so a re-rendered ledger for a goal
+completed with passing evidence still says `pass`, and only a goal with nothing
+to show reads as unverified and "Complete (legacy)".
 
 An approval completes the goal but keeps it labelled `unverified`; it never
 manufactures a pass. The ledger says "Complete by human approval: verification
@@ -113,6 +131,15 @@ packet render the verification status, and the goal record's
 `verification_status` distinguishes `pass`, `fail` and `unverified`, derived
 from the same pass/fail/unverified fold the gate uses (not the newest step
 alone), so a red step followed by a green one is still `fail`.
+
+A verification-profile run publishes the same closed `pass|fail|unverified`
+outcome, and the issue-level signal reads it: only a decisive `pass` appends the
+test command to the issue's `TestsPassed`, ticks the checklist's pass item and
+scores a clean confidence. An `unverified` profile (a timed-out step, a step that
+could not start, a missing coverage report) leaves the issue unpromoted and its
+activity says "unverified". A `why_failed` command records the outcome beside its
+legacy status, so a step whose program could not start is `unverified`, not a
+decisive failure.
 
 ## Context Packet
 

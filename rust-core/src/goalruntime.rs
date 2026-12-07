@@ -346,6 +346,39 @@ pub fn summarize_verification(
     summary
 }
 
+/// The verification label a goal should be read by: the stored
+/// `verification_status` when it has one, else the pass/fail/unverified fold over
+/// its recorded evidence. Every goal written before WS-N27 has an empty field, and
+/// a reader must not read that as "unverified" over evidence that proves a pass
+/// (WS-N27 review, round 4).
+pub fn effective_verification_label(
+    goal: &GoalRecord,
+    iteration_evidence: &[&GoalEvidence],
+) -> &'static str {
+    let stored = goal.verification_status.trim();
+    match stored {
+        "pass" => VerificationVerdict::Pass.as_str(),
+        "fail" => VerificationVerdict::Fail.as_str(),
+        "unverified" => VerificationVerdict::Unverified.as_str(),
+        _ => summarize_verification(goal, iteration_evidence)
+            .label()
+            .as_str(),
+    }
+}
+
+/// A complete goal is ambiguous when neither a passing step nor an authenticated
+/// approval explains its completion: it predates the skip-is-not-approve gate and
+/// is reported for review rather than described as approved (WS-N27).
+pub fn is_legacy_completion(goal: &GoalRecord, iteration_evidence: &[&GoalEvidence]) -> bool {
+    if goal.status != GoalStatus::Complete {
+        return false;
+    }
+    let has_approval = goal.approvals.iter().any(|approval| approval.authenticated);
+    !has_approval
+        && effective_verification_label(goal, iteration_evidence)
+            != VerificationVerdict::Pass.as_str()
+}
+
 /// One recorded worker turn against a goal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalIterationRecord {
@@ -1491,6 +1524,18 @@ pub fn lint_goal(data_dir: &Path, workspace_id: &str, goal_id: &str) -> Result<s
             // Only report the completion gate when the goal is trying to be done.
             .filter(|f| goal.status != GoalStatus::Draft || f.code != "complete-without-evidence"),
     );
+    // A complete goal with neither a passing step nor an authenticated approval is
+    // the pre-gate ambiguous state the plan's compatibility line asks to report:
+    // nothing rewrites an existing record, so a lint is where it is listed for
+    // review (WS-N27 review, round 4).
+    if is_legacy_completion(&goal, &iteration_evidence) {
+        findings.push(slop::SlopFinding {
+            code: "legacy-completion-without-verification",
+            severity: slop::SlopSeverity::Warning,
+            field: "verification_status".to_string(),
+            message: "complete, but no passing verification step and no authenticated human approval is recorded; completed before the skip-is-not-approve gate existed and reported for review".to_string(),
+        });
+    }
     let blocking = findings
         .iter()
         .filter(|f| f.severity == slop::SlopSeverity::Blocking)
@@ -1560,6 +1605,13 @@ fn write_list(out: &mut String, label: &str, values: &[String]) {
 /// Regenerate and persist the human-readable ledger for a goal.
 pub fn write_ledger(data_dir: &Path, workspace_id: &str, goal: &GoalRecord) -> Result<()> {
     let iterations = load_iterations(data_dir, workspace_id, &goal.goal_id)?;
+    let iteration_evidence: Vec<&GoalEvidence> =
+        iterations.iter().flat_map(|i| i.evidence.iter()).collect();
+    // A goal written before WS-N27 has no `verification_status`: deriving the label
+    // from its evidence here means a re-rendered ledger for a goal completed with
+    // real passing evidence still says "pass", never "no passing step" and
+    // "unverified" for a field that simply predates it (WS-N27 review, round 4).
+    let status_label = effective_verification_label(goal, &iteration_evidence);
     let mut out = String::new();
     out.push_str(&format!("# Goal Ledger: {}\n\n", goal.title));
     write_field(&mut out, "Live status", goal.status.as_str());
@@ -1581,16 +1633,12 @@ pub fn write_ledger(data_dir: &Path, workspace_id: &str, goal: &GoalRecord) -> R
         &goal.verification_profile_ids,
     );
     write_field(&mut out, "Resumption Notes", &goal.resumption_notes);
-    write_field(
-        &mut out,
-        "Verification Status",
-        fallback(&goal.verification_status, "unverified"),
-    );
+    write_field(&mut out, "Verification Status", status_label);
     out.push_str("## Completion Gate\n\n");
     match goal.status {
         GoalStatus::Complete => {
             // A complete goal is only truthful about a passing step when its
-            // verification_status is `pass`. An approval completes a skipped goal
+            // verification label is `pass`. An approval completes a skipped goal
             // that stays unverified, and the ledger says exactly that (WS-N27).
             // A complete goal with neither a passing step nor a recorded approval
             // predates this gate: say so rather than claiming an approval nobody
@@ -1599,7 +1647,7 @@ pub fn write_ledger(data_dir: &Path, workspace_id: &str, goal: &GoalRecord) -> R
                 .approvals
                 .iter()
                 .any(|approval| approval.authenticated);
-            if goal.verification_status.trim() == VerificationVerdict::Pass.as_str() {
+            if status_label == VerificationVerdict::Pass.as_str() {
                 out.push_str("- Complete: passing verification evidence is recorded.\n\n");
             } else if has_approval {
                 out.push_str(
@@ -1675,6 +1723,9 @@ pub fn read_ledger(data_dir: &Path, workspace_id: &str, goal_id: &str) -> Result
 pub fn build_context_packet(data_dir: &Path, workspace_id: &str, goal_id: &str) -> Result<String> {
     let goal = get_goal(data_dir, workspace_id, goal_id)?;
     let iterations = load_iterations(data_dir, workspace_id, goal_id)?;
+    let iteration_evidence: Vec<&GoalEvidence> =
+        iterations.iter().flat_map(|i| i.evidence.iter()).collect();
+    let status_label = effective_verification_label(&goal, &iteration_evidence);
     let mut out = String::new();
     out.push_str("# xMustard Goal Context Packet\n\n");
     out.push_str(
@@ -1683,11 +1734,7 @@ pub fn build_context_packet(data_dir: &Path, workspace_id: &str, goal_id: &str) 
     );
     write_field(&mut out, "Goal ID", &goal.goal_id);
     write_field(&mut out, "Status", goal.status.as_str());
-    write_field(
-        &mut out,
-        "Verification Status",
-        fallback(&goal.verification_status, "unverified"),
-    );
+    write_field(&mut out, "Verification Status", status_label);
     write_field(&mut out, "Title", &goal.title);
     write_field(&mut out, "Objective", &goal.objective);
     write_field(&mut out, "Current tranche", &goal.current_tranche);
@@ -2203,6 +2250,69 @@ mod tests {
         let ledger = read_ledger(dir.path(), "ws1", "goal").unwrap();
         assert!(ledger.contains("Complete (legacy)"));
         assert!(!ledger.contains("Complete by human approval"));
+        // A complete goal with neither a pass nor an approval is the ambiguous
+        // pre-gate state; `goal lint` lists it for review (WS-N27 review, round 4).
+        let report = lint_goal(dir.path(), "ws1", "goal").unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "legacy-completion-without-verification"),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    // WS-N27 legacy data, round 4: a goal written before this change has an empty
+    // `verification_status`. Re-rendering its ledger must derive the label from its
+    // evidence, so a goal completed with real passing evidence is not described as
+    // "no passing step" and "unverified", and an old complete goal with nothing to
+    // show is still reported as legacy.
+    #[test]
+    fn an_old_goal_derives_its_verification_label_from_evidence() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        append_iteration(
+            dir.path(),
+            "ws1",
+            "goal",
+            &GoalIterationAppendRequest {
+                role: "verifier".to_string(),
+                summary: "ran the suite and it passed".to_string(),
+                evidence: vec![GoalEvidence {
+                    kind: "test".to_string(),
+                    command: "cargo test".to_string(),
+                    outcome: "passed".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        update_status(dir.path(), "ws1", "goal", GoalStatus::Complete, "").unwrap();
+        // Simulate the record an older build wrote: complete, empty status.
+        let mut stored = get_goal(dir.path(), "ws1", "goal").unwrap();
+        stored.verification_status = String::new();
+        write_json(&goals_path(dir.path(), "ws1"), &vec![stored]).unwrap();
+        write_ledger(
+            dir.path(),
+            "ws1",
+            &get_goal(dir.path(), "ws1", "goal").unwrap(),
+        )
+        .unwrap();
+        let ledger = read_ledger(dir.path(), "ws1", "goal").unwrap();
+        assert!(
+            ledger.contains("pass"),
+            "an empty status over passing evidence must derive pass:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("Complete: passing verification evidence is recorded"),
+            "{ledger}"
+        );
+        assert!(!ledger.contains("Complete (legacy)"), "{ledger}");
+        // The packet derives it the same way.
+        let packet = build_context_packet(dir.path(), "ws1", "goal").unwrap();
+        assert!(packet.contains("pass"), "{packet}");
     }
 
     // WS-N27: a repeated withhold (same skip reason) does not grow the evidence.

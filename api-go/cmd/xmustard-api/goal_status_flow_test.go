@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -18,13 +17,7 @@ import (
 // `human_approved` completes it, still labelled unverified (never a fake pass).
 // It is skipped when no release core is built, like the goal parity tests.
 func TestGoalSkipStaysBlockedUntilHumanApproval(t *testing.T) {
-	core := os.Getenv("XMUSTARD_CORE_BIN")
-	if core == "" {
-		core = filepath.Join("..", "..", "..", "rust-core", "target", "release", "xmustard-core")
-	}
-	if _, err := os.Stat(core); err != nil {
-		t.Skipf("rust core binary not built (%s)", core)
-	}
+	core := goalFlowCoreBin(t)
 	t.Setenv("XMUSTARD_PLATFORM", "1")
 	t.Setenv("XMUSTARD_CORE_BIN", core)
 	srv, dir := newRouteServer(t)
@@ -146,19 +139,12 @@ func TestGoalSelfApprovalIsRefused(t *testing.T) {
 		t.Fatalf("a proposer must not approve its own goal, got %d %v", code, out)
 	}
 	// The caught self-approval is a denied transition: it leaves an auth audit event.
-	// Denied events are persisted at most once a second process-wide, so retry past
-	// another test's denial like TestGoalHumanApprovalRefusalIsAudited does.
+	// The refusal uses its own non-throttled action, so no other denial in the same
+	// second can mask it and no wait is needed.
 	audited := false
-	for try := 0; try < 3 && !audited; try++ {
-		if try > 0 {
-			time.Sleep(1100 * time.Millisecond)
-		}
-		sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", alice,
-			`{"status":"complete","human_approved":true,"approval_note":"my own work"}`)
-		for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
-			if ev.Action == "denied" && strings.Contains(ev.Detail, "goal approval refused") {
-				audited = true
-			}
+	for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
+		if ev.Action == workspaceops.AuthAuditApprovalDenied && strings.Contains(ev.Detail, "goal approval refused") {
+			audited = true
 		}
 	}
 	if !audited {
@@ -231,13 +217,7 @@ func TestGoalAgentApprovalIsRefusedEvenWithASkip(t *testing.T) {
 // the real-core goal flow tests.
 func goalFlowServer(t *testing.T) (*httptest.Server, string, string, string) {
 	t.Helper()
-	core := os.Getenv("XMUSTARD_CORE_BIN")
-	if core == "" {
-		core = filepath.Join("..", "..", "..", "rust-core", "target", "release", "xmustard-core")
-	}
-	if _, err := os.Stat(core); err != nil {
-		t.Skipf("rust core binary not built (%s)", core)
-	}
+	core := goalFlowCoreBin(t)
 	t.Setenv("XMUSTARD_PLATFORM", "1")
 	t.Setenv("XMUSTARD_CORE_BIN", core)
 	srv, dir := newRouteServer(t)
@@ -245,6 +225,25 @@ func goalFlowServer(t *testing.T) (*httptest.Server, string, string, string) {
 	base := srv.URL + "/api/workspaces/" + ws
 	writeGoalSnapshot(t, dir, ws)
 	return srv, dir, ws, base
+}
+
+// goalFlowCoreBin resolves the release core the real-core goal tests run against. An
+// explicit XMUSTARD_CORE_BIN must exist: it is an instruction to run these tests, so a
+// missing binary fails rather than skipping them silently (WS-N27 review). Without it,
+// these tests skip when no release core is built, like the goal parity tests.
+func goalFlowCoreBin(t *testing.T) string {
+	t.Helper()
+	if override := os.Getenv("XMUSTARD_CORE_BIN"); override != "" {
+		if _, err := os.Stat(override); err != nil {
+			t.Fatalf("XMUSTARD_CORE_BIN=%s does not exist: build the core or unset it", override)
+		}
+		return override
+	}
+	core := filepath.Join("..", "..", "..", "rust-core", "target", "release", "xmustard-core")
+	if _, err := os.Stat(core); err != nil {
+		t.Skipf("rust core binary not built (%s)", core)
+	}
+	return core
 }
 
 // writeGoalSnapshot registers workspaceID with a temp root so goal calls pass

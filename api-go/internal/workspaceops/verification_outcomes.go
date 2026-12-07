@@ -164,7 +164,7 @@ func buildObservedVerificationOutcome(
 		MatchBasis:          "profile_id_exact",
 		State:               map[bool]string{true: "success", false: "failure"}[result.Success],
 		LastStatus:          map[bool]string{true: "passed", false: "failed"}[result.Success],
-		Outcome:             rustcore.NormalizeVerificationOutcome(result.Outcome, result.Success, profileTimedOut(result)),
+		Outcome:             rustcore.NormalizeVerificationOutcome(result.Outcome, result.Success, profileTimedOut(result), lastAttemptExitCode(result)),
 		LastRunAt:           optionalString(result.CreatedAt),
 		RunID:               result.RunID,
 		IssueID:             result.IssueID,
@@ -271,6 +271,17 @@ func lastVerificationAttempt(result rustcore.VerificationProfileResult) *rustcor
 		return nil
 	}
 	return &result.Attempts[len(result.Attempts)-1]
+}
+
+// lastAttemptExitCode is the decisive attempt's exit code, nil when no attempt
+// recorded one. An older record with success false and no exit code never reported a
+// decisive failure, so NormalizeVerificationOutcome reads it unverified, matching the
+// core's outcome for a step whose program could not start (WS-N27).
+func lastAttemptExitCode(result rustcore.VerificationProfileResult) *int {
+	if latest := lastVerificationAttempt(result); latest != nil {
+		return latest.ExitCode
+	}
+	return nil
 }
 
 func verificationJoinKey(runID string, issueID string) string {

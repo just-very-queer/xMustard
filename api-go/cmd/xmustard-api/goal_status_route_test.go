@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -35,26 +34,26 @@ func errText(out map[string]any) string {
 }
 
 // WS-N27: a withheld approval is a denied transition, so it leaves an audit
-// event like the other human-approval refusals. Denied events are persisted at
-// most once a second process-wide, so the test waits out any other test's denial.
+// event like the other human-approval refusals. A goal approval is a discrete
+// decision, not request-flood traffic, so its refusal is recorded under its own
+// non-throttled action: an earlier denial in the same second cannot mask it, and
+// the test needs no wait.
 func TestGoalHumanApprovalRefusalIsAudited(t *testing.T) {
 	t.Setenv("XMUSTARD_PLATFORM", "1")
 	srv, dir := newRouteServer(t)
 	base := srv.URL + "/api/workspaces/wsGoalAudit"
+	// Prime the throttled "denied" stream so a refusal that shared it would be
+	// dropped: the goal approval's event must survive anyway.
+	workspaceops.RecordAuthAudit(dir, workspaceops.AuthAuditEvent{Action: "denied", Actor: "someone", Detail: "another denied request"})
+	code, out := sendJSON(t, "PATCH", base+"/goals/g1/status",
+		"", `{"status":"complete","human_approved":true}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("want 403 for an open-mode approval, got %d %v", code, out)
+	}
 	audited := false
-	for try := 0; try < 3 && !audited; try++ {
-		if try > 0 {
-			time.Sleep(1100 * time.Millisecond)
-		}
-		code, out := sendJSON(t, "PATCH", base+"/goals/g1/status",
-			"", `{"status":"complete","human_approved":true}`)
-		if code != http.StatusForbidden {
-			t.Fatalf("want 403 for an open-mode approval, got %d %v", code, out)
-		}
-		for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
-			if ev.Action == "denied" && strings.Contains(ev.Detail, "goal approval refused") {
-				audited = true
-			}
+	for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
+		if ev.Action == workspaceops.AuthAuditApprovalDenied && strings.Contains(ev.Detail, "goal approval refused") {
+			audited = true
 		}
 	}
 	if !audited {

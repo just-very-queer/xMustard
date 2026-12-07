@@ -227,6 +227,13 @@ type GoalApproval struct {
 // pending on a skip. The approver is not asserted: `token`, read from
 // `tokenSource` (Terminal, File, Environment or Bearer), is authenticated by the
 // core against the data dir's token store, the same check the HTTP route makes.
+//
+// The request carries a raw bearer token, so it never touches a file: it is piped
+// to the core's standard input. A temp file under the system temp dir would be
+// readable by any process of the same user for the duration of the call, and a
+// crash between the write and the cleanup would leave the token behind, which
+// breaks the WS-57 guarantee that a presence-only token is never held anywhere an
+// agent process reads (WS-N27).
 func ApproveGoal(dataDir string, workspaceID string, goalID string, token string, tokenSource string, note string) (*GoalRecord, error) {
 	if _, err := loadSnapshot(dataDir, workspaceID); err != nil {
 		return nil, err
@@ -238,16 +245,15 @@ func ApproveGoal(dataDir string, workspaceID string, goalID string, token string
 	if err != nil {
 		return nil, err
 	}
-	reqPath, cleanup, err := writeGoalRequest(map[string]any{
+	payload, err := json.Marshal(map[string]any{
 		"token":        strings.TrimSpace(token),
 		"token_source": strings.TrimSpace(tokenSource),
 		"note":         note,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode goal approval: %w", err)
 	}
-	defer cleanup()
-	out, err := rustcore.RunGoalCommand("approve", root, workspaceID, goalID, reqPath)
+	out, err := rustcore.RunGoalCommandWithStdin(string(payload), "approve", root, workspaceID, goalID)
 	if err != nil {
 		return nil, mapGoalError(err)
 	}
@@ -347,8 +353,10 @@ func goalDataRoot(dataDir string) (string, error) {
 	return abs, nil
 }
 
-// writeGoalRequest serializes a create/iterate request to a temp file for the
-// Rust CLI to read, and returns a cleanup func.
+// writeGoalRequest serializes a non-secret create/iterate request to a temp file for
+// the Rust CLI to read, and returns a cleanup func. A request carrying a credential
+// (the approval token) is never written here: it goes to the core on stdin instead
+// (see ApproveGoal).
 func writeGoalRequest(payload any) (string, func(), error) {
 	body, err := json.Marshal(payload)
 	if err != nil {

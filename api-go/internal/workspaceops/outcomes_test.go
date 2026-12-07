@@ -573,6 +573,45 @@ func TestTimedOutOutcomeVerdictIsFailed(t *testing.T) {
 	if exp.VerdictV2 == nil || exp.VerdictV2.Verdict != runverdict.Failed || exp.Status != govstore.RunTimedOut || !exp.TimedOut {
 		t.Fatalf("timeout verdict = %+v", exp)
 	}
+	// The closed outcome is unverified: a timeout never produced a decisive result,
+	// even though the legacy status stays timed_out.
+	if exp.Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a timed-out command should be unverified, got %q", exp.Outcome)
+	}
+}
+
+// WS-N27 review round 4: a why_failed command whose program cannot start is recorded
+// as unverified, not a decisive failure. The core returns `unverified` with no exit
+// code; the Go status column keeps its legacy `failed` value, but the reported outcome
+// and the signal must not call it a failure.
+func TestUnstartedWhyFailedCommandIsUnverified(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	stubRunner(t, &rustcore.ManagedCommandResult{
+		Success: false, TimedOut: false, ExitCode: nil,
+		Outcome:       rustcore.VerificationOutcomeUnverified,
+		StderrExcerpt: "program not found",
+	})
+	exp, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("a step that could not start should be unverified, got %q", exp.Outcome)
+	}
+	if slices.ContainsFunc(exp.Signals, func(s string) bool { return strings.Contains(s, "exited abnormally") }) {
+		t.Fatalf("a step that never started must not be called an abnormal exit: %v", exp.Signals)
+	}
+	if !slices.ContainsFunc(exp.Signals, func(s string) bool { return strings.Contains(s, "unverified") }) {
+		t.Fatalf("the signal should say the result is unverified: %v", exp.Signals)
+	}
+	// The stored row and the list carry the unverified outcome too.
+	list, err := ListRunOutcomes(context.Background(), dataDir, ws, false, 0)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if list[0].Outcome != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("the list row's outcome = %q, want unverified", list[0].Outcome)
+	}
 }
 
 // A pasted log's text classifies an infrastructure fault post-hoc: environment for an

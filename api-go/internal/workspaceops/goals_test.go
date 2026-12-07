@@ -285,6 +285,65 @@ func hasAudit(goal *GoalRecord, label string) bool {
 	return false
 }
 
+// WS-N27 blocking finding, round 4: an approval's request carries the approver's raw
+// bearer token, so it must reach the core over a pipe, never through a file under the
+// system temp dir where a same-user agent process could read it or a crash could leave
+// it behind. The stub core scans the temp dir while the Go call is blocked in it, and
+// confirms the request arrived on its standard input.
+func TestGoalApprovalNeverWritesTheTokenToATempFile(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, true)
+	created, err := CreateGoal(dataDir, workspaceID, GoalCreateRequest{
+		Title:     "Approval transport",
+		Objective: "Prove the approval token never touches a temp file.",
+	})
+	if err != nil {
+		t.Fatalf("create goal: %v", err)
+	}
+	token := mintGoalApprover(t, dataDir, "alice", "alice")
+
+	probeDir := t.TempDir()
+	resultPath := filepath.Join(t.TempDir(), "stub-result")
+	// The stub reads its request from stdin, checks it names the token source, then
+	// scans the child's TMPDIR for the token. It reports "stdin" only when the
+	// request arrived on stdin and no file under TMPDIR holds the token.
+	script := `#!/bin/sh
+payload=$(cat)
+seen=stdin
+case "$payload" in
+  *"\"token_source\":\"$XM_SOURCE\""*) ;;
+  *) seen=bogus-source ;;
+esac
+if grep -rlsF -- "$XM_TOKEN" "$XM_PROBE" >/dev/null 2>&1; then
+  seen=token-in-temp-file
+fi
+printf '%s' "$seen" > "$XM_RESULT"
+echo '{"goal_id":"` + created.GoalID + `","status":"blocked"}'
+`
+	core := filepath.Join(t.TempDir(), "xmustard-core")
+	if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	t.Setenv("TMPDIR", probeDir)
+	t.Setenv("XM_TOKEN", token)
+	t.Setenv("XM_PROBE", probeDir)
+	t.Setenv("XM_RESULT", resultPath)
+
+	for _, source := range []string{TokenBearer, TokenTyped} {
+		t.Setenv("XM_SOURCE", source)
+		if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, token, source, "reviewed"); err != nil {
+			t.Fatalf("approve over %s: %v", source, err)
+		}
+		got, err := os.ReadFile(resultPath)
+		if err != nil {
+			t.Fatalf("stub result (%s): %v", source, err)
+		}
+		if string(got) != "stdin" {
+			t.Fatalf("%s approval: the core saw %q, want a request on stdin and no token in a temp file", source, got)
+		}
+	}
+}
+
 // WS-N27: the reserved bookkeeping kinds are refused as caller evidence, so a
 // proposer cannot forge a skip or approval through an iteration.
 func TestGoalIterationRefusesReservedEvidenceKinds(t *testing.T) {
