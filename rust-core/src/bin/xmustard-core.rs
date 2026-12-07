@@ -661,7 +661,8 @@ fn identity_flag(args: Args) -> (Option<String>, Args) {
 fn search(args: Args) -> CmdResult {
     let usage = "xmustard-core search [--identity-key=K] [--offset=N] [--path-glob=GLOB] \
                  [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--max-lines=N] [--max-bytes=N] \
-                 [--timeout-ms=N] <root> <workspace_id> <query> [limit] [seed]";
+                 [--timeout-ms=N] [--intent-fixture=PATH] [--intent-question=ID] \
+                 <root> <workspace_id> <query> [limit] [seed]";
     let (key, args) = identity_flag(args);
     // `--name=value` flags lead; the first other argument ends them, so a query or seed
     // symbol that looks like a flag is never read as one.
@@ -671,6 +672,7 @@ fn search(args: Args) -> CmdResult {
     let (mut offset, mut path_glob) = (0usize, None::<String>);
     let (mut lang, mut mode) = (None::<String>, None::<String>);
     let (mut max_lines, mut max_bytes, mut timeout_ms) = (0usize, 0u64, 0u64);
+    let (mut intent_fixture, mut intent_question) = (None::<String>, None::<String>);
     for flag in flags {
         match flag.split_once('=') {
             Some(("--offset", n)) => {
@@ -681,6 +683,8 @@ fn search(args: Args) -> CmdResult {
             Some(("--path-glob", g)) => path_glob = Some(g.to_string()),
             Some(("--lang", l)) => lang = Some(l.to_string()),
             Some(("--mode", m)) => mode = Some(m.to_string()),
+            Some(("--intent-fixture", p)) => intent_fixture = Some(p.to_string()),
+            Some(("--intent-question", q)) => intent_question = Some(q.to_string()),
             Some(("--max-lines", n)) => {
                 max_lines = n.parse().map_err(|_| {
                     CmdError::new(2, format!("search: bad --max-lines {n}\n{usage}"))
@@ -726,6 +730,33 @@ fn search(args: Args) -> CmdResult {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(25);
     let seed = args.next().filter(|s| !s.trim().is_empty());
+    // The provider the Go side selected (WS-N34). `--intent-fixture` names a recorded
+    // decision file and `--intent-question` the fixture entry (the question text is the
+    // query). Go resolves the switch, the notice, the secret and the fixture's location
+    // and bounds; this binary only reads a file it was told is operator-approved. A bad
+    // fixture is refused here and answered as `semantic_unavailable` by the library's
+    // provider-failure path, never as a refusal of the search: the deterministic hits
+    // still stand. With no fixture the lane is the untouched `intent_provider: None`.
+    let fixture_provider = match (&intent_fixture, &intent_question) {
+        (Some(path), Some(id)) => {
+            if id.trim().is_empty() || id.len() > 64 {
+                None
+            } else {
+                xmustard_core::intent::FixtureProvider::from_file(Path::new(path)).ok()
+            }
+        }
+        _ => None,
+    };
+    let intent_question = fixture_provider
+        .as_ref()
+        .map(|_| xmustard_core::intent::Question {
+            id: intent_question.clone().unwrap_or_default(),
+            text: query.clone(),
+        });
+    // The row's wall-clock bound (WS-N34) is enforced around the provider for one query.
+    let deadline_provider = fixture_provider.as_ref().map(|provider| {
+        xmustard_core::intent::DeadlineProvider::new(provider, INTENT_QUERY_BUDGET)
+    });
     json(&xmustard_core::search::search(
         &PathBuf::from(root),
         &ws,
@@ -747,11 +778,17 @@ fn search(args: Args) -> CmdResult {
             // the struct and to the library tests left THIS binary uncompilable, and only
             // a `--lib` test run had been green.
             scan_slice: None,
-            intent_provider: None,
-            intent_question: None,
+            intent_provider: deadline_provider
+                .as_ref()
+                .map(|p| p as &dyn xmustard_core::intent::DecisionProvider),
+            intent_question: intent_question.as_ref(),
         },
     ))
 }
+
+/// The wall-clock bound on one intent query's provider calls (WS-N34). A provider that
+/// answers past it is discarded and the lane degrades, never blocking the search.
+const INTENT_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_millis(2_000);
 
 fn repo_key(mut args: Args) -> CmdResult {
     // The repaired source identity (same key as graph-cache invalidation), plus the

@@ -915,6 +915,57 @@ reads it, and a snippet read refuses a secret path before it opens the file. Sni
 lines also mask credential-shaped words. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
 
+### The opt-in semantic intent lane (WS-N34)
+
+`search mode=intent` is a typed-decision lane and is **off by default** (OQ-N34). It is
+not an egress path this build ships: the only provider is a recorded fixture an operator
+selects, and no intent search opens a socket. The Go side owns the switch, the notice and
+the credential, so that a repository cannot opt itself in, and the Rust core owns the
+index-backed candidates, the bounded excerpts and the ranking.
+
+- **The switch is operator-only.** `XMUSTARD_ENGINE_SEMANTIC_ENABLED=1` (the reserved
+  `semantic.enabled`, `docs/CONFIG.md`) turns the lane on; the presence of a key or a
+  fixture never does. `XMUSTARD_ENGINE_INTENT_FIXTURE` names an absolute recorded-response
+  file outside the workspace, `XMUSTARD_ENGINE_INTENT_QUESTION_ID` the entry a query is
+  classified against, and `XMUSTARD_ENGINE_INTENT_PROVIDER` the provider (`fixture`, or
+  `typesafe`, whose direct transport this build does not ship). A fixture inside the
+  workspace, a relative path, an unreadable file, a recording that does not answer the
+  question or a probability outside `[0,1]` all *hold* the lane rather than being used.
+- **The egress notice is recorded, not implied.** `xmustard-ops semantic enable` prints
+  the non-bypassable notice and records its version and time under the data directory
+  (`semantic-notice.json`, mode 0600). A new notice version needs a new acknowledgement;
+  before one exists, `mode=intent` answers the deterministic hits. The notice text, which
+  is the text this build prints, is:
+
+  > Enabling the semantic intent lane sends the query and selected, bounded repository
+  > excerpts to the configured provider. xMustard does not control provider retention.
+  > Do not enable it for repositories or content you are not authorized to send.
+
+  `xmustard-ops semantic status` reports the switch, the acknowledgement and why an
+  enabled lane is still held; `semantic disable` clears the acknowledgement.
+- **The credential is environment-only.** `TYPESAFE_API_KEY` is read from the process
+  environment, never from `xmustard.toml`, `.xmustard.*`, `settings.json`, MCP arguments
+  or a URL, and is never logged or included in a cache key.
+- **Every held path is one closed degradation.** A disabled switch, a missing
+  acknowledgement, a stale or invalid fixture, an unknown provider, a missing key (the
+  `typesafe` path), a stale index, a provider timeout, a refused question and an
+  out-of-range probability all answer the deterministic hits unchanged and name
+  `semantic_unavailable` in `degradations`; a candidate or question over a named cap adds
+  `semantic_budget`. A held lane sends no fixture flag and makes no call. The lane fuses
+  at RRF weight 0.5 with a fixed `>= 0.5` probability cutoff; it augments the
+  deterministic lanes and never replaces them.
+- **A page is bound to the lane it ranked under.** The fixture's hash and the question id
+  are part of the ranking key a cursor is signed over, so a cursor signed under one
+  fixture (or with the lane held) is refused by a search resolving another.
+- **Excerpts stay bounded and redacted.** Candidates are the current index's seed files
+  and declarations only (32 files, 64 declarations, 8 KiB per excerpt, two provider
+  requests per query); the source hash must match the indexed identity, secret paths are
+  never read, and excerpts pass the same secret-word mask as snippets. The lane never
+  walks the live tree to discover candidates.
+- **What a typed answer is.** A probability is a relevance signal, not proof a memory is
+  true, code is safe, a test passed or a finding is valid. Nothing here writes memory or
+  changes an approval.
+
 ## Client hooks (WS-23)
 
 Claude Code posts hook events to `POST /api/hooks/claude/<Event>` (an http hook) or

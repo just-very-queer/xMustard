@@ -79,12 +79,30 @@ These never come from `xmustard.toml`. The file loader refuses each of them wher
 | `register.cwd_when_roots_unknown` | `XMUSTARD_REGISTER_CWD_WHEN_ROOTS_UNKNOWN` | `false` (WS-FIX-15b's decided key) | — |
 | `hook.budget_ms` | `XMUSTARD_HOOK_BUDGET_MS` | 180 | — |
 | `hook.socket` | `XMUSTARD_HOOK_SOCKET` | `$XDG_RUNTIME_DIR/xmustard/hook.sock`, else `$TMPDIR/xmustard-<uid>/hook.sock` (`transport.go:45-55`) | — |
-| `semantic.enabled` | `XMUSTARD_ENGINE_SEMANTIC_ENABLED` | `false` (reserved; WS-37 lands the reader; G§5.12 untouched) | — |
+| `semantic.enabled` | `XMUSTARD_ENGINE_SEMANTIC_ENABLED` | `false` (WS-37's switch; the WS-N34 intent lane reads it too — see below) | — |
 | `lsp.enabled` | `XMUSTARD_ENGINE_LSP_ENABLED` | `false` (reserved; WS-45 lands the reader) | — |
 | `standing_memory` | `XMUSTARD_MCP_STANDING_MEMORY` | `true` | — |
 | `trusted_run_key_principals` | `XMUSTARD_MEMORY_TRUSTED_RUN_KEY_PRINCIPALS` (comma-separated) | `[]` — trust nobody (WS-29b) | `trusted_run_key_principals` |
 
 The two reserved switches exist so the surface is named before their rows land: `semantic.enabled` is the WS-37 switch and ships off by the 2026-12-06 decision, and a later default-on flip remains a decision of its own that needs the retrieval gate's evidence; `lsp.enabled` is the WS-45 pool switch. Until those rows merge, the overrides parse and change no behaviour. The `worker` default stays as it is today; whether it flips to default-on is G§5.9, an owner decision.
+
+The intent lane (WS-N34, added 2026-12-07) reads `semantic.enabled` as its switch, plus
+three more environment-only keys and one credential. None is file-settable and none names
+a model, endpoint or threshold in a repository file; the egress notice and the operator
+command are documented in `docs/SECURITY.md` ("The opt-in semantic intent lane"). The
+loader is `workspaceops/semantic_intent.go`; the operator surface is
+`xmustard-ops semantic status|enable|disable`.
+
+| Key | Environment | Default | Notes |
+|---|---|---|---|
+| `semantic.enabled` | `XMUSTARD_ENGINE_SEMANTIC_ENABLED` | `false` | the switch; a key or a fixture never opts in, and an acknowledged notice is also required |
+| `semantic.intent.provider` | `XMUSTARD_ENGINE_INTENT_PROVIDER` | `fixture` | `fixture` or `typesafe`; `typesafe` has no shipped transport in this build, so it holds the lane |
+| `semantic.intent.fixture` | `XMUSTARD_ENGINE_INTENT_FIXTURE` | empty | an absolute recorded-response file **outside** the workspace |
+| `semantic.intent.question_id` | `XMUSTARD_ENGINE_INTENT_QUESTION_ID` | `intent` | the fixture entry a query is classified against |
+
+The provider credential is `TYPESAFE_API_KEY` (environment only, never logged, never in a
+cache key). The notice acknowledgement lives under the data directory
+(`semantic-notice.json`, versioned); `xmustard-ops semantic` is its only writer.
 
 `trusted_run_key_principals` is the same setting `settings.json` holds (WS-29b). The goal row's "trusted run-key agents" switch is this environment variable and the `settings.json` key, both reported by `config check`. The default stays empty: with no principals configured anywhere, run-key scope assertions are refused. The effective value is the value from the highest-precedence source that sets it, never the union of sources — a union would silently re-add a principal an operator removed.
 
