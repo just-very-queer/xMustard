@@ -311,5 +311,6 @@ architecture page is in [history](history/architecture-before-2026-09-24.md).
 - `archive/codex-sessions/`, historical handoffs, `docs/prompts/` and `goal/` preserve
   provenance. They are not runtime inputs or current specifications.
 - `research/` contains local reference clones and is ignored by Git.
-- Some runtime files under `backend/data/` are still tracked despite ignore rules.
-  Untracking them waits on the owner's approval.
+- Runtime files under `backend/data/` were tracked through v0.1.1 despite the ignore
+  rule. The owner approved untracking them on 2026-12-06, and branch
+  `fix/ws-26-untrack` does it (commit `eaa0c43e`).

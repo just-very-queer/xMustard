@@ -2,6 +2,8 @@
 
 Scope: specifications for every WS-N1–N34 proposal in the two 2026-10-03 research reports. Status below is based on this worktree’s current source, not on a branch name or historical claim. “Implemented” means the proposed contract is present; related machinery alone is not completion. The nine MCP tools remain the public tool set; deepen `search`, `impact`, `recall`, `remember`, `verify` and existing service/CLI surfaces rather than adding a tool (repository `AGENTS.md`, “What This Repo Is For”).
 
+**Owner decisions (2026-12-06).** The owner accepted the plan default for every open question below (OQ-N1..OQ-N34), and for each row's **OWNER DECISION** compatibility marker the recommended default, which is the same answer. Each OQ bullet in "Owner decisions" carries the decision in place; nothing in these specifications waits on the owner any more.
+
 Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -count=1 ./...`; **Rust gate** = `cd rust-core && cargo test && cargo clippy --all-targets`; **retrieval gate** = `make bench-retrieval`; **budget gate** = `make bench-gate`. For docs-only rows, acceptance is content/review validation, not a code test. The existing process-tree target is approximately 50–100 MB; no row below claims new measurements. `bench-gate` is owed whenever persistent allocations, resident processes, or process count can change; otherwise document why not.
 
 ## Engine — report 2026-10-03 §3.1
@@ -377,7 +379,7 @@ Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -cou
 
 ## WS-N34 — indexed Jev intent lane
 
-**Source:** `docs/plans/2026-10-23-jev-semantic-lane.md` §3, “WS-N34 — indexed Jev intent lane” (source row explicitly defines N34+; implementation is on `jev-n34` branch). **Status:** Not implemented in this branch’s current source; design document only. N34 is opt-in typed intent lane with recorded fixture provider, indexed candidate funnel and RRF K=60, strictly off by default.
+**Source:** `docs/plans/2026-10-23-jev-semantic-lane.md` §3, “WS-N34 — indexed Jev intent lane” (source row explicitly defines N34+; implementation is on `jev-n34` branch). **Status:** Implemented (2026-12-07, OQ-N34 default off): the Rust lane (seven-lane RRF at weight 0.5, indexed candidate funnel, bounded/masked excerpts, source-hash and generation invalidation, stable ties, `semantic_stale`/`semantic_unavailable`/`semantic_budget`) is reachable in the shipped binary through an operator-selected recorded fixture (`--intent-fixture`/`--intent-question`), a wall-clock provider bound, and the Go-owned switch, egress notice, credential and fixture guard; the retrieval gate passed over this change. No network transport ships. See the implementation record below.
 
 **Contract:** Existing `search` only; typed query/config, bounded index-backed area/file/symbol candidates, validated bounded excerpts, semantic probability/provenance and degradation; never discover candidates by walking live tree or send secrets. Go owns config/auth/redaction/notice; Rust owns index/candidates/rank. Provider timeout/invalid output/missing key/stale index fall back to deterministic hits with explicit degradation and zero network where disabled. Follow N34 doc §3 for full request/fixture/cursor/cache policy.
 
@@ -385,50 +387,76 @@ Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -cou
 
 **Acceptance:** recorded fixture finds paraphrase absent identifiers only when enabled; offline/missing-key/stale/timeout/invalid probability preserve deterministic hits; hash invalidation, secret-path exclusion, stable RRF/cursor/ties, candidate caps, no tree enumeration, no test network; retrieval gold has no regressions. Rust and Go gates; retrieval gate required; budget gate owed for network/process/memory changes, with Linux RSS/process tree and per-call cost measured before claims.
 
+**Implementation record (2026-12-07).** Go: `workspaceops/semantic_intent.go` resolves the
+switch (`XMUSTARD_ENGINE_SEMANTIC_ENABLED`), provider (`fixture`/`typesafe`), fixture path,
+question id and key (`TYPESAFE_API_KEY`) from the environment only, refuses a fixture inside
+the workspace or a recording that does not answer the question or carries an out-of-range
+probability, records/reads the versioned egress notice (`semantic-notice.json`, 0600), signs
+the semantic settings into the cursor's ranking key, and adds `semantic_unavailable` to a held
+intent answer; `cmd/xmustard-ops/semantic.go` is the `status|enable|disable` operator command.
+Rust: `intent::DeadlineProvider` bounds a query's provider calls and reports `Timeout`; the
+CLI builds the fixture provider from `--intent-fixture`/`--intent-question` (the question text
+is the query) and no longer passes `intent_provider: None` unconditionally. Every disabled/
+error path preserves the deterministic hits with `semantic_unavailable` and makes no call; a
+`typesafe` provider never calls even with a key (no transport ships). Tests: Rust
+`tests/intent_cli.rs` (paraphrase found only when enabled, missing/invalid fixture and a
+non-matching recording held, unconfigured `mode=intent` equals hybrid) plus the
+`DeadlineProvider` unit tests; Go `semantic_intent_test.go` (every held path, in-repo fixture,
+cursor binding, notice), route tests (`TestSearchIntentIsHeldByDefault`,
+`TestSearchIntentSendsTheOperatorFixture`) and the ops command test. `make bench-retrieval`
+passed with the baseline gold unchanged (no regressions; see the run in the session record).
+Budget: the lane adds no resident process, model or vector allocation and sends nothing over
+the network in this build, so per-call cost is one bounded fixture read (<= 4 MiB, parsed
+once per search) and no new child; the Linux release RSS lines (`make check-rss-lines`: the
+5,000-file build's 25 MiB and the 100k-symbol resident's 15 MiB) passed unchanged over this
+change, and `bench-gate` is not owed (no new resident or child process). No paid provider is
+called, so there is no per-call provider cost to report in this build; a future transport
+must record reported usage before any cost claim.
+
 ## Respect the reports’ constraints
 
 Do not adopt the rejected ideas in `research-2026-10-03/REPORT.md` §4 or `research-2026-10-03b/REPORT.md` §4: no hosted-only semantic architecture, unsafe prompt/parameter logging, automatic confirmation/merge, 41-tool MCP surface, full-repo single-process memory footprint, unverified governance status enums, default-scope fallback, unbounded distance-score inversion, vendored SDK patches, machine-sized opt-out budgets, dormant Agentless-as-system, static-leaderboard claims, AutoGen write-without-verification, goose footprint claims, or training-knowledge research summaries as evidence. Use attribution lists in each report §5 to update `NOTICE`/README when an implementation actually adopts a design; cite references only, copy no code/prompts/fixtures. Licensing/provenance remains per report, including design-only and noncommercial/AGPL/CC-BY cases.
 
 ## Owner decisions
 
-- **OQ-N1:** N1 wire contract: should accounting remain internal first, or add negotiated serialized envelope metrics? Default internal-only; do not add fields or change truncation defaults.
-- **OQ-N2:** N2 freshness enum compatibility: version/negotiation for `regressed` versus legacy `diverged`. Default preserve old field and add versioned status.
-- **OQ-N3:** N3 impact null and unmapped-file shape/schema cap. Default additive list; version nullable count change.
-- **OQ-N4:** N4 one identity function vs shared encoding primitive with separate review/memory wrappers; migration/alias policy. Default primitive plus domain wrappers and dual-read.
-- **OQ-N5:** N5 cache invalidation policy for unverifiable legacy artifacts. Default rebuild only unverifiable/incompatible caches and report it.
-- **OQ-N6:** N6 lease holder liveness proof mechanism and process identity portability. Default DB transaction/fencing token; no wall-clock lease expiry alone.
-- **OQ-N7:** N7 echo discount values, history window and enablement. Default opt-in until retrieval gate.
-- **OQ-N8:** N8 when legacy omitted `visibility` ceases to mean workspace scope; how cross-workspace applicability is represented. Default preserve existing write behavior.
-- **OQ-N9:** N9 which new filter operators/metrics ship first. Default closed enums and 4xx for unknown.
-- **OQ-N10:** N10 terminal `incomplete` versus `clean` plus `not_reviewed`. Default add `incomplete` in versioned verdict; never call incomplete clean.
-- **OQ-N11:** N11 retry attempt cap/backoff and which failure classes are transient. Default one bounded retry only for explicit transient classes, with cancellation and backoff.
-- **OQ-N12:** N12 rule-pack ownership, versioning/distribution and supported languages. Default opt-in local/admin packs, no executable rules.
-- **OQ-N13:** N13 delegation identity/token issuance and capability scope. Default separate principal; no approval inheritance.
-- **OQ-N14:** N14 ownership edges and parent abort semantics for already-running children. Default opt-in for explicitly owned tasks.
-- **OQ-N15:** N15 adapter paths that promise compaction and explicit no-compaction semantics. Default require policy only for newly registered compacting paths.
-- **OQ-N16:** N16 user matcher syntax/invalid-config handling. Default compile user-defined matchers at registration; preserve built-ins.
-- **OQ-N17:** N17 measured target serialization path and Linux heap proof method. Default no refactor until retained-memory regression is reproduced.
-- **OQ-N18:** N18 gold subset provenance and `exact|lower_bound` calibration threshold. Default opt-in, lower_bound unless completeness proven.
-- **OQ-N19:** N19 SCIP import timing relative to WS-46 and N2 freshness. Default boundary import after WS-46 input/version validation, opt-in.
-- **OQ-N20:** N20 provenance vocabulary and nullable count schema. Default additive provenance, unknown not zero in versioned API.
-- **OQ-N21:** N21 interaction with N6 fencing and legacy approvals. Default both mechanisms address separate races; fingerprint new approvals, explicit reverify legacy.
-- **OQ-N22:** N22 normalized content definition and same-principal idempotency rollout. Default opt-in first; no quorum contribution from repeats.
-- **OQ-N23:** N23 exact union, status mapping and transition from current `corroborated` outcome. Default additive typed code while preserving old fields.
-- **OQ-N24:** N24 transcript event retention/access policy. Default IDs/reasons only under existing session retention; no content.
-- **OQ-N25:** N25 candidate count/concurrency and whether selection can ever apply patches. Default selection-only, bounded, human chooses.
-- **OQ-N26:** N26 naming alignment with SWE-bench versus local `clean|incomplete|failed`. Default local vocabulary plus separate infra classification, versioned.
-- **OQ-N27:** N27 audit/event semantics for skipped or timed-out quorum. Default unverified and never promoted.
-- **OQ-N28:** N28 supported compiler/clippy version for requested lints and dependency-policy enforcement. Default warn, policy review rather than automated deny.
-- **OQ-N29:** N29 schema source ownership across Go MCP surface and Rust core. Default generate Go-compatible output at build time; no runtime SDK/tool expansion.
-- **OQ-N30:** N30 adopt-and-cite ContextBench gold vs maintain vendor-neutral gold. Default methodology-inspired own/versioned gold and cite ContextBench as reference, not proof.
-- **OQ-N31:** N31 decontamination window and dataset freshness definition. Default unknown/flag unless documented, never silently compare.
-- **OQ-N32:** N32 verification cadence and authority to mark peer absent/superseded. Default bounded manual/CI refresh, cite evidence.
-- **OQ-N33:** N33 research index scope and evidence bar for all report projects. Default enumerate all citations, mark unverified rather than infer.
-- **OQ-N34:** N34 semantic provider, notice, budgets and RRF lane weighting. Default off, fixture-only tests, no network without explicit opt-in and notice.
+- **OQ-N1:** N1 wire contract: should accounting remain internal first, or add negotiated serialized envelope metrics? Default internal-only; do not add fields or change truncation defaults. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N2:** N2 freshness enum compatibility: version/negotiation for `regressed` versus legacy `diverged`. Default preserve old field and add versioned status. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N3:** N3 impact null and unmapped-file shape/schema cap. Default additive list; version nullable count change. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N4:** N4 one identity function vs shared encoding primitive with separate review/memory wrappers; migration/alias policy. Default primitive plus domain wrappers and dual-read. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N5:** N5 cache invalidation policy for unverifiable legacy artifacts. Default rebuild only unverifiable/incompatible caches and report it. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N6:** N6 lease holder liveness proof mechanism and process identity portability. Default DB transaction/fencing token; no wall-clock lease expiry alone. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N7:** N7 echo discount values, history window and enablement. Default opt-in until retrieval gate. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N8:** N8 when legacy omitted `visibility` ceases to mean workspace scope; how cross-workspace applicability is represented. Default preserve existing write behavior. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N9:** N9 which new filter operators/metrics ship first. Default closed enums and 4xx for unknown. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N10:** N10 terminal `incomplete` versus `clean` plus `not_reviewed`. Default add `incomplete` in versioned verdict; never call incomplete clean. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N11:** N11 retry attempt cap/backoff and which failure classes are transient. Default one bounded retry only for explicit transient classes, with cancellation and backoff. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N12:** N12 rule-pack ownership, versioning/distribution and supported languages. Default opt-in local/admin packs, no executable rules. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N13:** N13 delegation identity/token issuance and capability scope. Default separate principal; no approval inheritance. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N14:** N14 ownership edges and parent abort semantics for already-running children. Default opt-in for explicitly owned tasks. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N15:** N15 adapter paths that promise compaction and explicit no-compaction semantics. Default require policy only for newly registered compacting paths. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N16:** N16 user matcher syntax/invalid-config handling. Default compile user-defined matchers at registration; preserve built-ins. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N17:** N17 measured target serialization path and Linux heap proof method. Default no refactor until retained-memory regression is reproduced. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N18:** N18 gold subset provenance and `exact|lower_bound` calibration threshold. Default opt-in, lower_bound unless completeness proven. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N19:** N19 SCIP import timing relative to WS-46 and N2 freshness. Default boundary import after WS-46 input/version validation, opt-in. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N20:** N20 provenance vocabulary and nullable count schema. Default additive provenance, unknown not zero in versioned API. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N21:** N21 interaction with N6 fencing and legacy approvals. Default both mechanisms address separate races; fingerprint new approvals, explicit reverify legacy. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N22:** N22 normalized content definition and same-principal idempotency rollout. Default opt-in first; no quorum contribution from repeats. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N23:** N23 exact union, status mapping and transition from current `corroborated` outcome. Default additive typed code while preserving old fields. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N24:** N24 transcript event retention/access policy. Default IDs/reasons only under existing session retention; no content. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N25:** N25 candidate count/concurrency and whether selection can ever apply patches. Default selection-only, bounded, human chooses. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N26:** N26 naming alignment with SWE-bench versus local `clean|incomplete|failed`. Default local vocabulary plus separate infra classification, versioned. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N27:** N27 audit/event semantics for skipped or timed-out quorum. Default unverified and never promoted. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N28:** N28 supported compiler/clippy version for requested lints and dependency-policy enforcement. Default warn, policy review rather than automated deny. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N29:** N29 schema source ownership across Go MCP surface and Rust core. Default generate Go-compatible output at build time; no runtime SDK/tool expansion. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N30:** N30 adopt-and-cite ContextBench gold vs maintain vendor-neutral gold. Default methodology-inspired own/versioned gold and cite ContextBench as reference, not proof. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N31:** N31 decontamination window and dataset freshness definition. Default unknown/flag unless documented, never silently compare. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N32:** N32 verification cadence and authority to mark peer absent/superseded. Default bounded manual/CI refresh, cite evidence. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N33:** N33 research index scope and evidence bar for all report projects. Default enumerate all citations, mark unverified rather than infer. **Decided 2026-12-06: plan default accepted.**
+- **OQ-N34:** N34 semantic provider, notice, budgets and RRF lane weighting. Default off, fixture-only tests, no network without explicit opt-in and notice. **Decided 2026-12-06: plan default accepted.**
 
 ## Suggested implementation order
 
-Order assumes required owner decisions are resolved before breaking contracts. Group into briefs of 3–5 rows; keep independent doc-only rows separate where appropriate.
+Order assumes required owner decisions are resolved before breaking contracts; on 2026-12-06 every OQ-N1..OQ-N34 above was decided by accepting the plan default, so none of them blocks its brief. Group into briefs of 3–5 rows; keep independent doc-only rows separate where appropriate.
 
 1. **Brief A (N5, N16, N28, N33):** version/cache guardrails, compile-once matchers, lint/dependency policy, refresh research index; non-breaking first.
 2. **Brief B (N1, N20, N24, N31):** byte accounting, truthful index status, recall metadata events and benchmark provenance; additive/internal contracts first.
@@ -440,4 +468,4 @@ Order assumes required owner decisions are resolved before breaking contracts. G
 8. **Brief H (N2, N25, N30, N32):** freshness enum, repair selection, evaluation lane, peer liveness; coordinate N2 schema and benchmark evidence.
 9. **Brief I (N17, N34):** retained-heap proof and optional semantic provider; N34 first requires N17 only if profiling identifies shared retained structures; both need measurements, and N34 needs retrieval/budget gates.
 
-Suggested ordering deliberately postpones behavior flips (N2/N8/N10/N22/N26) and any provider-enabled semantic path until owner decisions, compatibility rollout and evidence are complete.
+Suggested ordering deliberately postpones behavior flips (N2/N8/N10/N22/N26) and any provider-enabled semantic path until compatibility rollout and evidence are complete; the owner decisions they waited on were made on 2026-12-06 (plan default accepted).

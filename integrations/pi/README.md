@@ -293,14 +293,16 @@ originals and the raw session entries kept (`get_entries`), a snapshot compactio
 RPC `compact` reaching the next model request with every summarized output
 recoverable from `details`, and a reader token not offered `remember`/`verify`.
 
-**Known failures: the e2e passes in part.** Seven tests of the first suite (6 to 9, 12,
-14 and 16: hook delivery, concurrency, API restart, expiry, the projection deadline, an
-activated `xmustard_expand` whose endpoint fails, and auth) fail on a fresh fixture because
-the initial `impact` call returns about 400 bytes and issues no handle. The large-result
-case now exercises a wrapped `bash` built-in; the separate `impact` e2e checks only that
-delivery uses the source path. The repository-mutation case seeds a bound source capture,
-then verifies that a repository change marks its pages stale. The WS-24 suite passes 3 of 3;
-12 of the 19 e2e tests pass in all.
+**The e2e passes 21 of 21, since `9ea53650` (2026-10-24).** Earlier, seven tests of the
+first suite (6 to 9, 12, 14 and 16: hook delivery, concurrency, API restart, expiry, the
+projection deadline, an activated `xmustard_expand` whose endpoint fails, and auth) failed
+on a fresh fixture because the initial `impact` call returned about 400 bytes and issued no
+handle. The fix does not use `impact`: the adapter sends `client=pi` on its evidence posts,
+so Go applies the Pi projection profile to both source and hook captures, and the large
+cases seed one long-titled recall entry whose result pages. The large-result case exercises a
+wrapped `bash` built-in, and the separate `impact` e2e checks only that delivery uses the
+source path. The repository-mutation case seeds a bound source capture, then verifies that a
+repository change marks its pages stale. The WS-24 suite passes 3 of 3.
 
 `tool_call` input rewriting to wrap commands (PAR-ADP-09) is built here, since WS-41
 shipped the `xmustard-core run --` wrapper it needed. Set `XMUSTARD_PI_WRAP_BASH=1` and
