@@ -377,10 +377,61 @@ type Spool struct {
 	// admitted against the workspace quota only.
 	upstream bool
 	refused  string // why the spool stopped at the quota
+	// red, when set, streams every byte through the capture redactor before it is
+	// stored, so the spool holds only redacted bytes (SetRedactor). redErr is sticky.
+	red    StreamRedactor
+	redErr error
 }
 
 // SetClass sets the retention class the spool's bytes are admitted under (default own).
 func (sp *Spool) SetClass(c RetentionClass) { sp.class = c.normalize() }
+
+// ErrNoRedactor refuses a capture path that would retain unredacted bytes because no
+// streaming secret redactor is configured.
+var ErrNoRedactor = errors.New("no streaming secret redactor is configured")
+
+// SetRedactor makes the spool stream every byte it is written through the streaming
+// secret redactor before it is stored (the WS-05 redact.Writer in production). The
+// redactor is created with the spool's own capped destination, so it holds only its
+// lookahead and the spool's size cap and workspace quota apply to the redacted bytes.
+// It must be called before the first write; a nil factory, or one that returns nil,
+// is ErrNoRedactor (fail closed). Flush (Store.Capture does it) writes out whatever
+// the redactor still holds back.
+func (sp *Spool) SetRedactor(redact func(io.Writer) StreamRedactor) error {
+	if sp.n > 0 || sp.over || sp.quotaFull || sp.red != nil {
+		return fmt.Errorf("%w: a redactor must be set before the spool is written", ErrNoRedactor)
+	}
+	if redact == nil {
+		return ErrNoRedactor
+	}
+	red := redact(&spoolSink{sp: sp})
+	if red == nil {
+		return ErrNoRedactor
+	}
+	sp.red = red
+	return nil
+}
+
+// spoolSink is where a spool's redactor writes: the spool's own capped, quota-admitted
+// destination. It accepts every byte the redactor offers (the redactor must not fail
+// on a cap or a full quota); Capture reports a stop as ErrTooLarge or ErrQuotaFull.
+type spoolSink struct{ sp *Spool }
+
+func (s *spoolSink) Write(p []byte) (int, error) {
+	if _, err := s.sp.storeBytes(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Flush writes out the bytes the spool's redactor holds back. A spool without a
+// redactor has nothing to flush.
+func (sp *Spool) Flush() error {
+	if sp.red == nil || sp.redErr != nil {
+		return sp.redErr
+	}
+	return sp.red.Flush()
+}
 
 // add moves the retained charge of class c by n (negative on release). Caller holds st.mu.
 func (st *wsState) add(c RetentionClass, n int64) {
@@ -413,7 +464,33 @@ func (s *Store) NewSpool(ws string) (*Spool, error) {
 // Write appends to the spool; past the capture cap or the workspace quota it stops
 // storing and reports why. Spooled bytes count against the workspace quota while
 // pending, except a projection-target-sized allowance that never needs retention.
+// A spool with a redactor (SetRedactor) writes its bytes through it: the spool then
+// holds only redacted bytes, and Write reports len(p) even when the redactor has not
+// emitted them yet (Flush, called by Capture, writes out its lookahead).
 func (sp *Spool) Write(p []byte) (int, error) {
+	if sp.red != nil {
+		return sp.writeRedacted(p)
+	}
+	return sp.writeBytes(p)
+}
+
+// writeRedacted sends p through the spool's redactor. A redactor error is sticky.
+func (sp *Spool) writeRedacted(p []byte) (int, error) {
+	if sp.redErr != nil {
+		return 0, sp.redErr
+	}
+	if _, err := sp.red.Write(p); err != nil {
+		sp.redErr = err
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// writeBytes stores p as given (a spool without a redactor, or a redactor emitting).
+func (sp *Spool) writeBytes(p []byte) (int, error) { return sp.storeBytes(p) }
+
+// storeBytes appends p under the capture cap and the workspace quota.
+func (sp *Spool) storeBytes(p []byte) (int, error) {
 	if sp.over || sp.quotaFull {
 		return len(p), nil
 	}
@@ -490,11 +567,16 @@ func (sp *Spool) Discard() {
 }
 
 // Capture stores the spooled original (when reduction omits anything, or the caller
-// asks to Retain it) and returns the delivery. It always consumes the spool.
+// asks to Retain it) and returns the delivery. It always consumes the spool. A spool
+// with a redactor is flushed here: its lookahead is written before the store reads the
+// bytes, and a redactor failure refuses the capture (nothing is retained).
 func (s *Store) Capture(ctx context.Context, sp *Spool, req CaptureRequest) (*Delivery, error) {
 	defer sp.Discard()
 	if sp.ws != req.WorkspaceID {
 		return nil, fmt.Errorf("%w: spool belongs to another workspace", ErrInvalidHandle)
+	}
+	if err := sp.Flush(); err != nil {
+		return nil, err // a redactor failure: nothing may be retained
 	}
 	if req.AuthEnforced && req.Actor == "" {
 		return nil, fmt.Errorf("%w: enforced authentication requires a stable principal", ErrDenied)

@@ -370,6 +370,21 @@ func (c memoryCaller) id() string {
 	return workspaceops.OpenModeIdentity
 }
 
+// actorOf is the caller's identity for a governance record (an audit event's actor).
+// It is derived from the authenticated principal, never from a request body: open
+// mode's single local identity, else the principal's id, and "" for the anonymous
+// state XMUSTARD_AUTH=off leaves with tokens configured (whose role gates already
+// refused every governance write).
+func actorOf(r *http.Request) string {
+	if p := principalFromContext(r.Context()); p != nil {
+		return p.ID
+	}
+	if !workspaceops.HasAuthConfigured(dataDir()) {
+		return workspaceops.OpenModeIdentity
+	}
+	return ""
+}
+
 // actor binds a memory write to the caller and marks whether it happened in open mode.
 // For content edits an admin edits any entry, anyone else only entries they authored;
 // the open-mode caller already passes every requireRole gate (it is the local

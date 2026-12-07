@@ -179,6 +179,21 @@ review are listed in [Status](STATUS.md#in-progress).
   other-write bits (WS-FIX-11).
 
 ### Fixed
+- Governance writes record the caller. `PUT .../policy` wrote no audit actor and
+  `PUT .../security/findings/{id}/disposition` took the actor from the request body's
+  `reviewer`, so a disposition event could name anyone. Both now record the
+  authenticated principal (`actorOf`), and the disposition's `reviewer` and
+  `risk_accepted_by` stay on the record as the analyst's notes, never as the event's
+  actor. The policy and disposition stores also take the package's `lockStore` now, so
+  two concurrent writes can no longer lose one another.
+- The run policy's `required_verification_profile_ids` is documented as recorded, not
+  enforced. Its comment claimed "must pass before complete" while no completion, review
+  or merge path read it. It is now described accurately (recorded and reported by the
+  workspace dashboard, not enforced) in the code, `docs/SECURITY.md` and
+  `docs/PLANNED_FEATURES.md`. Enforcement would need a written rule no plan or docs
+  section carries; the per-entry `verify` quorum is a separate, enforced rule.
+
+### Fixed
 - `ground` degrades a failed index section instead of failing the whole call. A core or
   git error on the drift or the working changes used to answer HTTP 500, so an agent
   got no runs, memory or session because one section could not be read. Those members
