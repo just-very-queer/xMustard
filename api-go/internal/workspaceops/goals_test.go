@@ -189,3 +189,98 @@ func TestGoalSkipReasonDoesNotCompleteTheGoal(t *testing.T) {
 		t.Fatalf("approval must not manufacture a pass: %q", approved.VerificationStatus)
 	}
 }
+
+// WS-N27: a failed verification step blocks an approval outright — the human
+// decision completes a skipped/unverified goal, never a red suite — and the
+// record keeps its `fail` label.
+func TestGoalApprovalCannotOverrideAFailedStep(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, true)
+	created, err := CreateGoal(dataDir, workspaceID, GoalCreateRequest{
+		Title:     "Red suite approval",
+		Objective: "A human approval must not wave a failing suite through.",
+	})
+	if err != nil {
+		t.Fatalf("create goal: %v", err)
+	}
+	if _, err := AppendGoalIteration(dataDir, workspaceID, created.GoalID, GoalIterationAppendRequest{
+		Role:    "verifier",
+		Summary: "The suite failed on a regression.",
+		Evidence: []GoalEvidence{{
+			Kind:    "test",
+			Command: "go test ./...",
+			Outcome: "failed",
+		}},
+	}); err != nil {
+		t.Fatalf("append iteration: %v", err)
+	}
+	if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, GoalApproval{
+		Approver: "alice",
+		Note:     "ship it",
+	}, "ship it"); err == nil {
+		t.Fatalf("an approval must not complete a goal whose suite is red")
+	}
+	goal, err := GetGoal(dataDir, workspaceID, created.GoalID)
+	if err != nil {
+		t.Fatalf("get goal: %v", err)
+	}
+	if goal.Status == GoalStatusComplete {
+		t.Fatalf("the goal must not be complete: %#v", goal)
+	}
+	if goal.VerificationStatus != GoalVerificationFail {
+		t.Fatalf("a failed step should stay labelled fail, got %q", goal.VerificationStatus)
+	}
+	if len(goal.Approvals) != 0 {
+		t.Fatalf("no approval should be recorded on a refusal: %#v", goal.Approvals)
+	}
+}
+
+// WS-N27: a proposer cannot approve a goal it created, and the creator is
+// stamped from the request, not asserted by a body field.
+func TestGoalSelfApprovalIsRefusedAtTheShim(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, true)
+	created, err := CreateGoal(dataDir, workspaceID, GoalCreateRequest{
+		Title:     "Own work goal",
+		Objective: "A proposer must not approve its own goal.",
+		CreatedBy: "alice",
+	})
+	if err != nil {
+		t.Fatalf("create goal: %v", err)
+	}
+	if created.CreatedBy != "alice" {
+		t.Fatalf("created_by not carried through: %#v", created)
+	}
+	if _, err := UpdateGoalStatus(dataDir, workspaceID, created.GoalID, GoalStatusUpdateRequest{
+		Status:                    GoalStatusComplete,
+		VerificationSkippedReason: "no command applies",
+	}); err != nil {
+		t.Fatalf("skip status: %v", err)
+	}
+	if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, GoalApproval{
+		Approver: "alice",
+	}, "mine"); err == nil {
+		t.Fatalf("a proposer must not approve its own goal")
+	}
+}
+
+// WS-N27: the reserved bookkeeping kinds are refused as caller evidence, so a
+// proposer cannot forge a skip or approval through an iteration.
+func TestGoalIterationRefusesReservedEvidenceKinds(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, true)
+	created, err := CreateGoal(dataDir, workspaceID, GoalCreateRequest{
+		Title:     "Reserved kinds",
+		Objective: "A caller may not write the runtime's own gate records.",
+	})
+	if err != nil {
+		t.Fatalf("create goal: %v", err)
+	}
+	for _, kind := range []string{"goal-approval", "goal-audit", "verification-skip"} {
+		_, err := AppendGoalIteration(dataDir, workspaceID, created.GoalID, GoalIterationAppendRequest{
+			Role:     "proposer",
+			Summary:  "trying a reserved bookkeeping kind",
+			Evidence: []GoalEvidence{{Kind: kind, Outcome: "approve"}},
+		})
+		if err == nil {
+			t.Fatalf("evidence kind %q must be refused", kind)
+		}
+	}
+}

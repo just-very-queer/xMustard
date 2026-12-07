@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -81,6 +82,85 @@ func TestGoalSkipStaysBlockedUntilHumanApproval(t *testing.T) {
 	if out["verification_status"] != "unverified" {
 		t.Fatalf("an approval must not manufacture a pass, got %v", out["verification_status"])
 	}
+}
+
+// WS-N27 blocking finding over HTTP: a proposer token that appends evidence of
+// kind `goal-approval` cannot then complete the goal. The iteration is refused
+// (the reserved kind is not caller evidence), and a skip-only goal stays blocked.
+func TestGoalProposerCannotForgeApprovalEvidence(t *testing.T) {
+	_, dir, _, base := goalFlowServer(t)
+	proposer, err := workspaceops.MintToken(dir, "dev", "proposer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := sendJSON(t, "POST", base+"/goals", proposer,
+		`{"title":"Docs slice","objective":"Document the change without a runtime command."}`)
+	if code != http.StatusOK {
+		t.Fatalf("create goal: %d %v", code, out)
+	}
+	goalID, _ := out["goal_id"].(string)
+	code, out = sendJSON(t, "POST", base+"/goals/"+goalID+"/iterations", proposer,
+		`{"role":"proposer","summary":"waving my own work through","evidence":[{"kind":"goal-approval","outcome":"approve"}]}`)
+	if code == http.StatusOK {
+		t.Fatalf("forging approval evidence must be refused, got %d %v", code, out)
+	}
+	code, out = sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", proposer,
+		`{"status":"complete","verification_skipped_reason":"trust me"}`)
+	if code != http.StatusOK {
+		t.Fatalf("skip status: %d %v", code, out)
+	}
+	if out["status"] != "blocked" {
+		t.Fatalf("a forged approval must not complete the goal, got %v", out["status"])
+	}
+	if approvals, _ := out["approvals"].([]any); len(approvals) != 0 {
+		t.Fatalf("no approval should be recorded: %v", out["approvals"])
+	}
+}
+
+// WS-N27: a human approver who proposed the goal cannot approve their own work.
+func TestGoalSelfApprovalIsRefused(t *testing.T) {
+	_, dir, _, base := goalFlowServer(t)
+	alice, err := workspaceops.MintIdentityToken(dir, "alice", "proposer+human-approver", 0, nil,
+		workspaceops.TokenIdentity{Owner: "alice", Kind: workspaceops.PrincipalHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := sendJSON(t, "POST", base+"/goals", alice,
+		`{"title":"Docs slice","objective":"Document the change without a runtime command."}`)
+	if code != http.StatusOK {
+		t.Fatalf("create goal: %d %v", code, out)
+	}
+	goalID, _ := out["goal_id"].(string)
+	code, out = sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", alice,
+		`{"status":"complete","verification_skipped_reason":"no command applies"}`)
+	if code != http.StatusOK || out["status"] != "blocked" {
+		t.Fatalf("skip should leave it blocked: %d %v", code, out)
+	}
+	code, out = sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", alice,
+		`{"status":"complete","human_approved":true,"approval_note":"my own work"}`)
+	if code == http.StatusOK && out["status"] == "complete" {
+		t.Fatalf("a proposer must not approve its own goal, got %d %v", code, out)
+	}
+}
+
+// goalFlowServer builds a platform route server and registers one workspace for
+// the real-core goal flow tests.
+func goalFlowServer(t *testing.T) (*httptest.Server, string, string, string) {
+	t.Helper()
+	core := os.Getenv("XMUSTARD_CORE_BIN")
+	if core == "" {
+		core = filepath.Join("..", "..", "..", "rust-core", "target", "release", "xmustard-core")
+	}
+	if _, err := os.Stat(core); err != nil {
+		t.Skipf("rust core binary not built (%s)", core)
+	}
+	t.Setenv("XMUSTARD_PLATFORM", "1")
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	srv, dir := newRouteServer(t)
+	ws := "wsGoalFlowForge"
+	base := srv.URL + "/api/workspaces/" + ws
+	writeGoalSnapshot(t, dir, ws)
+	return srv, dir, ws, base
 }
 
 // writeGoalSnapshot registers workspaceID with a temp root so goal calls pass

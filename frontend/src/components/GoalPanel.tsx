@@ -148,13 +148,23 @@ export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }:
     setLoading(true)
     setMessage('')
     try {
-      await updateGoalStatus(workspaceId, selectedGoal.goal_id, {
+      const updated = await updateGoalStatus(workspaceId, selectedGoal.goal_id, {
         status: statusDraft,
         verification_skipped_reason: skipReason.trim() || undefined,
       })
       setSkipReason('')
       await refreshGoals(selectedGoal.goal_id)
-      setMessage('Goal status updated.')
+      // A skip reason does not complete the goal: the core answers 200 with the
+      // goal still blocked and unverified (skip is not approve, WS-N27). Say so
+      // instead of claiming the requested status took effect.
+      if (statusDraft === 'complete' && updated.status !== 'complete') {
+        setMessage(
+          `Completion withheld: ${updated.verification_status ?? 'unverified'}. ` +
+            'A skip reason is not an approval; a human approver must approve it.',
+        )
+      } else {
+        setMessage('Goal status updated.')
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error))
     } finally {

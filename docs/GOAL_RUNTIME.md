@@ -63,14 +63,33 @@ and never counts as a pass.
 A skip reason is not an approval. When an operator supplies only a skip reason,
 the goal records a `verification-skip` item and a `goal-audit` item, stays
 `blocked` with `verification_status` `unverified`, and is reported back as such
-rather than completed. The one way a skipped/unverified goal reaches `complete`
-is a human approver's approval (`xmustard-core goal approve`, or PATCH
-`…/status` with `human_approved`), refused unless the caller is an authenticated
-human approver (kind human, human-approver role, not open mode). An approval
-completes the goal but keeps it labelled `unverified`; it never manufactures a
-pass. The ledger and context packet render the verification status, and the
-goal record's `verification_status` distinguishes `pass`, `fail` and
-`unverified`.
+rather than completed. Repeating the same skip records one skip and one audit
+item, not one per request.
+
+The one way a skipped/unverified goal reaches `complete` is a human approver's
+approval (`xmustard-core goal approve`, or PATCH `…/status` with
+`human_approved` and `status: "complete"`), refused unless the caller is an
+authenticated human approver (kind human, human-approver role, not open mode).
+The approval decision is stored in its own `approvals` field on the goal, not
+read back from evidence: an iteration cannot write the reserved
+`goal-approval`/`goal-audit`/`verification-skip` kinds, and a proposer token that
+appends `goal-approval` evidence cannot complete the goal. Approval is refused
+for a goal whose suite is red (`verification_status` `fail`), and the approver
+must be a principal distinct from the goal's proposer (`created_by`) and its
+iteration authors (`author`): a human cannot approve its own work. Open mode
+(no credentials) is one identity and cannot approve, so a skipped goal there
+stays `blocked` until verification passes; the local approval path is
+`xmustard-core goal approve <data_dir> <workspace_id> <goal_id> <approval.json>`
+with an approval object `{"approver": "<human principal id>"}`.
+
+An approval completes the goal but keeps it labelled `unverified`; it never
+manufactures a pass. The ledger says "Complete by human approval: verification
+is unverified" in that case, and "Complete: passing verification evidence is
+recorded" only when `verification_status` is `pass`. The ledger and context
+packet render the verification status, and the goal record's
+`verification_status` distinguishes `pass`, `fail` and `unverified`, derived
+from the same pass/fail/unverified fold the gate uses (not the newest step
+alone), so a red step followed by a green one is still `fail`.
 
 ## Context Packet
 

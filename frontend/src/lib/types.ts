@@ -1503,10 +1503,20 @@ export type GoalEvidence = {
   created_at?: string
 }
 
+export type GoalApproval = {
+  approver: string
+  owner?: string
+  assurance?: string
+  note?: string
+  at?: string
+}
+
 export type GoalIterationRecord = {
   iteration_id: string
   goal_id: string
   role?: string
+  /** The principal that appended it; a human approver must be a different one. */
+  author?: string
   summary: string
   outcome?: string
   runtime?: string
@@ -1521,6 +1531,8 @@ export type GoalRecord = {
   workspace_id: string
   title: string
   objective: string
+  /** The principal that created it; a human approver must be a different one. */
+  created_by?: string
   status: GoalStatus
   acceptance_criteria?: string[]
   current_tranche?: string
@@ -1532,6 +1544,8 @@ export type GoalRecord = {
   resumption_notes?: string
   /** pass | fail | unverified (WS-N27); unverified never counts as a pass. */
   verification_status?: string
+  /** Human approvers' decisions, the only approval basis; evidence never is. */
+  approvals?: GoalApproval[]
   evidence?: GoalEvidence[]
   created_at: string
   updated_at: string

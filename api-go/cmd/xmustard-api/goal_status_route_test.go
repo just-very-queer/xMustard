@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -31,6 +32,56 @@ func TestGoalHumanApprovalRefusedInOpenMode(t *testing.T) {
 func errText(out map[string]any) string {
 	s, _ := out["error"].(string)
 	return s
+}
+
+// WS-N27: a withheld approval is a denied transition, so it leaves an audit
+// event like the other human-approval refusals. Denied events are persisted at
+// most once a second process-wide, so the test waits out any other test's denial.
+func TestGoalHumanApprovalRefusalIsAudited(t *testing.T) {
+	t.Setenv("XMUSTARD_PLATFORM", "1")
+	srv, dir := newRouteServer(t)
+	base := srv.URL + "/api/workspaces/wsGoalAudit"
+	audited := false
+	for try := 0; try < 3 && !audited; try++ {
+		if try > 0 {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		code, out := sendJSON(t, "PATCH", base+"/goals/g1/status",
+			"", `{"status":"complete","human_approved":true}`)
+		if code != http.StatusForbidden {
+			t.Fatalf("want 403 for an open-mode approval, got %d %v", code, out)
+		}
+		for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
+			if ev.Action == "denied" && strings.Contains(ev.Detail, "goal approval refused") {
+				audited = true
+			}
+		}
+	}
+	if !audited {
+		t.Fatal("the refused goal approval left no auth audit event")
+	}
+}
+
+// WS-N27: human_approved with a status other than complete is a contradictory
+// body: it would otherwise approve-and-complete a goal while the caller asked
+// for another status. It is refused before any core call.
+func TestGoalHumanApprovalRequiresCompleteStatus(t *testing.T) {
+	t.Setenv("XMUSTARD_PLATFORM", "1")
+	srv, dir := newRouteServer(t)
+	human, err := workspaceops.MintIdentityToken(dir, "alice", "proposer+human-approver", 0, nil,
+		workspaceops.TokenIdentity{Owner: "alice", Kind: workspaceops.PrincipalHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := srv.URL + "/api/workspaces/wsGoalApproveStatus"
+	code, out := sendJSON(t, "PATCH", base+"/goals/g1/status", human,
+		`{"status":"active","human_approved":true}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("want 400 for human_approved with status active, got %d %v", code, out)
+	}
+	if reason, _ := out["reason"].(string); reason != "human_approval_requires_complete" {
+		t.Fatalf("want human_approval_requires_complete, got %v", out)
+	}
 }
 
 // A human-approver token on a non-approver principal is still refused: only

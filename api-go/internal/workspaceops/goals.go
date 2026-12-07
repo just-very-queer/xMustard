@@ -38,9 +38,13 @@ type GoalEvidence struct {
 }
 
 type GoalIterationRecord struct {
-	IterationID  string         `json:"iteration_id"`
-	GoalID       string         `json:"goal_id"`
-	Role         string         `json:"role,omitempty"`
+	IterationID string `json:"iteration_id"`
+	GoalID      string `json:"goal_id"`
+	Role        string `json:"role,omitempty"`
+	// Author is the authenticated principal that appended the iteration, stamped
+	// by the caller. A human approver distinct from every author must approve a
+	// skipped goal (WS-N27).
+	Author       string         `json:"author,omitempty"`
 	Summary      string         `json:"summary"`
 	Outcome      string         `json:"outcome,omitempty"`
 	Runtime      string         `json:"runtime,omitempty"`
@@ -51,24 +55,30 @@ type GoalIterationRecord struct {
 }
 
 type GoalRecord struct {
-	GoalID                 string         `json:"goal_id"`
-	WorkspaceID            string         `json:"workspace_id"`
-	Title                  string         `json:"title"`
-	Objective              string         `json:"objective"`
-	Status                 string         `json:"status"`
-	AcceptanceCriteria     []string       `json:"acceptance_criteria,omitempty"`
-	CurrentTranche         string         `json:"current_tranche,omitempty"`
-	AllowedSurface         []string       `json:"allowed_surface,omitempty"`
-	VerificationCommands   []string       `json:"verification_commands,omitempty"`
-	VerificationProfileIDs []string       `json:"verification_profile_ids,omitempty"`
-	RuntimePreference      string         `json:"runtime_preference,omitempty"`
-	PreferredModel         string         `json:"preferred_model,omitempty"`
-	ResumptionNotes        string         `json:"resumption_notes,omitempty"`
-	VerificationStatus     string         `json:"verification_status,omitempty"`
-	Evidence               []GoalEvidence `json:"evidence,omitempty"`
-	CreatedAt              string         `json:"created_at"`
-	UpdatedAt              string         `json:"updated_at"`
-	CompletedAt            *string        `json:"completed_at,omitempty"`
+	GoalID      string `json:"goal_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Title       string `json:"title"`
+	Objective   string `json:"objective"`
+	// CreatedBy is the authenticated principal that created the goal, stamped by
+	// the caller. A human approver must be a different principal (WS-N27).
+	CreatedBy              string   `json:"created_by,omitempty"`
+	Status                 string   `json:"status"`
+	AcceptanceCriteria     []string `json:"acceptance_criteria,omitempty"`
+	CurrentTranche         string   `json:"current_tranche,omitempty"`
+	AllowedSurface         []string `json:"allowed_surface,omitempty"`
+	VerificationCommands   []string `json:"verification_commands,omitempty"`
+	VerificationProfileIDs []string `json:"verification_profile_ids,omitempty"`
+	RuntimePreference      string   `json:"runtime_preference,omitempty"`
+	PreferredModel         string   `json:"preferred_model,omitempty"`
+	ResumptionNotes        string   `json:"resumption_notes,omitempty"`
+	VerificationStatus     string   `json:"verification_status,omitempty"`
+	// Approvals is the human approvers' decisions, written only by ApproveGoal and
+	// read by the completion gate; evidence is never an approval basis (WS-N27).
+	Approvals   []GoalApproval `json:"approvals,omitempty"`
+	Evidence    []GoalEvidence `json:"evidence,omitempty"`
+	CreatedAt   string         `json:"created_at"`
+	UpdatedAt   string         `json:"updated_at"`
+	CompletedAt *string        `json:"completed_at,omitempty"`
 }
 
 // The closed goal verification statuses (WS-N27). Only "pass" lets a goal
@@ -90,6 +100,9 @@ type GoalCreateRequest struct {
 	RuntimePreference      string   `json:"runtime_preference,omitempty"`
 	PreferredModel         string   `json:"preferred_model,omitempty"`
 	ResumptionNotes        string   `json:"resumption_notes,omitempty"`
+	// CreatedBy is stamped by the delivery layer from the authenticated caller, not
+	// read from the request body, so a proposer cannot claim another principal.
+	CreatedBy string `json:"created_by,omitempty"`
 }
 
 type GoalStatusUpdateRequest struct {
@@ -113,6 +126,9 @@ type GoalIterationAppendRequest struct {
 	Model        string         `json:"model,omitempty"`
 	FilesTouched []string       `json:"files_touched,omitempty"`
 	Evidence     []GoalEvidence `json:"evidence,omitempty"`
+	// Author is stamped by the delivery layer from the authenticated caller, not
+	// read from the request body (WS-N27).
+	Author string `json:"author,omitempty"`
 }
 
 func ListGoals(dataDir string, workspaceID string) ([]GoalRecord, error) {
