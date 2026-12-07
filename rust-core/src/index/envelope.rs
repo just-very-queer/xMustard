@@ -454,11 +454,6 @@ mod tests {
         assert!(v.get("dirty_paths_omitted").is_none());
         assert!(v.get("dirty_paths_truncated").is_none());
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     /// One `rev-list --left-right --count indexed...head` answers every relation: the
     /// indexed commit alone (left), `HEAD` alone (right).
