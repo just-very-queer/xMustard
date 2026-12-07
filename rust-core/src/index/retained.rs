@@ -15,10 +15,15 @@
 //! [`note_dealloc`], so this module knows which bytes are live. Two further hooks cover
 //! what the Rust allocator cannot see:
 //!
-//! - the tree-sitter parse sites wrap each tree in a [`TreeGuard`], so the probe holds
-//!   the set of live parse trees (registered by root-node id) and can say that none is
-//!   alive at the serialization checkpoint. tree-sitter allocates trees through C
-//!   `malloc`, which is why liveness rather than bytes is what the guard records.
+//! - the tree-sitter parse sites own each parsed tree in a [`TrackedTree`]: a newtype that
+//!   registers the tree's root-node id in `new` and deregisters it in its own `Drop`, so the
+//!   registry follows the tree's ownership rather than a separate guard's scope. A tree
+//!   moved into a longer-lived owner (or a collection) keeps its entry and is reported live
+//!   at the serialization checkpoint. tree-sitter allocates trees through C `malloc`, which
+//!   is why liveness rather than bytes is what the newtype records. This is not a general
+//!   reachability proof: a `tree_sitter::Tree` cloned through `Deref` is a second handle to
+//!   the same tree that this module never registered, so only trees built by
+//!   [`TrackedTree::new`] are counted.
 //! - the segment write ([`super::write_graph_segment`]) is bracketed by a phase and a
 //!   checkpoint, so the live heap just before it is known.
 //!
@@ -37,21 +42,23 @@
 //! - `retained_before_serialize`: the live heap just before the graph segment is
 //!   written, after the file loop, the edge phase and the connection's close;
 //! - `retained_after_scan_release`: the live heap just after the file loop's writer and
-//!   the scan's candidates were freed. This is the honest comparison point for the
-//!   pre-serialize reading: the baseline is read at the start of the parse phase, when
-//!   the scan's candidates are still live, so a bound against the baseline would allow
-//!   their bytes back as retention;
+//!   the scan's candidates were freed, before the edge/FTS phases allocate. The proof
+//!   bounds the pre-serialize reading against `min(baseline, retained_after_scan_release)`:
+//!   a per-file leak raises this reading and the pre-serialize one together (but not the
+//!   pre-loop baseline), so the baseline arm is what catches it, while the post-release arm
+//!   keeps the allowance from counting the freed candidates' bytes as retention;
 //! - `serialize_peak`: the high-water mark while the segment was written;
 //! - `segment_bytes`: the segment's size on disk (it streams, so it is never held whole);
 //! - `graph_cache_retained` / `trees_live_at_graph_cache`: the same two readings just
 //!   before the shared symbol-graph cache stores its snapshot (`store_graph`);
-//! - `tree_parses` / `tree_drops`: parse trees registered and released by the hooks;
-//! - `trees_live_at_checkpoint`: trees still registered at `BeforeSerialize` -- the
-//!   direct reachability answer, and it must be 0.
+//! - `tree_parses` / `tree_drops`: parse trees registered and released by [`TrackedTree`];
+//! - `trees_live_at_checkpoint`: trees still registered at `BeforeSerialize` -- zero unless
+//!   a tree handed out by a parse site is still owned somewhere, and it must be 0.
 //!
-//! `retained_before_serialize` back at `retained_after_scan_release`, `trees_live_at_checkpoint`
-//! 0 and `tree_drops == tree_parses` together are the proof: the serialized store exists
-//! while no parsed tree or per-file fact set does.
+//! The pre-serialize reading not rising above `min(baseline, retained_after_scan_release)`,
+//! `trees_live_at_checkpoint` 0 and `tree_drops == tree_parses` together are the evidence:
+//! with the probe on, the serialized store is published while the per-file facts and the
+//! trees the parse sites handed out are gone.
 //!
 //! Only the Rust allocator is counted. SQLite's own `malloc` (bundled C) is not, so the
 //! numbers describe the Rust-side structures this row is about; the registry's own
@@ -101,8 +108,9 @@ pub struct RetainedProbe {
     /// Live Rust heap just before the graph segment was written.
     pub retained_before_serialize: u64,
     /// Live Rust heap just after the file loop's writer and the scan's candidates were
-    /// freed, before the edge/FTS phases allocate. `retained_before_serialize` minus
-    /// this reading is the edge phase's own residual state, not per-file retention.
+    /// freed, before the edge/FTS phases allocate. On the full build (where this
+    /// checkpoint is taken) the proven bound is
+    /// `retained_before_serialize <= min(baseline, this) + slack`.
     pub retained_after_scan_release: u64,
     /// High-water mark of the segment write.
     pub serialize_peak: u64,
@@ -152,6 +160,56 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Depth of `note_*` calls on this thread; a nested allocation (the registry's own
 /// growth) is ignored rather than re-entering the registry lock.
 static IN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-only negative-check switch: bytes a simulated per-file leak holds from the edge
+/// phase until the run records. Zero (every shipped build's value) disables the hook.
+static SIMULATED_LEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn simulated_leak_buffer() -> &'static Mutex<Vec<u8>> {
+    static BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    &BUFFER
+}
+
+/// Test-only: arm a one-shot simulated per-file leak of `bytes`. The next run allocates
+/// that many bytes at its edge phase and holds them until it records, so both the
+/// post-release and the pre-serialize readings rise while the pre-loop baseline does not --
+/// the shape of a real per-file leak. A negative test asserts the retained-heap bound
+/// rejects it. Nothing in a shipped build calls this; with it zero the hook is one relaxed
+/// load and allocates nothing.
+pub fn arm_simulated_leak(bytes: u64) {
+    SIMULATED_LEAK.store(bytes as usize, Ordering::Relaxed);
+}
+
+/// Test-only: disarm the simulated leak. A run that records also disarms it, so an armed
+/// switch never reaches the next test.
+pub fn disarm_simulated_leak() {
+    SIMULATED_LEAK.store(0, Ordering::Relaxed);
+}
+
+/// Hold the simulated leak, if armed. Called at the edge phase, after the pre-loop baseline
+/// was read, so the allocation is live at both post-loop readings and absent from the
+/// baseline. Allocates outside the registry lock so the counting allocator records it.
+fn hold_simulated_leak() {
+    let bytes = SIMULATED_LEAK.load(Ordering::Relaxed);
+    if bytes == 0 {
+        return;
+    }
+    let buffer = vec![0u8; bytes];
+    *simulated_leak_buffer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = buffer;
+}
+
+/// Free the simulated leak (if any) and disarm it.
+fn release_simulated_leak() {
+    if SIMULATED_LEAK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    *simulated_leak_buffer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    SIMULATED_LEAK.store(0, Ordering::Relaxed);
+}
 
 fn registry() -> &'static Mutex<Inner> {
     static REGISTRY: std::sync::LazyLock<Mutex<Inner>> =
@@ -286,31 +344,57 @@ pub(crate) fn note_tree_dropped(addr: usize) {
     leave();
 }
 
-/// Counts a tree as parsed now and as dropped when it goes out of scope, so an early
-/// `return` in the extraction sites does not leave the counts skewed. `None` is the
-/// no-op guard a shipped build gets, so its `Drop` does nothing.
-pub(crate) struct TreeGuard(Option<usize>);
+/// A parsed tree the probe can see. It owns the tree, so registration follows the tree's
+/// ownership: `new` registers the root-node id and this newtype's `Drop` deregisters it.
+/// Moving the value into a longer-lived owner (a `Vec`, a struct field, a cache) moves the
+/// tree and its registration together, so the checkpoint reports it live; dropping the
+/// owner does both. When the probe is off `new` and `Drop` each read [`active`] and the
+/// newtype is otherwise a plain wrapper over `tree_sitter::Tree`.
+///
+/// Limit: this is not a general reachability proof. A `tree_sitter::Tree` cloned through
+/// `Deref` (or taken out of the wrapper some other way) is a second handle to the same
+/// tree that this module never registered; liveness is known only for the newtypes the
+/// parse sites created.
+pub struct TrackedTree(tree_sitter::Tree);
 
-impl TreeGuard {
-    /// Bracket a parsed tree for the probe. When the probe is off this returns a no-op
-    /// guard without reading the root node, so the shipped parse path pays only the
-    /// [`active`] load.
-    pub(crate) fn for_parse(tree: &tree_sitter::Tree) -> Self {
-        if !active() {
-            return TreeGuard(None);
+impl TrackedTree {
+    /// Take ownership of a parsed tree for the probe. The `active` load is the whole cost
+    /// when the probe is off, which is every shipped build.
+    pub fn new(tree: tree_sitter::Tree) -> Self {
+        if active() {
+            note_tree_parsed(tree.root_node().id());
         }
-        let addr = tree.root_node().id();
-        note_tree_parsed(addr);
-        TreeGuard(Some(addr))
+        TrackedTree(tree)
     }
 }
 
-impl Drop for TreeGuard {
+impl std::ops::Deref for TrackedTree {
+    type Target = tree_sitter::Tree;
+
+    fn deref(&self) -> &tree_sitter::Tree {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TrackedTree {
+    fn deref_mut(&mut self) -> &mut tree_sitter::Tree {
+        &mut self.0
+    }
+}
+
+impl Drop for TrackedTree {
     fn drop(&mut self) {
-        if let Some(addr) = self.0 {
-            note_tree_dropped(addr);
+        if active() {
+            note_tree_dropped(self.0.root_node().id());
         }
     }
+}
+
+/// How many trees [`TrackedTree`] currently holds registered (0 unless the hooks are on).
+/// `trees_live_at_checkpoint` is this same count read at the checkpoint.
+pub fn live_trees() -> u64 {
+    let inner = registry().lock().unwrap_or_else(|e| e.into_inner());
+    inner.trees.len() as u64
 }
 
 /// Open a run for a build about to start. No-op unless the hooks are on, and a no-op
@@ -332,6 +416,9 @@ pub(crate) fn mark() {
 pub(crate) fn note_phase(phase: Phase) {
     if busy() {
         return;
+    }
+    if phase == Phase::Edges {
+        hold_simulated_leak();
     }
     let mut inner = enter();
     let live = live_bytes(&inner.live);
@@ -389,6 +476,7 @@ pub(crate) fn record_build() -> Option<RetainedProbe> {
     if busy() {
         return None;
     }
+    release_simulated_leak();
     let mut inner = enter();
     let record = inner.run.take().map(|run| RetainedProbe {
         baseline: run.baseline.unwrap_or(0),

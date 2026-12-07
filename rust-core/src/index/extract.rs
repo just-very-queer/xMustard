@@ -235,10 +235,9 @@ fn walk_file(lang: Lang, text: &str) -> Option<FileFacts> {
     // of files actually parsed are ever touched.
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()?).ok()?;
-    let tree = parser.parse(text, None)?;
-    // Retained-heap hooks (WS-N17): the one parse per file is bracketed so the probe
-    // can tell a dropped tree from a retained one.
-    let _trees = super::retained::TreeGuard::for_parse(&tree);
+    // Retained-heap hooks (WS-N17): the probe owns the tree, so a tree moved into a
+    // longer-lived owner stays registered and is reported live at the checkpoint.
+    let tree = super::retained::TrackedTree::new(parser.parse(text, None)?);
     drop(parser);
     let root = tree.root_node();
     let mut w = Walker::new(lang, text.as_bytes());

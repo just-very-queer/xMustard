@@ -18,8 +18,18 @@
 //!
 //! The tree-sitter parse trees and the bundled SQLite page cache are C allocations that
 //! the Rust allocator cannot see. Tree liveness is therefore tracked by the parse sites
-//! themselves (`retained::TreeGuard`), and the Rust heap figures are stated as such: the
-//! row's subject is the parsed, tree-heavy Rust structures, not SQLite's own buffers.
+//! themselves (`retained::TrackedTree`, which owns the tree and registers it in its
+//! constructor), and the Rust heap figures are stated as such: the row's subject is the
+//! parsed, tree-heavy Rust structures, not SQLite's own buffers.
+//!
+//! The heap bound compares the pre-serialize reading against the lower of the pre-loop
+//! baseline and the post-release reading, plus slack, and separately requires the
+//! post-release reading not to exceed the baseline. The baseline arm is what catches
+//! per-file retention: a fact set the file loop leaked into a longer-lived owner is live at
+//! the post-loop checkpoints *and* at the pre-serialize one, so a bound between those two
+//! readings alone passes. The `a_simulated_per_file_leak_fails_the_retained_bound` and
+//! `a_tree_moved_into_a_longer_lived_owner_stays_registered` tests prove the two bounds
+//! bite by deliberately retaining a small allocation and a parsed tree.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
@@ -113,12 +123,16 @@ fn fresh(n: usize) -> tempfile::TempDir {
     repo(n, tempfile::TempDir::new().unwrap())
 }
 
-/// Slack over the post-release heap for the pre-segment reading, in bytes. The edge/FTS
-/// phases and the writer's own read buffers are small and constant; a repository's worth
-/// of per-file state would be far above this.
+/// Slack over `min(baseline, retained_after_scan_release)` for the pre-segment reading, in
+/// bytes. The edge/FTS phases and the writer's own read buffers are small and constant; a
+/// repository's worth of per-file state is far above this.
 const PRE_SERIALIZE_SLACK: u64 = 8 << 10;
 
-/// The parse-then-drop proof shared by the paths below.
+/// Bytes the negative test's simulated per-file leak holds: ~160 B for each of the 401
+/// files, the shape of one small structure retained per file.
+const SIMULATED_LEAK_BYTES: u64 = 64 << 10;
+
+/// The parsed-tree-then-drop proof shared by the paths below.
 fn assert_source_tree_released(probe: &retained::RetainedProbe, who: &str) {
     assert!(
         probe.tree_parses > 0 && probe.tree_drops > 0,
@@ -128,6 +142,35 @@ fn assert_source_tree_released(probe: &retained::RetainedProbe, who: &str) {
         probe.tree_parses, probe.tree_drops,
         "{who}: a tree was parsed and never dropped: {probe:#?}"
     );
+}
+
+/// The retained-heap bound. Two readings are compared because each alone has a hole: a
+/// per-file leak the loop leaves in a longer-lived owner is live when the `AfterScanRelease`
+/// checkpoint is read *and* just before the segment write, so a bound between those two
+/// readings passes; the pre-loop baseline is read before the loop, so it does not rise with
+/// the leak and the `<= baseline` arm catches it. The post-release arm keeps the allowance
+/// from counting the scan's freed candidates as retention, and the `AfterScanRelease <=
+/// baseline` arm rejects a loop that ends higher than it started.
+fn check_pre_serialize_bound(probe: &retained::RetainedProbe) -> Result<(), String> {
+    if probe.baseline == 0 || probe.retained_after_scan_release == 0 {
+        return Err(format!("a heap checkpoint was never reached: {probe:#?}"));
+    }
+    if probe.retained_after_scan_release > probe.baseline + PRE_SERIALIZE_SLACK {
+        return Err(format!(
+            "the post-release heap {} rose above the pre-loop baseline {} plus \
+             {PRE_SERIALIZE_SLACK} B of slack: the file loop retained per-file state: {probe:#?}",
+            probe.retained_after_scan_release, probe.baseline
+        ));
+    }
+    let allowed = probe.baseline.min(probe.retained_after_scan_release) + PRE_SERIALIZE_SLACK;
+    if probe.retained_before_serialize > allowed {
+        return Err(format!(
+            "the pre-serialize heap {} exceeds min(baseline {}, post-release {}) plus \
+             {PRE_SERIALIZE_SLACK} B of slack: per-file state outlived the file loop: {probe:#?}",
+            probe.retained_before_serialize, probe.baseline, probe.retained_after_scan_release
+        ));
+    }
+    Ok(())
 }
 
 /// After the build's serialization, the parsed trees and per-file facts are gone: no
@@ -158,31 +201,17 @@ fn no_parsed_tree_or_fact_set_survives_the_segment_write() {
     assert_source_tree_released(&probe, "index build");
 
     // The proof, part 2: at the segment write, no tree is alive (the direct
-    // reachability answer) and the live Rust heap has not grown past the post-release
-    // reading taken once the scan's candidates were freed.
+    // reachability answer for the trees the parse sites handed out) and the live Rust
+    // heap did not grow past the lower of the pre-loop baseline and the post-release
+    // reading.
     assert_eq!(
         probe.trees_live_at_checkpoint, 0,
         "parsed trees were still reachable when the segment was written: {probe:#?}"
     );
     // The file loop holds one file's facts at a time; the graph segment is written from a
-    // fresh connection after that loop. The comparison point is the `AfterScanRelease`
-    // reading, taken once the file loop's writer and the scan's candidates were freed: the
-    // baseline is read at the start of the parse phase, when those candidates are still
-    // live, so bounding against it would allow their bytes back as per-file retention.
-    // A little slack is allowed for the edge/FTS phases' own state and the segment
-    // writer's read buffers (SQLite's page cache is C and is not counted here).
-    assert!(
-        probe.retained_after_scan_release > 0,
-        "the post-release checkpoint was never reached: {probe:#?}"
-    );
-    let allowed = probe.retained_after_scan_release + PRE_SERIALIZE_SLACK;
-    assert!(
-        probe.retained_before_serialize <= allowed,
-        "the pre-serialize heap {} exceeds the post-release heap {} plus {PRE_SERIALIZE_SLACK} B \
-         of slack: per-file state outlived the file loop: {probe:#?}",
-        probe.retained_before_serialize,
-        probe.retained_after_scan_release
-    );
+    // fresh connection after that loop. `check_pre_serialize_bound` explains which two
+    // readings it compares and why.
+    check_pre_serialize_bound(&probe).unwrap_or_else(|e| panic!("{e}"));
     // The proof, part 3: the build really did serialize, and the segment holds the
     // graph (empty output would make the rest vacuous).
     assert!(
@@ -267,5 +296,108 @@ fn the_symbol_graph_cache_holds_no_parsed_tree_when_it_stores_the_graph() {
     assert!(
         probe.graph_cache_retained > 0,
         "the cache store checkpoint was never reached: {probe:#?}"
+    );
+}
+
+/// Negative check: the retained-heap bound must bite. A simulated per-file leak -- 64 KiB
+/// held from the edge phase, a stand-in for one small structure retained for each of the
+/// 401 files -- is live at the post-release checkpoint and just before the segment write,
+/// while the pre-loop baseline never saw it. The bound must reject it.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "WS-N17's proof is a Linux measurement; the row says not to infer it from macOS"
+)]
+fn a_simulated_per_file_leak_fails_the_retained_bound() {
+    let _serial = serial();
+    retained::begin();
+    let r = fresh(400);
+    let cfg = IndexConfig {
+        use_fact_cache: false,
+        ..IndexConfig::default()
+    };
+    // Armed before the build: the hook allocates at the edge phase, after the baseline.
+    retained::arm_simulated_leak(SIMULATED_LEAK_BYTES);
+    let report = index::build(r.path(), &cfg).expect("the build runs");
+    assert_eq!(report.mode, "full");
+
+    let probe = retained::last_probe().expect("the build left a retained-heap record");
+    eprintln!("simulated-leak probe: {probe:#?}");
+    // The leak was live at the pre-serialize checkpoint: the reading rose above the
+    // leak-free build's.
+    assert!(
+        probe.retained_before_serialize > probe.baseline,
+        "the simulated leak was not held at the checkpoint, so this test proves nothing: {probe:#?}"
+    );
+    // The old bound (pre-serialize against post-release only) would have accepted it:
+    // both readings include the leak. That is the hole the baseline arm closes.
+    let post_release_only = probe.retained_after_scan_release + PRE_SERIALIZE_SLACK;
+    assert!(
+        probe.retained_before_serialize <= post_release_only,
+        "the simulated leak also exceeded the post-release-only bound, so it does not isolate \
+         the baseline arm: {probe:#?}"
+    );
+    // ...and the shipped bound rejects it.
+    let err = check_pre_serialize_bound(&probe)
+        .expect_err("a 64 KiB per-file leak must fail the retained-heap bound");
+    eprintln!("retained bound rejected the simulated leak: {err}");
+    // The leak is freed when the run records; a later build is leak-free again.
+    assert_eq!(
+        retained::live_trees(),
+        0,
+        "the simulated leak must not leave a tree registered: {probe:#?}"
+    );
+}
+
+/// Negative check: a tree moved into a longer-lived owner keeps its registry entry, so
+/// `trees_live_at_checkpoint` (the registry count) would report it live. This is what the
+/// scope-guard version could not see: its lifetime ended with the parse function, not with
+/// the tree.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "WS-N17's proof is a Linux measurement; the row says not to infer it from macOS"
+)]
+fn a_tree_moved_into_a_longer_lived_owner_stays_registered() {
+    let _serial = serial();
+    retained::begin();
+    retained::disarm_simulated_leak();
+    let base = retained::live_trees();
+
+    let mut parser = tree_sitter::Parser::new();
+    let grammar: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+    parser
+        .set_language(&grammar)
+        .expect("the TypeScript grammar loads");
+    let parsed = parser
+        .parse("export function worker(x: number) { return x; }\n", None)
+        .expect("the source parses");
+    let tree = retained::TrackedTree::new(parsed);
+    assert_eq!(
+        retained::live_trees(),
+        base + 1,
+        "the probe owns the tree as soon as it is built"
+    );
+
+    // Move the tree into a longer-lived owner: the entry follows the tree, so a
+    // checkpoint taken now reports it live (this is the assertion that would fail).
+    let owner: Vec<retained::TrackedTree> = vec![tree];
+    assert_eq!(
+        retained::live_trees(),
+        base + 1,
+        "moving a tree into a longer-lived owner must keep its registry entry, so \
+         trees_live_at_checkpoint would be nonzero"
+    );
+    assert!(
+        retained::live_trees() > 0,
+        "the checkpoint predicate (trees_live_at_checkpoint == 0) must reject this state"
+    );
+
+    // Dropping the owner is what deregisters it.
+    drop(owner);
+    assert_eq!(
+        retained::live_trees(),
+        base,
+        "dropping the owner must deregister the tree"
     );
 }
