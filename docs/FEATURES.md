@@ -26,7 +26,7 @@ Agents learn nine tools, not dozens. Modes and arguments do the rest.
 
 The schema stays lean. Advanced arguments are accepted but listed only in the full
 schema profile, and documented at the MCP resource `xmustard://docs/tools`. A test
-caps the `tools/list` result: 8,888 bytes for all nine tools in the lean profile on
+caps the `tools/list` result: 8,845 bytes for all nine tools in the lean profile on
 protocol 2025-06-18 (`api-go/internal/mcpserver/testdata/tools_list_budget.json`).
 `mode=readonly` lists seven tools and hides `remember` and `verify`. An argument that
 fails validation comes back as a tool result with `isError`, a did-you-mean hint where

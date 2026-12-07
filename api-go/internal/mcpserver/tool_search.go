@@ -106,7 +106,7 @@ const scanSearchDoc = "### mode=exact|regex\n\n`q` is matched against the workin
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean
 // tools/list has zero byte headroom, and `Doc` is printed at xmustard://docs/tools instead,
 // which is where §5.1 rule 9 says an Advanced argument's documentation lives.
-const modesDoc = "### modes\n\n`hybrid` (default) fuses six lanes. `text` is the body lane alone: a chunk's own text, " +
+const modesDoc = "### modes\n\n`hybrid` (default) fuses seven lanes. `text` is the body lane alone: a chunk's own text, " +
 	"not its path or its declared names. `exact` and `regex` do not rank at all — they match " +
 	"`q` against the working tree's bytes and report one `spans` entry per occurrence " +
 	"(`path`, `line`, `column`, `byte`, `len`); two occurrences on one line are two spans. " +
