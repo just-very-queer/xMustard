@@ -134,10 +134,32 @@ type PlanRejectRequest struct {
 	Reason string `json:"reason"`
 }
 
-// terminalRunStatuses are end states a run cannot transition out of.
+// runStatusCompleted is the canonical successful terminal status. The managed-run
+// finalize writes it, and a provider-backed run finishes with it too, so every reader
+// that decides whether a run is finished (cancel, retry, review, the review-ready
+// scan) agrees on one success value.
+const runStatusCompleted = "completed"
+
+// runStatusSucceededLegacy is the status provider runs persisted before they shared
+// runStatusCompleted. Records already on disk still carry it, so a run read maps it
+// onto runStatusCompleted (normalizeRunStatus), and a status that arrives without
+// passing through a run read is still recognised as terminal.
+const runStatusSucceededLegacy = "succeeded"
+
+// normalizeRunStatus maps a stored legacy successful status onto the canonical one, so
+// a provider run recorded before the fix reads as finished work everywhere a run record
+// is loaded (and is never reported as still running).
+func normalizeRunStatus(status string) string {
+	if strings.EqualFold(strings.TrimSpace(status), runStatusSucceededLegacy) {
+		return runStatusCompleted
+	}
+	return status
+}
+
+// isTerminalRunStatus reports end states a run cannot transition out of.
 func isTerminalRunStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "cancelled", "completed", "failed", "error", "interrupted":
+	case "cancelled", runStatusCompleted, runStatusSucceededLegacy, "failed", "error", "interrupted":
 		return true
 	}
 	return false
@@ -224,6 +246,12 @@ func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, err
 	snapshot, err := loadSnapshot(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
+	}
+	// A provider-backed run re-executes through the provider path: its runtime is not a
+	// CLI one, so buildRuntimeCommand would refuse it. The retry is a fresh record with
+	// the same prompt, finished with the canonical terminal status like the original.
+	if provider, ok := isProviderRuntime(run.Runtime); ok {
+		return retryProviderRun(dataDir, workspaceID, run, provider)
 	}
 	if err := validateRuntimeModel(dataDir, run.Runtime, run.Model); err != nil {
 		return nil, err

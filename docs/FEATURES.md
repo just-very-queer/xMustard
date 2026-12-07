@@ -155,8 +155,10 @@ one applies and the tool's arguments; an unknown tool is a JSON-RPC `-32602`.
 - **Pi adapter.** An in-repo extension, pinned to Pi 0.87.1, registers the nine tools
   as direct HTTP calls plus `xmustard_expand` ([Pi README](../integrations/pi/README.md)).
   Its built-in tool reduction, masking and compaction go through evidence capture,
-  which works in release builds since v0.1.1; its end-to-end test passes 9 of 18 tests
-  (nine need a large-result fixture, a WS-24 follow-up).
+  which works in release builds since v0.1.1. Its end-to-end test passes 21 of 21
+  tests after `9ea53650` (2026-10-24); at the v0.1.1 cut it passed 9 of 18, because
+  the large-result cases needed a multi-page `impact` answer a fresh fixture no
+  longer produced.
 - **Codex, OpenCode and Cursor: MCP configuration only.** v0.1.1 has no Codex hook
   package, OpenCode plugin or Cursor hook. The server already decodes their hook
   bodies and shapes results for each through one shaper registry
