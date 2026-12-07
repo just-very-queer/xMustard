@@ -124,6 +124,15 @@ review are listed in [Status](STATUS.md#in-progress).
   printed the generic `mcpServers` entry.
 
 ### Changed
+- The stdio relay (`xmustard-relay`) bounds every read from the daemon with
+  `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s) and every answer body with
+  `XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB, the Go shim's response cap); an
+  answer past either bound is a JSON-RPC error naming it rather than a hung client or a
+  silently truncated reply. It validates the bearer token, the workspace pin and any
+  session id the endpoint returns as header values before they can reach a request, so
+  a value with a line break refuses startup instead of being pasted in. The Pi extension
+  now reads `XMUSTARD_API_TOKEN`, the name every client reads, and keeps
+  `XMUSTARD_TOKEN` as a fallback.
 - The read freshness envelope compares every result path, not just the first 50
   (grounding-map follow-up, 2026-12-07). `dirty_paths_touching_result` used to be
   built from a 50-path prefix, so a dependency or scored candidate past it could shape
