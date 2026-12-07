@@ -117,21 +117,25 @@ const scanSearchDoc = "### mode=exact|regex\n\n`q` is matched against the workin
 
 // historySearchDoc documents search mode=commits|diff (WS-52, PAR-RET-08).
 const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over the workspace: `commits` lists commits whose message " +
-	"matches (`pickaxe=message`, the default: `--grep`) or whose change matches (`pickaxe=string` for `-S`, `regex` for `-G`); " +
-	"`diff` lists commits' patches. `path_glob` (comma-separated paths) scopes the log, `author`, `since`, `until` and `rev` " +
-	"narrow it, and `limit` is the most commits (at most 50). Each commit carries its `sha`, `subject`, `author` and `date`, " +
-	"its `paths`, and for `diff` up to 400 patch lines. The child runs under the hardened diff policy (no hooks, no " +
-	"fsmonitor, no repository configuration, `GIT_*` and `XMUSTARD_*` scrubbed) with a 4 MiB output cap; a page clipped by " +
-	"it sets `truncated` and names the cap in `degradations`. A stale memory attaches the commits that touched its path " +
-	"the same way.\n"
+	"matches (`pickaxe=message`, the default, or `pickaxe` omitted: `--grep`) or whose change matches (`pickaxe=string` for `-S`, " +
+	"`regex` for `-G`); `diff` lists commits' patches. `path_glob` (comma-separated paths) scopes the log, `author`, `since`, `until` and " +
+	"`rev` narrow it, and `limit` is the most commits (at most 50). Each commit carries its `sha`, `subject`, `author` and `date`, " +
+	"its `paths`, and for `diff` up to 400 patch lines. A commit's files or patch is a second bounded Git child, and the page is capped " +
+	"at 4 MiB in total (records, paths and patches together): a page that reaches the cap sets `truncated`, names `cut=bytes` and says " +
+	"which commits carry no patch. A secret path (`.env`, a key file, `.netrc`) is never returned: its patch is withheld and named in " +
+	"`degradations`. A merge commit shows its first parent's diff. The children run under the hardened diff policy (no hooks, no " +
+	"fsmonitor, no repository configuration, `GIT_*` and `XMUSTARD_*` scrubbed). A stale memory attaches the commits that touched its " +
+	"own paths the same way.\n"
 
 // taskSearchDoc documents search mode=task (WS-52, PAR-RET-07).
 const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes deterministically (no model) into `identifiers` " +
 	"(declaration-shaped names), `paths` (path-shaped tokens a file answers) and `concepts` (the rest, stop words dropped), " +
 	"under `decomposition`. At most `limit` (default 5, at most 10) `ranges` answer, each with `kind` (symbol or file), " +
 	"`path`, `lines`, and a `why` naming its lane (`identifier`, `path`, `concept`) and the matched words, plus the served " +
-	"`memories` that name its path. An identifier's own symbol outranks a concept's rank, so a task naming three functions " +
-	"yields three ranges even when a common word ranks higher. mode=task takes no `rev=`: the index describes the working tree.\n"
+	"`memories` that name its path. `kind` is `symbol` or `file`; a memory rides beside the range it is anchored to, not as a range of its own. " +
+	"`path_glob` scopes every lane (PAR-RET-07's directory scoping). An identifier's own symbol " +
+	"outranks a concept's rank, so a task naming three functions yields three ranges even when a common word ranks higher. " +
+	"mode=task takes no `rev=`: the index describes the working tree.\n"
 
 // modesDoc carries what search's lean schema no longer has room for (WS-59c): the
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean

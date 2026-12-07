@@ -28,9 +28,30 @@ use crate::gitdiff;
 /// Wall-clock bound on each Git child of a revision read.
 pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The timeout `Repository` actually uses. Production is `GIT_TIMEOUT`; the hung-child
+/// test lowers it so the test does not wait half a minute to prove the bound.
+fn git_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        if let Some(ms) = std::env::var("XMUSTARD_REVISION_TEST_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    GIT_TIMEOUT
+}
+
 /// Bytes one `git ls-tree -r` listing may print: a repository past this many path
 /// bytes is refused rather than buffered whole.
 pub const MAX_LISTING_BYTES: usize = 32 << 20;
+
+/// The exit code the CLI uses for a revision the caller named and Git could not
+/// resolve (unknown revision, malformed expression). `xmustard-core` maps every
+/// `RevisionError` to this, so the Go bridge reports it as a `Refusal` (a 400, not a
+/// 500) and the reason reaches the caller.
+pub const REFUSED_EXIT: i32 = 2;
 
 /// Bytes one file read from the object database may be; past this it is listed as
 /// oversized and not read, matching the scan lane's per-file ceiling.
@@ -39,14 +60,17 @@ pub const MAX_FILE_BYTES: u64 = 8 << 20;
 /// The longest revision expression (`gitdiff::MaxRefLen`).
 const MAX_REV_LEN: usize = 256;
 
-/// Why a revision read could not be answered. These are client-input errors (an
-/// unknown revision, a malformed one) or a Git failure; neither is a partial answer.
+/// Why a revision read could not be answered. The first three are caller input (an
+/// unknown revision, a malformed one, a malformed scan pattern) and the CLI maps them
+/// to `REFUSED_EXIT` so the Go bridge answers 400; the last is a real failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevisionError {
     /// The revision does not name a commit here.
     UnknownRevision(String),
     /// The revision shape was refused before Git saw it.
     BadRevision(String),
+    /// The scan pattern is not valid for its matcher.
+    BadQuery(String),
     /// The repository (or Git itself) could not answer.
     Git(String),
 }
@@ -56,8 +80,21 @@ impl std::fmt::Display for RevisionError {
         match self {
             RevisionError::UnknownRevision(r) => write!(f, "revision {r:?} does not name a commit"),
             RevisionError::BadRevision(r) => write!(f, "revision {r:?} is not a commit expression"),
+            RevisionError::BadQuery(m) => f.write_str(m),
             RevisionError::Git(m) => f.write_str(m),
         }
+    }
+}
+
+impl RevisionError {
+    /// Whether the error is the caller's input (a 400) rather than a failure (a 500).
+    pub fn is_client_input(&self) -> bool {
+        matches!(
+            self,
+            RevisionError::UnknownRevision(_)
+                | RevisionError::BadRevision(_)
+                | RevisionError::BadQuery(_)
+        )
     }
 }
 
@@ -116,6 +153,20 @@ impl<'a> Repository<'a> {
     /// One file's bytes at `commit`, refusing a secret path and a file past
     /// `MAX_FILE_BYTES`. `Ok(None)` when the path is not in the tree at that commit.
     pub fn read_file(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>, RevisionError> {
+        match self.read_file_capped(commit, path)? {
+            Some((bytes, _)) => Ok(Some(bytes)),
+            None => Ok(None),
+        }
+    }
+
+    /// `read_file`, also reporting whether the blob was clipped at `MAX_FILE_BYTES`: a
+    /// blob past the ceiling is scanned as its first `MAX_FILE_BYTES` bytes, and the
+    /// caller states that rather than reporting the prefix as the whole file.
+    pub fn read_file_capped(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Option<(Vec<u8>, bool)>, RevisionError> {
         if crate::secretpath::is_secret_path(path) {
             return Err(RevisionError::Git(format!(
                 "{path} is a secret path and was not read"
@@ -126,7 +177,7 @@ impl<'a> Repository<'a> {
             &["cat-file", "blob", spec.as_str()],
             MAX_FILE_BYTES as usize,
         ) {
-            Ok((body, _)) => Ok(Some(body)),
+            Ok((body, clipped)) => Ok(Some((body, clipped))),
             // a path not in the tree is an answer ("no such path"), not a failure
             Err(_) => Ok(None),
         }
@@ -149,7 +200,7 @@ impl<'a> Repository<'a> {
             gitdiff::Mode::Symbols,
             &["ls-tree", "-r", "-z", "--full-tree", commit],
             None,
-            GIT_TIMEOUT,
+            git_timeout(),
             |chunk| {
                 lister.feed(chunk);
                 Ok(())
@@ -179,7 +230,7 @@ impl<'a> Repository<'a> {
             gitdiff::Mode::Symbols,
             args,
             None,
-            GIT_TIMEOUT,
+            git_timeout(),
             |chunk| {
                 let room = cap.saturating_sub(out.len());
                 if room == 0 {
@@ -414,42 +465,88 @@ fn count_import_like_lines(content: &str) -> usize {
         .count()
 }
 
-/// The revision tree as a `search` answer: every admitted blob becomes a `file` hit
-/// with its line range and first few declaration names. No ranking is claimed; the
-/// `degradations` say the index describes the working tree, so a revision page is a
-/// file listing.
-pub fn search_at(root: &Path, workspace_id: &str, rev: &str, offset: usize, limit: usize) -> Value {
+/// What a `rev=` ranked page filters by. `query` is matched against a file's path and
+/// its declaration names; `path_glob` and `lang` are the same filters the working-tree
+/// hybrid applies, so a revision page cannot silently answer a wider corpus than the
+/// caller asked for.
+pub struct SearchAt<'a> {
+    pub query: &'a str,
+    pub path_glob: Option<&'a str>,
+    pub lang: Option<&'a str>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// The most admitted files one `rev=` ranked page reads to filter by `query`. Reading a
+/// blob is one Git child, so the cap bounds a call's children; a page that reaches it
+/// says so rather than claiming the tree was searched.
+const MAX_SEARCH_AT_READS: usize = 400;
+
+/// The revision tree as a `search` answer: every admitted blob that the query matches
+/// becomes a `file` hit with its line range and first few declaration names. No
+/// ranking is claimed; the `degradations` say the index describes the working tree, so
+/// a revision page is a filtered file listing. `path_glob` and `lang` are applied, and
+/// `query` is matched (case-insensitively) against the path and the declaration names.
+pub fn search_at(
+    root: &Path,
+    workspace_id: &str,
+    rev: &str,
+    opts: &SearchAt<'_>,
+) -> Result<Value, RevisionError> {
     let repo = Repository::open(root);
-    let commit = match repo.resolve(rev) {
-        Ok(c) => c,
-        Err(e) => {
-            return json!({
-                "workspace_id": workspace_id, "rev": rev, "error": e.to_string(),
-                "total": 0, "hits": [],
-            });
-        }
+    let commit = repo.resolve(rev)?;
+    let limit = opts.limit.clamp(1, 200);
+    let glob = opts
+        .path_glob
+        .filter(|g| !g.is_empty())
+        .map(|g| crate::index::ignore::Glob::compile(g.as_bytes()));
+    let lang = opts
+        .lang
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_ascii_lowercase());
+    let admits_lang = |p: &str| match &lang {
+        None => true,
+        Some(want) => crate::index::lang::Lang::for_path(p).is_some_and(|l| l.name() == want),
     };
-    let limit = limit.clamp(1, 200);
-    // the listing keeps only the page's entries; `total` is the whole tree's count
-    let (entries, total) = match repo.list_tree_capped(&commit, offset.saturating_add(limit)) {
-        Ok(e) => e,
-        Err(e) => {
-            return json!({
-                "workspace_id": workspace_id, "rev": rev, "commit": commit,
-                "error": e.to_string(), "total": 0, "hits": [],
-            });
-        }
-    };
-    let mut hits = Vec::new();
-    for entry in entries.iter().skip(offset) {
-        if crate::secretpath::is_secret_path(&entry.path) {
+    let admit = |p: &str| glob.as_ref().is_none_or(|g| g.matches(p.as_bytes())) && admits_lang(p);
+    // the listing keeps only the entries this page may need: the page's own entries
+    // plus the lookahead a query filter needs. `total` is the whole tree's count.
+    let keep = opts
+        .offset
+        .saturating_add(limit)
+        .saturating_add(MAX_SEARCH_AT_READS);
+    let (entries, total) = repo.list_tree_capped(&commit, keep)?;
+    let needle = opts.query.trim().to_lowercase();
+    let mut matched: Vec<Value> = Vec::new();
+    let mut reads = 0usize;
+    let mut admitted = 0usize;
+    let mut examine_cut = false;
+    let mut clipped_files = 0u64;
+    for entry in &entries {
+        if crate::secretpath::is_secret_path(&entry.path) || !admit(&entry.path) {
             continue;
         }
-        let Ok(Some(bytes)) = repo.read_file(&commit, &entry.path) else {
+        admitted += 1;
+        if reads >= MAX_SEARCH_AT_READS {
+            examine_cut = true;
+            break;
+        }
+        reads += 1;
+        let Ok(Some((bytes, clipped))) = repo.read_file_capped(&commit, &entry.path) else {
             continue;
         };
+        if clipped {
+            clipped_files += 1;
+        }
         let content = String::from_utf8_lossy(&bytes);
         let (symbols, _) = revision_symbols(&entry.path, &content);
+        if !needle.is_empty() {
+            let in_path = entry.path.to_lowercase().contains(&needle);
+            let in_symbol = symbols.iter().any(|s| s.to_lowercase().contains(&needle));
+            if !in_path && !in_symbol {
+                continue;
+            }
+        }
         let mut hit = json!({
             "kind": "file",
             "name": entry.path,
@@ -460,32 +557,51 @@ pub fn search_at(root: &Path, workspace_id: &str, rev: &str, offset: usize, limi
         if !symbols.is_empty() {
             hit["symbols"] = json!(symbols);
         }
-        hits.push(hit);
+        matched.push(hit);
     }
+    let total_matched = matched.len();
+    let hits: Vec<Value> = matched.into_iter().skip(opts.offset).take(limit).collect();
+    let mut degradations = vec![
+        "the code index describes the working tree, so a rev= page lists the revision's files with their declaration names rather than ranking them; mode=exact|regex scans the revision's bytes; path_glob and lang filter the listing and q matches the path and declaration names".to_string(),
+    ];
+    if examine_cut {
+        degradations.push(format!(
+            "the page read the first {MAX_SEARCH_AT_READS} admitted files to match q; a matching file later in Git's order is not listed"
+        ));
+    }
+    if clipped_files > 0 {
+        degradations.push(format!(
+            "{clipped_files} file(s) were larger than the {MAX_FILE_BYTES}-byte read cap and were matched against their prefix"
+        ));
+    }
+    let page_end = opts.offset.saturating_add(hits.len());
     let mut out = json!({
         "workspace_id": workspace_id,
+        "query": opts.query,
         "rev": rev,
         "commit": commit,
-        "total": total,
+        "total": total_matched,
         "hits": hits,
-        "degradations": [
-            "the code index describes the working tree, so a rev= page lists the revision's files with their declaration names rather than ranking them; mode=exact|regex scans the revision's bytes"
-        ],
+        "admitted_files": admitted,
+        "degradations": degradations,
         "generated_at": chrono::Utc::now().to_rfc3339(),
     });
-    let page_end = offset.saturating_add(hits.len());
-    if total > page_end {
-        out["omitted"] = json!(total - page_end);
+    if total_matched > page_end {
+        out["omitted"] = json!(total_matched - page_end);
     }
-    if offset > 0 {
-        out["offset"] = json!(offset);
+    if opts.offset > 0 {
+        out["offset"] = json!(opts.offset);
     }
-    out
+    // `total` above is the matching count; the tree's own blob count travels too
+    out["tree_total"] = json!(total);
+    Ok(out)
 }
 
 /// `mode=exact|regex rev=`: scan the revision's blobs with the same matcher the working
 /// tree's scan uses, reporting one span per occurrence and the revision it read. The
 /// three caps are the scan lane's, and `files_skipped` counts blobs past the byte cap.
+/// `path_glob` and a language name narrow the scan exactly as they narrow the working
+/// tree's scan.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_at(
     root: &Path,
@@ -495,47 +611,32 @@ pub fn scan_at(
     matcher: exactscan::Matcher,
     limits: &exactscan::Limits,
     path_glob: Option<&str>,
-) -> Value {
+    lang: Option<&str>,
+) -> Result<Value, RevisionError> {
     let repo = Repository::open(root);
-    let commit = match repo.resolve(rev) {
-        Ok(c) => c,
-        Err(e) => {
-            return json!({
-                "workspace_id": workspace_id, "rev": rev, "error": e.to_string(),
-                "total": 0, "spans": [],
-            });
-        }
-    };
-    let pattern = match exactscan::compile(query, matcher) {
-        Ok(p) => p,
-        Err(e) => {
-            return json!({
-                "workspace_id": workspace_id, "rev": rev, "commit": commit,
-                "error": e, "total": 0, "spans": [],
-            });
-        }
-    };
+    let commit = repo.resolve(rev)?;
+    let pattern = exactscan::compile(query, matcher).map_err(RevisionError::BadQuery)?;
     // the scan must see every admitted blob, so it reads the whole listing, bounded by
     // MAX_LISTING_BYTES; the byte cap and the time cap then stop the scan itself
-    let entries = match repo.list_tree(&commit) {
-        Ok(e) => e,
-        Err(e) => {
-            return json!({
-                "workspace_id": workspace_id, "rev": rev, "commit": commit,
-                "error": e.to_string(), "total": 0, "spans": [],
-            });
-        }
-    };
+    let entries = repo.list_tree(&commit)?;
     let glob = path_glob
         .filter(|g| !g.is_empty())
         .map(|g| crate::index::ignore::Glob::compile(g.as_bytes()));
-    let admit = |p: &str| glob.as_ref().is_none_or(|g| g.matches(p.as_bytes()));
+    let lang = lang
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_ascii_lowercase());
+    let admits_lang = |p: &str| match &lang {
+        None => true,
+        Some(want) => crate::index::lang::Lang::for_path(p).is_some_and(|l| l.name() == want),
+    };
+    let admit = |p: &str| glob.as_ref().is_none_or(|g| g.matches(p.as_bytes())) && admits_lang(p);
     let mut report = exactscan::Report::default();
     let mut scanner = pattern.scanner();
     let mut budget = limits.max_bytes;
     let mut deadline = exactscan::Deadline::wall(std::time::Instant::now(), limits.timeout_ms);
     let mut files_skipped: u64 = 0;
     let mut scanned = 0usize;
+    let mut clipped_files: u64 = 0;
     for entry in &entries {
         if !admit(&entry.path) || crate::secretpath::is_secret_path(&entry.path) {
             continue;
@@ -544,9 +645,12 @@ pub fn scan_at(
             files_skipped += 1;
             continue;
         }
-        let Ok(Some(bytes)) = repo.read_file(&commit, &entry.path) else {
+        let Ok(Some((bytes, clipped))) = repo.read_file_capped(&commit, &entry.path) else {
             continue;
         };
+        if clipped {
+            clipped_files += 1;
+        }
         scanned += 1;
         report.bytes_scanned += bytes.len() as u64;
         budget = budget.saturating_sub(bytes.len() as u64);
@@ -566,6 +670,11 @@ pub fn scan_at(
             report.cut = Some(exactscan::Cut::Time);
             break;
         }
+    }
+    // The byte budget ran out before the tree was finished: the cut is the byte cap,
+    // even when no single file was left undecided.
+    if report.cut.is_none() && files_skipped > 0 {
+        report.cut = Some(exactscan::Cut::Bytes);
     }
     let mut degradations: Vec<String> = Vec::new();
     if report.cut.is_some() {
@@ -588,9 +697,17 @@ pub fn scan_at(
             ),
         });
     }
+    if let Some(unconfirmed) = &report.unconfirmed {
+        degradations.push(unconfirmed.message());
+    }
     if files_skipped > 0 {
         degradations.push(format!(
             "{files_skipped} file(s) were past the byte cap and not scanned"
+        ));
+    }
+    if clipped_files > 0 {
+        degradations.push(format!(
+            "{clipped_files} file(s) were larger than the {MAX_FILE_BYTES}-byte read cap and were scanned as their prefix"
         ));
     }
     let mut out = json!({
@@ -602,7 +719,7 @@ pub fn scan_at(
         "spans": report.spans,
         "bytes_scanned": report.bytes_scanned,
         "files_scanned": scanned,
-        "truncated": report.cut.is_some() || files_skipped > 0,
+        "truncated": report.cut.is_some() || files_skipped > 0 || clipped_files > 0,
         "generated_at": chrono::Utc::now().to_rfc3339(),
     });
     if !degradations.is_empty() {
@@ -615,7 +732,7 @@ pub fn scan_at(
             exactscan::Cut::Time => "time",
         });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

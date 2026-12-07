@@ -116,6 +116,8 @@ func TestSearchRefusesBadHistoryArguments(t *testing.T) {
 		{"mode": {"diff"}, "q": {"x"}, "pickaxe": {"bogus"}},
 		{"mode": {"commits"}, "q": {"x"}, "path_glob": {"../../etc"}},
 		{"mode": {"commits"}, "q": {""}},
+		{"mode": {"commits"}, "q": {"x"}, "seed": {"One"}},
+		{"mode": {"diff"}, "q": {"x"}, "lang": {"go"}},
 	} {
 		resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?" + q.Encode())
 		if err != nil {
@@ -288,5 +290,99 @@ func TestExplainRevRefusesASymbolTarget(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("rev= with symbol=: status %d, want 400", resp.StatusCode)
+	}
+}
+
+// pickaxe=message, the advertised default, reaches the --grep lane: the route passes it
+// through and HistorySearch normalises it, so the request is a 200, not a 400.
+func TestSearchRoutesPickaxeMessage(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	core := writeScript(t, "echo '{}'\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	q := url.Values{"mode": {"commits"}, "q": {"fix"}, "pickaxe": {"message"}}
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pickaxe=message: status %d; log:\n%s", resp.StatusCode, p.stderr.String())
+	}
+	var page struct {
+		Total int `json:"total"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 {
+		t.Fatalf("pickaxe=message must answer the --grep lane with the one fix commit: %+v", page)
+	}
+}
+
+// A core that refuses a revision (exit 2) turns a rev= search into a 400 with the
+// refusal's reason, never a 500 or an empty 200.
+func TestSearchRevRefusedByTheCoreIsABadRequest(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	// a core that exits 2 with the refusal on stderr for a --rev search, whether in
+	// one-shot or resident form
+	core := writeScript(t, "echo 'revision \"no-such-branch\" does not name a commit' >&2\nexit 2\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	q := url.Values{"q": {"one"}, "rev": {"no-such-branch"}}
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("a refused rev= search: status %d, want 400; log:\n%s", resp.StatusCode, p.stderr.String())
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body.Error, "does not name a commit") {
+		t.Fatalf("the 400 must carry the core's reason: %q", body.Error)
+	}
+}
+
+// explain rev= with a core that refuses the revision is a 400, not a 500.
+func TestExplainRevRefusedByTheCoreIsABadRequest(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	core := writeScript(t, "echo 'revision \"no-such-branch\" does not name a commit' >&2\nexit 2\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	q := url.Values{"path": {"src/lib.go"}, "rev": {"no-such-branch"}}
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/explain-path?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("a refused explain rev=: status %d, want 400; log:\n%s", resp.StatusCode, p.stderr.String())
+	}
+}
+
+// A path that is not in the tree at the revision (exit 4) is a 404, not a 500.
+func TestExplainRevMissingPathIsNotFound(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	core := writeScript(t, "echo 'src/gone.go is not in the tree at HEAD' >&2\nexit 4\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	q := url.Values{"path": {"src/gone.go"}, "rev": {"HEAD"}}
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/explain-path?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("a missing path at a revision: status %d, want 404; log:\n%s", resp.StatusCode, p.stderr.String())
 	}
 }

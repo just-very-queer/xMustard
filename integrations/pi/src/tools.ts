@@ -104,9 +104,10 @@ const recallQueryArgs: readonly string[] = RECALL_QUERY_ARGS;
 // query parameters under their own names, in Go's order.
 const searchQueryArgs: readonly string[] = [
 	"q", "mode", "lang", "seed", "limit", "cursor", "path_glob", "kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes", "timeout_ms",
+	"rev", "pickaxe", "author", "since", "until",
 ];
 // explainQueryArgs is explainQueryArgs in tool_explain.go.
-const explainQueryArgs: readonly string[] = ["path", "symbol", "uid", "depth", "chain_depth", "include_content"];
+const explainQueryArgs: readonly string[] = ["path", "symbol", "uid", "depth", "chain_depth", "include_content", "rev"];
 // impactQuery is impactQuery in tool_impact.go: every impact argument in the order the
 // API receives it. cursor= (WS-59e) is in the table so every declared argument is
 // forwarded by it; the budget layer does not page impact's tiers.

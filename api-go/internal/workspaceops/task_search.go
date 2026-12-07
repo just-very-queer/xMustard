@@ -34,6 +34,9 @@ const (
 	TaskMaxConcepts = 12
 	// TaskMaxRanges is the most ranges one task search returns (limit is capped here).
 	TaskMaxRanges = 10
+	// TaskDefaultLimit is the page mode=task answers when the caller sets no limit.
+	// The tool doc advertises this default, and the route reads it, so the two agree.
+	TaskDefaultLimit = 5
 	// TaskMaxBytes bounds one task query.
 	TaskMaxQueryBytes = 2048
 	// TaskMaxMemories is the most memories one range attaches.
@@ -201,15 +204,19 @@ func DecomposeTask(task string) TaskDecomposition {
 
 // TaskSearch runs the deterministic task decomposition and returns at most `limit`
 // ranges. A range is a symbol the task names (identifier lane), a file a path hint names
-// (path lane), or a ranked search hit for the concepts (concept lane). Every served
-// memory that names a range's path is attached, and each range's `why` states its lane
-// and the matched words.
-func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, limit int, rev string) (*TaskAnswer, error) {
+// (path lane), or a ranked search hit for the concepts (concept lane). `pathGlob`
+// scopes every lane (PAR-RET-07's directory scoping). Every served memory that names a
+// range's path is attached, and each range's `why` states its lane and the matched
+// words.
+func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, limit int, rev, pathGlob string) (*TaskAnswer, error) {
 	if strings.TrimSpace(task) == "" {
 		return nil, fmt.Errorf("q is required for mode=task: %w", ErrInvalidInput)
 	}
 	if len(task) > TaskMaxQueryBytes {
 		return nil, fmt.Errorf("q is longer than %d bytes: %w", TaskMaxQueryBytes, ErrInvalidInput)
+	}
+	if len(pathGlob) > maxSearchPathGlobLen {
+		return nil, fmt.Errorf("path_glob is longer than %d bytes: %w", maxSearchPathGlobLen, ErrInvalidInput)
 	}
 	if rev != "" {
 		// a revision read of a task decomposition would need the index at a commit; the
@@ -217,7 +224,7 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 		return nil, fmt.Errorf("mode=task does not take rev= (the index describes the working tree): %w", ErrInvalidInput)
 	}
 	if limit <= 0 {
-		limit = 5
+		limit = TaskDefaultLimit
 	}
 	limit = min(limit, TaskMaxRanges)
 	d := DecomposeTask(task)
@@ -232,6 +239,9 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	if err != nil {
 		return nil, err
 	}
+	// The path and identifier lanes apply path_glob exactly as the concept lane's search
+	// does, so a directory-scoped task never answers a range outside it.
+	admit := taskPathAdmitter(pathGlob)
 	// The identifier lane: each identifier's own name-path lookup, one symbol per
 	// identifier, so a task naming three functions yields three ranges even when the
 	// concept lane ranks a common word above them.
@@ -240,7 +250,12 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 			break
 		}
 		found, ferr := taskSymbolRange(ctx, root, workspaceID, id)
-		if ferr != nil || found == nil {
+		if ferr != nil {
+			// report the failure rather than dropping it silently, as the concept lane does
+			ans.Degradations = append(ans.Degradations, fmt.Sprintf("identifier `%s`: its symbol lookup failed: %v", id, ferr))
+			continue
+		}
+		if found == nil || !admit(found.Path) {
 			continue
 		}
 		ans.Ranges = append(ans.Ranges, *found)
@@ -249,6 +264,9 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	for _, p := range d.Paths {
 		if len(ans.Ranges) >= limit {
 			break
+		}
+		if !admit(p) {
+			continue
 		}
 		found := taskFileRange(root, p)
 		if found == nil {
@@ -259,7 +277,7 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	// The concept lane: one ranked search of the concept words, its top hits as ranges,
 	// so a task naming no identifier or path still answers.
 	if len(ans.Ranges) < limit && len(d.Concepts) > 0 {
-		conceptRanges, derr := taskConceptRanges(ctx, dataDir, workspaceID, d.Concepts, limit-len(ans.Ranges))
+		conceptRanges, derr := taskConceptRanges(ctx, dataDir, workspaceID, d.Concepts, pathGlob, limit-len(ans.Ranges))
 		if derr != nil {
 			ans.Degradations = append(ans.Degradations, "concept lane unavailable: "+derr.Error())
 		}
@@ -279,17 +297,85 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 		if key != "memories" {
 			continue
 		}
-		ans.Ranges[i].Memories = taskMemories(v, TaskMaxMemories)
-		// a stale memory names the commits that touched this range's path, so the
-		// invalidation is attached inside the search result (PAR-RET-08)
-		for j := range ans.Ranges[i].Memories {
-			if ans.Ranges[i].Memories[j].Stale == "" {
+		// The compact recall entry carries the memory's own anchored paths; a stale
+		// memory's invalidating commits are the ones that touched ITS paths, not the
+		// search range's path.
+		entries := taskMemoryEntries(v)
+		ans.Ranges[i].Memories = make([]TaskMemory, 0, min(len(entries), TaskMaxMemories))
+		for _, e := range entries {
+			if len(ans.Ranges[i].Memories) >= TaskMaxMemories {
+				break
+			}
+			m := taskMemoryFromEntry(e)
+			if m.ID == "" {
 				continue
 			}
-			ans.Ranges[i].Memories[j].InvalidatedBy = stalePathCommits(ctx, root, ans.Ranges[i].Path)
+			if m.Stale != "" {
+				m.InvalidatedBy = stalePathsCommits(ctx, root, e.paths)
+			}
+			ans.Ranges[i].Memories = append(ans.Ranges[i].Memories, m)
 		}
 	}
 	return ans, nil
+}
+
+// taskMemoryEntry is a compact recall row the task answer reads: the identifiable
+// fields and the memory's own anchored paths.
+type taskMemoryEntry struct {
+	id, title, trust string
+	stale            bool
+	paths            []string
+}
+
+// taskMemoryEntries decodes the compact recall-v list into the fields the task answer
+// reads. A field the renderer does not carry is left empty rather than guessed.
+func taskMemoryEntries(v any) []taskMemoryEntry {
+	var rows []map[string]any
+	if b, err := json.Marshal(v); err != nil || json.Unmarshal(b, &rows) != nil {
+		return nil
+	}
+	out := make([]taskMemoryEntry, 0, len(rows))
+	for _, row := range rows {
+		e := taskMemoryEntry{}
+		e.id, _ = row["id"].(string)
+		e.title, _ = row["title"].(string)
+		e.trust, _ = row["trust"].(string)
+		if stale, ok := row["stale"].(bool); ok {
+			e.stale = stale
+		}
+		if raw, ok := row["paths"].([]any); ok {
+			for _, p := range raw {
+				if s, ok := p.(string); ok && s != "" {
+					e.paths = append(e.paths, s)
+				}
+			}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// taskMemoryFromEntry turns one decoded compact row into the task answer's envelope.
+func taskMemoryFromEntry(e taskMemoryEntry) TaskMemory {
+	m := TaskMemory{ID: e.id, Title: e.title, Trust: e.trust}
+	if e.stale {
+		m.Stale = "stale"
+	}
+	return m
+}
+
+// taskPathAdmitter compiles path_glob (Git's own glob syntax, `**` crossing
+// directories) and answers whether a repo-relative path is admitted. An empty glob
+// admits every path.
+func taskPathAdmitter(glob string) func(string) bool {
+	if glob == "" {
+		return func(string) bool { return true }
+	}
+	re, err := regexp.Compile(taskGlobRegexp(glob))
+	if err != nil {
+		return func(string) bool { return true }
+	}
+	return re.MatchString
 }
 
 // taskSymbolAnswer is the top match a symbol lookup returns for one identifier. Tests
@@ -369,11 +455,13 @@ func taskFileRange(root, rel string) *TaskRange {
 }
 
 // taskConceptRanges runs one ranked search of the concept words and returns its top
-// hits as file or symbol ranges, each with the concept lane's why.
-func taskConceptRanges(ctx context.Context, dataDir, workspaceID string, concepts []string, limit int) ([]TaskRange, error) {
+// hits as file or symbol ranges, each with the concept lane's why. `pathGlob` scopes the
+// search, so the concept lane honours the same directory filter the other lanes do.
+func taskConceptRanges(ctx context.Context, dataDir, workspaceID string, concepts []string, pathGlob string, limit int) ([]TaskRange, error) {
 	raw, err := WorkspaceSearchPage(ctx, dataDir, workspaceID, SearchRequest{
-		Query: strings.Join(concepts, " "),
-		Limit: min(limit, TaskMaxRanges),
+		Query:    strings.Join(concepts, " "),
+		PathGlob: pathGlob,
+		Limit:    min(limit, TaskMaxRanges),
 	})
 	if err != nil {
 		return nil, err
@@ -436,42 +524,62 @@ func dedupeTaskRanges(ranges []TaskRange) []TaskRange {
 	return out
 }
 
-// taskMemories turns a compact recall entry list into the bounded memory envelope a
-// range attaches. The compact renderer's shape is the source of truth; a field it does
-// not carry is left out rather than guessed.
-func taskMemories(v any, max int) []TaskMemory {
-	var entries []map[string]any
-	if b, err := json.Marshal(v); err != nil || json.Unmarshal(b, &entries) != nil {
-		return nil
-	}
-	out := make([]TaskMemory, 0, min(len(entries), max))
-	for _, e := range entries {
-		if len(out) >= max {
+// stalePathsCommits is the bounded commits list a stale memory attaches: the commits
+// that touched any of the memory's own anchored paths, newest first, at most three
+// across them and read one path at a time through the hardened git policy. It never
+// fails the answer: a Git error or a path with no history contributes nothing.
+func stalePathsCommits(ctx context.Context, root string, paths []string) []InvalidationCommits {
+	const want = 3
+	var out []InvalidationCommits
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if len(out) >= want {
 			break
 		}
-		m := TaskMemory{}
-		m.ID, _ = e["id"].(string)
-		m.Title, _ = e["title"].(string)
-		m.Trust, _ = e["trust"].(string)
-		if stale, ok := e["stale"].(bool); ok && stale {
-			m.Stale = "stale"
-		}
-		if m.ID != "" {
-			out = append(out, m)
+		for _, c := range InvalidatingCommits(ctx, root, p, want-len(out)) {
+			if seen[c.SHA] {
+				continue
+			}
+			seen[c.SHA] = true
+			out = append(out, InvalidationCommits{Commit: c.SHA, Subject: c.Subject, Author: c.Author, Date: c.Date})
+			if len(out) >= want {
+				break
+			}
 		}
 	}
 	return out
 }
 
-// stalePathCommits is the bounded commits list a stale memory attaches: at most three
-// commits that touched path, newest first, read through the hardened git policy. It
-// never fails the answer: a Git error is an empty list.
-func stalePathCommits(ctx context.Context, root, path string) []InvalidationCommits {
-	var out []InvalidationCommits
-	for _, c := range InvalidatingCommits(ctx, root, path, 3) {
-		out = append(out, InvalidationCommits{Commit: c.SHA, Subject: c.Subject, Author: c.Author, Date: c.Date})
+// taskGlobRegexp translates a Git-style path glob (as path_glob documents: `**` crosses
+// `/`, `*` and `?` stay within one name) into a regular expression matched against a
+// repo-relative path.
+func taskGlobRegexp(glob string) string {
+	var b strings.Builder
+	b.WriteString("^")
+	glob = strings.TrimPrefix(glob, "./")
+	for i := 0; i < len(glob); i++ {
+		switch c := glob[i]; c {
+		case '*':
+			if i+1 < len(glob) && glob[i+1] == '*' {
+				// `**/` matches zero or more directories; a bare `**` matches anything
+				if i+2 < len(glob) && glob[i+2] == '/' {
+					b.WriteString("(?:.*/)?")
+					i += 2
+				} else {
+					b.WriteString(".*")
+					i++
+				}
+			} else {
+				b.WriteString("[^/]*")
+			}
+		case '?':
+			b.WriteString("[^/]")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(c)))
+		}
 	}
-	return out
+	b.WriteString("$")
+	return b.String()
 }
 
 // taskFileExists reports whether rel names a regular file under root, through the same

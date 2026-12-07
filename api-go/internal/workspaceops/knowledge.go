@@ -3,6 +3,7 @@ package workspaceops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -178,6 +179,12 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 		if err := gitdiff.CheckRef(req.Rev); err != nil {
 			return nil, fmt.Errorf("rev %q: %w", req.Rev, ErrInvalidInput)
 		}
+		// `seed` activates the graph-proximity lane, which ranks the working tree's
+		// graph; a revision page lists or scans the tree and never ranks, so a seed
+		// cannot apply. Refuse rather than drop it silently (the rerank rule).
+		if req.Seed != "" {
+			return nil, fmt.Errorf("rev= cannot be combined with seed=: a revision read does not rank the graph: %w", ErrInvalidInput)
+		}
 	}
 	ranking := req.rankingKey(workspaceID)
 	offset, err := decodeSearchCursor(req.Cursor, ranking)
@@ -238,6 +245,15 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	}
 	out, err := rustcore.RunSearch(ctx, coreArgs...)
 	if err != nil {
+		// A rev= read the core refused (an unknown or malformed revision) names the
+		// caller's input, so it is a 400, not a 500. Without rev= the core has no
+		// revision to refuse, so only the rev= case maps a Refusal.
+		if req.Rev != "" {
+			var refusal *rustcore.Refusal
+			if errors.As(err, &refusal) {
+				return nil, fmt.Errorf("%s: %w", refusal.Reason, ErrInvalidInput)
+			}
+		}
 		return nil, err
 	}
 	return withListCursor(read.annotate(out), "hits", offset, ranking), nil
@@ -278,10 +294,16 @@ func WorkspaceSearchWithFeedbackCtx(ctx context.Context, dataDir, workspaceID, q
 
 // WorkspaceSearchPage is the full search call: one page of the ranking with the
 // feedback boost fused in (within the page, so pages stay disjoint) and next_cursor.
+// A `rev=` page is a revision listing, not a working-tree ranking, so it is neither
+// re-ordered by the feedback boost nor recorded as a retrieval signal: a signal from
+// a historical tree would bias the working tree's ranking.
 func WorkspaceSearchPage(ctx context.Context, dataDir, workspaceID string, req SearchRequest) (json.RawMessage, error) {
 	raw, err := workspaceSearch(ctx, dataDir, workspaceID, req)
 	if err != nil {
 		return nil, err
+	}
+	if req.Rev != "" {
+		return raw, nil
 	}
 	return fuseSearchFeedback(dataDir, workspaceID, raw), nil
 }

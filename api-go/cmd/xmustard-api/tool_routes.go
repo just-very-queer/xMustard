@@ -52,9 +52,12 @@ func search(w http.ResponseWriter, r *http.Request) {
 		result, err = historySearch(r.Context(), dd, ws, q, mode)
 	case mode == "task":
 		// deterministic task-shaped retrieval (WS-52): identifiers, path hints,
-		// concepts and the memories that name paths, at most `limit` ranges
+		// concepts and the memories that name paths, at most `limit` ranges. mode=task
+		// has its own default (5) so the tool doc and the route agree; `path_glob`
+		// scopes every lane (PAR-RET-07's directory scoping).
+		taskLimit := queryInt(r, "limit", workspaceops.TaskDefaultLimit)
 		var ans *workspaceops.TaskAnswer
-		if ans, err = workspaceops.TaskSearch(r.Context(), dd, ws, query, limit, q.Get("rev")); err == nil {
+		if ans, err = workspaceops.TaskSearch(r.Context(), dd, ws, query, taskLimit, q.Get("rev"), q.Get("path_glob")); err == nil {
 			result, err = json.Marshal(ans)
 		}
 	case mode == "symbol":
@@ -121,6 +124,15 @@ func search(w http.ResponseWriter, r *http.Request) {
 // query: one bounded git log over the workspace, with `pickaxe` (`message`, `string`,
 // `regex`), `rev`, `author`, `since`, `until` and `path_glob` narrowing it.
 func historySearch(ctx context.Context, dd, ws string, q url.Values, mode string) (json.RawMessage, error) {
+	// The history modes answer from `git log`, not the ranked search: a `seed` (the
+	// graph-proximity lane), a `cursor` (the ranked page) and `lang` (a file-language
+	// filter) have no meaning here, so refuse rather than drop one silently (the
+	// rerank rule).
+	for _, name := range []string{"seed", "cursor", "lang"} {
+		if q.Get(name) != "" {
+			return nil, fmt.Errorf("mode=%s does not take %s=: %w", mode, name, workspaceops.ErrInvalidInput)
+		}
+	}
 	limit, err := historyLimit(q)
 	if err != nil {
 		return nil, err

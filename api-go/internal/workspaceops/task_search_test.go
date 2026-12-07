@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
+	"xmustard/api-go/internal/govstore"
 	"xmustard/api-go/internal/toolbudget"
 )
 
@@ -81,7 +83,7 @@ func TestTaskSearchReturnsAtMostLimitRangesWithAWhy(t *testing.T) {
 	_ = git
 	_ = root
 	for _, limit := range []int{1, 2, 5} {
-		ans, err := TaskSearch(context.Background(), dataDir, ws, "Where do One and Extra read retries?", limit, "")
+		ans, err := TaskSearch(context.Background(), dataDir, ws, "Where do One and Extra read retries?", limit, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +109,7 @@ func TestTaskSearchIdentifierLaneRunsFirst(t *testing.T) {
 		"One":   {Path: "src/lib.go", Line: 3, Lines: []int{3, 3}, NamePath: "One"},
 		"Extra": {Path: "src/extra.go", Line: 3, Lines: []int{3, 3}, NamePath: "Extra"},
 	})
-	ans, err := TaskSearch(context.Background(), dataDir, ws, "One and Extra", 2, "")
+	ans, err := TaskSearch(context.Background(), dataDir, ws, "One and Extra", 2, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +126,7 @@ func TestTaskSearchIdentifierLaneRunsFirst(t *testing.T) {
 // A revision read is refused: mode=task's index describes the working tree.
 func TestTaskSearchRefusesRev(t *testing.T) {
 	dataDir, ws, _, _ := historyRepo(t)
-	if _, err := TaskSearch(context.Background(), dataDir, ws, "One", 5, "HEAD"); !IsInvalidInput(err) {
+	if _, err := TaskSearch(context.Background(), dataDir, ws, "One", 5, "HEAD", ""); !IsInvalidInput(err) {
 		t.Fatalf("rev= must be refused, got %v", err)
 	}
 }
@@ -132,14 +134,14 @@ func TestTaskSearchRefusesRev(t *testing.T) {
 // An empty task and an over-long one are refused.
 func TestTaskSearchRefusesBadInput(t *testing.T) {
 	dataDir, ws, _, _ := historyRepo(t)
-	if _, err := TaskSearch(context.Background(), dataDir, ws, "   ", 5, ""); !IsInvalidInput(err) {
+	if _, err := TaskSearch(context.Background(), dataDir, ws, "   ", 5, "", ""); !IsInvalidInput(err) {
 		t.Fatalf("an empty task must be refused, got %v", err)
 	}
 	long := ""
 	for len(long) <= TaskMaxQueryBytes {
 		long += "word "
 	}
-	if _, err := TaskSearch(context.Background(), dataDir, ws, long, 5, ""); !IsInvalidInput(err) {
+	if _, err := TaskSearch(context.Background(), dataDir, ws, long, 5, "", ""); !IsInvalidInput(err) {
 		t.Fatalf("an over-long task must be refused, got %v", err)
 	}
 }
@@ -151,7 +153,7 @@ func TestTaskSearchPathLaneOnlyAnswersExistingFiles(t *testing.T) {
 	useTaskSymbolStub(t, nil)
 	writeRepoFile(t, root, "present.go", "package present\n")
 	// the path lane runs after the identifier lane, which the stub leaves empty
-	ans, err := TaskSearch(context.Background(), dataDir, ws, "see present.go and absent.go", 5, "")
+	ans, err := TaskSearch(context.Background(), dataDir, ws, "see present.go and absent.go", 5, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,6 +171,93 @@ func TestTaskSearchPathLaneOnlyAnswersExistingFiles(t *testing.T) {
 	}
 	if absent {
 		t.Errorf("path hint absent.go names no file and must be dropped: %+v", ans.Ranges)
+	}
+}
+
+// path_glob scopes every lane: a path hint outside its directory is dropped, and an
+// identifier whose symbol lies outside it is dropped.
+func TestTaskSearchPathGlobScopesEveryLane(t *testing.T) {
+	dataDir, ws, root, _ := historyRepo(t)
+	useTaskSymbolStub(t, map[string]taskSymbolAnswer{
+		"Outside": {Path: "docs/guide.md", Line: 1, Lines: []int{1, 1}, NamePath: "Outside"},
+	})
+	writeRepoFile(t, root, "docs/guide.md", "# guide\n")
+	writeRepoFile(t, root, "src/inner.go", "package src\n")
+	ans, err := TaskSearch(context.Background(), dataDir, ws, "Outside and src/inner.go and docs/guide.md", 5, "", "src/**")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range ans.Ranges {
+		if !strings.HasPrefix(r.Path, "src/") {
+			t.Fatalf("path_glob=src/** must drop %q: %+v", r.Path, ans.Ranges)
+		}
+	}
+	// the src/inner.go hint survives; docs/guide.md does not
+	var sawInner bool
+	for _, r := range ans.Ranges {
+		if r.Path == "src/inner.go" {
+			sawInner = true
+		}
+	}
+	if !sawInner || len(ans.Ranges) != 1 {
+		t.Fatalf("only src/inner.go answers under src/**: %+v", ans.Ranges)
+	}
+}
+
+// A stale memory's invalidated_by names the commits that touched the memory's OWN
+// anchored paths, attached inside the task answer.
+func TestTaskSearchAttachesInvalidatingCommitsForAStaleMemory(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	useTaskSymbolStub(t, map[string]taskSymbolAnswer{
+		"Target": {Path: "src/lib.go", Line: 3, Lines: []int{3, 3}, NamePath: "Target"},
+	})
+	// a peer-verified memory anchored to src/lib.go, then marked stale
+	require := false
+	writeTestSettings(t, dataDir, appSettings{RequireMultiAgentVerification: &require, ContextVerificationThreshold: 1})
+	mem := promoted(t, dataDir, ws, "author", "One returns 2", func(r *RememberRequest) { r.Paths = []string{"src/lib.go"} })
+	if err := memoryUpdate(context.Background(), dataDir, ws, func(tx govstore.Tx) error {
+		_, err := tx.MarkStale(context.Background(), mem.ID, []govstore.AnchorRef{{Kind: govstore.AnchorPath, Value: "src/lib.go"}},
+			"", govstore.Actor{Principal: "watcher"})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = root
+	_ = git
+	ans, err := TaskSearch(context.Background(), dataDir, ws, "Where does Target return?", 5, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stale *TaskMemory
+	for i := range ans.Ranges {
+		for j := range ans.Ranges[i].Memories {
+			if ans.Ranges[i].Memories[j].ID == mem.ID {
+				stale = &ans.Ranges[i].Memories[j]
+			}
+		}
+	}
+	if stale == nil {
+		t.Fatalf("the memory anchored to the range's path must be attached: %+v", ans.Ranges)
+	}
+	if stale.Stale == "" {
+		t.Fatalf("the memory is stale: %+v", stale)
+	}
+	if len(stale.InvalidatedBy) == 0 {
+		t.Fatalf("a stale memory's invalidated_by must name the commits that touched its paths: %+v", stale)
+	}
+	for _, c := range stale.InvalidatedBy {
+		if c.Commit == "" || c.Subject == "" {
+			t.Fatalf("each invalidating commit carries its sha and subject: %+v", stale.InvalidatedBy)
+		}
+	}
+}
+
+// The default limit is TaskDefaultLimit, and TaskSearch documents it.
+func TestTaskSearchDefaultLimitMatchesTheToolDoc(t *testing.T) {
+	// the route and TaskSearch read one constant, so a task with more than the default
+	// ranges returns exactly the default
+	if TaskDefaultLimit != 5 {
+		t.Fatalf("the tool doc names default 5; the constant is %d", TaskDefaultLimit)
 	}
 }
 

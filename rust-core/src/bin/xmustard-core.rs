@@ -256,6 +256,12 @@ fn explain_path(args: Args) -> CmdResult {
                 4,
                 format!("{relative_path} is not in the tree at {rev}"),
             )),
+            // a revision the caller named and Git could not resolve is the caller's
+            // input (a 400), not a failure: exit 2 so the reason reaches Go as a Refusal
+            Err(err) if err.is_client_input() => Err(CmdError::new(
+                xmustard_core::index::revision::REFUSED_EXIT,
+                format!("explain-path --rev: {err}"),
+            )),
             Err(err) => Err(CmdError::failed(format!(
                 "explain-path --rev failed: {err}"
             ))),
@@ -770,17 +776,33 @@ fn search(args: Args) -> CmdResult {
                 mode.matcher(),
                 &limits,
                 path_glob.as_deref(),
+                lang.as_deref(),
             )
         } else {
             xmustard_core::index::revision::search_at(
                 &PathBuf::from(&root),
                 &ws,
                 rev,
-                offset,
-                limit,
+                &xmustard_core::index::revision::SearchAt {
+                    query: &query,
+                    path_glob: path_glob.as_deref(),
+                    lang: lang.as_deref(),
+                    offset,
+                    limit,
+                },
             )
         };
-        return json(&out);
+        // A revision the caller named and Git could not resolve is the caller's input
+        // (a 400), not a failure: exit 2 so the Go bridge reports a Refusal with the
+        // reason. A repository or Git failure keeps the exit-1 failure path.
+        return match out {
+            Ok(v) => json(&v),
+            Err(e) if e.is_client_input() => Err(CmdError::new(
+                xmustard_core::index::revision::REFUSED_EXIT,
+                format!("search --rev: {e}"),
+            )),
+            Err(e) => Err(CmdError::failed(format!("search --rev failed: {e}"))),
+        };
     }
     json(&xmustard_core::search::search(
         &PathBuf::from(root),

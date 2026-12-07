@@ -3,6 +3,7 @@ package workspaceops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -227,6 +228,17 @@ func explainAtRevision(ctx context.Context, dataDir, workspaceID string, req Exp
 	}
 	out, err := rustcore.ExplainPathRevision(ctx, workspaceID, root, rel, req.Rev)
 	if err != nil {
+		// The core exits 2 for an unknown or malformed revision and 4 for a path not
+		// in the tree; both name the caller's own input, so they are a 400, not a 500,
+		// and the reason (which names only that input) reaches the caller.
+		var refusal *rustcore.Refusal
+		if errors.As(err, &refusal) {
+			return nil, fmt.Errorf("%s: %w", refusal.Reason, ErrInvalidInput)
+		}
+		var notFound *rustcore.RevisionNotFound
+		if errors.As(err, &notFound) {
+			return nil, fmt.Errorf("%s: %w", notFound.Reason, os.ErrNotExist)
+		}
 		return nil, err
 	}
 	body, err := json.Marshal(out)

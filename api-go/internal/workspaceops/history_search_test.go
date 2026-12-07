@@ -291,3 +291,173 @@ func TestHistoryPageFitsTheSearchBudget(t *testing.T) {
 		t.Fatalf("a reduced page keeps its total: %s", out)
 	}
 }
+
+// pickaxe=message, the advertised default, is the same lane as an omitted pickaxe: a
+// caller who sends the documented value gets the --grep lane, not a 400.
+func TestHistoryPickaxeMessageIsTheGrepLane(t *testing.T) {
+	dataDir, ws, _, _ := historyRepo(t)
+	for _, pickaxe := range []string{"", PickaxeMessageName} {
+		page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+			Mode: HistoryModeCommits, Query: "fix", Pickaxe: pickaxe, Limit: 10,
+		})
+		if err != nil {
+			t.Fatalf("pickaxe=%q: %v", pickaxe, err)
+		}
+		if page.Total != 1 || !strings.Contains(page.Commits[0].Subject, "fix") {
+			t.Fatalf("pickaxe=%q must answer the message lane: %+v", pickaxe, page.Commits)
+		}
+	}
+	// the argv's own shape: both name --grep
+	for _, pickaxe := range []string{"", PickaxeMessageName} {
+		args := historyLogArgs(HistoryRequest{Mode: HistoryModeCommits, Query: "fix", Pickaxe: pickaxe}, 5)
+		if !strings.Contains(strings.Join(args, " "), "--grep=fix") {
+			t.Errorf("pickaxe=%q must use --grep: %v", pickaxe, args)
+		}
+	}
+}
+
+// A commit that added a secret file (a .env) returns neither its path nor a line of its
+// patch: the page withholds secret paths and names them in degradations.
+func TestHistoryDiffWithholdsASecretFilesPatch(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	writeRepoFile(t, root, ".env", "SECRET_TOKEN=super-secret-value\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "add a secret")
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeDiff, Query: "super-secret-value", Pickaxe: PickaxeString, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total == 0 {
+		t.Fatalf("the -S search must find the commit that added the secret: %+v", page)
+	}
+	for _, c := range page.Commits {
+		for _, line := range c.Diff {
+			if strings.Contains(line, "super-secret-value") {
+				t.Fatalf("a secret file's patch leaked: %q", line)
+			}
+		}
+		if historyContains(c.Paths, ".env") {
+			t.Fatalf("a secret path must not be listed: %v", c.Paths)
+		}
+	}
+	found := false
+	for _, d := range page.Degradations {
+		if strings.Contains(d, "secret path") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the page must name the withheld secret path: %v", page.Degradations)
+	}
+}
+
+// mode=commits never lists a secret path either.
+func TestHistoryCommitsNeverListsASecretPath(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	writeRepoFile(t, root, ".env", "SECRET_TOKEN=super-secret-value\n")
+	writeRepoFile(t, root, "src/ok.go", "package src\n\nfunc OK() {}\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "add a secret and a file")
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "add a secret", Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range page.Commits {
+		if historyContains(c.Paths, ".env") {
+			t.Fatalf("a secret path must not be listed: %v", c.Paths)
+		}
+	}
+}
+
+// The page's own byte budget holds: a diff page over commits with large patches caps at
+// HistoryMaxBytes and says so, rather than holding one 1 MiB patch per commit.
+func TestHistoryDiffPageIsBoundedInBytes(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	// Commits whose patches carry long lines: 400 lines per commit, ~2 KB each, so a
+	// handful would exceed the 4 MiB page budget if the page did not stop.
+	long := strings.Repeat("x", 2000)
+	for i := 0; i < 6; i++ {
+		var body strings.Builder
+		body.WriteString("package big\n\n")
+		for j := 0; j < HistoryMaxPatchLines+10; j++ {
+			body.WriteString("var value")
+			body.WriteString(string(rune('a' + i)))
+			body.WriteString(" = \"")
+			body.WriteString(long)
+			body.WriteString("\"\n")
+		}
+		writeRepoFile(t, root, "big.go", body.String())
+		git("add", ".")
+		git("commit", "-q", "-m", "feat: big change")
+	}
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeDiff, Query: "big change", Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the assembled page's patch text is bounded by the budget, not by 20 x 1 MiB
+	var patchBytes int
+	for _, c := range page.Commits {
+		for _, line := range c.Diff {
+			patchBytes += len(line) + 1
+		}
+	}
+	if patchBytes > HistoryMaxBytes {
+		t.Fatalf("the page holds %d patch bytes, past the %d-byte budget", patchBytes, HistoryMaxBytes)
+	}
+	if !page.Truncated || page.Cut != "bytes" {
+		t.Fatalf("a page past its byte budget must set truncated and cut=bytes: truncated=%v cut=%q", page.Truncated, page.Cut)
+	}
+}
+
+// An invalid regular expression and an invalid author pattern are a 400 before any Git
+// runs, not a 500 from Git.
+func TestHistorySearchValidatesRegexBeforeGit(t *testing.T) {
+	dataDir, ws, _, _ := historyRepo(t)
+	if _, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeDiff, Query: "a(b", Pickaxe: PickaxeRegex, Limit: 5,
+	}); !IsInvalidInput(err) {
+		t.Fatalf("an invalid -G regex must be invalid input, got %v", err)
+	}
+	if _, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "x", Author: "a(b", Limit: 5,
+	}); !IsInvalidInput(err) {
+		t.Fatalf("an invalid author pattern must be invalid input, got %v", err)
+	}
+}
+
+// An unroutable date reaches Git and its diagnosis is a 400, not a 500.
+func TestHistorySearchBadDateIsInvalidInput(t *testing.T) {
+	dataDir, ws, _, _ := historyRepo(t)
+	_, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "docs", Since: "not-a-date", Limit: 5,
+	})
+	if err == nil {
+		return // some Git versions accept a bare word as a date; nothing to refuse
+	}
+	if !IsInvalidInput(err) {
+		t.Fatalf("a bad --since must be invalid input, got %v", err)
+	}
+}
+
+// A non-ASCII path is returned as UTF-8, not `\NNN`-quoted.
+func TestHistoryPathsAreNotQuoted(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	writeRepoFile(t, root, "héllo.go", "package src\n\nfunc Hello() {}\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "add a non-ascii path")
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "non-ascii", Limit: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Commits) != 1 || !historyContains(page.Commits[0].Paths, "héllo.go") {
+		t.Fatalf("the non-ASCII path must be unquoted: %+v", page.Commits)
+	}
+}
