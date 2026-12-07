@@ -264,7 +264,7 @@ func coreCommandContext(ctx context.Context, sub string, args ...string) *exec.C
 	name, full, dir := coreInvocation(sub, args...)
 	cmd := exec.CommandContext(ctx, name, full...)
 	cmd.Dir = dir
-	cmd.Env = coreChildEnv(sub) // nil (inherit) except for the Linux glibc arena cap
+	cmd.Env = coreChildEnv(sub) // nil (inherit) except for the Linux glibc allocator settings
 	IsolateProcessTree(cmd)
 	return cmd
 }

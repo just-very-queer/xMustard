@@ -21,8 +21,9 @@ package rustcore
 //     response is drained without buffering it. As on the one-shot path, output over
 //     the call's pool-derived cap (coreStdoutCap), or that the pool could never hold,
 //     is the permanent "output too large" error, not a retryable overload.
-//   - Budget hooks. The worker gets the one-shot core's environment (coreChildEnv,
-//     the Linux allocator cap), and its start is counted as one core spawn
+//   - Budget hooks. The worker gets coreChildEnv("serve"): on Linux one glibc arena
+//     and a fixed mmap threshold, where a one-shot core gets two arenas and the
+//     adjusting threshold. Its start is counted as one core spawn
 //     (noteCoreSpawn); calls it answers start no process and count none.
 //
 // Cancellation: a caller that gives up (context cancelled or timed out) gets its error
@@ -177,7 +178,7 @@ func workerKeyFor(s workerSettings) (workerKey, bool) {
 		return workerKey{}, false
 	}
 	// serve runs no external program (lsp-* and run-* stay one-shot), so it gets the
-	// same environment as a one-shot core: the Linux allocator cap included.
+	// core's allocator settings: on Linux one arena and the fixed mmap threshold.
 	env := coreChildEnv("serve")
 	seen := env
 	if seen == nil {

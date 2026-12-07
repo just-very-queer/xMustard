@@ -124,6 +124,32 @@ already caps core children at two arenas (WS-06). The resident worker now gets a
 single arena (`rustcore.coreChildEnv("serve")`); an operator's own
 `MALLOC_ARENA_MAX` still wins. The test starts `serve` with that same setting.
 
+**Fixed mmap threshold (2026-12-08).** With one arena, the sequential after-swap
+figure still split run to run. On the build box, six release runs of main at 3c88b2da
+read +11.4, +11.5, +14.3, +14.8, +14.9 and +15.1 MiB, and the last crossed the 15 MiB
+line. CI's debug run of the same revision failed the overlapping guard (dirty +18.6 over
+18). glibc raises its mmap threshold to the size of each mmapped block it frees. A swap
+frees the old generation's large tables, so the new generation's tables and the larger
+query transients came from the heap, and freed heap memory stays dirty. The resident
+worker now starts with `MALLOC_MMAP_THRESHOLD_=131072`, glibc's own starting value held
+fixed (`rustcore.serveMmapThreshold`); an operator's own value wins. The test starts
+`serve` with the same setting. Same box, load 2.9 to 6.4:
+
+| Linux, `MALLOC_ARENA_MAX=1` | Runs | Steady | Swap peak | After swap | After-swap dirty |
+|---|---|---|---|---|---|
+| sequential, release, adjusting threshold | 6 | +13.0 to +13.3 | +14.2 to +14.4 | +11.4 to +15.1 | +6.4 to +10.2 |
+| sequential, release, fixed threshold | 8 | +10.6 to +11.0 | +11.9 to +12.5 | +10.8 to +11.3 | +6.1 to +6.4 |
+| overlapping, release, adjusting threshold | 5 | +13.1 to +19.0 | +18.2 to +20.5 | +14.0 to +20.1 | +8.9 to +15.3 |
+| overlapping, release, fixed threshold | 8 | +13.3 to +14.1 | +16.9 to +17.8 | +13.5 to +14.6 | +8.6 to +9.4 |
+| overlapping, debug, adjusting threshold | 4 | +17.6 to +21.9 | +20.0 to +21.9 | +17.5 to +21.1 | +11.2 to +14.7 |
+| overlapping, debug, fixed threshold | 3 | +15.9 to +16.3 | +19.7 to +20.3 | +16.1 to +17.7 | +9.6 to +11.0 |
+
+No line was changed. Allocations of 128 KiB or more now take an mmap and a munmap each,
+where the adjusted threshold had moved them onto the heap. The BM25 cache line in
+`rust-core/tests/search_hybrid.rs` (`resident_bm25_cache_stays_within_its_line`, run
+with `XMUSTARD_PARITY_FIXTURES`) also starts `serve` with the fixed threshold now; it has
+not been re-measured under it.
+
 Three findings changed the code while it was measured:
 
 - **Search candidate pool.** The lanes are unchanged: WS-18 owns the lanes and ranking.

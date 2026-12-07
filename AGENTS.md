@@ -63,7 +63,7 @@ Backend work:
 
 After any Rust change, rebuild the release core (`make build`) or point `XMUSTARD_CORE_BIN` at a fresh `xmustard-core`. The Go side runs the first core it finds (`XMUSTARD_CORE_BIN`, then `PATH`, then `rust-core/target/release/xmustard-core`, then `cargo run`), so a stale binary gives stale results. CI runs `make check-backend` with `XMUSTARD_CORE_BIN` set to the release build of the same revision.
 
-Linux is the reference platform for memory tests. `resident_rss_on_a_100k_symbol_resolved_graph_stays_within_the_line` in `rust-core/tests/index_query.rs` is ignored off Linux (it exceeds its line on macOS; `--ignored` still runs it) and is load-sensitive on Linux too; rerun it alone before treating a failure as a regression. The memory guards bound a process's dirty memory strictly and its RSS by build profile; the 25 MiB index-build line is the release binary's.
+Linux is the reference platform for memory tests. `resident_rss_on_a_100k_symbol_resolved_graph_stays_within_the_line` in `rust-core/tests/index_query.rs` is ignored off Linux (it exceeds its line on macOS; `--ignored` still runs it) and is load-sensitive on Linux too; rerun it alone before treating a failure as a regression. The tests that start `serve` for a memory line set the resident worker's allocator environment as `rustcore.coreChildEnv("serve")` does (`MALLOC_ARENA_MAX=1`, `MALLOC_MMAP_THRESHOLD_=131072`); keep them in step. The memory guards bound a process's dirty memory strictly and its RSS by build profile; the 25 MiB index-build line is the release binary's.
 
 Gates and adapters:
 
