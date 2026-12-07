@@ -263,6 +263,13 @@ func TestEveryImpactParameterThatShapesAPageIsBoundByTheCursor(t *testing.T) {
 			if p.param == "cursor" || p.param == "offset" || p.check == nil {
 				continue // the page position itself, not a shaping argument
 			}
+			if p.param == "new_name" {
+				// new_name (WS-59f) sets the value a rename writes into each edit; it does
+				// not change which rows a page is over, so two rename requests differing only
+				// in new_name legitimately share a cursor. It is not a ranking key, and this
+				// test's premise (a shaping argument changes the ranking) does not apply.
+				continue
+			}
 			value := nextValue(p.check, q.Get(p.param))
 			if value == "" {
 				unchecked = append(unchecked, string(form)+":"+p.param)

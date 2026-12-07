@@ -20,7 +20,7 @@ Agents learn nine tools, not dozens. Modes and arguments do the rest.
 | `verify` | A way to approve or reject a peer's proposal | Identity is the caller's token, never an argument; needs the `verifier` role |
 | `search` | `path:line` hits with snippets and reasons | Up to six lanes fused with RRF (K=60); `mode=pattern` runs an ast-grep query (needs `ast-grep` or `sg` on `PATH`) |
 | `explain` | A file or directory's purpose, role, key symbols, and how to run or verify it | One repo-relative `path` |
-| `impact` | Blast radius of the current changes, a symbol, a file (`path=`), or the path between two symbols | A lexical reference graph, up to 4 hops; edges at distance 1 or more are leads, not proof |
+| `impact` | Blast radius of the current changes, a symbol, a file (`path=`), the path between two symbols, a symbol's occurrences (`op=refs|definition|implementations`) or a read-only refactor plan (`op=rename|delete`) | A lexical reference graph, up to 4 hops; edges at distance 1 or more are leads, not proof. A rename returns the edits it would make, one per place the name occurs including an import or re-export, and is labelled unsafe when they are not all bound edges; a delete returns whether it is safe (only when the index declares the symbol and nothing references it) and the references that block it. xMustard never applies an edit |
 | `diagnostics` | Normalized errors and warnings from the latest stored run | Reads its baseline from Postgres; needs `postgres_dsn` in `settings.json` |
 | `why_failed` | Error lines and implicated files for a run, a pasted log or an evidence handle | Reads a bounded 1 MiB tail and redacts it; a pasted log or an evidence handle records an outcome that `ground` then lists |
 

@@ -203,8 +203,14 @@ func impactSinceIndex(w http.ResponseWriter, r *http.Request) {
 				result = workspaceops.WithImpactPaging(ws, q, result)
 			}
 		default:
-			// op= is an occurrence read (WS-59d), not the tier walk
-			result, err = workspaceops.SymbolOccurrencesCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
+			// op= is an occurrence read (WS-59d) or a read-only plan (WS-59f), not
+			// the tier walk; the operation's own closed set picks which, and neither
+			// applies an edit.
+			if workspaceops.IsPlanOp(rest["op"]) {
+				result, err = workspaceops.SymbolPlanCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
+			} else {
+				result, err = workspaceops.SymbolOccurrencesCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
+			}
 		}
 	case workspaceops.ImpactFile:
 		result, err = workspaceops.FileImpactCtx(r.Context(), dd, ws, q.Get("path"), rest)

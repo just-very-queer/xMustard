@@ -38,7 +38,7 @@ use super::resolve::resolves;
 pub const OPERATIONS: [&str; 3] = ["refs", "definition", "implementations"];
 
 /// Reference kinds that are a use of a name (not a binding, import or export).
-const USE_KINDS: [u8; 9] = [
+pub(crate) const USE_KINDS: [u8; 9] = [
     ref_kind::READ,
     ref_kind::CALL,
     ref_kind::TYPE,
@@ -544,7 +544,7 @@ fn unresolved_references(conn: &Connection, name: &str) -> rusqlite::Result<i64>
 /// the envelope's lexical cause is what tells a caller the list is not a proof. A target
 /// the index does not hold reads as the name itself, which is an empty answer, not an
 /// error: a symbol outside the index is a fact about the index, not a malformed request.
-fn resolve_target(conn: &Connection, target: &str) -> rusqlite::Result<String> {
+pub(crate) fn resolve_target(conn: &Connection, target: &str) -> rusqlite::Result<String> {
     if let Some(name) = name_of_symbol(conn, target)? {
         return Ok(name);
     }

@@ -112,8 +112,8 @@ const explainQueryArgs: readonly string[] = ["path", "symbol", "uid", "depth", "
 // forwarded by it; the budget layer does not page impact's tiers.
 const impactQuery: readonly string[] = [
 	"path", "symbol", "from", "to", "direction", "scope", "base", "head", "worktree",
-	"op", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset", "summary_only",
-	"timeout_ms", "cursor",
+	"op", "new_name", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset",
+	"summary_only", "timeout_ms", "cursor",
 ];
 
 // How one member of a JSON request body travels: as the string the argument carries, as a
@@ -492,9 +492,12 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{
 				name: "op",
 				type: "string",
-				enum: ["refs", "definition", "implementations"],
-				desc: "symbol-level occurrences instead of the depth tiers: refs (every use), definition (what declares it), implementations (types implementing it)",
+				enum: ["refs", "definition", "implementations", "rename", "delete"],
+				desc: "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
 			},
+			// WS-59f: rename's own argument, the name a plan writes. Advanced like the
+			// rest, documented at xmustard://docs/tools.
+			{ name: "new_name", type: "string", maxLength: 256, desc: "op=rename: the name the plan writes" },
 			{ name: "direction", type: "string", enum: ["upstream", "downstream"], desc: "dependents (default) or dependencies" },
 			{
 				name: "scope",

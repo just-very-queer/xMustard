@@ -420,6 +420,10 @@ func impactRanking(workspaceID string, q url.Values) []byte {
 		// cursor from one must not page the other. The occurrence list has its own key
 		// and codec, so this only binds a tier cursor to the walk it was signed for.
 		q.Get("op"),
+		// new_name (WS-59f) shapes a rename plan's edits without changing which rows the
+		// page is over, so it is not a ranking key for the tier cursor; the plan's own
+		// cursor is bound to the operation (OccurrenceCursor), which is what stops a
+		// rename cursor paging a delete.
 	})
 	return b
 }
