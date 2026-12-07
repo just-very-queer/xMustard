@@ -877,7 +877,15 @@ Some files are credential stores whatever redaction would find in them: `**/.ssh
 both are tested against `rust-core/src/testdata/secret_path_golden.tsv`. Search never
 shows their text: the index lists a secret doc with the `secret_path` loss and never
 reads it, and a snippet read refuses a secret path before it opens the file. Snippet
-lines also mask credential-shaped words. Capture refuses the output of a secret path
+lines also mask credential-shaped words. The history lane extends the same rule to Git
+(`search mode=commits|diff`, WS-52): a `mode=diff` patch withholds a secret file's header
+and hunks, `mode=commits` never lists one, a history path filter that names one is a 400,
+and a `-S`/`-G` pickaxe — which answers whether a string occurs or a regex matches a
+changed line, and would otherwise read a committed `.env` one character at a time — always
+excludes every secret path, whatever the caller's pathspec (the `.env.example`,
+`.env.sample` and `.env.template` templates stay readable, and `redact`'s trailing
+dot/space fold is covered to a run of 8 characters). `rev=` reads through the
+object database and refuses a secret path too. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
 
 ## Client hooks (WS-23)

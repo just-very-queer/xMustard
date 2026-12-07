@@ -8,6 +8,20 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+
+/// The hung-Git tests change PATH and the timeout hook, which are process-global, so
+/// every test holds this lock for its whole body: the runner's threads never interleave
+/// them, and no test observes another's rewrite.
+static HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `serialize!()` holds `HOOKS` to the end of the calling test. A poisoned lock (a test
+/// panicked while holding it) is discarded: the fixture restores the process state, so the
+/// next holder starts clean either way.
+macro_rules! serialize {
+    () => {
+        let _hooks_guard = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    };
+}
 use xmustard_core::exactscan;
 use xmustard_core::index::revision::{self, Repository, RevisionError, SearchAt};
 
@@ -48,8 +62,49 @@ fn commit(root: &Path, msg: &str) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
+/// Put the process's PATH and the timeout hook back. The hung-Git tests change both, and
+/// a test that panics mid-way cannot restore them on its own, so every fixture restores
+/// them first: an unset `REAL_PATH` means no change is pending.
+fn restore_hooks() {
+    let Some(real) = std::env::var_os("REAL_PATH") else {
+        return;
+    };
+    // SAFETY: called from a test thread before the test changes either variable
+    unsafe {
+        std::env::set_var("PATH", real);
+        std::env::remove_var("XMUSTARD_REVISION_TEST_TIMEOUT_MS");
+        std::env::remove_var("REAL_PATH");
+    }
+}
+
+/// `dir` prefixed to PATH, as a string: `PathBuf::push` would REPLACE an absolute path
+/// rather than append to it, so the separator is concatenated explicitly.
+fn shim_path(dir: &Path) -> std::ffi::OsString {
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let mut out = dir.as_os_str().to_owned();
+    out.push(":");
+    out.push(&old);
+    out
+}
+
+/// The absolute path of a standard utility, looked up on the test process's own PATH:
+/// a test that shims `git` bypasses the PATH, so its shim's own tools are named exactly.
+#[cfg(unix)]
+fn unix_absolute(program: &str) -> String {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    format!("/bin/{program}")
+}
+
 /// A repository with three commits over two files and a directory.
 fn repo() -> (TempDir, String) {
+    // the PATH and timeout hooks are process-global, so a hung-Git test that panicked
+    // before restoring them would otherwise break every later test
+    restore_hooks();
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("r");
     fs::create_dir_all(&root).unwrap();
@@ -92,6 +147,7 @@ fn search_just_query(
 
 #[test]
 fn a_revision_read_returns_historical_content_without_touching_the_worktree() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let repo = Repository::open(&root);
@@ -115,6 +171,7 @@ fn a_revision_read_returns_historical_content_without_touching_the_worktree() {
 
 #[test]
 fn an_unknown_revision_is_a_refusal_not_an_empty_answer() {
+    serialize!();
     let (dir, _) = repo();
     let root = dir.path().join("r");
     let repo = Repository::open(&root);
@@ -131,6 +188,7 @@ fn an_unknown_revision_is_a_refusal_not_an_empty_answer() {
 
 #[test]
 fn search_at_reports_an_unknown_revision_as_an_error() {
+    serialize!();
     let (dir, _) = repo();
     let root = dir.path().join("r");
     let err = revision::search_at(
@@ -152,6 +210,7 @@ fn search_at_reports_an_unknown_revision_as_an_error() {
 
 #[test]
 fn scan_at_reports_an_unknown_revision_as_an_error() {
+    serialize!();
     let (dir, _) = repo();
     let root = dir.path().join("r");
     let limits = exactscan::Limits::default();
@@ -171,6 +230,7 @@ fn scan_at_reports_an_unknown_revision_as_an_error() {
 
 #[test]
 fn explain_at_names_the_revision_and_reads_its_content() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let out = revision::explain_at(&root, "ws", &head, "src/lib.rs")
@@ -189,6 +249,7 @@ fn explain_at_names_the_revision_and_reads_its_content() {
 
 #[test]
 fn a_missing_path_at_a_revision_answers_none() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     assert!(
@@ -200,16 +261,24 @@ fn a_missing_path_at_a_revision_answers_none() {
 
 #[test]
 fn a_secret_path_is_never_read_from_a_revision() {
+    serialize!();
     let (dir, _) = repo();
     let root = dir.path().join("r");
     write(&root, ".env", "TOKEN=abc\n");
     let head = commit(&root, "add a secret");
     let repo = Repository::open(&root);
-    assert!(repo.read_file(&head, ".env").is_err());
+    // a secret path is the caller's input (a 400), never read: `BadQuery` is
+    // `is_client_input`, so the route answers a refusal and not a 500
+    let err = repo.read_file(&head, ".env").unwrap_err();
+    assert!(
+        matches!(&err, RevisionError::BadQuery(_)) && err.is_client_input(),
+        "a secret path must be a client-input refusal: {err:?}"
+    );
 }
 
 #[test]
 fn a_revision_tree_lists_blobs_and_skips_a_submodule() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let repo = Repository::open(&root);
@@ -222,6 +291,7 @@ fn a_revision_tree_lists_blobs_and_skips_a_submodule() {
 
 #[test]
 fn an_exact_scan_at_a_revision_reports_the_revisions_occurrences() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let limits = exactscan::Limits::default();
@@ -246,6 +316,7 @@ fn an_exact_scan_at_a_revision_reports_the_revisions_occurrences() {
 
 #[test]
 fn a_revision_search_lists_files_with_a_degradation_that_says_it_is_not_ranked() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let out = search_just_query(&root, &head, "one", 0, 50);
@@ -263,6 +334,7 @@ fn a_revision_search_lists_files_with_a_degradation_that_says_it_is_not_ranked()
 
 #[test]
 fn a_revision_search_applies_path_glob_and_lang() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     // path_glob limits the listing to src/, so README.md is not a hit
@@ -309,6 +381,7 @@ fn a_revision_search_applies_path_glob_and_lang() {
 
 #[test]
 fn a_revision_scan_applies_path_glob() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let limits = exactscan::Limits::default();
@@ -331,6 +404,7 @@ fn a_revision_scan_applies_path_glob() {
 
 #[test]
 fn a_scan_at_a_revision_reports_its_byte_cap_as_bytes() {
+    serialize!();
     let (dir, _) = repo();
     let root = dir.path().join("r");
     // a file larger than the byte cap whose matches are well under the line cap, so the
@@ -361,6 +435,7 @@ fn a_scan_at_a_revision_reports_its_byte_cap_as_bytes() {
 
 #[test]
 fn git_timeout_is_bounded_so_a_hung_child_cannot_block_a_read() {
+    serialize!();
     // the constant is the contract; a future edit that raises it past the bridge's
     // own timeout would make the bridge's kill the only bound
     assert!(revision::GIT_TIMEOUT <= Duration::from_secs(60));
@@ -373,6 +448,7 @@ fn git_timeout_is_bounded_so_a_hung_child_cannot_block_a_read() {
 #[cfg(unix)]
 #[test]
 fn a_hung_git_child_returns_within_the_timeout() {
+    serialize!();
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("r");
@@ -380,17 +456,22 @@ fn a_hung_git_child_returns_within_the_timeout() {
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let shim = bin.join("git");
-    // the shim sleeps far past the 2 s test timeout
-    fs::write(&shim, "#!/bin/sh\nsleep 30\n").unwrap();
+    // the shim sleeps far past the 2 s test timeout. `exec` matters: without it the
+    // shell forks a `sleep` that inherits stdout, and the read's reader thread would wait
+    // for that child rather than the killed shim. `sleep` is named absolutely because
+    // PATH starts with the shim's own directory.
+    fs::write(
+        &shim,
+        format!("#!/bin/sh\nexec {} 30\n", unix_absolute("sleep")),
+    )
+    .unwrap();
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     let old_path = std::env::var_os("PATH").unwrap_or_default();
-    let mut new_path = bin.clone();
-    new_path.push(":");
-    new_path.push(&old_path);
-    // SAFETY: this test is the only one that changes PATH for a revision read, and it
-    // restores it (and the timeout hook) before returning.
+    // SAFETY: serialized by `serialize!`; the original PATH is kept under REAL_PATH so a
+    // panic mid-test cannot leave it rewritten for the next test.
     unsafe {
-        std::env::set_var("PATH", &new_path);
+        std::env::set_var("REAL_PATH", &old_path);
+        std::env::set_var("PATH", shim_path(&bin));
         std::env::set_var("XMUSTARD_REVISION_TEST_TIMEOUT_MS", "2000");
     }
     let started = Instant::now();
@@ -404,7 +485,161 @@ fn a_hung_git_child_returns_within_the_timeout() {
         elapsed < Duration::from_secs(15),
         "a hung git child was not killed at the bound: {elapsed:?}"
     );
-    assert!(result.is_err(), "a hung git child is an error, not content");
+    // a timeout is a Git failure (a 500), never `UnknownRevision` (a 400)
+    assert!(
+        matches!(result, Err(RevisionError::Git(_))),
+        "a hung git child must be a Git failure, not an unknown revision: {result:?}"
+    );
+}
+
+/// A workspace that is not a repository is a Git failure (a 500), not
+/// `UnknownRevision`: every name is unresolvable there, so reporting the caller's name as
+/// unknown would blame the input for a server-side state.
+#[test]
+fn a_non_repository_is_a_git_failure_not_an_unknown_revision() {
+    serialize!();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("plain");
+    fs::create_dir_all(&root).unwrap();
+    let repo = Repository::open(&root);
+    assert!(
+        matches!(repo.resolve("HEAD"), Err(RevisionError::Git(_))),
+        "a non-repository must not answer UnknownRevision"
+    );
+}
+
+/// A file read whose Git child cannot run (the timeout hook with a hung shim) is a Git
+/// failure, not "no such path": `explain-path --rev` must answer 500, not 404, for a
+/// file that exists. The revision is a full commit id, so `cat-file` is the first child
+/// and the one the timeout kills.
+///
+/// The shim's directory is prefixed with `shim_path`, which concatenates a separator
+/// rather than calling `PathBuf::push` (pushing an absolute path replaces the whole
+/// buffer, so the shim would silently not be on PATH and the test would prove nothing).
+#[cfg(unix)]
+#[test]
+fn a_hung_cat_file_is_a_git_failure_not_a_missing_path() {
+    serialize!();
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, head) = repo();
+    let root = dir.path().join("r");
+    let bin = dir.path().join("bin2");
+    fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("git");
+    // as in `a_hung_git_child_returns_within_the_timeout`: `exec` so the killed shim is
+    // the only holder of stdout, and `sleep` absolute because PATH starts with the shim's
+    // own directory
+    fs::write(
+        &shim,
+        format!("#!/bin/sh\nexec {} 30\n", unix_absolute("sleep")),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    // SAFETY: serialized by `serialize!`; the original PATH is kept under REAL_PATH so a
+    // panic mid-test cannot leave it rewritten for the next test.
+    unsafe {
+        std::env::set_var("REAL_PATH", &old_path);
+        std::env::set_var("XMUSTARD_REVISION_TEST_TIMEOUT_MS", "2000");
+    }
+    // build the PATH and use it in the same statement, so nothing can intervene
+    let result = {
+        // SAFETY: serialized by `serialize!`; as above, REAL_PATH keeps the original.
+        unsafe {
+            std::env::set_var("REAL_PATH", &old_path);
+            std::env::set_var("PATH", shim_path(&bin));
+        }
+        let result = Repository::open(&root).read_file(&head, "src/lib.rs");
+        unsafe {
+            std::env::set_var("PATH", &old_path);
+            std::env::remove_var("XMUSTARD_REVISION_TEST_TIMEOUT_MS");
+        }
+        result
+    };
+    assert!(
+        matches!(result, Err(RevisionError::Git(_))),
+        "a hung cat-file must be a Git failure, not a missing path: {result:?}"
+    );
+}
+
+/// A revision page whose blob reads fail (the object database cannot answer, as opposed
+/// to the path being absent) says so: the files are counted in `degradations` and the
+/// scan is `truncated`, rather than the page reading as a tree with no matches.
+#[cfg(unix)]
+#[test]
+fn a_failed_blob_read_is_counted_and_named() {
+    use std::os::unix::fs::PermissionsExt;
+    serialize!();
+    let (dir, head) = repo();
+    let root = dir.path().join("r");
+    let bin = dir.path().join("bin3");
+    fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("git");
+    // resolved before PATH changes, so it names the real Git
+    let real_git = unix_absolute("git");
+    // every child but `cat-file` runs the real Git: the tree lists, and each read prints
+    // a byte and then exits nonzero, which is a failure and not an empty file
+    fs::write(
+        &shim,
+        format!("#!/bin/sh\ncase \"$*\" in\n*cat-file*) printf x; exit 128 ;;\nesac\nexec {real_git} \"$@\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    unsafe {
+        std::env::set_var("REAL_PATH", &old_path);
+        std::env::set_var("PATH", shim_path(&bin));
+    }
+    let limits = exactscan::Limits::default();
+    let scanned = revision::scan_at(
+        &root,
+        "ws",
+        &head,
+        "pub fn one",
+        exactscan::Matcher::Exact,
+        &limits,
+        None,
+        None,
+    );
+    let searched = revision::search_at(
+        &root,
+        "ws",
+        &head,
+        &SearchAt {
+            query: "",
+            path_glob: None,
+            lang: None,
+            offset: 0,
+            limit: 10,
+        },
+    );
+    unsafe {
+        std::env::set_var("PATH", &old_path);
+        std::env::remove_var("REAL_PATH");
+    }
+    let scanned = scanned.expect("a revision whose listing works answers");
+    let searched = searched.expect("a revision whose listing works answers");
+    let named = |out: &serde_json::Value, verb: &str| {
+        out["degradations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str())
+            .any(|d| d.contains("could not be read from the object database") && d.contains(verb))
+    };
+    assert!(
+        named(&scanned, "not scanned") && scanned["truncated"] == true,
+        "a failed blob read must be counted and make the scan truncated: {scanned}"
+    );
+    assert!(
+        named(&searched, "not listed"),
+        "a failed blob read must be counted on the listing page: {searched}"
+    );
+    assert_eq!(searched["total"], 0, "{searched}");
+    assert!(
+        searched["hits"].as_array().is_some_and(|h| h.is_empty()),
+        "no hit can be listed for a blob that was never read: {searched}"
+    );
 }
 
 /// The built CLI, run with `search --rev=` and `explain-path --rev=`, answers through
@@ -412,6 +647,7 @@ fn a_hung_git_child_returns_within_the_timeout() {
 /// exercised end to end).
 #[test]
 fn the_cli_reads_a_revision_through_both_flags() {
+    serialize!();
     let (dir, head) = repo();
     let root = dir.path().join("r");
     let _ = &head;
@@ -459,6 +695,7 @@ fn the_cli_reads_a_revision_through_both_flags() {
 /// turns into a 400), never exit 0 with an error-bearing empty page.
 #[test]
 fn the_cli_exits_two_for_an_unknown_revision() {
+    serialize!();
     let (dir, _) = repo();
     let exe = env!("CARGO_BIN_EXE_xmustard-core");
     for args in [

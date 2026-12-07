@@ -226,7 +226,11 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	if limit <= 0 {
 		limit = TaskDefaultLimit
 	}
-	limit = min(limit, TaskMaxRanges)
+	if limit > TaskMaxRanges {
+		// refuse rather than clamp: the doc and the route advertise 1 to 10, and a page
+		// silently short of the limit the caller asked for hides that it was not honoured
+		return nil, fmt.Errorf("limit is %d; mode=task takes 1 to %d: %w", limit, TaskMaxRanges, ErrInvalidInput)
+	}
 	d := DecomposeTask(task)
 	ans := &TaskAnswer{
 		WorkspaceID:   workspaceID,

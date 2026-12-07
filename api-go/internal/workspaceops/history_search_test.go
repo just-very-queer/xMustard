@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"xmustard/api-go/internal/redact"
 	"xmustard/api-go/internal/toolbudget"
 )
 
@@ -316,21 +317,25 @@ func TestHistoryPickaxeMessageIsTheGrepLane(t *testing.T) {
 	}
 }
 
-// A commit that added a secret file (a .env) returns neither its path nor a line of its
-// patch: the page withholds secret paths and names them in degradations.
+// A commit that changed a secret file (a .env) alongside a non-secret one returns
+// neither the secret path nor a line of its patch: the page withholds secret paths and
+// names the withheld patch in degradations. The pickaxe itself never reads the secret
+// file, so the commit is found by its other change and the secret file's lines are not
+// what matched.
 func TestHistoryDiffWithholdsASecretFilesPatch(t *testing.T) {
 	dataDir, ws, root, git := historyRepo(t)
 	writeRepoFile(t, root, ".env", "SECRET_TOKEN=super-secret-value\n")
+	writeRepoFile(t, root, "src/notes.go", "package src\n\n// the deploy notes\nfunc Notes() {}\n")
 	git("add", ".")
-	git("commit", "-q", "-m", "add a secret")
+	git("commit", "-q", "-m", "add a secret and the deploy notes")
 	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
-		Mode: HistoryModeDiff, Query: "super-secret-value", Pickaxe: PickaxeString, Limit: 10,
+		Mode: HistoryModeDiff, Query: "the deploy notes", Pickaxe: PickaxeString, Limit: 10,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if page.Total == 0 {
-		t.Fatalf("the -S search must find the commit that added the secret: %+v", page)
+		t.Fatalf("the -S search must find the commit by its non-secret change: %+v", page)
 	}
 	for _, c := range page.Commits {
 		for _, line := range c.Diff {
@@ -344,7 +349,8 @@ func TestHistoryDiffWithholdsASecretFilesPatch(t *testing.T) {
 	}
 	found := false
 	for _, d := range page.Degradations {
-		if strings.Contains(d, "secret path") {
+		// the withholding note, not the pickaxe-exclusion note: this is about the patch
+		if strings.Contains(d, "were withheld from the patch") {
 			found = true
 		}
 	}
@@ -459,5 +465,201 @@ func TestHistoryPathsAreNotQuoted(t *testing.T) {
 	}
 	if len(page.Commits) != 1 || !historyContains(page.Commits[0].Paths, "héllo.go") {
 		t.Fatalf("the non-ASCII path must be unquoted: %+v", page.Commits)
+	}
+}
+
+// A `-S`/`-G` pickaxe is a content oracle: it answers a bit per call about whether a
+// string occurs, or a regex matches, an added or removed line. Left unscoped it reads a
+// committed secret file's bytes, so the log always carries the secret-path exclusions —
+// scoped to the secret file, to its parent directory, and unscoped each returns no commit,
+// and the page names the exclusion.
+func TestHistoryPickaxeNeverReadsSecretPaths(t *testing.T) {
+	dataDir, ws, root, git := historyRepo(t)
+	writeRepoFile(t, root, "config/.env", "API_KEY=sk-live-secret\n")
+	writeRepoFile(t, root, "config/.env.example", "API_KEY=from-template\n")
+	writeRepoFile(t, root, "config/ok.txt", "nothing secret\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "add config files")
+	for _, probe := range []struct{ pickaxe, query, glob string }{
+		{PickaxeRegex, "^API_KEY=sk-live-a", ""},
+		{PickaxeRegex, "^API_KEY=sk-live-a", "config/**"},
+		// `.` is Git's whole-tree pathspec: the exclusion holds with every path in
+		{PickaxeRegex, "^API_KEY=sk-live-a", "."},
+		{PickaxeString, "API_KEY=sk-live-secret", ""},
+		{PickaxeString, "API_KEY=sk-live-secret", "config/**"},
+	} {
+		page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+			Mode: HistoryModeCommits, Query: probe.query, Pickaxe: probe.pickaxe, PathGlob: probe.glob, Limit: 10,
+		})
+		if err != nil {
+			t.Fatalf("pickaxe=%s glob=%q: %v", probe.pickaxe, probe.glob, err)
+		}
+		if page.Total != 0 {
+			t.Fatalf("pickaxe=%s glob=%q must not answer from a secret path: %+v", probe.pickaxe, probe.glob, page.Commits)
+		}
+		named := false
+		for _, d := range page.Degradations {
+			if strings.Contains(d, "excluded from a -S/-G pickaxe") {
+				named = true
+			}
+		}
+		if !named {
+			t.Fatalf("pickaxe=%s glob=%q must name the exclusion in degradations: %v", probe.pickaxe, probe.glob, page.Degradations)
+		}
+	}
+	// the exclusion is not a blanket refusal: a matching change in a template's
+	// neighbour still answers, and so does a template (its exception is honoured)
+	page, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "nothing secret", Pickaxe: PickaxeString, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 {
+		t.Fatalf("a non-secret file's change must still be found: %+v", page.Commits)
+	}
+	page, err = HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "from-template", Pickaxe: PickaxeString, PathGlob: "config/.env.example", Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("the template exception must stay readable: %v", err)
+	}
+	if page.Total != 1 {
+		t.Fatalf("a .env.example change must be found: %+v", page.Commits)
+	}
+}
+
+// The path refusal names the secret: a caller cannot point any history lane at one, so
+// the pickaxe oracle's inputs are refused before a child runs, not silently dropped.
+func TestHistoryRefusesASecretPathspec(t *testing.T) {
+	dataDir, ws, _, _ := historyRepo(t)
+	for _, glob := range []string{".env", "config/.ssh/config", "**/.npmrc", "a,.netrc", ".env.example.bak"} {
+		_, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+			Mode: HistoryModeCommits, Query: "x", PathGlob: glob, Limit: 5,
+		})
+		if !IsInvalidInput(err) {
+			t.Errorf("path_glob=%q must be refused as a secret path, got %v", glob, err)
+		}
+	}
+	// a template is not a secret path and is not refused
+	if _, err := HistorySearch(context.Background(), dataDir, ws, HistoryRequest{
+		Mode: HistoryModeCommits, Query: "readme", PathGlob: ".env.template", Limit: 5,
+	}); err != nil && IsInvalidInput(err) {
+		t.Errorf("a template path must not be refused: %v", err)
+	}
+}
+
+// The generated exclusions cover every name redact's table names and leave exactly the
+// three templates readable, at any depth and in any case: this is the property the
+// pickaxe's safety rests on, checked against Git itself rather than a copy of its rules.
+func TestSecretExclusionPathspecsCoverExactlyTheSecretPaths(t *testing.T) {
+	_, _, root, git := historyRepo(t)
+	names := []string{
+		"matrix/.env", "matrix/.env.local", "matrix/.env.example", "matrix/.env.sample", "matrix/.env.template",
+		"matrix/.ENV", "sub/.env", "sub/.env.example", "matrix/.env.example.bak", "matrix/.env.staging",
+		".ssh/config", ".ssh/.env.example", "deep/a/.ssh/id_rsa", "id_rsa", "sub/id_ed25519",
+		".netrc", "sub/.npmrc", "_netrc", ".dockercfg", ".pypirc", "ok.txt", "src/lib.go",
+		// redact folds a name's trailing dots and spaces, so these are secret paths
+		// Git's wildmatch reaches only through the fold-run patterns
+		"matrix/.env ", "matrix/.env.", "matrix/.env  ", "matrix/.env.. ", "matrix/.netrc.",
+		"matrix/id_rsa ", "matrix/id_rsa.", "matrix/.npmrc. ", "matrix/_netrc..",
+		// a secret directory with a trailing run in its own name
+		"matrix/.ssh /config", "matrix/.ssh./id_ed25519",
+		// a longer sibling of a fixed name is no secret and must stay readable; a name
+		// `.env.*` reaches (`.env.e`) is a secret, so it is not listed here
+		"matrix/id_rsa.pub",
+	}
+	for _, name := range names {
+		writeRepoFile(t, root, name, "x\n")
+	}
+	git("add", ".")
+	git("commit", "-q", "-m", "add the path matrix")
+	// quotePath off, as the history children pin it, and `-z` so a recorded name is never
+	// quoted and the shared helper's trailing trim cannot eat a name's last space
+	args := append([]string{"-c", "core.quotePath=false", "ls-files", "-z", "--"}, secretExclusionPathspecs()...)
+	out := git(args...)
+	listed := strings.Split(out, "\x00")
+	var kept []string
+	for _, p := range listed {
+		if p != "" && redact.IsSecretPath(p) {
+			t.Fatalf("the exclusions let a secret path through: %q", p)
+		}
+		// every name the matrix seeds is under matrix/ or is one of the two top-level
+		// secrets; a trailing space is intact because the listing is NUL-separated
+		if strings.Contains(p, "matrix/") || strings.Contains(p, "sub/") || strings.Contains(p, "id_rsa") {
+			kept = append(kept, p)
+		}
+	}
+	for _, want := range []string{"matrix/.env.example", "matrix/.env.sample", "matrix/.env.template", "sub/.env.example",
+		"matrix/id_rsa.pub"} {
+		if !historyContains(kept, want) {
+			t.Errorf("a template or a longer sibling must stay readable, %q is missing: %v", want, kept)
+		}
+	}
+}
+
+// diffHeaderPath withholds a name Git still quotes: an unreadable name is counted as a
+// secret, never shown as a patch under a guessed path.
+func TestDiffHeaderPathWithholdsAQuotedName(t *testing.T) {
+	for _, rest := range []string{
+		`"a/we\"ird.txt" "b/we\"ird.txt"`,
+		`"a/.ssh/id_\"x" "b/.ssh/id_\"x"`,
+		`a/noseparator`,
+	} {
+		path, secret := diffHeaderPath(rest)
+		if path != "" || !secret {
+			t.Errorf("%q: a quoted or unreadable name must be empty and withheld, got %q,%v", rest, path, secret)
+		}
+	}
+	if path, secret := diffHeaderPath("a/src/lib.go b/src/lib.go"); path != "src/lib.go" || secret {
+		t.Errorf("a plain name must read: %q,%v", path, secret)
+	}
+	if path, secret := diffHeaderPath("a/.env b/.env"); path != ".env" || !secret {
+		t.Errorf("a secret name must be secret: %q,%v", path, secret)
+	}
+}
+
+// runGitStream treats a non-zero exit as a failure even when the child printed output: a
+// child killed at the timeout after streaming is not a complete page. Its stderr is
+// bounded, so a failing child that floods it cannot grow the page's heap.
+func TestRunGitStreamFailsOnNonZeroExitAndBoundsStderr(t *testing.T) {
+	_, _, root, _ := historyRepo(t)
+	// `git diff --exit-code base` prints the base commit's patch on stdout and exits 1:
+	// a child that printed and then failed is an error, not a complete page made of that
+	// prefix. (`HEAD^` does not exist at `reviewRepo`'s first commit, so it is not used.)
+	out, _, stderr, err := runGitStream(context.Background(), root, []string{"diff", "--exit-code", "HEAD~2", "HEAD"}, 1<<20)
+	if err == nil {
+		t.Fatalf("a non-zero exit must be an error even with output: %q", out)
+	}
+	if len(out) == 0 {
+		t.Fatalf("the fixture must make the child print before it fails")
+	}
+	_ = stderr
+	// a child that fails without printing still carries Git's diagnosis
+	_, _, stderr, err = runGitStream(context.Background(), root, []string{"log", "-n", "1", "--no-such-flag"}, 4096)
+	if err == nil {
+		t.Fatalf("a non-zero exit must be an error")
+	}
+	if len(stderr) == 0 {
+		t.Fatalf("the failure must carry Git's diagnosis")
+	}
+	// the stderr bound is the writer's, proved directly: a child that floods stderr
+	// cannot grow the page's heap past 4 KiB
+	var sink bytes.Buffer
+	w := &boundedWriter{buf: &sink, max: 4 << 10}
+	flood := bytes.Repeat([]byte("e"), 64<<10)
+	if n, werr := w.Write(flood); n != len(flood) || werr != nil {
+		t.Fatalf("the writer must accept every byte it drops: n=%d err=%v", n, werr)
+	}
+	if sink.Len() != 4<<10 {
+		t.Fatalf("stderr must be bounded at 4 KiB, kept %d bytes", sink.Len())
+	}
+	// and a real failing child's stderr still reaches the page
+	_, _, stderr, err = runGitStream(context.Background(), root, []string{"no-such-subcommand-xyz"}, 4096)
+	if err == nil {
+		t.Fatalf("an unknown subcommand must fail")
+	}
+	if len(stderr) == 0 {
+		t.Fatalf("a failing child must carry its diagnosis")
 	}
 }

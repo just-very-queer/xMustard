@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -202,9 +203,10 @@ func (r HistoryRequest) validate() error {
 	return historyPathSpecsAreRepoRelative(r)
 }
 
-// historyPathSpecsAreRepoRelative refuses a pathspec that escapes the workspace before
-// Git sees it: an absolute path, a `..` step or a scheme. It is a guard, not a tidy-up:
-// a pathspec reading outside the root would answer about another tree.
+// historyPathSpecsAreRepoRelative refuses a pathspec that escapes the workspace or names
+// a secret path before Git sees it: an absolute path, a `..` step or a scheme would read
+// another tree, and a secret path is the one class of path a content pickaxe must never
+// be pointed at. It is a guard, not a tidy-up.
 func historyPathSpecsAreRepoRelative(r HistoryRequest) error {
 	for _, p := range historyPaths(r) {
 		if strings.HasPrefix(p, "/") || strings.Contains(p, "://") {
@@ -214,6 +216,9 @@ func historyPathSpecsAreRepoRelative(r HistoryRequest) error {
 			if part == ".." {
 				return fmt.Errorf("path %q escapes the workspace: %w", p, ErrInvalidInput)
 			}
+		}
+		if redact.IsSecretPath(p) {
+			return fmt.Errorf("path %q is a secret path and is never searched: %w", p, ErrInvalidInput)
 		}
 	}
 	return nil
@@ -255,6 +260,9 @@ func HistorySearch(ctx context.Context, dataDir, workspaceID string, req History
 	// The page's own budget: records, paths and patch lines together. `git log`'s own
 	// stdout is counted first, so a page that is already at its bound attaches nothing.
 	pageBytes := len(out)
+	if normalisePickaxe(req.Pickaxe) != PickaxeMessage {
+		page.Degradations = append(page.Degradations, pickaxeExclusionNote)
+	}
 	secretNote := ""
 	for _, c := range commits {
 		commit := c
@@ -400,7 +408,12 @@ func secretRefusalNote(paths []string) string {
 }
 
 // historyLogArgs builds one bounded `git log`: one record per commit, the caller's
-// pickaxe and filters, and the pathspec after `--`.
+// pickaxe and filters, and the pathspec after `--`. A content pickaxe (`-S`/`-G`) always
+// carries the secret-path exclusions: the pickaxe answers whether a string occurs in, or
+// a regex matches, a changed line, so without them a caller could read a committed
+// `.env` one character at a time from the answers (a commit or no commit), whatever the
+// pathspec. The exclusions are appended after the caller's pathspecs, since Git applies
+// every exclude pattern after every include.
 func historyLogArgs(req HistoryRequest, limit int) []string {
 	args := []string{
 		"log",
@@ -428,11 +441,157 @@ func historyLogArgs(req HistoryRequest, limit int) []string {
 		args = append(args, "--grep="+req.Query)
 	}
 	paths := historyPaths(req)
+	if normalisePickaxe(req.Pickaxe) != PickaxeMessage {
+		paths = append(paths, secretExclusionPathspecs()...)
+	}
 	if len(paths) > 0 {
 		args = append(args, "--")
 		args = append(args, paths...)
 	}
 	return args
+}
+
+// pickaxeExclusionNote is the page degradation that states a content pickaxe was kept
+// away from secret paths. It is a fact about the answer, not a warning: a commit whose
+// only matching change lies in a secret path is not returned.
+const pickaxeExclusionNote = "secret paths (.env, key files, .netrc) are excluded from a -S/-G pickaxe, so a commit whose only matching change is in one is not returned"
+
+// secretExclusionPathspecs returns the `:(exclude,glob,icase)` pathspecs that exclude
+// every path redact.IsSecretPath names, with the template exceptions
+// (`.env.example`, `.env.sample`, `.env.template`) still readable. Git applies every
+// exclude pattern after every include, in whatever order they are listed, so a template
+// cannot be re-included next to an exclude that matches it: the wildcard pattern's
+// exclusion is its complement — every name it matches except the templates.
+//
+// redact also folds a name's trailing dots and spaces before matching (a Windows rule its
+// case-insensitive file systems need), so `.env ` and `.netrc.` are secret paths that
+// Git's wildmatch does not reach from `.env` or `.netrc` alone. Each fixed name therefore
+// also excludes its trailing-run forms, one pattern per length up to 8 characters: an
+// exact length never swallows a template (`.env` + one character is `.env.`, not
+// `.env.example`) or a longer sibling (`id_rsa.pub`). A secret DIRECTORY (`**/.ssh/**`)
+// gets the same run variants for its own name. A run longer than 8 is the one uncovered
+// case: a `.netrc` followed by nine spaces would fold to `.netrc` in redact and pass this
+// exclusion. It is a recorded bound rather than an unbounded pattern, which would
+// over-exclude a real sibling such as `id_rsa.pub`.
+func secretExclusionPathspecs() []string {
+	patterns, exceptions := redact.SecretPathPatterns()
+	out := make([]string, 0, len(patterns)*(secretFoldRun+1))
+	fold := func(base string) {
+		for l := 1; l <= secretFoldRun; l++ {
+			out = append(out, ":(exclude,glob,icase)"+base+strings.Repeat("[ .]", l))
+		}
+	}
+	for _, p := range patterns {
+		// `**/.ssh/**` excludes a directory's contents: its own name is the segment
+		// before `/**`, and a trailing-run form of that name is a secret directory too,
+		// so the variant keeps its own `/**` (`**/.ssh[ .]/**`) rather than reusing the
+		// file-name `fold` below, which would swallow the separator.
+		if dir, ok := strings.CutSuffix(p, "/**"); ok {
+			out = append(out, ":(exclude,glob,icase)"+p)
+			name := dir[strings.LastIndexByte(dir, '/')+1:]
+			if !strings.Contains(name, "*") {
+				for l := 1; l <= secretFoldRun; l++ {
+					out = append(out, ":(exclude,glob,icase)"+dir+strings.Repeat("[ .]", l)+"/**")
+				}
+			}
+			continue
+		}
+		name := p[strings.LastIndexByte(p, '/')+1:]
+		if !strings.Contains(name, "*") {
+			out = append(out, ":(exclude,glob,icase)"+p)
+			fold(p)
+			continue
+		}
+		// the templates the pattern's own file name makes an exception
+		var exempt []string
+		for _, e := range exceptions {
+			en := e[strings.LastIndexByte(e, '/')+1:]
+			if globNameMatches(name, en) {
+				exempt = append(exempt, en)
+			}
+		}
+		out = append(out, secretPatternComplement(p, name, exempt)...)
+	}
+	return out
+}
+
+// secretFoldRun is the longest trailing run of dots and spaces secretExclusionPathspecs
+// covers for a fixed name (redact folds every length; this is the priced bound).
+const secretFoldRun = 8
+
+// secretPatternComplement is the exclusion of a wildcard pattern's names minus the
+// templates. It handles the shape redact's table uses, a fixed prefix and one trailing
+// `*`: a name of any length past the prefix matches, so every length is excluded, and
+// the templates' own lengths are excluded by character-class complements instead.
+func secretPatternComplement(pattern, name string, exempt []string) []string {
+	fixed, wild := strings.CutSuffix(name, "*")
+	if !wild || strings.Contains(fixed, "*") {
+		// a shape this generator does not cover is excluded whole: over-excluding a
+		// template is the safe direction, and the tables that could add one are
+		// redact's, whose tests would need the generator widened.
+		return []string{":(exclude,glob,icase)" + pattern}
+	}
+	prefix := ":(exclude,glob,icase)" + pattern[:len(pattern)-len(name)] + fixed
+	byLength := map[int][]string{}
+	maxLen := 0
+	for _, e := range exempt {
+		suffix := strings.TrimPrefix(e, fixed)
+		byLength[len(suffix)] = append(byLength[len(suffix)], suffix)
+		maxLen = max(maxLen, len(suffix))
+	}
+	out := []string{prefix}
+	for l := 1; l <= maxLen; l++ {
+		if words := byLength[l]; len(words) > 0 {
+			out = append(out, secretSuffixComplement(prefix, words, l)...)
+			continue
+		}
+		out = append(out, prefix+strings.Repeat("?", l))
+	}
+	// every name longer than the templates matches the pattern and is no template
+	return append(out, prefix+strings.Repeat("?", maxLen+1)+"*")
+}
+
+// secretSuffixComplement returns the patterns that match every suffix of length l except
+// the given ones, as the complement of a set of words: at each character, either the
+// next character is not one the words take there (`[!abc]`), or it is and the rest is
+// the complement of the words that take it.
+func secretSuffixComplement(prefix string, words []string, l int) []string {
+	if l == 0 {
+		return nil
+	}
+	next := map[byte][]string{}
+	for _, w := range words {
+		next[w[0]] = append(next[w[0]], w[1:])
+	}
+	chars := make([]byte, 0, len(next))
+	for c := range next {
+		chars = append(chars, c)
+	}
+	slices.Sort(chars)
+	out := []string{prefix + "[!" + string(chars) + "]" + strings.Repeat("?", l-1)}
+	for _, c := range chars {
+		out = append(out, secretSuffixComplement(prefix+string(c), next[c], l-1)...)
+	}
+	return out
+}
+
+// globNameMatches reports whether a file name matches a pattern in which `*` stands for
+// any run of bytes within one name — redact's rule for the exceptions' own file names.
+func globNameMatches(pattern, name string) bool {
+	star := strings.IndexByte(pattern, '*')
+	if star < 0 {
+		return pattern == name
+	}
+	if !strings.HasPrefix(name, pattern[:star]) {
+		return false
+	}
+	rest := pattern[star+1:]
+	for i := star; i <= len(name); i++ {
+		if globNameMatches(rest, name[i:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // historyPaths is the pathspecs a request names: the explicit Paths plus the
@@ -532,17 +691,18 @@ func commitDiff(ctx context.Context, root, sha string) (files, lines []string, c
 
 // diffHeaderPath reads the path from a `diff --git a/<path> b/<path>` header. With
 // --no-renames both sides are the same file, so the last ` b/` separator names it. A
-// path Git still quotes (quotePath is pinned off for these children, so this is only
-// a control-character name) is left empty and its hunks are withheld: an unreadable
-// name is not guessed.
+// path Git still quotes (a name holding `"`, a backslash or a control character, since
+// core.quotePath=false unquotes non-ASCII only) is returned empty WITH secret=true: an
+// unreadable name cannot be checked, so its header and hunks are withheld and it is
+// counted as a secret rather than guessed at or shown.
 func diffHeaderPath(rest string) (path string, secret bool) {
 	idx := strings.LastIndex(rest, " b/")
 	if idx < 0 {
-		return "", false
+		return "", true
 	}
 	p := rest[idx+3:]
 	if strings.HasPrefix(p, "\"") || strings.ContainsRune(p, '"') {
-		return "", false
+		return "", true
 	}
 	return p, redact.IsSecretPath(p)
 }
@@ -574,12 +734,16 @@ func parseHistoryLog(out []byte, limit int) []HistoryCommit {
 }
 
 // runGitStream runs one Git child under the hardened policy with `cap` bytes of stdout,
-// returning the bytes, whether the cap clipped them, and Git's bounded stderr. Every
-// `GIT_*` and `XMUSTARD_*` variable is scrubbed and the policy pins are set, as the
-// diff review's own children are, so a token or a repository hook never reaches it.
-// `core.quotePath=false` is pinned last so a non-ASCII path is returned as UTF-8
-// rather than `\NNN`-quoted (the review flags keep quoting for the attestation
-// digests; these children never feed a digest).
+// returning the bytes, whether the cap clipped them, Git's bounded stderr (4 KiB), and
+// an error when the child failed. Every `GIT_*` and `XMUSTARD_*` variable is scrubbed
+// and the policy pins are set, as the diff review's own children are, so a token or a
+// repository hook never reaches it. `core.quotePath=false` is pinned last so a non-ASCII
+// path is returned as UTF-8 rather than `\NNN`-quoted (the review flags keep quoting for
+// the attestation digests; these children never feed a digest).
+//
+// A non-zero exit is an error even when the child printed something: a child killed at
+// the timeout after streaming part of its output is a clipped child, not a complete
+// answer, and the caller states that rather than reporting a prefix as the page.
 func runGitStream(ctx context.Context, root string, args []string, cap int) ([]byte, bool, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, historyTimeout)
 	defer cancel()
@@ -591,13 +755,26 @@ func runGitStream(ctx context.Context, root string, args []string, cap int) ([]b
 	cmd := gitdiff.Command(ctx, root, full...)
 	cmd.Stdout = limited
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd.Stderr = &boundedWriter{buf: &stderr, max: 4 << 10}
 	if err := cmd.Run(); err != nil {
-		if buf.Len() == 0 {
-			return nil, false, stderr.String(), fmt.Errorf("git %s: %w", args[0], err)
-		}
+		return buf.Bytes(), clipped, stderr.String(), fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return buf.Bytes(), clipped, stderr.String(), nil
+}
+
+// boundedWriter keeps the first `max` bytes written and drops the rest. It is the
+// history children's stderr bound: a child's diagnosis is read within 4 KiB, and a
+// failing child that floods its stderr never grows the page's heap.
+type boundedWriter struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	if room := w.max - w.buf.Len(); room > 0 {
+		_, _ = w.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
 }
 
 // cappedWriter keeps the first `cap` bytes written and drops the rest, recording that

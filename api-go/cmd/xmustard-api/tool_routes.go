@@ -41,6 +41,18 @@ func search(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := queryInt(r, "limit", workspaceops.DefaultSearchLimit)
 	dd, ws := dataDir(), r.PathValue("workspace_id")
+	// `rev=` reads a committed tree. Only the lanes that can honour it take it (the
+	// lexical modes answer from the core's revision read, the history modes narrow the
+	// log by it, and task search refuses it itself). `symbol` and `pattern` have no
+	// revision form, so refusing here is the whole guard: answering from the working
+	// tree while the caller believes the answer is the revision's is a wrong-tree
+	// answer, and dropping the argument silently is the rerank rule's failure mode.
+	if rev := q.Get("rev"); rev != "" {
+		if mode := q.Get("mode"); mode == "symbol" || mode == "pattern" {
+			respondError(w, fmt.Errorf("rev= is not supported for mode=%s: %w", mode, workspaceops.ErrInvalidInput))
+			return
+		}
+	}
 	var result json.RawMessage
 	// `pattern` and `symbol` answer from their own surfaces, and `commits`/`diff` and
 	// `task` from their own, so they are dispatched first. The lexical modes share one
@@ -55,13 +67,16 @@ func search(w http.ResponseWriter, r *http.Request) {
 		// concepts and the memories that name paths, at most `limit` ranges. mode=task
 		// has its own default (5) so the tool doc and the route agree; `path_glob`
 		// scopes every lane (PAR-RET-07's directory scoping).
-		taskLimit := queryInt(r, "limit", workspaceops.TaskDefaultLimit)
-		var ans *workspaceops.TaskAnswer
-		if ans, err = workspaceops.TaskSearch(r.Context(), dd, ws, query, taskLimit, q.Get("rev"), q.Get("path_glob")); err == nil {
-			result, err = json.Marshal(ans)
+		var taskLimit int
+		if taskLimit, err = taskSearchLimit(q); err == nil {
+			var ans *workspaceops.TaskAnswer
+			if ans, err = workspaceops.TaskSearch(r.Context(), dd, ws, query, taskLimit, q.Get("rev"), q.Get("path_glob")); err == nil {
+				result, err = json.Marshal(ans)
+			}
 		}
 	case mode == "symbol":
-		// name-path lookup over the code index (WS-36): q is a name path.
+		// name-path lookup over the code index (WS-36): q is a name path. `rev=` is not
+		// a symbol lookup's argument, so it is refused rather than dropped (below).
 		var req workspaceops.SymbolSearchRequest
 		if req, err = workspaceops.ParseSymbolSearch(q, limit); err == nil {
 			result, err = workspaceops.SymbolSearchCtx(r.Context(), dd, ws, req)
@@ -80,12 +95,13 @@ func search(w http.ResponseWriter, r *http.Request) {
 		return
 	case q.Get("rerank") != "":
 		// The neural lane reranks a plain hybrid search and takes neither `mode` nor
-		// `lang`, so honouring one of them here would answer from a search that never
-		// applied it. Refuse rather than drop the filter silently. `mode=hybrid` is the
-		// default the flag need not carry, so it composes as it always did; every named
-		// mode (text, exact, regex, intent) and any `lang` are refused.
-		if (q.Get("mode") != "" && q.Get("mode") != workspaceops.SearchModeHybrid) || q.Get("lang") != "" {
-			respondError(w, fmt.Errorf("rerank cannot be combined with %w: rerank does not apply the mode or language filter",
+		// `lang` (nor `rev`, which reads a committed tree the reranker did not rank), so
+		// honouring one of them here would answer from a search that never applied it.
+		// Refuse rather than drop the filter silently. `mode=hybrid` is the default the
+		// flag need not carry, so it composes as it always did; every named mode (text,
+		// exact, regex, intent) and any `lang` or `rev` are refused.
+		if (q.Get("mode") != "" && q.Get("mode") != workspaceops.SearchModeHybrid) || q.Get("lang") != "" || q.Get("rev") != "" {
+			respondError(w, fmt.Errorf("rerank cannot be combined with %w: rerank does not apply the mode, language or revision filter",
 				workspaceops.ErrInvalidInput))
 			return
 		}
@@ -163,6 +179,20 @@ func historyLimit(q url.Values) (int, error) {
 	n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
 	if err != nil || n < 1 || n > workspaceops.HistoryMaxCommits {
 		return 0, fmt.Errorf("limit must be 1 to %d: %w", workspaceops.HistoryMaxCommits, workspaceops.ErrInvalidInput)
+	}
+	return n, nil
+}
+
+// taskSearchLimit reads limit= for mode=task, refusing a value past TaskMaxRanges rather
+// than clamping it: the tool doc and the route both advertise 1 to 10, and a page that
+// silently returns ten of the twenty ranges asked for is worse than an error.
+func taskSearchLimit(q url.Values) (int, error) {
+	if !q.Has("limit") {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	if err != nil || n < 1 || n > workspaceops.TaskMaxRanges {
+		return 0, fmt.Errorf("mode=task limit must be 1 to %d: %w", workspaceops.TaskMaxRanges, workspaceops.ErrInvalidInput)
 	}
 	return n, nil
 }

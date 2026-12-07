@@ -28,17 +28,19 @@ use crate::gitdiff;
 /// Wall-clock bound on each Git child of a revision read.
 pub const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The timeout `Repository` actually uses. Production is `GIT_TIMEOUT`; the hung-child
-/// test lowers it so the test does not wait half a minute to prove the bound.
+/// The timeout `Repository` actually uses. Production is `GIT_TIMEOUT`;
+/// `XMUSTARD_REVISION_TEST_TIMEOUT_MS` lowers it so a test that proves the bound costs a
+/// second rather than half a minute. The variable is honoured in every build, not only
+/// `cfg(test)`, because an integration test links the library without the test cfg and
+/// would otherwise silently wait the full timeout while asserting it was bounded. It is
+/// one of the `XMUSTARD_*` variables `gitdiff` scrubs, so no Git child sees it.
 fn git_timeout() -> std::time::Duration {
-    #[cfg(test)]
+    if let Some(ms) = std::env::var("XMUSTARD_REVISION_TEST_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
     {
-        if let Some(ms) = std::env::var("XMUSTARD_REVISION_TEST_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            return std::time::Duration::from_millis(ms);
-        }
+        return std::time::Duration::from_millis(ms);
     }
     GIT_TIMEOUT
 }
@@ -69,7 +71,8 @@ pub enum RevisionError {
     UnknownRevision(String),
     /// The revision shape was refused before Git saw it.
     BadRevision(String),
-    /// The scan pattern is not valid for its matcher.
+    /// The caller's query is not one this read can honour: a scan pattern its matcher
+    /// refuses, or a path that is a secret path and is never read.
     BadQuery(String),
     /// The repository (or Git itself) could not answer.
     Git(String),
@@ -119,6 +122,13 @@ impl<'a> Repository<'a> {
 
     /// Resolve `rev` to a full commit id, refusing a shape Git must not see and a name
     /// that does not resolve.
+    ///
+    /// A quiet non-zero exit (Git's `--verify --quiet` answer for a name that does not
+    /// resolve) is `UnknownRevision`, the caller's input. A stream failure — a spawn
+    /// error, a timeout, a broken pipe — is `Git`, a server-side failure, never a 400.
+    /// A workspace that is not a repository exits non-zero exactly like an unknown name,
+    /// so that one case is told apart by asking Git whether it is in a repository at all;
+    /// the extra child runs only on the failure path.
     pub fn resolve(&self, rev: &str) -> Result<String, RevisionError> {
         let rev = rev.trim();
         if rev.is_empty() || rev.len() > MAX_REV_LEN || rev.starts_with('-') {
@@ -128,8 +138,6 @@ impl<'a> Repository<'a> {
             return Err(RevisionError::BadRevision(rev.to_string()));
         }
         let spec = format!("{rev}^{{commit}}");
-        // `--verify --quiet` exits nonzero for an unknown revision, which is an answer
-        // ("no such commit here"), not a Git failure
         let out = match self.run(
             &[
                 "rev-parse",
@@ -139,9 +147,19 @@ impl<'a> Repository<'a> {
                 spec.as_str(),
             ],
             256,
-        ) {
-            Ok((out, _)) => out,
-            Err(_) => return Err(RevisionError::UnknownRevision(rev.to_string())),
+        )? {
+            Some((out, _)) => out,
+            None => {
+                // the quiet exit is either "no such commit" or "not a repository": only
+                // the first is the caller's answer
+                return match self.is_repository() {
+                    Ok(true) => Err(RevisionError::UnknownRevision(rev.to_string())),
+                    Ok(false) => Err(RevisionError::Git(
+                        "the workspace is not a Git repository".to_string(),
+                    )),
+                    Err(cause) => Err(RevisionError::Git(cause)),
+                };
+            }
         };
         let sha = String::from_utf8_lossy(&out).trim().to_string();
         if sha.is_empty() {
@@ -150,8 +168,25 @@ impl<'a> Repository<'a> {
         Ok(sha)
     }
 
+    /// Whether `root` is inside a Git repository at all. It answers the failure path
+    /// only, so a healthy read never pays for it. A spawn failure or a timeout is returned
+    /// as itself rather than read as "not a repository", so the caller's 500 names the real
+    /// cause.
+    fn is_repository(&self) -> Result<bool, String> {
+        gitdiff::stream(
+            self.root,
+            gitdiff::Mode::Symbols,
+            &["rev-parse", "--git-dir"],
+            None,
+            git_timeout(),
+            |_| Ok(()),
+        )
+    }
+
     /// One file's bytes at `commit`, refusing a secret path and a file past
     /// `MAX_FILE_BYTES`. `Ok(None)` when the path is not in the tree at that commit.
+    /// A stream failure (a spawn error or the timeout) is `Git`, not a missing path: a
+    /// Git that cannot answer is not the same answer as "no such file".
     pub fn read_file(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>, RevisionError> {
         match self.read_file_capped(commit, path)? {
             Some((bytes, _)) => Ok(Some(bytes)),
@@ -168,18 +203,22 @@ impl<'a> Repository<'a> {
         path: &str,
     ) -> Result<Option<(Vec<u8>, bool)>, RevisionError> {
         if crate::secretpath::is_secret_path(path) {
-            return Err(RevisionError::Git(format!(
+            // the caller named the path, so refusing it is their input (a 400), not a
+            // server failure; a secret path is never read whatever the caller asks
+            return Err(RevisionError::BadQuery(format!(
                 "{path} is a secret path and was not read"
             )));
         }
         let spec = format!("{commit}:{path}");
+        // `None` is only Git's quiet non-zero exit for a path not in the tree: that is an
+        // answer ("no such path"), not a failure. A stream error (spawn failure, timeout,
+        // broken pipe) is `Git`: the caller answers 500, never 404 for a file that exists.
         match self.run(
             &["cat-file", "blob", spec.as_str()],
             MAX_FILE_BYTES as usize,
-        ) {
-            Ok((body, clipped)) => Ok(Some((body, clipped))),
-            // a path not in the tree is an answer ("no such path"), not a failure
-            Err(_) => Ok(None),
+        )? {
+            Some((body, clipped)) => Ok(Some((body, clipped))),
+            None => Ok(None),
         }
     }
 
@@ -207,8 +246,12 @@ impl<'a> Repository<'a> {
             },
         )
         .map_err(RevisionError::Git)?;
-        if !status && lister.total == 0 {
-            return Err(RevisionError::Git("git ls-tree exited nonzero".into()));
+        if !status {
+            // a listing that failed is not a tree with no blobs: the caller must not read
+            // an empty page as "the revision has no files"
+            return Err(RevisionError::Git(
+                "git ls-tree exited nonzero: the revision's tree could not be listed".to_string(),
+            ));
         }
         Ok((lister.entries, lister.total))
     }
@@ -219,10 +262,13 @@ impl<'a> Repository<'a> {
     }
 
     /// Run a Git child with `gitdiff`'s isolation policy under `GIT_TIMEOUT` and a
-    /// `cap`-byte stdout bound. A child that prints past `cap` is clipped and its
-    /// `true` second value reports it, so a caller states a truncated page rather than
-    /// failing it.
-    fn run(&self, args: &[&str], cap: usize) -> Result<(Vec<u8>, bool), RevisionError> {
+    /// `cap`-byte stdout bound. `Some(bytes)` is the child's output and its `bool`
+    /// reports whether the cap clipped it, so a caller states a truncated page rather than
+    /// failing it. `None` is the child's quiet non-zero exit with no output — Git's answer
+    /// for a name or path it does not hold — which the caller maps to its own "not here".
+    /// A spawn error, a timeout, or a non-zero exit that printed something (a child killed
+    /// mid-stream, a broken object) is `Git`, never a shorter-than-real answer.
+    fn run(&self, args: &[&str], cap: usize) -> Result<Option<(Vec<u8>, bool)>, RevisionError> {
         let mut out = Vec::new();
         let mut clipped = false;
         let status = gitdiff::stream(
@@ -247,13 +293,20 @@ impl<'a> Repository<'a> {
             },
         )
         .map_err(RevisionError::Git)?;
-        if !status && out.is_empty() {
+        if !status {
+            // a quiet non-zero exit with no output is Git's "not here" answer; one that
+            // printed first (killed mid-stream, a broken object) is a failure, never a
+            // shorter-than-real file
+            if out.is_empty() {
+                return Ok(None);
+            }
             return Err(RevisionError::Git(format!(
-                "git {} exited nonzero",
-                args.first().copied().unwrap_or("")
+                "git {} exited nonzero after printing {} bytes",
+                args.first().copied().unwrap_or(""),
+                out.len()
             )));
         }
-        Ok((out, clipped))
+        Ok(Some((out, clipped)))
     }
 }
 
@@ -522,6 +575,10 @@ pub fn search_at(
     let mut admitted = 0usize;
     let mut examine_cut = false;
     let mut clipped_files = 0u64;
+    // a blob the object database could not answer for (a Git or timeout failure, not a
+    // missing path) is counted and named: skipping it silently would list a page short of
+    // the tree with no sign that anything failed
+    let mut read_failures = 0u64;
     for entry in &entries {
         if crate::secretpath::is_secret_path(&entry.path) || !admit(&entry.path) {
             continue;
@@ -532,8 +589,14 @@ pub fn search_at(
             break;
         }
         reads += 1;
-        let Ok(Some((bytes, clipped))) = repo.read_file_capped(&commit, &entry.path) else {
-            continue;
+        let (bytes, clipped) = match repo.read_file_capped(&commit, &entry.path) {
+            Ok(Some(read)) => read,
+            // a path not in the tree is an answer; a failure is not
+            Ok(None) => continue,
+            Err(_) => {
+                read_failures += 1;
+                continue;
+            }
         };
         if clipped {
             clipped_files += 1;
@@ -572,6 +635,11 @@ pub fn search_at(
     if clipped_files > 0 {
         degradations.push(format!(
             "{clipped_files} file(s) were larger than the {MAX_FILE_BYTES}-byte read cap and were matched against their prefix"
+        ));
+    }
+    if read_failures > 0 {
+        degradations.push(format!(
+            "{read_failures} file(s) could not be read from the object database and are not listed"
         ));
     }
     let page_end = opts.offset.saturating_add(hits.len());
@@ -637,6 +705,7 @@ pub fn scan_at(
     let mut files_skipped: u64 = 0;
     let mut scanned = 0usize;
     let mut clipped_files: u64 = 0;
+    let mut read_failures: u64 = 0;
     for entry in &entries {
         if !admit(&entry.path) || crate::secretpath::is_secret_path(&entry.path) {
             continue;
@@ -645,8 +714,14 @@ pub fn scan_at(
             files_skipped += 1;
             continue;
         }
-        let Ok(Some((bytes, clipped))) = repo.read_file_capped(&commit, &entry.path) else {
-            continue;
+        let (bytes, clipped) = match repo.read_file_capped(&commit, &entry.path) {
+            Ok(Some(read)) => read,
+            // a path not in the tree is an answer; a failure is counted and named
+            Ok(None) => continue,
+            Err(_) => {
+                read_failures += 1;
+                continue;
+            }
         };
         if clipped {
             clipped_files += 1;
@@ -710,6 +785,11 @@ pub fn scan_at(
             "{clipped_files} file(s) were larger than the {MAX_FILE_BYTES}-byte read cap and were scanned as their prefix"
         ));
     }
+    if read_failures > 0 {
+        degradations.push(format!(
+            "{read_failures} file(s) could not be read from the object database and were not scanned"
+        ));
+    }
     let mut out = json!({
         "workspace_id": workspace_id,
         "query": query,
@@ -719,7 +799,7 @@ pub fn scan_at(
         "spans": report.spans,
         "bytes_scanned": report.bytes_scanned,
         "files_scanned": scanned,
-        "truncated": report.cut.is_some() || files_skipped > 0 || clipped_files > 0,
+        "truncated": report.cut.is_some() || files_skipped > 0 || clipped_files > 0 || read_failures > 0,
         "generated_at": chrono::Utc::now().to_rfc3339(),
     });
     if !degradations.is_empty() {

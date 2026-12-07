@@ -252,6 +252,9 @@ fn explain_path(args: Args) -> CmdResult {
             &relative_path,
         ) {
             Ok(Some(result)) => json(&result),
+            // the caller named a revision and a path it does not hold: a 404, not a 500.
+            // Only `read_file`'s quiet non-zero exit answers here; a Git or timeout
+            // failure is `RevisionError::Git` and falls through to the failure path.
             Ok(None) => Err(CmdError::new(
                 4,
                 format!("{relative_path} is not in the tree at {rev}"),

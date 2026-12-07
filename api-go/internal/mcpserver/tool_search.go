@@ -119,18 +119,21 @@ const scanSearchDoc = "### mode=exact|regex\n\n`q` is matched against the workin
 const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over the workspace: `commits` lists commits whose message " +
 	"matches (`pickaxe=message`, the default, or `pickaxe` omitted: `--grep`) or whose change matches (`pickaxe=string` for `-S`, " +
 	"`regex` for `-G`); `diff` lists commits' patches. `path_glob` (comma-separated paths) scopes the log, `author`, `since`, `until` and " +
-	"`rev` narrow it, and `limit` is the most commits (at most 50). Each commit carries its `sha`, `subject`, `author` and `date`, " +
+	"`rev` narrow it, and `limit` is the most commits (at most 50; more is a 400, not a clamp). Each commit carries its `sha`, `subject`, `author` and `date`, " +
 	"its `paths`, and for `diff` up to 400 patch lines. A commit's files or patch is a second bounded Git child, and the page is capped " +
 	"at 4 MiB in total (records, paths and patches together): a page that reaches the cap sets `truncated`, names `cut=bytes` and says " +
 	"which commits carry no patch. A secret path (`.env`, a key file, `.netrc`) is never returned: its patch is withheld and named in " +
-	"`degradations`. A merge commit shows its first parent's diff. The children run under the hardened diff policy (no hooks, no " +
-	"fsmonitor, no repository configuration, `GIT_*` and `XMUSTARD_*` scrubbed). A stale memory attaches the commits that touched its " +
-	"own paths the same way.\n"
+	"`degradations`, its path is never listed, and a `path_glob` naming one is a 400. A `-S`/`-G` pickaxe always excludes every secret " +
+	"path (the templates `.env.example`, `.env.sample` and `.env.template` stay readable), whether or not a `path_glob` was sent, and " +
+	"the page says so in `degradations`: the pickaxe answers whether a string or regex occurs in a changed line, so without the " +
+	"exclusion its commit-or-not answer would read a secret file's content one character at a time. A merge commit shows its first " +
+	"parent's diff. The children run under the hardened diff policy (no hooks, no fsmonitor, no repository configuration, `GIT_*` and " +
+	"`XMUSTARD_*` scrubbed). A stale memory attaches the commits that touched its own paths the same way.\n"
 
 // taskSearchDoc documents search mode=task (WS-52, PAR-RET-07).
 const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes deterministically (no model) into `identifiers` " +
 	"(declaration-shaped names), `paths` (path-shaped tokens a file answers) and `concepts` (the rest, stop words dropped), " +
-	"under `decomposition`. At most `limit` (default 5, at most 10) `ranges` answer, each with `kind` (symbol or file), " +
+	"under `decomposition`. At most `limit` (default 5, at most 10; more is a 400, not a clamp) `ranges` answer, each with `kind` (symbol or file), " +
 	"`path`, `lines`, and a `why` naming its lane (`identifier`, `path`, `concept`) and the matched words, plus the served " +
 	"`memories` that name its path. `kind` is `symbol` or `file`; a memory rides beside the range it is anchored to, not as a range of its own. " +
 	"`path_glob` scopes every lane (PAR-RET-07's directory scoping). An identifier's own symbol " +
@@ -146,6 +149,10 @@ const modesDoc = "### modes\n\n`hybrid` (default) fuses six lanes. `text` is the
 	"`q` against the working tree's bytes and report one `spans` entry per occurrence " +
 	"(`path`, `line`, `column`, `byte`, `len`); two occurrences on one line are two spans. " +
 	"`pattern` is an ast-grep structural query and `symbol` is a name path. `intent` requests the opt-in intent lane; this fixture-only build reports `semantic_unavailable`.\n\n" +
+	"The hybrid's rerank lane adds `identifier match`: a declaration naming the query's words ranks ahead of a " +
+	"body that merely mentions them (WS-18's reranker, `rust-core/src/index/rerank.rs`). It is the default lane " +
+	"and has no mode of its own; the lean description's byte cap omits the phrase, and this paragraph is where it " +
+	"stays documented.\n\n" +
 	"`lang` is ast-grep's own language under `mode=pattern` and a file-language filter under " +
 	"`hybrid`, `text`, `exact` and `regex`; it is not a filter under `mode=symbol`. Trigram " +
 	"tolerance in `hybrid` is typo tolerance, not meaning: it matches spellings, not intent."

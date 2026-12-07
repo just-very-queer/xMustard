@@ -130,6 +130,59 @@ func TestSearchRefusesBadHistoryArguments(t *testing.T) {
 	}
 }
 
+// 400 for a history path_glob naming a secret path and for a mode=task over-cap limit:
+// the pickaxe never reads a secret, and a page short of the limit asked for is worse than
+// an error.
+func TestSearchRefusesASecretPathspecAndAnOverCapTaskLimit(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	core := writeScript(t, "echo '{}'\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	for _, q := range []url.Values{
+		{"mode": {"commits"}, "q": {"x"}, "path_glob": {".env"}},
+		{"mode": {"diff"}, "q": {"x"}, "pickaxe": {"regex"}, "path_glob": {"**/.ssh/**"}},
+		{"mode": {"diff"}, "q": {"x"}, "pickaxe": {"string"}, "path_glob": {"config/.npmrc"}},
+		{"mode": {"task"}, "q": {"fix src/lib.go"}, "limit": {"20"}},
+		{"mode": {"task"}, "q": {"fix src/lib.go"}, "limit": {"0"}},
+	} {
+		resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?" + q.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%v: status %d, want 400", q, resp.StatusCode)
+		}
+	}
+}
+
+// rev= on a lane that cannot honour it is a 400, not a working-tree answer presented as
+// the revision's: mode=symbol and mode=pattern have no revision form, and the rerank lane
+// ranks the working tree.
+func TestSearchRefusesRevOnLanesWithoutARevisionForm(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	core := writeScript(t, "echo '{}'\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	for _, q := range []url.Values{
+		{"mode": {"symbol"}, "q": {"One"}, "rev": {"HEAD"}},
+		{"mode": {"symbol"}, "q": {"One"}, "rev": {"HEAD~3"}},
+		{"mode": {"pattern"}, "q": {"$A()"}, "rev": {"HEAD"}},
+		{"q": {"One"}, "rerank": {"onnx"}, "rev": {"HEAD"}},
+	} {
+		resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?" + q.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%v: status %d, want 400", q, resp.StatusCode)
+		}
+	}
+}
+
 // search rev= reads a committed tree: the file listing names the revision it read, and
 // the uncommitted edit is not part of it.
 func TestSearchRevReadsACommittedTree(t *testing.T) {

@@ -131,6 +131,19 @@ func TestTaskSearchRefusesRev(t *testing.T) {
 	}
 }
 
+// A limit past TaskMaxRanges is refused rather than clamped, and a non-positive one means
+// the default: the tool doc and the route advertise 1 to 10, so a page silently short of
+// the limit asked for would hide that it was not honoured.
+func TestTaskSearchRefusesAnOverCapLimit(t *testing.T) {
+	dataDir, ws, _, _ := historyRepo(t)
+	if _, err := TaskSearch(context.Background(), dataDir, ws, "One", TaskMaxRanges+1, "", ""); !IsInvalidInput(err) {
+		t.Fatalf("a limit past TaskMaxRanges must be invalid input, got %v", err)
+	}
+	if _, err := TaskSearch(context.Background(), dataDir, ws, "One", -1, "", ""); err != nil && IsInvalidInput(err) {
+		t.Fatalf("a non-positive limit is the default, got %v", err)
+	}
+}
+
 // An empty task and an over-long one are refused.
 func TestTaskSearchRefusesBadInput(t *testing.T) {
 	dataDir, ws, _, _ := historyRepo(t)
