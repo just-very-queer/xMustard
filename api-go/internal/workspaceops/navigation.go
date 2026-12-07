@@ -420,6 +420,10 @@ func impactRanking(workspaceID string, q url.Values) []byte {
 		// cursor from one must not page the other. The occurrence list has its own key
 		// and codec, so this only binds a tier cursor to the walk it was signed for.
 		q.Get("op"),
+		// new_name (WS-59f) shapes a rename plan's edits without changing which rows the
+		// page is over, so it is not a ranking key for the tier cursor; the plan's own
+		// cursor is bound to the operation (OccurrenceCursor), which is what stops a
+		// rename cursor paging a delete.
 	})
 	return b
 }
@@ -457,10 +461,13 @@ func DecodeImpactCursor(workspaceID string, q url.Values, cursor string) (int, e
 // hybrid one never continue each other. `lang` and `mode` are part of the ranking key, so
 // they must be read here too: a budget-truncated search continues through this function,
 // and a cursor signed without them would be refused by the request that holds them.
-func SearchCursor(workspaceID string, q url.Values) func(offset int) string {
+// `semanticToken` is the intent lane's ranking-binding token (WS-N34), resolved by the
+// caller from the same data directory the search handler reads, so the budget layer's
+// cursor and the handler's page are one ranking.
+func SearchCursor(workspaceID string, q url.Values, semanticToken string) func(offset int) string {
 	ranking := SearchRequest{
 		Query: q.Get("q"), Seed: q.Get("seed"), PathGlob: q.Get("path_glob"),
-		Lang: q.Get("lang"), Mode: q.Get("mode"),
+		Lang: q.Get("lang"), Mode: q.Get("mode"), SemanticToken: semanticToken,
 	}.rankingKey(workspaceID)
 	if q.Get("mode") == "symbol" {
 		ranking = symbolSearchRequest(q).rankingKey(workspaceID)

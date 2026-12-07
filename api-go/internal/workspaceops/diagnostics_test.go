@@ -1,7 +1,9 @@
 package workspaceops
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -312,5 +314,112 @@ func TestReadDiagnosticsWarnsWhenLegacyReplayArchiveLacksResolvedServerProvenanc
 	}
 	if len(result.Warnings) == 0 || !strings.Contains(strings.Join(result.Warnings, "\n"), "does not prove complete server provenance") {
 		t.Fatalf("expected surfaced replay provenance warning, got %#v", result.Warnings)
+	}
+}
+
+// A schema_name is interpolated into SQL as an identifier. A value that is not a
+// plain identifier must be refused from PlanDiagnostics with the package's
+// invalid-input sentinel (so the route answers 400), before anything connects;
+// valid names keep working.
+func TestPlanDiagnosticsRejectsMalformedSchemaNameBeforeConnecting(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, false)
+	connected := false
+	previous := connectSemanticPostgres
+	connectSemanticPostgres = func(context.Context, string) (semanticMaterializationConn, error) {
+		connected = true
+		return &fakeSemanticConn{}, nil
+	}
+	defer func() { connectSemanticPostgres = previous }()
+	for _, bad := range []string{
+		"xmustard.workspaces (x) select 1 --",
+		"a;b",
+		"xmustard; drop table workspaces",
+		"has space",
+		"1leading_digit",
+		"-dash",
+		"quote\"injection",
+	} {
+		_, err := PlanDiagnostics(dataDir, workspaceID, DiagnosticsRequest{
+			InputPath:  "missing.json",
+			SourceKind: "lsp",
+			SourceName: "pyright",
+			SchemaName: &bad,
+		})
+		if !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+			t.Fatalf("schema %q: got %v, want ErrInvalidDiagnosticsRequest", bad, err)
+		}
+		if !IsInvalidInput(err) {
+			t.Fatalf("schema %q: error must classify as invalid input: %v", bad, err)
+		}
+	}
+	if connected {
+		t.Fatal("a malformed schema_name must be refused before any Postgres connection")
+	}
+
+	// A valid schema still plans, and the plan echoes the validated name.
+	good := "Custom_Schema9"
+	plan, err := PlanDiagnostics(dataDir, workspaceID, DiagnosticsRequest{
+		InputPath:  "missing.json",
+		SourceKind: "lsp",
+		SourceName: "pyright",
+		SchemaName: &good,
+	})
+	if err != nil {
+		t.Fatalf("valid schema: %v", err)
+	}
+	if plan.PostgresSchema != good {
+		t.Fatalf("plan schema = %q, want %q", plan.PostgresSchema, good)
+	}
+
+	// The settings-sourced schema is validated the same way: a malformed
+	// settings.json postgres_schema is refused at the plan boundary too.
+	if err := writeJSON(filepath.Join(dataDir, "settings.json"), appSettings{
+		LocalAgentType: "codex",
+		PostgresSchema: "xmustard.workspaces (x) select 1 --",
+	}); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	if _, err := PlanDiagnostics(dataDir, workspaceID, DiagnosticsRequest{
+		InputPath:  "missing.json",
+		SourceKind: "lsp",
+		SourceName: "pyright",
+	}); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("settings schema: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+}
+
+// Defence in depth: each SQL-building function validates the schema itself, so a
+// future caller that skips PlanDiagnostics cannot reach fmt.Sprintf with an
+// unvalidated identifier.
+func TestDiagnosticsSQLBuildersRefuseMalformedSchema(t *testing.T) {
+	bad := "a;b"
+	conn := &fakeSemanticConn{}
+	if err := upsertSemanticWorkspace(context.Background(), conn, bad, "ws", "name", "/root"); !errors.Is(err, ErrInvalidSemanticRequest) {
+		t.Fatalf("upsertSemanticWorkspace: got %v, want ErrInvalidSemanticRequest", err)
+	}
+	if _, err := upsertSemanticFile(context.Background(), conn, bad, "ws", "/root", "a.go", nil, "source"); !errors.Is(err, ErrInvalidSemanticRequest) {
+		t.Fatalf("upsertSemanticFile: got %v, want ErrInvalidSemanticRequest", err)
+	}
+	if _, err := hasMaterializedSymbolSummary(context.Background(), conn, bad, "ws", "a.go"); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("hasMaterializedSymbolSummary: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+	if _, _, err := findBestDiagnosticSymbolLink(context.Background(), conn, bad, "ws", "a.go", 1, 1, "fp"); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("findBestDiagnosticSymbolLink: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+	if _, err := resolveDiagnosticSemanticBaseline(context.Background(), conn, bad, "ws", nil, []string{"a.go"}); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("resolveDiagnosticSemanticBaseline: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+	if _, _, err := persistDiagnosticsBaseline("", "postgres://x", bad, &DiagnosticsPlan{WorkspaceID: "ws", RootPath: "/root"}); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("persistDiagnosticsBaseline: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+	if _, err := readDiagnosticRows(context.Background(), "postgres://x", bad, "ws", "diag_1"); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("readDiagnosticRows: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+	if _, err := readDiagnosticRun(context.Background(), "postgres://x", bad, "ws", ""); !errors.Is(err, ErrInvalidDiagnosticsRequest) {
+		t.Fatalf("readDiagnosticRun: got %v, want ErrInvalidDiagnosticsRequest", err)
+	}
+	// No statement reached the connection for any of them.
+	if len(conn.execSQL) != 0 || len(conn.querySQL) != 0 {
+		t.Fatalf("a refused schema still built SQL: exec=%v query=%v", conn.execSQL, conn.querySQL)
 	}
 }

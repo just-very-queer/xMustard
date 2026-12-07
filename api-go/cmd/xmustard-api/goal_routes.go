@@ -21,7 +21,7 @@ var goalRoutes = []routeSpec{
 // goalText answers one of a goal's text documents with its content type.
 func goalText(op func(dataDir, workspaceID, goalID string) (string, error), contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		text, err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"))
+		text, err := op(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("goal_id"))
 		if err != nil {
 			notFoundResource(w, err)
 			return

@@ -111,10 +111,11 @@ type reviewInput struct {
 	// intent: the proposal names supersedes, claims or relations, so it is more than
 	// a restatement.
 	intent bool
-	// the classification, expiry and tier the proposal asks for
-	kind, topic, expires, tier string
-	tags                       []string
-	quarantine                 string
+	// the classification, expiry and tier the proposal asks for, and its requested
+	// world-time start (empty when it names none)
+	kind, topic, expires, tier, validFrom string
+	tags                                  []string
+	quarantine                            string
 	// reviewer: the proposer may read unverified memory (verifier or human-approver).
 	// Pending entries are its duplicates and neighbours only then, so a proposal is
 	// never an oracle for pending text its author may not read.
@@ -160,6 +161,13 @@ var corroborationBlocks = []corroborationBlock{
 	// a corroboration records no paths, so a declared path the memory lacks would be lost
 	{"it declares paths the memory does not have", func(in reviewInput, c *reviewCandidate) bool {
 		return slices.ContainsFunc(in.declared, func(p string) bool { return !slices.Contains(c.view.Paths, p) })
+	}},
+	// a corroboration records no interval start, so a proposal that backdates its start
+	// (remember(valid_from)) would have that start dropped: create it as its own entry
+	// instead, which records the requested start rather than silently inheriting the
+	// served memory's.
+	{"it asks for a valid_from the memory does not have", func(in reviewInput, c *reviewCandidate) bool {
+		return in.validFrom != "" && in.validFrom != c.entry.ValidFrom
 	}},
 }
 

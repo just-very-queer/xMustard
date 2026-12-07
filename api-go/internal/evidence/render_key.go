@@ -124,7 +124,11 @@ var toolPolicies = map[string]ToolPolicy{
 	"impact":      {Exploratory: true, Cacheable: true, needs: needMemory | needParser, volatile: indexWork},
 	"diagnostics": {Cacheable: true, needs: needSource},
 	"ground": {needs: needMemory,
-		live: []string{"principal", "pending_for_you", "summary"}},
+		// index_status.observed_at is the answering call's clock, not the answer: the
+		// same ground call a second later reports another one, so it must not move the
+		// digest the repeat guard compares (the generation still does)
+		volatile: []string{"index_status.observed_at"},
+		live:     []string{"principal", "pending_for_you", "summary"}},
 	"recall": {Exploratory: true, needs: needMemory,
 		volatile: []string{"consistency_attempts"}, live: []string{"already_shown", "principal"}},
 	"why_failed": {needs: needSource},

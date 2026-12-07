@@ -18,7 +18,7 @@ func newRouteServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XMUSTARD_DATA_DIR", dir)
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: dir}, newAPIHandler())))
 	t.Cleanup(srv.Close)
 	// runs before the env and temp dir above are restored and removed
 	t.Cleanup(func() { waitRegistrationBaselines(t) })

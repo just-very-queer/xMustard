@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -758,5 +759,64 @@ func TestTierRequestIsNotCorroborated(t *testing.T) {
 	e, err = Remember(dir, ws, same, humanActor("hum"))
 	if err != nil || e.Outcome == OutcomeCorroborated || e.Tier != govstore.TierCore || e.ID == served.ID {
 		t.Fatalf("a core restatement must be created with its tier: %+v %v", e, err)
+	}
+}
+
+// A failed commit used to leave the new policy file on disk with no event (the rename
+// ran inside the transaction callback). The file is now staged before the transaction
+// and renamed only after it commits, so a refused commit writes nothing.
+func TestSetMemoryPolicyLeavesNoFileWithoutItsEvent(t *testing.T) {
+	dir, ws := tiersDir(t), "ws"
+	root := adminHuman(t, dir, ws, "root")
+	before := DefaultMemoryPolicy()
+	before.MaxEntryChars = 900
+	if _, err := SetMemoryPolicy(dir, ws, before, root); err != nil {
+		t.Fatalf("baseline policy: %v", err)
+	}
+	stored, err := os.ReadFile(memoryPolicyPath(dir, ws))
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := before
+	changed.MaxEntryChars = 1234
+	orig := memoryPolicyWriteHook
+	memoryPolicyWriteHook = func() error { return errors.New("commit refused by the test") }
+	t.Cleanup(func() { memoryPolicyWriteHook = orig })
+	if _, err := SetMemoryPolicy(dir, ws, changed, root); err == nil {
+		t.Fatal("the refused commit was reported as a change")
+	}
+	memoryPolicyWriteHook = nil
+	after, err := os.ReadFile(memoryPolicyPath(dir, ws))
+	if err != nil || string(after) != string(stored) {
+		t.Fatalf("a failed commit replaced the policy file: %v %s", err, after)
+	}
+	loaded, err := LoadMemoryPolicy(dir, ws)
+	if err != nil || loaded.MaxEntryChars == 1234 {
+		t.Fatalf("the refused policy is on disk: %+v %v", loaded, err)
+	}
+	// no staged temporary file is left behind either
+	entries, err := os.ReadDir(filepath.Dir(memoryPolicyPath(dir, ws)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "memory_policy.json.") && strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("a staged policy file was left behind: %s", e.Name())
+		}
+	}
+	var events []govstore.Event
+	if err := memoryView(context.Background(), dir, ws, func(r govstore.Reader) error {
+		events, err = r.ListEvents(context.Background(), govstore.EventFilter{WorkspaceID: ws, Types: []string{govstore.EventMemoryPolicy}})
+		return err
+	}); err != nil || len(events) != 1 {
+		t.Fatalf("policy events = %d (%v), want only the baseline commit", len(events), err)
+	}
+	// the same change now commits and is recorded
+	change, err := SetMemoryPolicy(dir, ws, changed, root)
+	if err != nil || !change.Changed || change.Seq == 0 {
+		t.Fatalf("committed change: %+v %v", change, err)
+	}
+	if loaded, err := LoadMemoryPolicy(dir, ws); err != nil || loaded.MaxEntryChars != 1234 {
+		t.Fatalf("the committed policy is not on disk: %+v %v", loaded, err)
 	}
 }

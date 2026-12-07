@@ -50,8 +50,8 @@ type publicBudget struct {
 }
 
 // dataDirID identifies the configured data directory without exposing its path.
-func dataDirID() string {
-	path, err := canonicalDataDir(dataDir())
+func dataDirID(dir string) string {
+	path, err := canonicalDataDir(dir)
 	if err != nil {
 		return ""
 	}
@@ -63,10 +63,11 @@ func dataDirID() string {
 // data_dir_id fingerprints the data directory without its path; the full budget view
 // exposes host-wide activity and is limited to unscoped operators.
 func healthResponse(r *http.Request) map[string]any {
+	c := configOf(r)
 	full, detail := healthBudgetView(r)
-	body := map[string]any{"status": "ok", "service": "api-go", "auth": healthAuthState(), "data_dir_id": dataDirID()}
+	body := map[string]any{"status": "ok", "service": "api-go", "auth": healthAuthState(c), "data_dir_id": dataDirID(c.dataDir)}
 	// the governance store's startup check (WS-58), once the daemon ran it
-	store := workspaceops.MemoryStoreHealth(dataDir())
+	store := workspaceops.MemoryStoreHealth(c.dataDir)
 	if !full {
 		body["transient_pool"] = map[string]any{"max": budget.TransientBytes.Max()}
 		body["children"] = map[string]any{"cap": budget.Children.Cap()}
@@ -82,16 +83,16 @@ func healthResponse(r *http.Request) map[string]any {
 	// admission counters (bench/diagnostics): bytes xMustard reserved, not RSS
 	body["transient_pool"] = map[string]any{"max": budget.TransientBytes.Max(), "in_use": budget.TransientBytes.InUse(), "peak": budget.TransientBytes.Peak()}
 	body["children"] = map[string]any{"cap": budget.Children.Cap(), "in_use": budget.Children.InUse(), "peak": budget.Children.Peak()}
-	body["budget"] = healthBudgetBlock()
+	body["budget"] = healthBudgetBlock(c)
 	// the /mcp endpoint's per-tool and per-client counters are activity too
 	body["mcp_usage"] = mcpserver.Usage()
 	body["hook_usage"] = hookUsage() // the Claude Code hook service (WS-23)
 	return body
 }
 
-func healthAuthState() map[string]any {
-	mode := strings.ToLower(strings.TrimSpace(envDefault("XMUSTARD_AUTH", "auto")))
-	configured := workspaceops.HasAuthConfigured(dataDir())
+func healthAuthState(c config) map[string]any {
+	mode := c.authMode
+	configured := workspaceops.HasAuthConfigured(c.dataDir)
 	return map[string]any{
 		"mode":                   mode,
 		"credentials_configured": configured,
@@ -103,7 +104,8 @@ func healthAuthState() map[string]any {
 // credentials exist) to a route that middleware does not guard, then the operator rule
 // above. detail says why a caller gets only the public view.
 func healthBudgetView(r *http.Request) (full bool, detail string) {
-	mode := strings.ToLower(strings.TrimSpace(envDefault("XMUSTARD_AUTH", "auto")))
+	c := configOf(r)
+	mode := c.authMode
 	if mode == "off" {
 		return true, ""
 	}
@@ -111,7 +113,7 @@ func healthBudgetView(r *http.Request) (full bool, detail string) {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		token = strings.TrimPrefix(h, "Bearer ")
 	}
-	principal, configured := workspaceops.ResolveAuth(dataDir(), token)
+	principal, configured := workspaceops.ResolveAuth(c.dataDir, token)
 	switch {
 	case principal == nil && (mode == "required" || configured):
 		return false, "authentication is enforced: send an operator bearer token (admin, or another non-reader role with no workspace scope) for the full budget block"
@@ -129,7 +131,7 @@ func healthBudgetView(r *http.Request) (full bool, detail string) {
 
 var listHealthShims = shims.List
 
-func healthBudgetBlock() healthBudget {
+func healthBudgetBlock(c config) healthBudget {
 	processes, err := listHealthShims()
 	shimStatus := shimHealth{Available: err == nil}
 	if err == nil {
@@ -140,9 +142,9 @@ func healthBudgetBlock() healthBudget {
 	return healthBudget{
 		Snapshot:            budget.Status(),
 		CoreWorker:          rustcore.CoreWorkerHealth(),
-		RequestBodyCapBytes: ordinaryBodyCap,
-		CaptureBodyCapBytes: captureBodyCap,
-		InFlightBodies:      slotStatus{Cap: cap(bodyInFlight), InUse: len(bodyInFlight)},
+		RequestBodyCapBytes: c.limits.ordinary,
+		CaptureBodyCapBytes: c.limits.capture,
+		InFlightBodies:      slotStatus{Cap: cap(c.limits.slots), InUse: len(c.limits.slots)},
 		Shims:               shimStatus,
 	}
 }

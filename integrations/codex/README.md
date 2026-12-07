@@ -22,10 +22,15 @@ parts:
 | `PreToolUse` (`Bash`, `apply_patch`) | `additionalContext` | For an `rg` or `grep` command: the index hits and the memories for its pattern. For `apply_patch`: the memories bound to the files the patch touches, and their syntax errors kept as the baseline. The tool call itself is never changed. |
 | `PostToolUse` (`Bash`, MCP tools of other servers) | `decision: "block"` and `reason` | Captures the output (redacted, retained behind a handle for about a day). An output larger than the codex target (8,464 bytes) comes back as a block whose `reason` replaces what the model sees: the reduction, with the recovery line (`[xmustard evidence] {...handle...}`) last. A smaller output is left alone. A test, build or lint run is recorded as an outcome. A git command that moves HEAD adds a freshness notice as `additionalContext`. |
 | `PostToolUse` (`apply_patch`) | `additionalContext` | Adds the patched files to the index watcher's pending batch and reports the syntax errors the patch introduced (tree-sitter). |
-| `PostCompact`, `SubagentStop`, `SessionEnd` | nothing | Queued and answered at once. After compaction, memories may be pushed again. SubagentStop drops the subagent's steering state, SessionEnd the session's. |
+| `PreCompact` | nothing | Queued and answered at once; the session ledger takes the compaction snapshot before the context is compacted. |
+| `PostCompact` | nothing | Queued and answered at once. After compaction, memories may be pushed again. |
+| `Stop`, `SubagentStop`, `SessionEnd` | nothing | Queued and answered at once. `Stop` mines the turn's completed work (a failure fixed by edits and a passing run; a workflow command that passed twice) as pending candidates; SubagentStop drops the subagent's steering state, SessionEnd closes the session's ledger row. |
 
-`Stop` and `PreCompact` are not hooked. They would only mark the queue until WS-33
-gives them work, and every hook costs Codex a login shell and a client start.
+Every Codex event xMustard answers is hooked. `PreCompact` and `Stop` were once left
+out because they "would only mark the queue until WS-33 gives them work"; WS-33 landed
+(2026-09-29, `5235a788`) and they now take the compaction snapshot and mine candidates,
+so they are routed like the rest. Each still costs Codex a login shell and a client
+start, the same cost every other queued event pays.
 
 ### How a replaced output reads
 
@@ -139,9 +144,27 @@ token, it prints nothing and exits 0, so Codex keeps its own output.
   Its arguments are templated field by field, though, and a missing field fails the
   hook. The root agent's calls carry no `agent_id`, so a template could not name the
   subagent, and the route would need a tool beyond the nine.
-- PreToolUse `updatedInput` (wrapping a command so its exit status is printed). Codex
-  takes it only with `permissionDecision: "allow"`, and xMustard does not decide
-  permissions. It needs WS-41's `xmustard-core run`.
+- PreToolUse `updatedInput` (wrapping a command so its exit status is printed, or
+  reduction through the wrapper), **dropped by an owner decision**. Three facts decide
+  it, each checked against codex-rs at 44fe510 (`hooks/src/schema.rs`,
+  `engine/output_parser.rs`, `events/pre_tool_use.rs`) and the recorded 0.156.1 bodies:
+  - The hook payload carries **no version field** on any input wire, so a "version
+    gate" in the plan's sense (PAR-ADP-07) has nothing to read. The only version Codex
+    exposes is `cli_version` in its own rollout file, which is not a hook input, and a
+    hook that cannot see it cannot gate on it.
+  - Codex accepts `updatedInput` **only** with `permissionDecision: "allow"`
+    (`output_parser.rs` `unsupported_pre_tool_use_hook_specific_output`), and a
+    `PreToolUseCommandOutputWire` carrying an `updatedInput` without `allow` fails the
+    whole run. `allow` is a **decision about permissions**, and xMustard's stated rule
+    (`SECURITY.md` "What a hook may do") is that it never allows, denies or rewrites a
+    tool call; writing `allow` to reach `updatedInput` would break that rule for every
+    wrapped command, at the one point where a hook's word becomes the agent's approval.
+  - The wrapper xMustard has (`xmustard-core run`, WS-41) prints only after the child
+    **ends**, not live (its own deviation 3), so wrapping a long build would trade the
+    model's own live output for a non-streaming projection. Its handle is spent through
+    MCP `resources/read` (`xmustard://evidence/<handle>`), which Codex supports, so this
+    is a UX trade, not a capability loss; the reduction still lands through PostToolUse's
+    `decision: "block"`, which reaches the model on the same call.
 - A Codex plugin (`.codex-plugin` with `.mcp.json` and these hooks): WS-44. The
   release archive ships `xmustard-hook` since v0.1.1, but a client with the Codex
   `--workspace` pin ships only from the next release.

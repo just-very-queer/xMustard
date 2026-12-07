@@ -29,6 +29,21 @@ type evidenceFixture struct {
 	ws      string
 	big     []byte
 	keyFile string
+	// cfg is the config the fixture's server was built from, so a test can compare a
+	// value the server reports with the one it was constructed with rather than with
+	// a fresh environment read.
+	cfg config
+}
+
+// reload rebuilds the fixture's server from the current environment: a test that
+// changes a configuration variable after the fixture's first load reloads here, since
+// the API reads its configuration once.
+func (f *evidenceFixture) reload(t *testing.T) {
+	t.Helper()
+	f.srv.Close()
+	f.cfg = loadConfig()
+	f.srv = httptest.NewServer(bodyLimitMiddlewareFor(f.cfg, authMiddleware(f.cfg, newAPIHandlerWithConfig(f.cfg))))
+	t.Cleanup(f.srv.Close)
 }
 
 // newEvidenceFixture serves the real handler stack over a temp data dir with a fake
@@ -62,7 +77,8 @@ changetrack) printf '{"head_sha":"abc","content_hash":"h","dirty":false,"changed
 esac
 `)
 	t.Setenv("XMUSTARD_CORE_BIN", core)
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))
+	f.cfg = loadConfig()
+	f.srv = httptest.NewServer(bodyLimitMiddlewareFor(f.cfg, authMiddleware(f.cfg, newAPIHandlerWithConfig(f.cfg))))
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -222,7 +238,7 @@ func TestEvidenceExpiryRestartAndQuota(t *testing.T) {
 	_ = json.Unmarshal(b, &d)
 	// restart: a fresh handler stack over the same data dir still serves the handle
 	f.srv.Close()
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
 	if got, _ := f.expandAll(t, d.Handle, ""); !bytes.Equal(got, f.big) {
 		t.Fatalf("original not readable after restart")
 	}

@@ -81,6 +81,6 @@ func storeStartLine(h workspaceops.StoreHealth) string {
 }
 
 // checkStoreAtStart runs the governance store's startup check and logs the outcome.
-func checkStoreAtStart(ctx context.Context) {
-	log.Print(storeStartLine(workspaceops.CheckMemoryStore(ctx, dataDir())))
+func checkStoreAtStart(ctx context.Context, dataDir string) {
+	log.Print(storeStartLine(workspaceops.CheckMemoryStore(ctx, dataDir)))
 }
