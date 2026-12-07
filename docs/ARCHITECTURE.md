@@ -183,7 +183,7 @@ Paths are under `rust-core/src/`.
 | Syntax check for hooks | `syntaxcheck.rs` | `xmustard-core syntax-check`, resident only: tree-sitter ERROR and MISSING nodes by position and line digest, no content, root-confined, secret paths refused, at most 20 errors per file |
 | Diagnostics and language servers | `diagnostics.rs`, `lsp.rs`, `lsp_session.rs` | LSP is optional |
 | Verification and retained goal runtime | `verification.rs`, `goalruntime.rs` | Bounded process execution for verification and the `/goal` contract |
-| Stdio relay | `bin/xmustard-relay.rs` | std-only, no async runtime; plain `http://` only; the token goes only to a loopback host unless `--allow-insecure-remote`; a POST whose connection is refused (the API restarting) retries with backoff for up to 10 s, and nothing is sent on a refused connection, so no request repeats |
+| Stdio relay | `bin/xmustard-relay.rs` | std-only, no async runtime; plain `http://` only; the token goes only to a loopback host unless `--allow-insecure-remote`; the token and the workspace are validated as header values before either can reach a request, and a session id the endpoint returns is checked the same way, so no value with a line break is pasted into a header; a POST whose connection is refused (the API restarting) retries with backoff for up to 10 s, and nothing is sent on a refused connection, so no request repeats; each socket read waits at most `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s) and an answer body is capped at `XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB), an answer past either bound being a JSON-RPC error that names it rather than a truncated reply |
 
 The default Rust build does not enable `semantic-onnx`, the opt-in neural lane.
 
