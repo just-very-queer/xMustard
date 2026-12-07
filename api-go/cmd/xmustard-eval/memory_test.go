@@ -291,7 +291,8 @@ func TestDeliveryRedundancyByHand(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"entries": entries})
 		return string(b)
 	}
-	// a in two results, b and c once each: 3 distinct, 1 delivered twice -> 1/3
+	// a in two results, b and c once each: 1 of the 3 delivered memories was served
+	// more than once.
 	xm := []ToolResult{
 		{Tool: "recall", Text: one("a", "b")},
 		{Tool: "recall", Text: one("a", "c")},

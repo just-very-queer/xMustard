@@ -28,8 +28,8 @@ func syntheticRecords() []RunRecord {
 				Churn:        &DiffChurn{Insertions: i, Deletions: 1},
 				Localization: &Localization{Gold: 1, Hits: map[bool]int{true: 1}[solved], Recall: map[bool]float64{true: 1}[solved]},
 			}
-			// WS-N30 gold: every run is scored on the engine lane at span granularity,
-			// the memory arm also on the memory lane; task t11 is the reference-mode row.
+			// WS-N30 gold: every run is scored on the engine lane at span granularity;
+			// the memory arm also has the memory lane. Task t11 is the reference-mode row.
 			mode := GoldOwn
 			if i == 11 {
 				mode = GoldReference
@@ -42,7 +42,9 @@ func syntheticRecords() []RunRecord {
 				r.Memory = &MemoryMetrics{Seeded: map[string]int{LabelCurrent: 1}, Served: map[string]int{LabelCurrent: 1},
 					CurrentFactRecall: ratio(1, 1), PromotionErrors: &zero, HarmfulServed: i == 11,
 					DistinctServed: 1, ServedMoreThanOnce: 0, DeliveryRedundancy: ratio(0, 1)}
-				r.Gold.Lane, r.Gold.Granularity = LaneMemory, GranularitySymbol
+				r.MemoryGold = &GoldResult{Mode: mode, Granularity: GranularityMemory, Lane: LaneMemory, Items: 1,
+					Covered: map[bool]int{true: 1, false: 0}[solved], Coverage: map[bool]float64{true: 1, false: 0}[solved],
+					Ranks: []int{0}, RankedGold: 1}
 			}
 			recs = append(recs, r)
 		}
@@ -426,8 +428,8 @@ func sumRSS(ps []psProc) int64 {
 // reference gold, get their own headline lines; nothing sums them into one score.
 func TestGoldHeadlinesAreSeparatePerLaneAndMode(t *testing.T) {
 	rep := buildReport(syntheticManifest(), syntheticRecords())
-	// engine lane: 12 tasks x 2 non-memory arms, own gold except t11 (reference)
-	// memory lane: 12 tasks x 1 memory arm
+	// engine lane: 12 tasks x 3 arms, own gold except t11 (reference)
+	// memory lane: 12 tasks x 1 memory arm (separate MemoryGold on each record)
 	var engineOwn, engineRef, memoryOwn int
 	for _, h := range rep.GoldHeadlines {
 		if h.Mode == GoldReference {
@@ -443,20 +445,29 @@ func TestGoldHeadlinesAreSeparatePerLaneAndMode(t *testing.T) {
 	if engineOwn == 0 || memoryOwn == 0 || engineRef == 0 {
 		t.Fatalf("lanes/modes: engine %d memory %d reference %d", engineOwn, memoryOwn, engineRef)
 	}
-	// t11 is the reference-mode engine row: one headline per arm, each scoring the one
-	// run of t11 on that arm; the two engine arms total two runs.
+	// t11 is the reference-mode row: one headline per lane per arm, each scoring the one
+	// run of t11 there; all three arms score it on the engine lane and the memory arm
+	// also carries the memory lane, so four reference rows of one run each.
 	refRuns := 0
 	for _, h := range rep.GoldHeadlines {
 		if h.Mode == GoldReference {
 			if h.Runs != 1 {
-				t.Fatalf("reference headline %+v, want one run per arm", h)
+				t.Fatalf("reference headline %+v, want one run per lane and arm", h)
 			}
 			refRuns += h.Runs
 		}
 	}
-	// t11 ran on all three arms, but the memory arm scores it on the memory lane
-	if refRuns != 3 {
-		t.Fatalf("reference mode runs %d, want 3 (t11 on three arms)", refRuns)
+	if refRuns != 4 {
+		t.Fatalf("reference mode runs %d, want 4 (3 engine arms + 1 memory)", refRuns)
+	}
+	// the memory lane only ever appears with its own granularity
+	for _, h := range rep.GoldHeadlines {
+		if h.Lane == LaneMemory && h.Granularity != GranularityMemory {
+			t.Fatalf("memory headline at %q: %+v", h.Granularity, h)
+		}
+		if h.Lane == LaneEngine && h.Granularity == GranularityMemory {
+			t.Fatalf("engine headline at the memory granularity: %+v", h)
+		}
 	}
 	if rep.Schema != "xmustard.eval.report/v2" || rep.CorpusSchema != CorpusSchemaV2 || rep.MethodLabel == "" {
 		t.Fatalf("schema/method: %q %q %q", rep.Schema, rep.CorpusSchema, rep.MethodLabel)

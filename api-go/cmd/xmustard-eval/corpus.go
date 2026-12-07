@@ -159,23 +159,24 @@ type GoldEditLoc struct {
 	Path  string `yaml:"path"`
 	Start int    `yaml:"start"`
 	End   int    `yaml:"end"`
+	// RefLines is the reference patch's own added lines inside this loc, recorded at
+	// load (never declared in YAML). Scoring matches them as well as the line range, so
+	// an edit counts when the agent's own earlier insertions shifted it.
+	RefLines []string `yaml:"-"`
 }
 
-// Lane names the headline a task counts toward. Engine and memory rows are reported
-// separately, so no single self-referential score mixes them.
+// Lane names a headline. Engine and memory rows are reported separately, so no single
+// self-referential score mixes them. The engine lane scores code gold (files, symbols,
+// spans, edit locs) whatever the task class; the memory lane scores the task's seeded
+// memories from recall deliveries, so a memory_lifecycle task's code gold stays engine
+// gold and its memory retrieval is a separate headline.
 const (
 	LaneEngine = "engine"
 	LaneMemory = "memory"
+	// GranularityMemory is the memory lane's item unit: one seeded memory, scored from
+	// the run's recall deliveries rather than from code gold.
+	GranularityMemory = "memory"
 )
-
-// Lane is the task's retrieval lane: a coding-memory lifecycle task is scored on the
-// memory lane, every other class on the engine lane.
-func (t *Task) Lane() string {
-	if t.Class == "memory_lifecycle" {
-		return LaneMemory
-	}
-	return LaneEngine
-}
 
 // RepoSpec names the repository a task runs in: a fixture directory the harness turns
 // into a throwaway git repository, or a local git repository at a pinned ref.
@@ -305,6 +306,9 @@ func LoadCorpus(path string) (*Corpus, error) {
 	if err := c.measureGoldSpans(); err != nil {
 		return nil, err
 	}
+	if err := c.validateGoldTrees(); err != nil {
+		return nil, err
+	}
 	if err := c.readFiles(); err != nil {
 		return nil, err
 	}
@@ -317,7 +321,8 @@ func LoadCorpus(path string) (*Corpus, error) {
 // validateEditLocs checks every gold_edit_locs span against the reference patch: the
 // patch must write the named file, and the span must fall inside a hunk that writes
 // that file's new content. An EditLoc that names lines the reference never touches
-// would score the agent against gold the reference itself does not satisfy.
+// would score the agent against gold the reference itself does not satisfy. It also
+// records the reference's own added lines inside each loc, so scoring matches them too.
 func (c *Corpus) validateEditLocs() error {
 	var errs []error
 	for i := range c.Tasks {
@@ -329,67 +334,181 @@ func (c *Corpus) validateEditLocs() error {
 		if err != nil {
 			return err
 		}
-		hunks := patchHunks(patch)
+		files := parsePatch(string(patch))
+		byPath := map[string][]patchHunk{}
+		for _, f := range files {
+			byPath[f.Path] = append(byPath[f.Path], f.Hunks...)
+		}
 		for j, g := range t.GoldEditLocs {
-			fileHunks, ok := hunks[g.Path]
+			fileHunks, ok := byPath[g.Path]
 			if !ok {
 				errs = append(errs, fmt.Errorf("tasks[%d] (%s): gold_edit_locs[%d] %s is not written by the reference patch", i, t.ID, j, g.Path))
 				continue
 			}
 			inside := false
+			var refLines []string
 			for _, h := range fileHunks {
-				inside = inside || (g.Start >= h[0] && g.End <= h[1])
+				if g.Start >= h.Start && g.End <= h.End {
+					inside = true
+				}
+				for _, a := range h.Added {
+					if a.Line >= g.Start && a.Line <= g.End {
+						refLines = append(refLines, a.Text)
+					}
+				}
 			}
 			if !inside {
 				errs = append(errs, fmt.Errorf("tasks[%d] (%s): gold_edit_locs[%d] %s:%d-%d is outside every reference hunk", i, t.ID, j, g.Path, g.Start, g.End))
+				continue
 			}
+			t.GoldEditLocs[j].RefLines = refLines
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// patchFile is one file one patch writes: its new-file path and the hunks that write
+// it, in patch order. Each hunk holds the 1-based inclusive new-file line range and the
+// body lines the hunk adds (a line starting with "+", its "+" removed).
+type patchFile struct {
+	Path  string
+	Hunks []patchHunk
+}
+
+// patchHunk is one "@@" section's new-file range and added lines.
+type patchHunk struct {
+	Start, End int
+	Added      []patchAddedLine
+}
+
+// patchAddedLine is one added line: its 1-based line number in the new file and its text.
+type patchAddedLine struct {
+	Line int
+	Text string
+}
+
+// parsePatch reads a unified diff into the files it writes. It is the one hunk parser:
+// EditLoc validation, edit scoring and the fixture gold all read the same structure, so
+// a hunk header is never interpreted two ways. A "" path (a deleted file's
+// "+++ /dev/null") ends the previous file and writes nothing.
+func parsePatch(patch string) []patchFile {
+	var out []patchFile
+	cur := -1
+	line := 0
+	oldLeft, newLeft := 0, 0 // lines the current hunk still expects on each side
+	for _, l := range strings.Split(patch, "\n") {
+		// Inside a hunk every line is body, however it starts: a removed line whose
+		// text begins "-- " renders as "--- ", and must not be read as a file header.
+		if oldLeft > 0 || newLeft > 0 {
+			switch {
+			case strings.HasPrefix(l, "+"):
+				h := &out[cur].Hunks[len(out[cur].Hunks)-1]
+				h.Added = append(h.Added, patchAddedLine{Line: line, Text: l[1:]})
+				line++
+				newLeft--
+			case strings.HasPrefix(l, "-"):
+				oldLeft--
+			default:
+				line++
+				oldLeft--
+				newLeft--
+			}
+			continue
+		}
+		if p, ok := strings.CutPrefix(l, "+++ b/"); ok {
+			out = append(out, patchFile{Path: p})
+			cur = len(out) - 1
+			line = 0
+			continue
+		}
+		if strings.HasPrefix(l, "+++ ") || strings.HasPrefix(l, "--- ") || strings.HasPrefix(l, "diff --git ") {
+			cur, line = -1, 0
+			continue
+		}
+		if strings.HasPrefix(l, "@@") {
+			start, count, ok := hunkNewRange(l)
+			if ok && cur >= 0 {
+				out[cur].Hunks = append(out[cur].Hunks, patchHunk{Start: start, End: start})
+				if count > 0 {
+					out[cur].Hunks[len(out[cur].Hunks)-1].End = start + count - 1
+				}
+				line = start
+			}
+			oldLeft, newLeft = hunkOldCount(l), count
+			continue
+		}
+	}
+	return out
+}
+
+// hunkOldCount reads a hunk header's old-side count: "@@ -a,b +c,d @@" gives b.
+func hunkOldCount(header string) int {
+	minus := strings.Index(header, "-")
+	if minus < 0 {
+		return 0
+	}
+	rest := header[minus+1:]
+	if end := strings.IndexAny(rest, " ,"); end >= 0 {
+		rest = rest[:end]
+	}
+	comma := strings.Index(rest, ",")
+	if comma < 0 {
+		return 1
+	}
+	if n, err := strconv.Atoi(rest[comma+1:]); err == nil {
+		return n
+	}
+	return 0
+}
+
+// hunkNewRange reads a hunk header's new-file range: "@@ -a,b +c,d @@ context" gives
+// c and d (d defaults to 1).
+func hunkNewRange(header string) (start, count int, ok bool) {
+	plus := strings.Index(header, " +")
+	if plus < 0 {
+		return 0, 0, false
+	}
+	rest := header[plus+2:]
+	if end := strings.Index(rest, " "); end >= 0 {
+		rest = rest[:end]
+	}
+	field, count := rest, 1
+	if comma := strings.Index(rest, ","); comma >= 0 {
+		field, count = rest[:comma], 0
+		if n, err := strconv.Atoi(rest[comma+1:]); err == nil {
+			count = n
+		}
+	}
+	n, err := strconv.Atoi(field)
+	if err != nil {
+		return 0, 0, false
+	}
+	return n, count, true
+}
+
 // patchHunks maps a patch's file paths to the 1-based inclusive new-file line ranges its
-// hunks write. Only the file names after "+++ b/" are read, so a removed file ("+++
-// /dev/null") is not one the patch writes.
+// hunks write. It is the one parser's view of the same patch (see parsePatch).
 func patchHunks(patch []byte) map[string][][2]int {
 	out := map[string][][2]int{}
-	path := ""
-	for _, line := range strings.Split(string(patch), "\n") {
-		if p, ok := strings.CutPrefix(line, "+++ b/"); ok {
-			path = p
-			if _, ok := out[path]; !ok {
-				out[path] = nil
-			}
-			continue
+	for _, f := range parsePatch(string(patch)) {
+		if _, ok := out[f.Path]; !ok {
+			out[f.Path] = nil
 		}
-		if strings.HasPrefix(line, "+++ ") {
-			path = "" // a deleted file's +++ /dev/null ends the previous file
-			continue
+		for _, h := range f.Hunks {
+			out[f.Path] = append(out[f.Path], [2]int{h.Start, h.End})
 		}
-		if !strings.HasPrefix(line, "@@ ") && !strings.HasPrefix(line, "@@ -") {
-			continue
+	}
+	return out
+}
+
+// patchAddedLines returns, for each path a patch writes, the added lines keyed to their
+// new-file line numbers, so EditLoc gold can carry the reference's own text.
+func patchAddedLines(patch []byte) map[string][]patchAddedLine {
+	out := map[string][]patchAddedLine{}
+	for _, f := range parsePatch(string(patch)) {
+		for _, h := range f.Hunks {
+			out[f.Path] = append(out[f.Path], h.Added...)
 		}
-		// "@@ -a,b +c,d @@ context": read the new-file range c,d (d defaults to 1)
-		plus := strings.Index(line, " +")
-		if plus < 0 || path == "" {
-			continue
-		}
-		rest := line[plus+2:]
-		if end := strings.Index(rest, " "); end >= 0 {
-			rest = rest[:end]
-		}
-		start, count := rest, 1
-		if comma := strings.Index(rest, ","); comma >= 0 {
-			start, count = rest[:comma], 0
-			if n, err := strconv.Atoi(rest[comma+1:]); err == nil {
-				count = n
-			}
-		}
-		n, err := strconv.Atoi(start)
-		if err != nil || count == 0 {
-			continue
-		}
-		out[path] = append(out[path], [2]int{n, n + count - 1})
 	}
 	return out
 }
@@ -416,36 +535,144 @@ func (c *Corpus) applyLegacyDefaults() error {
 	return nil // Validate reports the unsupported schema
 }
 
-// measureGoldSpans records each gold span's byte extent in the starting tree, so a span
-// is scored in bytes as well as lines. A fixture repository is always readable; a path
-// repository may not have been cloned yet, and its spans stay line-measured.
-func (c *Corpus) measureGoldSpans() error {
+// validateGoldTree checks the gold lists against the task's starting tree: a
+// fixture-backed corpus whose span or symbol file is missing, whose lines are out of
+// range, or whose symbol name the named lines do not declare is a load error, so a typo
+// cannot pass as gold. Gold files and symbols in a path repository that is not cloned
+// are left for the run (it clones the pinned ref); a clone that exists is read at that
+// ref, never at whatever checkout happens to be on disk.
+func (c *Corpus) validateGoldTrees() error {
+	var errs []error
 	for i := range c.Tasks {
 		t := &c.Tasks[i]
-		root := ""
-		switch {
-		case t.Repo.Fixture != "":
-			root = c.resolve(t.Repo.Fixture)
-		case t.Repo.Path != "":
-			root = c.resolve(t.Repo.Path)
-		}
-		for j := range t.GoldSpans {
-			sp := &t.GoldSpans[j]
-			if root == "" {
+		where := fmt.Sprintf("tasks[%d] (%s)", i, t.ID)
+		for j, g := range t.GoldSymbols {
+			b, err := c.repoFile(t, g.Path)
+			if err != nil {
+				if !errors.Is(err, errRepoAbsent) {
+					errs = append(errs, fmt.Errorf("%s: gold_symbols[%d] %s: %v", where, j, g.Path, err))
+				}
 				continue
 			}
-			b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(sp.Path)))
+			lines := strings.Split(string(b), "\n")
+			if !linesHold(lines, g.Start, g.End, g.Name) {
+				errs = append(errs, fmt.Errorf("%s: gold_symbols[%d] %s:%d-%d does not declare %q", where, j, g.Path, g.Start, g.End, g.Name))
+			}
+		}
+		for j, p := range t.GoldFiles {
+			if _, err := c.repoFile(t, p); err != nil {
+				if !errors.Is(err, errRepoAbsent) {
+					errs = append(errs, fmt.Errorf("%s: gold_files[%d] %s: %v", where, j, p, err))
+				}
+				continue
+			}
+		}
+		// gold_edit_locs name lines in the *patched* file, so they may exceed the
+		// starting file's length (an appended function does); validateEditLocs holds
+		// them to a hunk the reference patch writes, and records its added lines.
+
+	}
+	return errors.Join(errs...)
+}
+
+// linesHold reports whether the 1-based inclusive lines [start,end] of lines, joined,
+// contain the symbol name as a whole identifier.
+func linesHold(lines []string, start, end int, name string) bool {
+	if start < 1 || end < start || end > len(lines) {
+		return false
+	}
+	joined := strings.Join(lines[start-1:end], "\n")
+	for _, tok := range strings.FieldsFunc(joined, func(r rune) bool {
+		return !(r == '_' || r == '$' || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9'))
+	}) {
+		if tok == name {
+			return true
+		}
+	}
+	return false
+}
+
+// errRepoAbsent marks a path repository that has not been cloned; gold measured from it
+// stays line-only and the run clones the pinned ref.
+var errRepoAbsent = errors.New("repository not cloned")
+
+// measureGoldSpans records each gold span's byte extent in the starting tree, so a span
+// is scored in bytes as well as lines. A fixture repository is always readable; a path
+// repository is measured from its pinned ref (git show ref:path), never from whatever
+// checkout happens to be on disk, and a missing file or out-of-range span is a load
+// error rather than a silently line-only score.
+func (c *Corpus) measureGoldSpans() error {
+	var errs []error
+	for i := range c.Tasks {
+		t := &c.Tasks[i]
+		for j := range t.GoldSpans {
+			sp := &t.GoldSpans[j]
+			b, err := c.repoFile(t, sp.Path)
 			if err != nil {
-				continue // a path repository that is not cloned: lines only
+				if errors.Is(err, errRepoAbsent) {
+					continue // lines only until the run clones the pinned ref
+				}
+				errs = append(errs, fmt.Errorf("tasks[%d] (%s): gold_spans[%d] %s: %v", i, t.ID, j, sp.Path, err))
+				continue
 			}
 			lo, hi, ok := byteExtent(b, sp.Start, sp.End)
 			if !ok {
+				errs = append(errs, fmt.Errorf("tasks[%d] (%s): gold_spans[%d] %s:%d-%d is outside the file (%d lines)", i, t.ID, j, sp.Path, sp.Start, sp.End, lineCount(b)))
 				continue
 			}
 			sp.StartByte, sp.EndByte, sp.Measured = lo, hi, true
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// repoFile reads a path from the task's starting tree: the fixture directory, or the
+// path repository at its pinned ref. A path repository that is not cloned is
+// errRepoAbsent; one that is cloned but lacks the path is a hard error.
+func (c *Corpus) repoFile(t *Task, rel string) ([]byte, error) {
+	switch {
+	case t.Repo.Fixture != "":
+		return os.ReadFile(filepath.Join(c.resolve(t.Repo.Fixture), filepath.FromSlash(rel)))
+	case t.Repo.Path != "":
+		if !isCleanRelPath(rel) {
+			return nil, fmt.Errorf("%q is not a clean relative path", rel)
+		}
+		root := c.resolve(t.Repo.Path)
+		if fi, err := os.Stat(filepath.Join(root, ".git")); err != nil || !fi.IsDir() {
+			if _, err := git(root, "rev-parse", "--git-dir"); err != nil {
+				return nil, errRepoAbsent
+			}
+		}
+		return gitShowRaw(root, t.Repo.Ref+":"+rel)
+	}
+	return nil, fmt.Errorf("task has no repository")
+}
+
+// gitShowRaw reads one path at one ref as bytes, without the trimming gitEnv does: a
+// gold span's byte extent has to be the file's, leading blanks and all.
+func gitShowRaw(dir, obj string) ([]byte, error) {
+	cmd := exec.Command("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false",
+		"-c", "core.excludesFile=/dev/null", "-c", "core.pager=cat", "show", obj)
+	cmd.Dir = dir
+	cmd.Env = append(scrubbedEnv(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git show %s: %w: %s", obj, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// lineCount counts the lines of b as byteExtent numbers them.
+func lineCount(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	n := bytes.Count(b, []byte("\n"))
+	if !bytes.HasSuffix(b, []byte("\n")) {
+		n++
+	}
+	return n
 }
 
 // byteExtent returns the half-open byte range [lo,hi) of the 1-based inclusive lines

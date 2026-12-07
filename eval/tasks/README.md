@@ -468,25 +468,47 @@ names every run that did not complete, with its reason. It also warns about:
 ### Retrieval lane (WS-N30)
 
 `report.json` also carries `gold_headlines`, one line per **lane** (engine or memory)
-per engine (arm) per ground-truth granularity. The two lanes are never summed into a
-single score. Each line gives:
+per engine (arm) per granularity. The two lanes are never summed into a single score.
+Each line gives:
 
-- **Coverage**: the fraction of the task's gold the arm's runs covered, either by a
-  ranked tool result that named it or by the agent's own edit;
+- **Coverage**: the fraction of the lane's gold the arm's runs covered;
 - **Redundancy**: of the gold items the runs covered, the share a ranked result
   delivered more than once (the coding-memory table's `delivery_redundancy` is the same
   figure for seeded memories);
-- **AUC-Coverage**: the area under the coverage-vs-rank step curve, normalised against
-  the best possible curve, so covering every gold item on the first results is 1.0;
+- **AUC-Coverage**: the mean, over the ranked deliveries, of the fraction of gold
+  covered by that delivery. Covering every gold item on the first results is 1.0, an
+  item found only on the last of n deliveries is small, and several items found by one
+  delivery (a gold file named by several queries) count at once. It is a retrieval
+  metric: an item only an edit covered does not raise it;
 - **Coverage per call**, **per wall second** and **per 1,000 xMustard output tokens**,
   and **Redaction leaks**, from the harness's own counts.
+
+The **engine lane** scores the task's code gold (files, symbols, spans, edit locs)
+whatever the task class. The **memory lane** scores the task's seeded memories, one
+item each: covered when a tool result delivered it, redundant when more than one result
+did, ranked by the index of the tool result that first delivered it (so a memory the
+first call served scores above one the fifth did). A `memory_lifecycle` task
+therefore has an engine row for its code gold and a separate memory row for its
+memories; the memory row is only produced on the arm that seeds memory (`xmustard_memory`),
+and a host whose recall results carry no ranked `entries` list records no rank, so that
+lane's AUC-Coverage is n/a there.
+
+`diff.patch` scoring reads only added lines (`+`): a hunk header's `+c,d` also spans
+unchanged context, so an edit three lines above gold must not count as covering it. An
+EditLoc also records the reference patch's own added lines at load, and scoring matches
+them as well as the line range, so an edit the agent's earlier insertions shifted still
+counts. `spans` and `symbols` are matched by line range. `gold_edit_locs`,
+`gold_symbols` and `gold_files` are checked against the starting tree at load (a
+fixture's missing file or out-of-range lines are refused); a `repo.path` corpus is read
+at its pinned `ref` with `git show`, never from whatever checkout is on disk.
 
 `ground_truth_mode` (`own` or `reference`) differs from the golden set the row is built
 from: an `own` row is this repository's gold, and a `reference` row cites an external
 set (`gold_reference`) as a reference, not as proof. The two are never pooled. A run's
-`GoldResult` (one per `runs.jsonl` line) is derived from the harness's own evidence:
-ranked search hits from the transcript, line ranges from `diff.patch`, the diff's
-changed paths, and the client's wall time. Nothing reads a client's self-report.
+`GoldResult` (one per `runs.jsonl` line) and `memory_gold` are derived from the
+harness's own evidence: ranked search hits and recall deliveries from the transcript,
+added lines from `diff.patch`, the diff's changed paths, and the client's wall time.
+Nothing reads a client's self-report.
 
 The eval gold's methodology is inspired by ContextBench (`arxiv:2602.05892`); xMustard
 maintains and versions its own gold rather than adopting a vendor's, so ContextBench is

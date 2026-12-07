@@ -2,7 +2,6 @@ package main
 
 import (
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -16,10 +15,17 @@ import (
 //     result that names the item or by an edit that writes inside it;
 //   - Redundancy: of the covered items, the fraction a ranked result delivered more
 //     than once (the same gold file returned by two searches is redundant retrieval);
-//   - AUC-Coverage: the area under the delivery coverage-vs-rank curve, normalised
-//     against the best possible curve, so covering every gold item on the first results
-//     is 1.0 and finding only the last item is small. It is a retrieval metric: an item
-//     covered only by the edit does not raise it.
+//   - AUC-Coverage: the mean, over the ranked deliveries, of the fraction of gold
+//     covered by that delivery. All gold found by the first result is 1.0, finding an
+//     item only on the last of n deliveries is small, and several items found by one
+//     delivery (a gold file named by several queries) count at once. It is a retrieval
+//     metric: an item covered only by the edit does not raise it.
+//
+// The engine lane scores code gold (files, symbols, spans, edit locs) whatever the task
+// class. The memory lane scores the task's seeded memories from the recall deliveries:
+// an item is one seeded memory, covered when a tool result delivered it, redundant when
+// more than one result did, and its delivery ranks are the positions the memory was
+// first ranked at in a recall result. The two lanes never combine into one score.
 //
 // Gold is this repository's own, produced from the checked-in fixtures. It is
 // methodology-inspired by ContextBench and cites it as a reference, not proof (OQ-N30);
@@ -30,7 +36,7 @@ import (
 // counts, so a verbose agent is not rewarded over a terse one and nothing depends on a
 // client's self-report.
 
-// GoldResult is one run's score against its task's gold.
+// GoldResult is one run's score against its task's gold at one lane and granularity.
 type GoldResult struct {
 	Mode        string  `json:"ground_truth_mode"`
 	Granularity string  `json:"granularity"`
@@ -63,10 +69,16 @@ type GoldResult struct {
 }
 
 // goldHit is one ranked delivery or edited range: a path and, when known, its 1-based
-// inclusive line span. Start 0 is a path-only hit, which covers the whole file.
+// inclusive line span. Start 0 is a path-only hit, which covers the whole file. Lines
+// are the added lines inside the range (edit hits only), used to match an edit the
+// agent shifted by inserting lines earlier in the file. Result is the 0-based index of
+// the tool result that delivered the hit: one result listing three symbols of one file
+// is one delivery, not three redundant ones.
 type goldHit struct {
 	Path       string
 	Start, End int
+	Lines      []string
+	Result     int
 }
 
 // overlaps reports whether the hit covers line span [start,end].
@@ -75,6 +87,23 @@ func (h goldHit) overlaps(start, end int) bool {
 		return true // path-only
 	}
 	return h.Start <= end && start <= h.End
+}
+
+// containsAll reports whether every line of want occurs among the hit's added lines.
+func (h goldHit) containsAll(want []string) bool {
+	for _, w := range want {
+		found := false
+		for _, l := range h.Lines {
+			if l == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // goldItem is one gold entry in the shape every granularity has.
@@ -86,75 +115,56 @@ type goldItem struct {
 	wholeFile bool
 	// bytes of the item's extent when it was measured (span granularity only)
 	bytes int
+	// refLines are the reference patch's own added lines inside an EditLoc, so an edit
+	// whose line numbers shifted still matches by content.
+	refLines []string
 }
 
-// coveredBy reports whether the hit covers this item.
+// coveredBy reports whether the ranked hit covers this item.
 func (it goldItem) coveredBy(h goldHit) bool {
 	return h.Path == it.path && (it.wholeFile || h.overlaps(it.start, it.end))
 }
 
-// scoreGold scores one run against its task's gold: delivered is every ranked tool hit
-// in order, edits are the line ranges the agent's diff wrote and touched the paths it
-// changed. It returns nil when the task has no gold to score.
-func scoreGold(t *Task, delivered, edits []goldHit, touched []string, toolCalls int, wallMS int64, xmBytes int) *GoldResult {
-	g := &GoldResult{Mode: t.GroundTruthMode, Granularity: t.Granularity, Lane: t.Lane(), ToolCalls: toolCalls, WallMS: wallMS}
-	items := goldItems(t)
-	if len(items) == 0 {
+// coveredByEdit reports whether the agent's edit covers this item: a range overlap, or,
+// for an EditLoc, the reference's own added lines wherever the edit moved them.
+func (it goldItem) coveredByEdit(h goldHit) bool {
+	return h.Path == it.path && (it.wholeFile || h.overlaps(it.start, it.end) || (len(it.refLines) > 0 && h.containsAll(it.refLines)))
+}
+
+// goldTally is the per-item tally every lane reduces to: in how many distinct tool
+// results each item was delivered, its first 0-based rank (-1 when never ranked),
+// whether an edit covered it, and (span granularity) its measured bytes.
+type goldTally struct {
+	items     int
+	hits      []int
+	first     []int
+	edited    []bool
+	bytes     []int
+	delivered int
+}
+
+// result folds a tally into the reported score. nil when there is no gold.
+func (tl *goldTally) result(mode, gran, lane string, toolCalls int, wallMS int64, xmBytes int) *GoldResult {
+	if tl.items == 0 {
 		return nil
 	}
-	g.Items = len(items)
-	first := make([]int, len(items)) // -1 = never delivered ranked
-	hits := make([]int, len(items))
-	for i := range first {
-		first[i] = -1
-	}
-	for rank, d := range delivered {
-		for i, it := range items {
-			if !it.coveredBy(d) {
-				continue
-			}
-			hits[i]++
-			if first[i] < 0 {
-				first[i] = rank
-			}
-		}
-	}
-	// A change can cover a gold item too: a changed file at file granularity, and an
-	// edit inside a span, a symbol or an edit loc. Redundancy stays retrieval-focused
-	// (an item a ranked result delivered more than once), so an eight-hunk rewrite of
-	// one file is not called eight redundant retrievals.
-	touchedSet := map[string]bool{}
-	for _, p := range touched {
-		touchedSet[p] = true
-	}
-	edited := make([]bool, len(items))
-	for i, it := range items {
-		if t.Granularity == GranularityFile {
-			edited[i] = touchedSet[it.path]
-			continue
-		}
-		for _, e := range edits {
-			if e.Path == it.path && e.overlaps(it.start, it.end) {
-				edited[i] = true
-				break
-			}
-		}
-	}
-	for i, it := range items {
-		if hits[i] > 0 || edited[i] {
+	g := &GoldResult{Mode: mode, Granularity: gran, Lane: lane, Items: tl.items, ToolCalls: toolCalls, WallMS: wallMS}
+	for i := 0; i < tl.items; i++ {
+		covered := tl.hits[i] > 0 || (tl.edited != nil && tl.edited[i])
+		if covered {
 			g.Covered++
 		}
-		if hits[i] > 1 {
+		if tl.hits[i] > 1 {
 			g.Redundant++
 		}
-		if it.bytes > 0 {
-			g.SpanBytesTotal += it.bytes
-			if hits[i] > 0 || edited[i] {
-				g.SpanBytesCovered += it.bytes
+		if len(tl.bytes) > i && tl.bytes[i] > 0 {
+			g.SpanBytesTotal += tl.bytes[i]
+			if covered {
+				g.SpanBytesCovered += tl.bytes[i]
 			}
 		}
-		if first[i] >= 0 {
-			g.Ranks = append(g.Ranks, first[i])
+		if tl.first[i] >= 0 {
+			g.Ranks = append(g.Ranks, tl.first[i])
 		}
 	}
 	sort.Ints(g.Ranks)
@@ -162,10 +172,10 @@ func scoreGold(t *Task, delivered, edits []goldHit, touched []string, toolCalls 
 	g.Coverage = ratio2(g.Covered, g.Items)
 	// Redundancy is a retrieval figure: with no ranked delivery at all, nothing was
 	// retrieved, so it is n/a rather than 0.
-	if len(delivered) > 0 {
+	if tl.delivered > 0 {
 		g.Redundancy = ratio2ptr(g.Redundant, g.Covered)
 	}
-	g.AUCCoverage = aucCoverage(g.Ranks, g.Items, len(delivered))
+	g.AUCCoverage = aucCoverage(g.Ranks, g.Items, tl.delivered)
 	if g.ToolCalls > 0 {
 		v := round6(g.Coverage / float64(g.ToolCalls))
 		g.CoveragePerCall = &v
@@ -181,7 +191,102 @@ func scoreGold(t *Task, delivered, edits []goldHit, touched []string, toolCalls 
 	return g
 }
 
-// goldItems flattens a task's gold into items of its declared granularity.
+// scoreGold scores one run's engine-lane gold: delivered is every ranked search hit,
+// each carrying the index of the tool result that delivered it, and deliveries is how
+// many ranked search results there were. An item is delivered once per result however
+// many of its symbols one result lists. Edits are the added lines the agent's diff
+// wrote on the paths it changed. It returns nil when the task has no code gold.
+func scoreGold(t *Task, delivered, edits []goldHit, deliveries int, touched []string, toolCalls int, wallMS int64, xmBytes int) *GoldResult {
+	items := goldItems(t)
+	if len(items) == 0 {
+		return nil
+	}
+	tl := &goldTally{items: len(items), hits: make([]int, len(items)), first: make([]int, len(items)),
+		edited: make([]bool, len(items)), bytes: make([]int, len(items)), delivered: deliveries}
+	for i := range tl.first {
+		tl.first[i] = -1
+		tl.bytes[i] = items[i].bytes
+	}
+	for i, it := range items {
+		last := -1
+		for _, d := range delivered {
+			if d.Result == last || !it.coveredBy(d) {
+				continue
+			}
+			tl.hits[i]++
+			last = d.Result
+			if tl.first[i] < 0 || d.Result < tl.first[i] {
+				tl.first[i] = d.Result
+			}
+		}
+	}
+	// A change can cover a gold item too: a changed file at file granularity, and an
+	// edit inside a span, a symbol or an edit loc. Redundancy stays retrieval-focused
+	// (an item a ranked result delivered more than once), so an eight-hunk rewrite of
+	// one file is not called eight redundant retrievals.
+	touchedSet := map[string]bool{}
+	for _, p := range touched {
+		touchedSet[p] = true
+	}
+	for i, it := range items {
+		if t.Granularity == GranularityFile {
+			tl.edited[i] = touchedSet[it.path]
+			continue
+		}
+		for _, e := range edits {
+			if it.coveredByEdit(e) {
+				tl.edited[i] = true
+				break
+			}
+		}
+	}
+	return tl.result(t.GroundTruthMode, t.Granularity, LaneEngine, toolCalls, wallMS, xmBytes)
+}
+
+// scoreMemoryGold scores one run's memory-lane gold: every seeded memory is an item,
+// covered when a tool result delivered it, and ranked by the index of the tool result
+// that first delivered it. An item delivered once (by one result) is not redundant, so
+// this lane can be non-zero only when a recall repeated the memory. It returns nil when
+// the task seeds no memory.
+func scoreMemoryGold(t *Task, xm []ToolResult, seeds []SeedResult, toolCalls int, wallMS int64, xmBytes int) *GoldResult {
+	if t.Memory == nil || len(t.Memory.Seed) == 0 {
+		return nil
+	}
+	entryKeys := map[string]string{}
+	for _, s := range seeds {
+		if s.EntryID != "" {
+			entryKeys[s.EntryID] = s.Key
+		}
+	}
+	perResult, _, _, _ := scanDeliveries(t.ID, t.Memory.Seed, xm, entryKeys)
+	index := map[string]int{}
+	for i, s := range t.Memory.Seed {
+		index[s.Key] = i
+	}
+	tl := &goldTally{items: len(t.Memory.Seed), hits: make([]int, len(t.Memory.Seed)), first: make([]int, len(t.Memory.Seed)), edited: make([]bool, len(t.Memory.Seed))}
+	for i := range tl.first {
+		tl.first[i] = -1
+	}
+	// The trajectory is per tool result: an item is ranked by the first result that
+	// delivered it, and the x axis is every tool result the run made, so a memory
+	// recalled on the first of three calls scores higher than one recalled on the last.
+	for i, entries := range perResult {
+		for _, e := range entries {
+			j, ok := index[e.key]
+			if !ok {
+				continue
+			}
+			tl.hits[j]++
+			if tl.first[j] < 0 {
+				tl.first[j] = i
+			}
+		}
+	}
+	tl.delivered = len(perResult)
+	return tl.result(t.GroundTruthMode, GranularityMemory, LaneMemory, toolCalls, wallMS, xmBytes)
+}
+
+// goldItems flattens a task's code gold into items of its declared granularity.
 func goldItems(t *Task) []goldItem {
 	switch t.Granularity {
 	case GranularityFile:
@@ -205,7 +310,7 @@ func goldItems(t *Task) []goldItem {
 	case GranularityEditLoc:
 		out := make([]goldItem, 0, len(t.GoldEditLocs))
 		for _, l := range t.GoldEditLocs {
-			out = append(out, goldItem{path: l.Path, start: l.Start, end: l.End})
+			out = append(out, goldItem{path: l.Path, start: l.Start, end: l.End, refLines: l.RefLines})
 		}
 		return out
 	}
@@ -219,46 +324,32 @@ func spanBytes(s GoldSpan) int {
 	return s.EndByte - s.StartByte
 }
 
-// aucCoverage is the area under the coverage-vs-rank step curve, normalised against the
-// best possible curve. The x axis has one step per ranked delivery (at least one per
-// gold item); at step x the curve is the fraction of gold covered by the first x
-// deliveries. The best curve adds one gold item at every step from the first, so a
-// perfect ranking scores 1.0. nil when no gold item was ranked.
+// aucCoverage is the mean, over the ranked deliveries, of the fraction of gold covered
+// by that delivery: step x is the fraction covered by the first x deliveries, and the
+// score is their average. Every gold item found by the first delivery scores 1.0; the
+// curve is bounded by 1 by construction, so several items sharing a rank are counted
+// at once and nothing is clamped. nil when no gold item was ranked.
 func aucCoverage(ranks []int, gold, delivered int) *float64 {
 	if gold == 0 || len(ranks) == 0 {
 		return nil
 	}
 	// Several gold items can be first hit at the same rank (a query per gold file all
-	// found at rank 0), so each rank counts how many items it delivered.
-	n := max(delivered, len(ranks), gold)
+	// found at rank 0), so each rank counts how many items it delivered. The x axis is
+	// the deliveries that happened (not the gold count, and not the ranked count): a run
+	// that found every item by its first delivery scores 1.0.
+	n := max(delivered, 1)
 	foundAt := make([]int, n)
 	for _, r := range ranks {
 		if r >= 0 && r < n {
 			foundAt[r]++
 		}
 	}
-	areaOf := func(at func(x int) int) float64 {
-		covered, sum := 0, 0.0
-		for x := 1; x <= n; x++ {
-			covered += at(x - 1)
-			sum += float64(covered) / float64(gold)
-		}
-		return sum / float64(n)
+	covered, sum := 0, 0.0
+	for x := 1; x <= n; x++ {
+		covered += foundAt[x-1]
+		sum += float64(covered) / float64(gold)
 	}
-	got := areaOf(func(x int) int { return foundAt[x] })
-	best := areaOf(func(x int) int {
-		if x < gold {
-			return 1
-		}
-		return 0
-	})
-	if best == 0 {
-		return nil
-	}
-	v := round6(got / best)
-	if v > 1 {
-		v = 1
-	}
+	v := round6(sum / float64(n))
 	return &v
 }
 
@@ -277,10 +368,11 @@ func ratio2ptr(n, d int) *float64 {
 	return &v
 }
 
-// goldHitsFromSearch reads the ranked hits a search tool result carries: each hit's path
-// and 1-based line span. A result that is not JSON, or carries no hits, yields nothing
-// rather than an error: the run still scores what it edited.
-func goldHitsFromSearch(text string) []goldHit {
+// goldHitsFromSearch reads the ranked hits one search tool result carries: each hit's
+// path and 1-based line span, all tagged with the result's index. A result that is not
+// JSON, or carries no hits, yields nothing rather than an error: the run still scores
+// what it edited.
+func goldHitsFromSearch(text string, result int) []goldHit {
 	doc, ok := firstJSONValue(text)
 	if !ok {
 		return nil
@@ -297,7 +389,7 @@ func goldHitsFromSearch(text string) []goldHit {
 					if path == "" {
 						continue
 					}
-					hit := goldHit{Path: path}
+					hit := goldHit{Path: path, Result: result}
 					if ln, ok := m["lines"].([]any); ok && len(ln) == 2 {
 						a, aok := ln[0].(float64)
 						b, bok := ln[1].(float64)
@@ -348,44 +440,25 @@ func redactionLeaks(t *Task, xm []ToolResult) int {
 
 // diffEditSpans turns a unified diff into the 1-based inclusive line ranges it writes in
 // each file's new content, so EditLoc gold and symbol coverage are scored from the
-// harness's own diff.patch rather than a client self-report.
+// harness's own diff.patch rather than a client self-report. Only added lines ("+")
+// count: the hunk header's range also covers unchanged context, so reading "+c,d" as
+// the edit would let an edit three lines above gold count as covering it. Adjacent
+// added lines, and added lines separated by one unchanged line, become one range.
 func diffEditSpans(patch string) []goldHit {
 	var out []goldHit
-	path := ""
-	for _, line := range strings.Split(patch, "\n") {
-		if p, ok := strings.CutPrefix(line, "+++ b/"); ok {
-			path = p
-			continue
-		}
-		// any other +++ header ends the previous file: a deleted file's +++ /dev/null
-		// must not leave its hunks attributed to the file before it.
-		if strings.HasPrefix(line, "+++ ") {
-			path = ""
-			continue
-		}
-		if !strings.HasPrefix(line, "@@ ") || path == "" {
-			continue
-		}
-		plus := strings.Index(line, " +")
-		if plus < 0 {
-			continue
-		}
-		rest := line[plus+2:]
-		if end := strings.Index(rest, " "); end >= 0 {
-			rest = rest[:end]
-		}
-		start, count := rest, 1
-		if comma := strings.Index(rest, ","); comma >= 0 {
-			start, count = rest[:comma], 0
-			if n, err := strconv.Atoi(rest[comma+1:]); err == nil {
-				count = n
+	for _, f := range parsePatch(patch) {
+		var hits []goldHit
+		for _, h := range f.Hunks {
+			for _, a := range h.Added {
+				if n := len(hits); n > 0 && a.Line <= hits[n-1].End+2 {
+					hits[n-1].End = a.Line
+					hits[n-1].Lines = append(hits[n-1].Lines, a.Text)
+					continue
+				}
+				hits = append(hits, goldHit{Path: f.Path, Start: a.Line, End: a.Line, Lines: []string{a.Text}})
 			}
 		}
-		n, err := strconv.Atoi(start)
-		if err != nil || count == 0 {
-			continue
-		}
-		out = append(out, goldHit{Path: path, Start: n, End: n + count - 1})
+		out = append(out, hits...)
 	}
 	return out
 }

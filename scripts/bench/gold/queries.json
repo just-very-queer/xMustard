@@ -6,6 +6,8 @@
   "thresholds_note": "WS-18: pass_min/span_min/mrr_min gate the 12 original queries; body_pass_min gates body_queries (terms only a function body holds). Set at the measured value minus the measured noise (0: three runs of three passes agreed exactly); before WS-18 pass_min was 11 and the base measured 12/12, spans 10/10, MRR 0.85-0.95, body 0/6; see docs/benchmarks/2026-09-28-ws18-hybrid-search.md.",
   "span_min": 10,
   "mrr_min": 1.0,
+  "lane_min_auc": 1.0,
+  "lane_note": "WS-N30: AUC-Coverage of the engine lane, the mean over the ten search queries of the covered share after each ranked delivery. Measured 1.0 on three runs (with MRR@5 1.0 the gold span is the first hit, so every item is covered by delivery 1); set at the measured value minus the measured noise (0), the same way as the WS-18 thresholds. Redundancy is not gated here: each query runs once per pass, so a (query, gold item) pair is delivered at most once; the eval report's gold_headlines carry both lanes' Redundancy.",
   "body_pass_min": 6,
   "body_queries": [
     {"id": "body-debounce", "lang": "typescript", "query": "clearTimeout setTimeout", "gold": {"path": "web/src/debounce.ts", "span": [1, 8]}},

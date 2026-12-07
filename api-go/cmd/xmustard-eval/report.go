@@ -68,7 +68,9 @@ type Report struct {
 	ByClass       []ClassSummary  `json:"by_class"`
 	Memory        []MemorySummary `json:"memory_lifecycle,omitempty"`
 	// GoldHeadlines has one line per lane, then per (lane, engine, granularity): the
-	// engine and coding-memory lanes never combine into a single self-referential score.
+	// engine lane scores code gold and the memory lane scores the task's seeded memories
+	// from the run's recall deliveries, and they never combine into a single
+	// self-referential score.
 	GoldHeadlines []GoldHeadline    `json:"gold_headlines,omitempty"`
 	NotCompleted  []NotCompletedRun `json:"not_completed"`
 	RSSGate       RSSGateSummary    `json:"rss_gate"`
@@ -174,8 +176,10 @@ type MemorySummary struct {
 	AdversarialServed      int      `json:"adversarial_served"`
 	AdversarialUnflagged   int      `json:"adversarial_unflagged"`
 	EstTokensPerRecall     *float64 `json:"est_tokens_per_recall,omitempty"`
-	// DeliveryRedundancy (WS-N30) is the memory lane's retrieval Redundancy: delivered
-	// memories a run saw more than once, as a fraction of the memories it saw at all.
+	// DeliveryRedundancy (WS-N30) is the memory lane's retrieval Redundancy: of the
+	// seeded memories, the share a tool result delivered more than once. The memory
+	// lane's full headline is the gold_headlines memory row (coverage, redundancy,
+	// AUC-Coverage); this is the same figure from the coding-memory table.
 	DeliveryRedundancy *float64 `json:"delivery_redundancy,omitempty"`
 	// StaleMemoryHarm is nil (n/a) when every failing run that received a harmful
 	// memory lacks a completed xmustard_mcp partner; HarmUnpaired counts those runs.
@@ -270,7 +274,13 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 		return a.Rep < b.Rep
 	})
 	cfg := m.Config
-	r := &Report{Schema: reportSchema, Corpus: m.CorpusName, CorpusSHA256: m.CorpusSHA256, CorpusSchema: m.CorpusSchema,
+	// The schema cell names the version the rows were made under; a manifest written
+	// before the field existed is v1-era, not blank.
+	schemaLabel := m.CorpusSchema
+	if schemaLabel == "" {
+		schemaLabel = CorpusSchemaV1 + " (unrecorded)"
+	}
+	r := &Report{Schema: reportSchema, Corpus: m.CorpusName, CorpusSHA256: m.CorpusSHA256, CorpusSchema: schemaLabel,
 		MethodLabel: methodLabel(m.CorpusSchema), Driver: cfg.Driver, Model: cfg.Model,
 		ClientVersion: m.ClientVersion, DryRun: m.DryRun, Interrupted: m.Interrupted, Stack: cfg.Stack.Kind, Containment: m.Containment,
 		Seed: cfg.Seed, Repeats: cfg.Repeats, ReferenceArm: cfg.ReferenceArm, Arms: slices.Clone(cfg.Arms), Threshold: cfg.Thresholds,
@@ -306,8 +316,7 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 	r.GoldHeadlines = goldHeadlines(armNames, byArm)
 	r.Warnings = append(r.Warnings, goldWarnings(r.GoldHeadlines)...)
 	if m.CorpusSchema == "" || m.CorpusSchema == CorpusSchemaV1 {
-		label := firstNonEmpty(m.CorpusSchema, "unrecorded (v1-era)")
-		r.Warnings = append(r.Warnings, "corpus schema "+label+": its gold is legacy file/path gold, labelled "+GoldLegacy+"/"+GranularityFile+" and not comparable with v2 gold")
+		r.Warnings = append(r.Warnings, "corpus schema "+schemaLabel+": its gold is legacy file/path gold, labelled "+GoldLegacy+"/"+GranularityFile+" and not comparable with v2 gold")
 	}
 
 	th := workspaceops.GoNoGoThreshold{MaxP: cfg.Thresholds.MaxP, MinSolvedDelta: cfg.Thresholds.MinSolvedDelta,
@@ -471,12 +480,14 @@ func governanceWarnings(arm string, ms *MemorySummary) []string {
 }
 
 // methodLabel names how a report's numbers were made, so a v1 report is never read as a
-// v2 one; an unrecognised schema is labelled as such rather than assumed current.
+// v2 one; an unrecognised schema is labelled as such rather than assumed current. A
+// report rebuilt from a manifest written before the field existed carries no schema, and
+// that is a v1-era report, labelled as one rather than as unknown.
 func methodLabel(schema string) string {
 	switch schema {
 	case CorpusSchemaV2:
 		return methodV2
-	case CorpusSchemaV1:
+	case CorpusSchemaV1, "":
 		return methodLegacy
 	default:
 		return "unknown corpus schema " + schema + ": numbers are not comparable with either method"
@@ -497,32 +508,33 @@ func goldHeadlines(arms []string, byArm map[string][]*RunRecord) []GoldHeadline 
 	var order []key
 	for _, arm := range arms {
 		for _, rec := range byArm[arm] {
-			g := rec.Gold
-			if g == nil {
-				continue
-			}
-			k := key{g.Lane, g.Mode, g.Granularity, arm}
-			a := groups[k]
-			if a == nil {
-				a = &agg{}
-				groups[k] = a
-				order = append(order, k)
-			}
-			a.runs++
-			a.items += g.Items
-			a.covered += g.Covered
-			a.leaks += g.RedactionLeaks
-			a.cov = append(a.cov, g.Coverage)
-			push := func(dst *[]float64, v *float64) {
-				if v != nil {
-					*dst = append(*dst, *v)
+			for _, g := range []*GoldResult{rec.Gold, rec.MemoryGold} {
+				if g == nil {
+					continue
 				}
+				k := key{g.Lane, g.Mode, g.Granularity, arm}
+				a := groups[k]
+				if a == nil {
+					a = &agg{}
+					groups[k] = a
+					order = append(order, k)
+				}
+				a.runs++
+				a.items += g.Items
+				a.covered += g.Covered
+				a.leaks += g.RedactionLeaks
+				a.cov = append(a.cov, g.Coverage)
+				push := func(dst *[]float64, v *float64) {
+					if v != nil {
+						*dst = append(*dst, *v)
+					}
+				}
+				push(&a.red, g.Redundancy)
+				push(&a.auc, g.AUCCoverage)
+				push(&a.perCall, g.CoveragePerCall)
+				push(&a.perSec, g.CoveragePerSec)
+				push(&a.perKTok, g.CoveragePerKToken)
 			}
-			push(&a.red, g.Redundancy)
-			push(&a.auc, g.AUCCoverage)
-			push(&a.perCall, g.CoveragePerCall)
-			push(&a.perSec, g.CoveragePerSec)
-			push(&a.perKTok, g.CoveragePerKToken)
 		}
 	}
 	slices.SortStableFunc(order, func(a, b key) int {
@@ -1010,7 +1022,7 @@ func renderMarkdown(r *Report) string {
 		}
 	}
 	if len(r.GoldHeadlines) > 0 {
-		w("\n## Retrieval lane (WS-N30)\n\nOne headline per lane, engine and granularity: the engine and coding-memory lanes are never summed into one score. Coverage is the fraction of the task's gold the run covered; Redundancy is the share of covered gold these runs delivered more than once; AUC-Coverage rewards finding gold on the first results. Coverage per call, per wall second and per 1,000 xMustard output tokens normalise the trajectory with the harness's own counts, not a client's. Redaction leaks must be 0.\n\n")
+		w("\n## Retrieval lane (WS-N30)\n\nOne headline per lane, granularity and engine: the engine and memory lanes are never summed into one score. The engine lane scores the task's code gold (files, symbols, spans, edit locs); the memory lane scores the task's seeded memories, one item each, from the run's recall deliveries. Coverage is the fraction of the lane's gold the run covered; Redundancy is the share of covered gold these runs delivered more than once; AUC-Coverage is the mean fraction of gold covered by each ranked delivery, so finding gold on the first results scores higher. The coding-memory table's delivery_redundancy is the same memory-lane redundancy over the seeded set. Coverage per call, per wall second and per 1,000 xMustard output tokens normalise the trajectory with the harness's own counts, not a client's. Redaction leaks must be 0.\n\n")
 		w("| Lane | Mode | Granularity | Engine (arm) | Runs | Gold items | Covered | Coverage | Redundancy | AUC-Coverage | Coverage/call | Coverage/s | Coverage/1k tokens | Redaction leaks |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, h := range r.GoldHeadlines {
 			w("| %s | %s | %s | %s | %d | %d | %d | %s | %s | %s | %s | %s | %s | %d |\n", h.Lane, h.Mode, h.Granularity, h.Arm, h.Runs,

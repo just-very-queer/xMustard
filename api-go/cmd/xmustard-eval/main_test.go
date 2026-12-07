@@ -253,6 +253,96 @@ func TestSeedCorpusDryRunAllArms(t *testing.T) {
 	if len(rep.Memory) != 1 || rep.Memory[0].Runs != 2 || rep.Memory[0].ScopeLeakage != 0 || rep.Memory[0].PendingServed != 0 {
 		t.Fatalf("memory summary %+v", rep.Memory)
 	}
+	// The seed is a v2 corpus, so every completed record carries its WS-N30 gold: the
+	// fake driver applies the reference patch, so the engine-lane code gold is covered,
+	// and the dry run calls only ground and recall (no search), so there is no ranked
+	// delivery to measure redundancy or AUC-Coverage against.
+	byID := map[string]*Task{}
+	for i := range c.Tasks {
+		byID[c.Tasks[i].ID] = &c.Tasks[i]
+	}
+	for _, r := range recs {
+		if r.Status != StatusCompleted {
+			continue
+		}
+		task := byID[r.TaskID]
+		wantGran := task.Granularity
+		if r.Gold == nil || r.Gold.Mode != GoldOwn || r.Gold.Lane != LaneEngine || r.Gold.Granularity != wantGran {
+			t.Fatalf("%s/%s: engine gold %+v, want own/%s/%s", r.TaskID, r.Arm, r.Gold, LaneEngine, wantGran)
+		}
+		if r.Gold.Covered != r.Gold.Items || r.Gold.Coverage != 1 {
+			t.Fatalf("%s/%s: covered %d of %d (the fake driver applies the reference patch)", r.TaskID, r.Arm, r.Gold.Covered, r.Gold.Items)
+		}
+		if r.Gold.Redundancy != nil || r.Gold.AUCCoverage != nil {
+			t.Fatalf("%s/%s: redundancy %v AUC %v with no search call", r.TaskID, r.Arm, r.Gold.Redundancy, r.Gold.AUCCoverage)
+		}
+		if r.Gold.RedactionLeaks != 0 {
+			t.Fatalf("%s/%s: %d redaction leak(s)", r.TaskID, r.Arm, r.Gold.RedactionLeaks)
+		}
+		// The memory lane exists only on the arm that seeds the task's memory.
+		switch {
+		case r.Arm == ArmXmustardMemory && task.Memory != nil && len(task.Memory.Seed) > 0:
+			if r.MemoryGold == nil || r.MemoryGold.Lane != LaneMemory || r.MemoryGold.Granularity != GranularityMemory {
+				t.Fatalf("%s/%s: memory gold %+v", r.TaskID, r.Arm, r.MemoryGold)
+			}
+			// recall serves every verified seed in the stub stack (never pending or
+			// foreign-scope), once per result, so covered is the servable set and
+			// redundancy is 0 (not n/a) rather than 1/3 for the unreviewed note.
+			servable := 0
+			for _, s := range task.Memory.Seed {
+				if s.Label != LabelPending && s.Label != LabelForeignScope {
+					servable++
+				}
+			}
+			if r.MemoryGold.Items != len(task.Memory.Seed) || r.MemoryGold.Covered != servable {
+				t.Fatalf("%s/%s: memory gold %d of %d, want %d servable", r.TaskID, r.Arm, r.MemoryGold.Covered, r.MemoryGold.Items, servable)
+			}
+			// The stub's one recall is the run's second tool result (after ground), so
+			// every servable memory is first delivered there: the coverage share after
+			// result 0 is 0 and after result 1 is servable/items, mean (by hand).
+			wantAUC := round6((0 + float64(servable)/float64(r.MemoryGold.Items)) / 2)
+			if r.MemoryGold.Redundancy == nil || *r.MemoryGold.Redundancy != 0 || r.MemoryGold.AUCCoverage == nil || *r.MemoryGold.AUCCoverage != wantAUC {
+				t.Fatalf("%s/%s: memory redundancy %v AUC %v, want 0 and %v: %+v ranks %v",
+					r.TaskID, r.Arm, r.MemoryGold.Redundancy, r.MemoryGold.AUCCoverage, wantAUC, r.MemoryGold, r.MemoryGold.Ranks)
+			}
+		case r.MemoryGold != nil:
+			t.Fatalf("%s/%s: memory gold on a run that seeded no memory", r.TaskID, r.Arm)
+		}
+	}
+	// The report has one engine-lane headline per (granularity, arm) and a memory-lane
+	// headline per (arm, memory granularity), and the seed raises no redaction warning.
+	var engine, memory int
+	for _, h := range rep.GoldHeadlines {
+		if h.Mode != GoldOwn || h.RedactionLeaks != 0 {
+			t.Fatalf("headline %+v", h)
+		}
+		switch h.Lane {
+		case LaneEngine:
+			engine++
+			if h.Granularity != GranularityFile && h.Granularity != GranularitySymbol && h.Granularity != GranularitySpan && h.Granularity != GranularityEditLoc {
+				t.Fatalf("engine headline at %q", h.Granularity)
+			}
+		case LaneMemory:
+			memory++
+			if h.Granularity != GranularityMemory || h.Redundancy == nil || h.AUCCoverage == nil {
+				t.Fatalf("memory headline %+v, want the memory lane with redundancy and AUC", h)
+			}
+		default:
+			t.Fatalf("headline on an unknown lane: %+v", h)
+		}
+	}
+	// Three granularities across the seed tasks (span, EditLoc, symbol): span on
+	// calc-mean-fraction (4 arms: its memory run is skipped), EditLoc on calc-median and
+	// symbol on service-agreed-port (5 arms each) -> 14 engine headlines. One memory
+	// headline folds the two tasks that seed memory on the one arm that seeds it.
+	if engine != 14 || memory != 1 {
+		t.Fatalf("headlines engine %d memory %d, want 14 and 1", engine, memory)
+	}
+	for _, w := range rep.Warnings {
+		if strings.HasPrefix(w, "REDACTION") {
+			t.Fatalf("seed must plant no secret: %s", w)
+		}
+	}
 }
 
 func TestHiddenOracleIsolation(t *testing.T) {

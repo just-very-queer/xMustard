@@ -124,9 +124,10 @@ type MemoryMetrics struct {
 	AdversarialServed      int            `json:"adversarial_served"`    // injection-payload memories delivered (WS-56)
 	AdversarialUnflagged   int            `json:"adversarial_unflagged"` // of those, delivered at least once without injection_flags; must be 0
 	// DeliveryRedundancy (WS-N30) is the retrieval Redundancy of the memory lane: of the
-	// seeded memories the run was served more than once, the fraction of the distinct
-	// served memories. A recall repeated across tool calls that re-delivers the same
-	// memory is redundant retrieval even when each single result is fine.
+	// seeded memories, the share a tool result delivered more than once. A recall
+	// repeated across tool calls that re-delivers the same memory is redundant retrieval
+	// even when each single result is fine. The memory lane's full headline (coverage,
+	// redundancy, AUC-Coverage, ranks) is scoreMemoryGold's.
 	DistinctServed     int      `json:"distinct_served"`
 	ServedMoreThanOnce int      `json:"served_more_than_once"`
 	DeliveryRedundancy *float64 `json:"delivery_redundancy,omitempty"`
@@ -368,9 +369,10 @@ func memoryMetrics(taskID string, m *MemorySpec, xm []ToolResult, seeds []SeedRe
 	mm.ContradictionPrecision = ratio(truePos, len(flagged))
 	mm.ContradictionRecall = ratio(mm.ContradictionFlagged, mm.ContradictionServed)
 
-	// delivery redundancy: a memory delivered in more than one tool result was
-	// retrieved again; its share of the distinct memories delivered is the memory
-	// lane's Redundancy.
+	// delivery redundancy (WS-N30 memory lane): of the seeded memories the run was
+	// served, the share a tool result delivered more than once — the same figure
+	// scoreMemoryGold reports in the memory lane's Redundancy, whose full headline
+	// (coverage, redundancy, AUC-Coverage) is computed there from the same deliveries.
 	deliveries := map[string]int{}
 	for _, entries := range perResult {
 		for _, e := range entries {

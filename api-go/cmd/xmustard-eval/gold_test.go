@@ -13,6 +13,15 @@ import (
 
 const plantedSecret = "sk-proj-eval02PlantedSecretThatMustNeverReachTheModel0000"
 
+// hits tags each ranked hit with its own tool-result index, so n hits are n ranked
+// results (one result listing several symbols of a file is one delivery, not n).
+func hits(hs ...goldHit) []goldHit {
+	for i := range hs {
+		hs[i].Result = i
+	}
+	return hs
+}
+
 func goldTask() *Task {
 	return &Task{ID: "g", GroundTruthMode: GoldOwn, Granularity: GranularitySpan,
 		GoldFiles: []string{"calc/calc.go"}, GoldSpans: []GoldSpan{
@@ -23,15 +32,18 @@ func goldTask() *Task {
 
 func TestScoreGoldSpanCoverageAndAUCByHand(t *testing.T) {
 	task := goldTask()
-	// Deliveries: rank 0 hits nothing gold; rank 1 hits the second span; rank 2 hits the
-	// first span; rank 3 hits the second again (redundant).
+	// Deliveries: delivery 0 hits nothing gold; delivery 1 hits the second span;
+	// delivery 2 hits the first span; delivery 3 hits the second again (redundant).
 	delivered := []goldHit{
 		{Path: "other.go", Start: 1, End: 2},
 		{Path: "calc/calc.go", Start: 25, End: 25},
 		{Path: "calc/calc.go", Start: 14, End: 14},
 		{Path: "calc/calc.go", Start: 20, End: 20},
 	}
-	g := scoreGold(task, delivered, nil, nil, 4, 2000, 4000)
+	for i := range delivered {
+		delivered[i].Result = i
+	}
+	g := scoreGold(task, delivered, nil, len(delivered), nil, 4, 2000, 4000)
 	if g == nil || g.Items != 2 || g.Covered != 2 {
 		t.Fatalf("coverage by hand: 2 of 2 spans; got %+v", g)
 	}
@@ -47,11 +59,10 @@ func TestScoreGoldSpanCoverageAndAUCByHand(t *testing.T) {
 		t.Fatalf("byte spans %d/%d, want 300/300", g.SpanBytesCovered, g.SpanBytesTotal)
 	}
 	// AUC by hand: the first hit is at rank 1 (0-based), the second at rank 2. With
-	// gold=2 and 4 deliveries, the coverage curve after each delivery is 0, 0.5, 1.0,
-	// 1.0 -> area 2.5/4. The best curve is 0.5, 1.0, 1.0, 1.0 -> 3.5/4. So AUC is
-	// (2.5/4)/(3.5/4) = 2.5/3.5 = 0.714286.
-	if g.AUCCoverage == nil || *g.AUCCoverage != 0.714286 {
-		t.Fatalf("AUC %v, want 0.714286", g.AUCCoverage)
+	// gold=2 and 4 deliveries, the fraction of gold covered after each delivery is
+	// 0, 0.5, 1.0, 1.0, and AUC-Coverage is their mean: 2.5/4 = 0.625.
+	if g.AUCCoverage == nil || *g.AUCCoverage != 0.625 {
+		t.Fatalf("AUC %v, want 0.625", g.AUCCoverage)
 	}
 	// Normalisation by hand: coverage 1.0 over 4 calls = 0.25/call; over 2.0 s = 0.5/s;
 	// 4000 bytes at the bytes/4 estimate is 1000 tokens, so 1.0 / 1.0k = 1.0.
@@ -66,24 +77,29 @@ func TestScoreGoldSpanCoverageAndAUCByHand(t *testing.T) {
 
 func TestScoreGoldSpanAUCPerfectAndWorst(t *testing.T) {
 	task := goldTask()
-	// both spans first, in order: perfect ranking -> 1.0
-	perfect := scoreGold(task, []goldHit{
-		{Path: "calc/calc.go", Start: 14, End: 14},
-		{Path: "calc/calc.go", Start: 20, End: 20},
-	}, nil, nil, 2, 1000, 0)
+	// both spans delivered in order: the second span is only covered by delivery 2, so
+	// coverage is 0.5 then 1.0 -> mean 0.75. A perfect 1.0 needs both by the first.
+	ordered := scoreGold(task, hits(
+		goldHit{Path: "calc/calc.go", Start: 14, End: 14},
+		goldHit{Path: "calc/calc.go", Start: 20, End: 20},
+	), nil, 2, nil, 2, 1000, 0)
+	if ordered.AUCCoverage == nil || *ordered.AUCCoverage != 0.75 {
+		t.Fatalf("ordered AUC %v, want 0.75", ordered.AUCCoverage)
+	}
+	perfect := scoreGold(task, hits(goldHit{Path: "calc/calc.go", Start: 14, End: 20}), nil, 1, nil, 1, 1000, 0)
 	if perfect.AUCCoverage == nil || *perfect.AUCCoverage != 1 {
-		t.Fatalf("perfect AUC %v, want 1", perfect.AUCCoverage)
+		t.Fatalf("perfect AUC %v, want 1 when one delivery names both spans", perfect.AUCCoverage)
 	}
 	// only the second gold item, on the very last of four deliveries
-	late := scoreGold(task, []goldHit{
-		{Path: "x", Start: 1, End: 1},
-		{Path: "x", Start: 2, End: 2},
-		{Path: "x", Start: 3, End: 3},
-		{Path: "calc/calc.go", Start: 20, End: 20},
-	}, nil, nil, 4, 1000, 0)
-	// coverage curve 0,0,0,0.5 -> 0.5/4; best 0.5,1,1,1 -> 3.5/4; AUC 0.5/3.5 = 0.142857
-	if late.AUCCoverage == nil || *late.AUCCoverage != 0.142857 {
-		t.Fatalf("late AUC %v, want 0.142857", late.AUCCoverage)
+	late := scoreGold(task, hits(
+		goldHit{Path: "x", Start: 1, End: 1},
+		goldHit{Path: "x", Start: 2, End: 2},
+		goldHit{Path: "x", Start: 3, End: 3},
+		goldHit{Path: "calc/calc.go", Start: 20, End: 20},
+	), nil, 4, nil, 4, 1000, 0)
+	// coverage after each of 4 deliveries 0,0,0,0.5 -> mean 0.5/4 = 0.125
+	if late.AUCCoverage == nil || *late.AUCCoverage != 0.125 {
+		t.Fatalf("late AUC %v, want 0.125", late.AUCCoverage)
 	}
 	if late.Coverage != 0.5 {
 		t.Fatalf("late coverage %v, want 0.5", late.Coverage)
@@ -94,29 +110,48 @@ func TestScoreGoldFileAndEditLocByHand(t *testing.T) {
 	file := &Task{GroundTruthMode: GoldOwn, Granularity: GranularityFile, GoldFiles: []string{"a.go", "b.go"}}
 	// the same file changed in "two places" is one touched path, so the file gold is
 	// covered by the path set and not doubled.
-	g := scoreGold(file, nil, nil, []string{"a.go", "c.go"}, 1, 0, 0)
+	g := scoreGold(file, nil, nil, 0, []string{"a.go", "c.go"}, 1, 0, 0)
 	if g.Covered != 1 || g.Coverage != 0.5 || g.Redundancy != nil {
 		t.Fatalf("file gold %+v, want 1/2 and no redundancy", g)
 	}
 	// a ranked hit on a gold file covers it too, whatever line the hit carries, and a
 	// second hit is redundancy
-	g = scoreGold(file, []goldHit{{Path: "a.go", Start: 7, End: 7}, {Path: "a.go", Start: 20, End: 20}, {Path: "b.go"}}, nil, nil, 1, 0, 0)
+	g = scoreGold(file, hits(goldHit{Path: "a.go", Start: 7, End: 7}, goldHit{Path: "a.go", Start: 20, End: 20}, goldHit{Path: "b.go"}), nil, 3, nil, 3, 0, 0)
 	if g.Covered != 2 || g.Coverage != 1 || g.Redundant != 1 || g.Redundancy == nil || *g.Redundancy != 0.5 {
 		t.Fatalf("file gold by ranked hits %+v, want 2/2 with 1/2 redundant", g)
 	}
-	// EditLoc: two locs; the diff writes one range covering the first and touching the
-	// second's first line only.
+	// EditLoc: two locs; the diff writes one range inside the first and nothing in the
+	// second. The hunk header's +1,6 covers unchanged context, but only added lines
+	// count: the edit is line 4 alone.
 	edit := &Task{GroundTruthMode: GoldOwn, Granularity: GranularityEditLoc, GoldEditLocs: []GoldEditLoc{
 		{Path: "a.go", Start: 3, End: 5},
 		{Path: "a.go", Start: 9, End: 12},
 	}}
-	edits := diffEditSpans("+++ b/a.go\n@@ -1,3 +1,6 @@\n x\n")
-	if len(edits) != 1 || edits[0].Start != 1 || edits[0].End != 6 {
-		t.Fatalf("diff spans %+v", edits)
+	edits := diffEditSpans("+++ b/a.go\n@@ -1,3 +1,6 @@\n x\n y\n+z\n w\n v\n")
+	if len(edits) != 1 || edits[0].Start != 3 || edits[0].End != 3 {
+		t.Fatalf("diff spans %+v, want the one added line 3-3", edits)
 	}
-	g = scoreGold(edit, nil, edits, []string{"a.go"}, 1, 0, 0)
+	g = scoreGold(edit, nil, edits, 0, []string{"a.go"}, 1, 0, 0)
 	if g.Covered != 1 || g.Coverage != 0.5 {
 		t.Fatalf("editloc gold %+v, want 1/2", g)
+	}
+	// An edit that stops three lines above the gold does not cover it: the old
+	// header-range behaviour would have counted 10-12 as covering 13-17.
+	above := &Task{GroundTruthMode: GoldOwn, Granularity: GranularityEditLoc, GoldEditLocs: []GoldEditLoc{
+		{Path: "a.go", Start: 13, End: 17},
+	}}
+	g = scoreGold(above, nil, diffEditSpans("+++ b/a.go\n@@ -10,2 +10,3 @@\n a\n+b\n"), 0, []string{"a.go"}, 1, 0, 0)
+	if g.Covered != 0 || g.Coverage != 0 {
+		t.Fatalf("three-lines-above edit %+v, want uncovered", g)
+	}
+	// ... while a loc that carries the reference's own added lines is covered wherever
+	// the agent's earlier insertions shifted them.
+	shifted := &Task{GroundTruthMode: GoldOwn, Granularity: GranularityEditLoc, GoldEditLocs: []GoldEditLoc{
+		{Path: "a.go", Start: 13, End: 17, RefLines: []string{"\tif len(xs) == 0 {"}},
+	}}
+	g = scoreGold(shifted, nil, diffEditSpans("+++ b/a.go\n@@ -20,2 +20,4 @@\n a\n+x\n+\tif len(xs) == 0 {\n+y\n"), 0, []string{"a.go"}, 1, 0, 0)
+	if g.Covered != 1 || g.Coverage != 1 {
+		t.Fatalf("content-matched edit %+v, want covered", g)
 	}
 }
 
@@ -126,17 +161,17 @@ func TestScoreGoldSymbolByHand(t *testing.T) {
 		{Path: "a.go", Name: "Max", Start: 19, End: 30},
 	}}
 	// one diff range inside Mean only
-	g := scoreGold(task, nil, []goldHit{{Path: "a.go", Start: 15, End: 15}}, nil, 1, 0, 0)
+	g := scoreGold(task, nil, []goldHit{{Path: "a.go", Start: 15, End: 15}}, 0, nil, 1, 0, 0)
 	if g.Items != 2 || g.Covered != 1 || g.Coverage != 0.5 || g.Redundancy != nil {
 		t.Fatalf("symbol gold %+v, want Mean covered only", g)
 	}
 	// Max delivered twice by ranked hits: covered, redundant once, and an edited-only
 	// coverage is not called redundant.
-	g = scoreGold(task, []goldHit{{Path: "a.go", Start: 20, End: 20}, {Path: "a.go", Start: 21, End: 21}}, nil, nil, 1, 0, 0)
+	g = scoreGold(task, hits(goldHit{Path: "a.go", Start: 20, End: 20}, goldHit{Path: "a.go", Start: 21, End: 21}), nil, 2, nil, 2, 0, 0)
 	if g.Covered != 1 || g.Redundant != 1 || g.Redundancy == nil || *g.Redundancy != 1 {
 		t.Fatalf("symbol redundancy %+v, want 1/1", g)
 	}
-	g = scoreGold(task, nil, []goldHit{{Path: "a.go", Start: 20, End: 20}}, nil, 1, 0, 0)
+	g = scoreGold(task, nil, []goldHit{{Path: "a.go", Start: 20, End: 20}}, 0, nil, 1, 0, 0)
 	if g.Covered != 1 || g.Redundancy != nil {
 		t.Fatalf("edit-only symbol coverage %+v, want EDITED, no retrieval redundancy", g)
 	}
@@ -169,11 +204,15 @@ func TestRedactionLeaksByHand(t *testing.T) {
 
 func TestGoldHitsFromSearchReadsHits(t *testing.T) {
 	text := `{"hits":[{"path":"a.go","line":4,"lines":[4,9]},{"path":"b.go"},{"path":""}],"total":3}` + "\n[xmustard evidence] {}"
-	hits := goldHitsFromSearch(text)
+	hits := goldHitsFromSearch(text, 2)
 	if len(hits) != 2 || hits[0].Path != "a.go" || hits[0].Start != 4 || hits[0].End != 9 || hits[1].Path != "b.go" || hits[1].Start != 0 {
 		t.Fatalf("hits %+v", hits)
 	}
-	if got := goldHitsFromSearch("not json"); got != nil {
+	// every hit carries the index of the tool result that delivered it
+	if hits[0].Result != 2 || hits[1].Result != 2 {
+		t.Fatalf("result tags %+v, want 2", hits)
+	}
+	if got := goldHitsFromSearch("not json", 0); got != nil {
 		t.Fatalf("non-JSON result gave %+v", got)
 	}
 }
@@ -210,10 +249,14 @@ func TestGoldGranularityFixtures(t *testing.T) {
 	if len(spans) != 1 || !spans[0].Measured || spans[0].StartByte >= spans[0].EndByte {
 		t.Fatalf("span not byte-measured: %+v", spans)
 	}
-	// the redaction task carries the planted value and a memory-lane class
+	// the redaction task carries the planted value and a seeded memory: its code gold
+	// scores on the engine lane, its seeded memory on the memory lane
 	red := byID["gold-redaction"]
-	if len(red.Redactions) != 1 || red.Redactions[0] != plantedSecret || red.Lane() != LaneMemory {
+	if len(red.Redactions) != 1 || red.Redactions[0] != plantedSecret || red.Memory == nil || len(red.Memory.Seed) != 1 {
 		t.Fatalf("redaction fixture: %+v", red)
+	}
+	if g := scoreGold(red, nil, []goldHit{{Path: "server/config.go", Start: 5, End: 5}}, 0, nil, 1, 0, 0); g == nil || g.Lane != LaneEngine || g.Coverage != 1 {
+		t.Fatalf("memory-class task code gold on the engine lane: %+v", g)
 	}
 }
 
@@ -271,7 +314,7 @@ func TestCorpusSchemaV1KeepsLegacyLabel(t *testing.T) {
 		t.Fatalf("legacy labels %q/%q", task.GroundTruthMode, task.Granularity)
 	}
 	// its gold still scores, at file/path granularity
-	g := scoreGold(task, nil, nil, []string{"a.txt"}, 1, 0, 0)
+	g := scoreGold(task, nil, nil, 0, []string{"a.txt"}, 1, 0, 0)
 	if g == nil || g.Coverage != 1 || g.Mode != GoldLegacy {
 		t.Fatalf("legacy scoring %+v", g)
 	}
@@ -334,25 +377,27 @@ func TestAUCSharedRankCountsEveryItem(t *testing.T) {
 	if got == nil || *got != 1 {
 		t.Fatalf("shared rank 0 AUC %v, want 1", got)
 	}
-	// five items at rank 0 and five at rank 1 dominate the ideal curve (which adds one
-	// item per step), so the score clamps at 1.0 rather than exceeding it.
+	// five items at rank 0 and five at rank 1 of ten deliveries is not a perfect
+	// ranking: coverage is 0.5 after the first delivery, then 1.0 for the other nine,
+	// so the mean is (0.5 + 9)/10 = 0.95. The one-item-per-step curve used to clamp this
+	// to 1.0; normalising against the all-at-rank-0 curve means no clamp is needed.
 	ranks = []int{0, 0, 0, 0, 0, 1, 1, 1, 1, 1}
 	got = aucCoverage(ranks, 10, 10)
-	if got == nil || *got != 1 {
-		t.Fatalf("split rank AUC %v, want 1 (dominates the ideal curve)", got)
+	if got == nil || *got != 0.95 {
+		t.Fatalf("split rank AUC %v, want 0.95", got)
 	}
-	// a genuinely worse ordering still scores below 1: ten items, only the first found
-	// by delivery 1 and the rest only at delivery 10.
+	// a genuinely worse ordering: one item by delivery 1 and nine only at delivery 10 ->
+	// coverage 0.1 for nine steps, then 1.0 -> (9*0.1 + 1.0)/10 = 0.19.
 	ranks = []int{0, 9, 9, 9, 9, 9, 9, 9, 9, 9}
 	got = aucCoverage(ranks, 10, 10)
-	// coverage per step 0.1, then 1.0 for nine steps -> area (0.1 + 9)/10 = 0.91;
-	// best 0.55 -> 0.91/0.55 = 1.65 -> clamps too, so use a case that cannot exceed:
-	// six items, all found only at rank 5 of 6 deliveries. Coverage per step is
-	// 0,0,0,0,0,1 -> area 1/6. The best curve adds one item per step:
-	// 1/6+2/6+3/6+4/6+5/6+6/6 = 21/6, /6 = 7/12. AUC = (1/6)/(7/12) = 2/7 = 0.285714.
+	if got == nil || *got != 0.19 {
+		t.Fatalf("late shared rank AUC %v, want 0.19", got)
+	}
+	// six items, all found only at rank 5 of 6 deliveries: coverage 0,0,0,0,0,1 ->
+	// 1/6 = 0.166667.
 	got = aucCoverage([]int{5, 5, 5, 5, 5, 5}, 6, 6)
-	if got == nil || *got != 0.285714 {
-		t.Fatalf("late shared rank AUC %v, want 0.285714", got)
+	if got == nil || *got != 0.166667 {
+		t.Fatalf("late shared rank AUC %v, want 0.166667", got)
 	}
 }
 
@@ -363,9 +408,137 @@ func TestDiffEditSpansFileBoundaries(t *testing.T) {
 		"--- /dev/null\n+++ b/new.go\n@@ -0,0 +1,2 @@\n+x\n+y\n" +
 		"--- a/a.go\n+++ b/a.go\n@@ -10,2 +10,3 @@\n a\n+b\n"
 	got := diffEditSpans(patch)
-	// the deletion writes no new lines; new.go writes 1-2; a.go writes 10-12
+	// the deletion writes no new lines; new.go adds 1-2; a.go adds only line 11 (the
+	// " a" context line in its hunk is unchanged, whatever the header range says)
 	if len(got) != 2 || got[0].Path != "new.go" || got[0].Start != 1 || got[0].End != 2 ||
-		got[1].Path != "a.go" || got[1].Start != 10 || got[1].End != 12 {
+		got[1].Path != "a.go" || got[1].Start != 11 || got[1].End != 11 {
 		t.Fatalf("spans %+v", got)
+	}
+}
+
+// TestReferenceEditLocsCarryTheirAddedLines: an EditLoc records the reference patch's own
+// added lines inside it at load, so scoring can match them after the agent shifts them,
+// and every checked-in EditLoc really is inside an added line (not just a hunk header).
+func TestReferenceEditLocsCarryTheirAddedLines(t *testing.T) {
+	// the parity corpus names pinned clones that may not be fetched here; its EditLocs
+	// are covered by TestCorpusSchemaV2RequiresGold's hunk rule and by validateEditLocs.
+	for _, path := range []string{"../../../eval/tasks/gold/granularities.yaml", "../../../eval/tasks/seed.yaml"} {
+		c := evalCorpusAt(t, path)
+		for i := range c.Tasks {
+			task := &c.Tasks[i]
+			for j, loc := range task.GoldEditLocs {
+				if len(loc.RefLines) == 0 {
+					t.Fatalf("%s %s: gold_edit_locs[%d] %s:%d-%d carries no reference line; a loc must name added lines", path, task.ID, j, loc.Path, loc.Start, loc.End)
+				}
+			}
+			if task.Granularity == GranularityEditLoc && len(task.GoldEditLocs) == 0 {
+				t.Fatalf("%s %s: EditLoc granularity without gold_edit_locs", path, task.ID)
+			}
+		}
+	}
+	// the seed's calc-median loc is the whole Median function the patch adds (31-49)
+	c := evalCorpusAt(t, "../../../eval/tasks/seed.yaml")
+	for i := range c.Tasks {
+		task := &c.Tasks[i]
+		if task.ID != "calc-median" {
+			continue
+		}
+		loc := task.GoldEditLocs[0]
+		if loc.Start != 31 || loc.End != 49 || len(loc.RefLines) != 19 || !strings.Contains(strings.Join(loc.RefLines, "\n"), "func Median(xs []int) float64 {") {
+			t.Fatalf("calc-median loc %+v (%d lines)", loc, len(loc.RefLines))
+		}
+		// an edit that stops three lines above (26-28) must not cover it, and an edit
+		// that writes the Median function elsewhere still covers it by content.
+		if g := scoreGold(task, nil, diffEditSpans("+++ b/calc/calc.go\n@@ -25,3 +25,6 @@\n }\n+\n+// helper\n+x\n+y\n"), 0, []string{"calc/calc.go"}, 1, 0, 0); g.Covered != 0 {
+			t.Fatalf("an unrelated insertion covered the Median loc: %+v", g)
+		}
+		var patch strings.Builder
+		patch.WriteString("+++ b/calc/calc.go\n@@ -70,1 +70,20 @@\n x\n")
+		for _, l := range loc.RefLines {
+			patch.WriteString("+" + l + "\n")
+		}
+		if g := scoreGold(task, nil, diffEditSpans(patch.String()), 0, []string{"calc/calc.go"}, 1, 0, 0); g.Covered != 1 {
+			t.Fatalf("the reference's own added lines at another line number did not cover it: %+v", g)
+		}
+	}
+}
+
+// evalCorpusAt loads one checked-in corpus by path.
+func evalCorpusAt(t *testing.T, path string) *Corpus {
+	t.Helper()
+	c, err := LoadCorpus(path)
+	if err != nil {
+		t.Fatalf("load %s: %v", path, err)
+	}
+	return c
+}
+
+// TestMemoryLaneScoresSeededDeliveriesByHand: the memory lane's items are the task's
+// seeded memories, covered when a tool result delivered them, redundant when more than
+// one result did, and ranked by their first position in a recall result.
+func TestMemoryLaneScoresSeededDeliveriesByHand(t *testing.T) {
+	task := &Task{ID: "mt", GroundTruthMode: GoldOwn, Granularity: GranularitySpan, GoldSpans: []GoldSpan{
+		{Path: "a.go", Start: 1, End: 2},
+	}, Memory: &MemorySpec{Seed: []SeedMemory{
+		{Key: "a", Label: LabelCurrent, Content: "a"},
+		{Key: "b", Label: LabelCurrent, Content: "b"},
+		{Key: "c", Label: LabelStale, Content: "c"},
+	}}}
+	seeds := []SeedResult{{Key: "a", EntryID: "id-a"}, {Key: "b", EntryID: "id-b"}, {Key: "c", EntryID: "id-c"}}
+	recall := func(ranked []string, others string) string {
+		var entries []string
+		for _, k := range ranked {
+			entries = append(entries, `{"id":"id-`+k+`","content":"`+seededContent("mt", SeedMemory{Key: k, Content: k})+`"}`)
+		}
+		return `{"entries":[` + strings.Join(entries, ",") + `]}` + others
+	}
+	// recall 1 ranks b at position 0; recall 2 re-delivers b at 0 and a at 1, plus a
+	// ground result that carries c. b is delivered twice (redundant), a and c once.
+	xm := []ToolResult{
+		{Tool: "recall", Text: recall([]string{"b"}, "")},
+		{Tool: "recall", Text: recall([]string{"b", "a"}, "")},
+		{Tool: "ground", Text: "c " + memoryMarker("mt", "c")},
+	}
+	g := scoreMemoryGold(task, xm, seeds, 3, 0, 0)
+	if g == nil || g.Lane != LaneMemory || g.Granularity != GranularityMemory || g.Items != 3 || g.Covered != 3 {
+		t.Fatalf("memory lane %+v, want 3/3 on the memory lane", g)
+	}
+	if g.Coverage != 1 || g.Redundant != 1 || g.Redundancy == nil || *g.Redundancy != 0.333333 {
+		t.Fatalf("memory redundancy %+v, want 1/3 of 3 covered", g)
+	}
+	// The trajectory is per tool result: b first arrives in result 0, a in result 1, c
+	// in result 2, so ranks are [0, 1, 2]. Coverage after each of the three results is
+	// 1/3, 2/3, 1.0 -> mean 2/3 = 0.666667.
+	if g.RankedGold != 3 || len(g.Ranks) != 3 || g.Ranks[0] != 0 || g.Ranks[1] != 1 || g.Ranks[2] != 2 {
+		t.Fatalf("memory ranks %+v, want [0 1 2]", g)
+	}
+	if g.AUCCoverage == nil || *g.AUCCoverage != 0.666667 {
+		t.Fatalf("memory AUC %v, want 0.666667", g.AUCCoverage)
+	}
+	// A memory-class task's code gold still scores on the engine lane; the memory lane
+	// is not derived from search hits.
+	if cg := scoreGold(task, nil, []goldHit{{Path: "a.go", Start: 2, End: 2}}, 0, nil, 1, 0, 0); cg == nil || cg.Lane != LaneEngine || cg.Covered != 1 {
+		t.Fatalf("code gold %+v, want the engine lane", cg)
+	}
+	if scoreMemoryGold(&Task{ID: "mt", GroundTruthMode: GoldOwn}, xm, nil, 1, 0, 0) != nil {
+		t.Fatal("a task with no seeded memory must have no memory-lane row")
+	}
+}
+
+// TestDiffEditSpansReadsHunkBodyNotHeaders: inside a hunk every line is body, so a
+// removed line whose own text starts "-- " (rendered "--- ") is not read as a file
+// header, and a context line beginning "+++ " is not one either.
+func TestDiffEditSpansReadsHunkBodyNotHeaders(t *testing.T) {
+	patch := "--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n--- an old comment\n+++ a new comment\n"
+	got := diffEditSpans(patch)
+	if len(got) != 1 || got[0].Path != "a.go" || got[0].Start != 1 || got[0].End != 1 {
+		t.Fatalf("spans %+v, want the one added line 1-1 of a.go", got)
+	}
+	// a real second file after a hunk that ends on a line starting "+++" still parses
+	patch = "--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n x\n+// note\n--- a/b.go\n+++ b/b.go\n@@ -1,1 +1,1 @@\n-y\n+z\n"
+	got = diffEditSpans(patch)
+	if len(got) != 2 || got[0].Path != "a.go" || got[0].Start != 2 || got[0].End != 2 ||
+		got[1].Path != "b.go" || got[1].Start != 1 || got[1].End != 1 {
+		t.Fatalf("spans %+v, want a.go 2-2 and b.go 1-1", got)
 	}
 }

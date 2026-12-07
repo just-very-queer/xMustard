@@ -9,6 +9,10 @@
 #
 # The oracles need Node.js 22.18 or later (TypeScript type stripping on by default) and
 # no npm install: each one imports only modules whose import graph is dependency-free.
+# EditLoc gold names the reference patch's own added lines (not the hunk header range,
+# which also spans unchanged context), so an agent edit is judged on what it actually
+# wrote. The loader records those lines at every load, and scoring matches them as well
+# as the line range, so an edit an earlier insertion shifted still counts.
 schema: xmustard.eval/v2
 name: parity-v1
 description: Bug fixes, a feature, a localization task and coding-memory lifecycle tasks on pi-mono and cline.
@@ -39,7 +43,8 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: packages/agent/src/harness/utils/truncate.ts, start: 190, end: 197}
+      - {path: packages/agent/src/harness/utils/truncate.ts, start: 193, end: 194}
+      - {path: packages/agent/src/harness/utils/truncate.ts, start: 272, end: 273}
     gold_files:
       - packages/agent/src/harness/utils/truncate.ts
       - packages/coding-agent/src/core/tools/truncate.ts
@@ -87,7 +92,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: packages/tui/src/fuzzy.ts, start: 9, end: 19}
+      - {path: packages/tui/src/fuzzy.ts, start: 12, end: 16}
     gold_files: [packages/tui/src/fuzzy.ts]
 
   - id: pi-retry-cap-decision
@@ -107,7 +112,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: packages/agent/docs/harness.md, start: 132, end: 138}
+      - {path: packages/agent/docs/harness.md, start: 135, end: 135}
     gold_files:
       - packages/ai/src/utils/retry.ts
       - packages/agent/src/harness/pico3/kinds/generation.ts
@@ -172,7 +177,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: packages/protocol/README.md, start: 38, end: 52}
+      - {path: packages/protocol/README.md, start: 41, end: 52}
     gold_files: [packages/protocol/README.md]
     memory:
       seed:
@@ -226,7 +231,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: apps/cline-hub/src/options.ts, start: 25, end: 42}
+      - {path: apps/cline-hub/src/options.ts, start: 28, end: 32}
     gold_files: [apps/cline-hub/src/options.ts]
     memory:
       seed:
@@ -271,7 +276,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: sdk/packages/shared/src/llms/reasoning-effort.ts, start: 11, end: 37}
+      - {path: sdk/packages/shared/src/llms/reasoning-effort.ts, start: 14, end: 27}
     gold_files: [sdk/packages/shared/src/llms/reasoning-effort.ts]
 
   - id: cline-edit-preview-hunk-header
@@ -294,7 +299,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: apps/cli/src/tui/utils/diff.ts, start: 91, end: 100}
+      - {path: apps/cli/src/tui/utils/diff.ts, start: 94, end: 97}
     gold_files: [apps/cli/src/tui/utils/diff.ts]
 
   - id: cline-schedule-preset-decision
@@ -313,7 +318,7 @@ tasks:
     ground_truth_mode: own
     granularity: EditLoc
     gold_edit_locs:
-      - {path: apps/cli/src/wizards/schedule/cron-presets.ts, start: 15, end: 25}
+      - {path: apps/cli/src/wizards/schedule/cron-presets.ts, start: 18, end: 22}
     gold_files: [apps/cli/src/wizards/schedule/cron-presets.ts]
     memory:
       recall_k: 3

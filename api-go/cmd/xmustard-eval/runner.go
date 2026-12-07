@@ -369,10 +369,11 @@ type RunRecord struct {
 	Oracle       *CheckResult   `json:"oracle,omitempty"`
 	Churn        *DiffChurn     `json:"churn,omitempty"`
 	Localization *Localization  `json:"localization,omitempty"`
-	Gold         *GoldResult    `json:"gold,omitempty"`
 	RSS          *RSSSummary    `json:"rss,omitempty"`
 	Stack        *StackInfo     `json:"stack,omitempty"`
 	Memory       *MemoryMetrics `json:"memory,omitempty"`
+	Gold         *GoldResult    `json:"gold,omitempty"`        // engine-lane code gold
+	MemoryGold   *GoldResult    `json:"memory_gold,omitempty"` // memory-lane gold, a separate headline
 	Isolation    *Isolation     `json:"isolation,omitempty"`
 	Artifacts    string         `json:"artifacts,omitempty"`
 	StartedAt    string         `json:"started_at,omitempty"`
@@ -816,30 +817,50 @@ func (ex *executor) openRun(e *runEnv, rep int, repo, sha string) *runFailure {
 // scoreGold scores the task's WS-N30 gold from the run's own evidence: the ranked hits
 // its search results carried (the transcript's xMustard results, in order), the line
 // ranges its diff wrote (the harness's diff.patch), the paths it changed, the harness's
-// own tool-call and wall counts, and the fixture-planted secrets that reached the model.
-// Nothing here reads a client's self-report.
-func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) *GoldResult {
+// own tool-call and wall counts, the recall deliveries of its seeded memories, and the
+// fixture-planted secrets that reached the model. The engine lane (code gold) and the
+// memory lane (seeded memories) are scored separately; nothing here reads a client's
+// self-report.
+func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) (*GoldResult, *GoldResult) {
 	t, rec := e.t, e.rec
-	if len(t.GoldFiles) == 0 && len(t.GoldSymbols) == 0 && len(t.GoldSpans) == 0 && len(t.GoldEditLocs) == 0 {
-		return nil
+	if len(t.GoldFiles) == 0 && len(t.GoldSymbols) == 0 && len(t.GoldSpans) == 0 && len(t.GoldEditLocs) == 0 &&
+		(t.Memory == nil || len(t.Memory.Seed) == 0) {
+		return nil, nil
 	}
 	var delivered []goldHit
-	toolCalls, xmBytes := 0, 0
+	var results []ToolResult
+	toolCalls, xmBytes, deliveries := 0, 0, 0
 	if rec.Transcript != nil {
-		toolCalls = len(rec.Transcript.XmResults)
-		for _, r := range rec.Transcript.XmResults {
+		results = rec.Transcript.XmResults
+		toolCalls = len(results)
+		for _, r := range results {
 			xmBytes += r.Bytes
 			if r.Tool == "search" {
-				delivered = append(delivered, goldHitsFromSearch(r.Text)...)
+				delivered = append(delivered, goldHitsFromSearch(r.Text, deliveries)...)
+				deliveries++
 			}
 		}
 	}
+	wall := goldWallMS(rec)
 	patch, _ := os.ReadFile(filepath.Join(e.art, "diff.patch"))
-	g := scoreGold(t, delivered, diffEditSpans(string(patch)), churn.Files, toolCalls, goldWallMS(rec), xmBytes)
-	if g != nil && rec.Transcript != nil {
-		g.RedactionLeaks = redactionLeaks(t, rec.Transcript.XmResults)
+	code := scoreGold(t, delivered, diffEditSpans(string(patch)), deliveries, churn.Files, toolCalls, wall, xmBytes)
+	if code != nil {
+		code.RedactionLeaks = redactionLeaks(t, results)
 	}
-	return g
+	// The memory lane exists only where the arm seeded the task's memory; every other
+	// arm has no seeded memory to retrieve.
+	var mem *GoldResult
+	if e.arm.SeedsMemory {
+		var seeds []SeedResult
+		if rec.Stack != nil {
+			seeds = rec.Stack.Seeds
+		}
+		mem = scoreMemoryGold(t, results, seeds, toolCalls, wall, xmBytes)
+	}
+	if mem != nil {
+		mem.RedactionLeaks = redactionLeaks(t, results)
+	}
+	return code, mem
 }
 
 // goldWallMS is the run's agent wall time from the harness's own client exit, nil-safe.
@@ -1071,7 +1092,7 @@ func (ex *executor) judgePhase(ctx context.Context, e *runEnv) *runFailure {
 	}
 	rec.Churn = &churn
 	rec.Localization = editLocalization(t.GoldFiles, churn.Files)
-	rec.Gold = ex.scoreGold(e, &churn)
+	rec.Gold, rec.MemoryGold = ex.scoreGold(e, &churn)
 	if t.Verify != nil {
 		var f *runFailure
 		if held, f = ex.verifyPhase(ctx, e, finalTree); f != nil {
