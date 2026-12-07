@@ -52,7 +52,7 @@ var (
 func searchRetrieval(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	result, err := workspaceops.SearchRetrieval(dataDir(), r.PathValue("workspace_id"), q.Get("query"), limit)
+	result, err := workspaceops.SearchRetrieval(dataDirOf(r), r.PathValue("workspace_id"), q.Get("query"), limit)
 	reply(w, result, err, notFoundWorkspace)
 }
 
@@ -60,7 +60,7 @@ func goToDefinition(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	line, _ := strconv.Atoi(q.Get("line"))
 	column, _ := strconv.Atoi(q.Get("column"))
-	result, err := workspaceops.GoToDefinition(dataDir(), r.PathValue("workspace_id"), q.Get("path"), line, column)
+	result, err := workspaceops.GoToDefinition(dataDirOf(r), r.PathValue("workspace_id"), q.Get("path"), line, column)
 	reply(w, result, err, semanticPathFailure)
 }
 
@@ -77,37 +77,37 @@ func findReferences(w http.ResponseWriter, r *http.Request) {
 		}
 		includeDeclaration = parsed
 	}
-	result, err := workspaceops.FindReferences(dataDir(), r.PathValue("workspace_id"), q.Get("path"), line, column, includeDeclaration)
+	result, err := workspaceops.FindReferences(dataDirOf(r), r.PathValue("workspace_id"), q.Get("path"), line, column, includeDeclaration)
 	reply(w, result, err, semanticPathFailure)
 }
 
 func readWorkspaceSymbols(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	result, err := workspaceops.ReadWorkspaceSymbols(dataDir(), r.PathValue("workspace_id"), q.Get("query"), limit)
+	result, err := workspaceops.ReadWorkspaceSymbols(dataDirOf(r), r.PathValue("workspace_id"), q.Get("query"), limit)
 	reply(w, result, err, semanticWorkspaceFailure)
 }
 
 func lspWorkspaceSymbols(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	result, err := workspaceops.LSPWorkspaceSymbols(dataDir(), r.PathValue("workspace_id"), q.Get("language"), q.Get("query"), limit)
+	result, err := workspaceops.LSPWorkspaceSymbols(dataDirOf(r), r.PathValue("workspace_id"), q.Get("language"), q.Get("query"), limit)
 	reply(w, result, err, semanticWorkspaceFailure)
 }
 
 func searchSemanticPattern(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	result, err := workspaceops.SearchSemanticPattern(dataDir(), r.PathValue("workspace_id"), q.Get("pattern"), q.Get("language"), q.Get("path_glob"), limit)
+	result, err := workspaceops.SearchSemanticPattern(dataDirOf(r), r.PathValue("workspace_id"), q.Get("pattern"), q.Get("language"), q.Get("path_glob"), limit)
 	reply(w, result, err, semanticWorkspaceFailure)
 }
 
 func workspaceClusters(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.WorkspaceClustersCtx(r.Context(), dataDir(), r.PathValue("workspace_id"))
+	result, err := workspaceops.WorkspaceClustersCtx(r.Context(), dataDirOf(r), r.PathValue("workspace_id"))
 	reply(w, result, err, withStatus(http.StatusInternalServerError))
 }
 
 func workspaceHotspots(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.WorkspaceHotspots(dataDir(), r.PathValue("workspace_id"), queryInt(r, "limit", 20))
+	result, err := workspaceops.WorkspaceHotspots(dataDirOf(r), r.PathValue("workspace_id"), queryInt(r, "limit", 20))
 	reply(w, result, err, respondError)
 }

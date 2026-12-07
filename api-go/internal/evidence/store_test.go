@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -511,4 +512,130 @@ func TestSmallOriginalsChargeTheMinimum(t *testing.T) {
 	if _, err := capture(t, s, "ws", "", raw, nil); !errors.Is(err, ErrQuotaFull) {
 		t.Fatalf("a third small original must exceed the quota, got %v", err)
 	}
+}
+
+// A spool's own redactor (SetRedactor) streams every written byte through the redactor
+// before it is stored: the spool and the retained original hold only the redacted text,
+// the reply's digest is over the redacted bytes, and a search finds no secret. This is
+// the store-level seam the delivery and POST .../evidence paths use, so it is tested
+// with a plain spool and Capture.
+func TestSpoolRedactorRedactsRetainedBytes(t *testing.T) {
+	s, _ := testStore(t, func(l *Limits) { l.ProjectionTarget = 256 })
+	const secret = "sk-live-0123456789abcdef"
+	sp, err := s.NewSpool("ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.SetRedactor(func(w io.Writer) StreamRedactor {
+		return &replacingRedactor{dst: w, secret: secret}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := "login with " + secret + " then keep going\n" + strings.Repeat("padding\n", 200)
+	if _, err := sp.Write([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Capture(context.Background(), sp, CaptureRequest{WorkspaceID: "ws", Tool: "search", ContentType: "text/plain", Retain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Handle == "" || !strings.Contains(d.RawSHA256, "") {
+		t.Fatalf("a retained original needs a handle: %+v", d)
+	}
+	var got []byte
+	for off := int64(0); off < d.RawBytes; {
+		p, err := s.Read(context.Background(), ReadRequest{WorkspaceID: "ws", Handle: d.Handle, Offset: off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := base64.StdEncoding.DecodeString(p.Data)
+		got = append(got, data...)
+		off += int64(p.Length)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Fatalf("the retained original holds the secret: %q", got)
+	}
+	if !strings.Contains(string(got), "[REDACTED]") || !strings.Contains(string(got), "padding") {
+		t.Fatalf("the original is not the redacted text: %.80q", got)
+	}
+	// the recorded digest is over the redacted bytes, not the input
+	sum := sha256.Sum256(got)
+	if hex.EncodeToString(sum[:]) != d.RawSHA256 {
+		t.Fatalf("raw_sha256 %s does not name the stored bytes", d.RawSHA256)
+	}
+}
+
+// SetRedactor fails closed: nil, a factory returning nil, and a call after a write are
+// all ErrNoRedactor, so a capture path cannot silently retain unredacted bytes.
+func TestSpoolSetRedactorFailsClosed(t *testing.T) {
+	s, _ := testStore(t, nil)
+	sp, _ := s.NewSpool("ws")
+	if err := sp.SetRedactor(nil); !errors.Is(err, ErrNoRedactor) {
+		t.Fatalf("nil factory: %v", err)
+	}
+	if err := sp.SetRedactor(func(io.Writer) StreamRedactor { return nil }); !errors.Is(err, ErrNoRedactor) {
+		t.Fatalf("nil redactor: %v", err)
+	}
+	if _, err := sp.Write([]byte("bytes now")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.SetRedactor(func(w io.Writer) StreamRedactor { return &replacingRedactor{dst: w, secret: "x"} }); !errors.Is(err, ErrNoRedactor) {
+		t.Fatalf("after a write: %v", err)
+	}
+}
+
+// A redactor error in a spool refuses the capture (it is not swallowed into a partial
+// original). Production wraps the redactor in failClosed so its panic becomes an error;
+// the store treats any write error, or a failed Flush, as a refusal.
+func TestSpoolRedactorErrorRefusesCapture(t *testing.T) {
+	s, _ := testStore(t, nil)
+	sp, _ := s.NewSpool("ws")
+	var red *failingRedactor
+	if err := sp.SetRedactor(func(w io.Writer) StreamRedactor { red = &failingRedactor{dst: w}; return red }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.Write([]byte("anything")); err == nil {
+		t.Fatal("a failing redactor must fail the write")
+	}
+	if _, err := s.Capture(context.Background(), sp, CaptureRequest{WorkspaceID: "ws", Tool: "search", ContentType: "text/plain", Retain: true}); err == nil {
+		t.Fatal("a failed redactor must refuse the capture")
+	}
+	if got := s.PendingBytes("ws"); got != 0 {
+		t.Fatalf("%d bytes still pending", got)
+	}
+	// a redactor that accepts writes but fails at Flush also refuses the capture
+	sp2, _ := s.NewSpool("ws")
+	if err := sp2.SetRedactor(func(w io.Writer) StreamRedactor { return &failingRedactor{dst: w, failFlush: true} }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp2.Write([]byte("anything")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Capture(context.Background(), sp2, CaptureRequest{WorkspaceID: "ws", Tool: "search", ContentType: "text/plain", Retain: true}); err == nil {
+		t.Fatal("a redactor that fails Flush must refuse the capture")
+	}
+}
+
+// failingRedactor fails its first Write (failFlush: every Flush) with its bug.
+type failingRedactor struct {
+	dst       io.Writer
+	failFlush bool
+	failed    bool
+}
+
+var errRedactorBug = errors.New("redactor bug")
+
+func (r *failingRedactor) Write(p []byte) (int, error) {
+	if !r.failFlush && !r.failed {
+		r.failed = true
+		return 0, errRedactorBug
+	}
+	return r.dst.Write(p)
+}
+
+func (r *failingRedactor) Flush() error {
+	if r.failFlush {
+		return errRedactorBug
+	}
+	return nil
 }

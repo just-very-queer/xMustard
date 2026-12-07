@@ -22,39 +22,44 @@ import (
 // receives an evidence envelope instead: the handler's output is spooled to disk,
 // captured, and replaced by a bounded projection plus a recovery handle when anything
 // was omitted. Pi posts its xMustard tool results to POST .../evidence for the same
-// projection. Both clients expand through GET .../evidence/{handle}.
+// projection. Both clients expand through GET .../evidence/{handle}. Every byte these
+// three retention paths keep streams through the capture redactor (capture_redactor.go)
+// on its way into the spool, as the capture and hook routes do.
 
 const (
 	deliveryHeader = "X-Xmustard-Delivery"
 	toolVersion    = "api-go/xmustard-tools-1"
 )
 
-// newAPIHandler builds the route table for the posture in the environment.
-func newAPIHandler() http.Handler { return newAPIHandlerFor(postureFromEnv()) }
+// newAPIHandler builds the route table for the posture in the environment. The
+// loaded config reaches every handler through buildHandler's request context.
+func newAPIHandler() http.Handler { return newAPIHandlerWithConfig(loadConfig()) }
+
+// newAPIHandlerWithConfig builds the gated route table from one loaded config so its
+// data directory, posture and evidence-store limits are the server's own snapshot.
+func newAPIHandlerWithConfig(c config) http.Handler {
+	return newAPIHandlerForWithHookDependencies(c, c.posture, nil)
+}
 
 // newAPIHandlerFor builds the gated route table with evidence delivery wired in. The
 // route gates run before delivery, so a refused call is never captured.
 func newAPIHandlerFor(p exposurePosture) http.Handler {
-	return newAPIHandlerForWithHookDependencies(p, nil)
+	return newAPIHandlerForWithHookDependencies(configForPosture(p), p, nil)
 }
 
-func newAPIHandlerForWithHookDependencies(p exposurePosture, deps *hookDependencies) http.Handler {
+func newAPIHandlerForWithHookDependencies(c config, p exposurePosture, deps *hookDependencies) http.Handler {
+	c = c.normalized()
 	mux := newGatedMux()
 	registerRoutes(mux)
-	limits := evidence.LimitsFromEnv()
-	// The store fixes its limits here, and bodyLimitMiddleware fixes its own, so
-	// /api/health must report these same values rather than re-reading the
-	// environment: an operator who changes an override on a running process would
-	// otherwise see caps the server does not enforce.
-	streamLimit := maxRequestBodyBytesConfigured()
-	ordinaryBodyCap = budget.CapToPool(streamLimit)
-	captureBodyCap = min(streamLimit, limits.MaxOriginal)
-	store := evidence.NewStore(dataDir(), limits)
+	store := evidence.NewStore(c.dataDir, c.evidenceLimits)
 	registerEvidenceRoutes(mux, store)
 	registerEvidenceCaptureRoutes(mux, store)
 	registerOutcomeRoutes(mux, store)
-	registerHookRoutes(mux, store, deps)
-	return routeGateMiddleware(p, mux, evidenceDeliveryMiddleware(store, toolBudgetMiddleware(mux)))
+	registerHookRoutes(mux, c, store, deps)
+	// Install the loaded config on every request the route table serves, so a handler
+	// reads it (configOf/dataDirOf) even when a fixture mounts the table without
+	// buildHandler.
+	return withConfig(c, routeGateMiddleware(p, mux, evidenceDeliveryMiddleware(c, store, toolBudgetMiddleware(mux))))
 }
 
 // coreTools maps the nine MCP tool names to the route that serves them.
@@ -96,7 +101,8 @@ func coreToolFor(method, path string) string {
 }
 
 // spoolWriter is the ResponseWriter a delivered handler writes into: the body goes to
-// the capped on-disk spool, never into a second in-memory copy.
+// the capped on-disk spool, never into a second in-memory copy, and the spool streams
+// it through the capture redactor (SetRedactor) so no unredacted byte is retained.
 type spoolWriter struct {
 	header http.Header
 	status int
@@ -150,9 +156,9 @@ var captureIdentity = func(ctx context.Context, rc *workspaceops.RequestContext,
 // repoIdentityFunc reads a workspace's current identity through the identity cache
 // (an evidence page read), resolving the scope only when the identity is needed:
 // no repo-key run while a fingerprint of the tree matches the cached pairing.
-func repoIdentityFunc(ws string) func(ctx context.Context) evidence.Identity {
+func repoIdentityFunc(dataDir, ws string) func(ctx context.Context) evidence.Identity {
 	return func(ctx context.Context) evidence.Identity {
-		scope := workspaceops.WorkspaceRepoScope(dataDir(), ws)
+		scope := workspaceops.WorkspaceRepoScope(dataDir, ws)
 		if scope == "" {
 			return toEvidenceIdentity(workspaceops.RepoIdentity{Source: "unavailable",
 				Limitations: []workspaceops.IdentityLimitation{{Reason: "workspace_root_unavailable"}}}, workspaceops.IdentityObservation{})
@@ -170,7 +176,7 @@ func toEvidenceIdentity(id workspaceops.RepoIdentity, obs workspaceops.IdentityO
 		Cached: obs.Cached, AgeMs: obs.Age.Milliseconds()}
 }
 
-func evidenceDeliveryMiddleware(store *evidence.Store, next http.Handler) http.Handler {
+func evidenceDeliveryMiddleware(c config, store *evidence.Store, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tool := coreToolFor(r.Method, r.URL.Path)
 		if tool == "" {
@@ -180,7 +186,7 @@ func evidenceDeliveryMiddleware(store *evidence.Store, next http.Handler) http.H
 		// the request context kernel: the workspace is resolved once (registry) and
 		// the identity sampled at most once, for the handler and for capture alike
 		ws := workspaceIDFromPath(r.URL.Path)
-		rc := workspaceops.NewRequestContext(dataDir(), ws)
+		rc := workspaceops.NewRequestContext(c.dataDir, ws)
 		r = r.WithContext(workspaceops.WithRequestContext(r.Context(), rc))
 		if r.Header.Get(deliveryHeader) != evidence.DeliveryVersion {
 			next.ServeHTTP(w, r)
@@ -193,6 +199,22 @@ func evidenceDeliveryMiddleware(store *evidence.Store, next http.Handler) http.H
 		}
 		// released even if the handler panics or Capture is never reached (idempotent)
 		defer sp.Discard()
+		// Every byte this delivered result retains streams through the capture redactor
+		// (the same fail-closed wrapper as the capture and hook routes): a tool result
+		// may echo a secret-shaped value, and the original is retained and searchable.
+		// A server without a redactor refuses the delivered call (503 redaction_unavailable)
+		// rather than retaining it unredacted.
+		redact := captureRedactor
+		if redact == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable",
+				"error": "evidence delivery is disabled until a streaming secret redactor is configured: delivered originals are retained and searchable"})
+			return
+		}
+		newRedactor := func(dst io.Writer) evidence.StreamRedactor { return &failClosed{next: redact(dst)} }
+		if err := sp.SetRedactor(newRedactor); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable", "error": err.Error()})
+			return
+		}
 		// Capture work (identity sampling, spooling, reduction) never waits for the heavy
 		// slot; the tool itself runs on r's context as it would without delivery.
 		captureCtx := budget.WithoutHeavyWait(r.Context())
@@ -237,13 +259,17 @@ func evidenceDeliveryMiddleware(store *evidence.Store, next http.Handler) http.H
 		}
 		// A handler that projects its own result (ground's output budget) retains the
 		// unprojected original through this, under the same scope, identity and
-		// digest as the reply, and names the handle in its reply.
+		// digest as the reply, and names the handle in its reply. The retained original
+		// streams through the same redactor as the delivered reply.
 		r = r.WithContext(context.WithValue(r.Context(), retainOriginalKey{}, retainOriginal(func(raw []byte) (*evidence.Delivery, error) {
 			osp, err := store.NewSpool(ws)
 			if err != nil {
 				return nil, err
 			}
 			defer osp.Discard()
+			if err := osp.SetRedactor(newRedactor); err != nil {
+				return nil, err
+			}
 			if _, err := osp.Write(raw); err != nil {
 				return nil, err
 			}
@@ -304,6 +330,14 @@ func retainOriginalFrom(ctx context.Context) retainOriginal {
 
 // writeEvidenceError maps evidence errors to explicit, protocol-correct HTTP answers.
 func writeEvidenceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errRedactionFailed) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "reason": "redaction_failed"})
+		return
+	}
+	if errors.Is(err, evidence.ErrNoRedactor) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable", "error": err.Error()})
+		return
+	}
 	status, reason := evidenceErrorStatus(err)
 	if reason == "corrupt" {
 		log.Printf("evidence: %v", err)
@@ -334,6 +368,8 @@ var evidenceStatuses = []struct {
 	{evidence.ErrInvalidRange, http.StatusRequestedRangeNotSatisfiable, "invalid_range"},
 	{evidence.ErrUnsupported, http.StatusUnsupportedMediaType, "unsupported"},
 	{evidence.ErrUpstreamRef, http.StatusConflict, "upstream_reference"},
+	{evidence.ErrNoRedactor, http.StatusServiceUnavailable, "redaction_unavailable"},
+	{errRedactionFailed, http.StatusServiceUnavailable, "redaction_failed"},
 	{evidence.ErrCorrupt, http.StatusInternalServerError, "corrupt"},
 }
 
@@ -368,11 +404,28 @@ func registerEvidenceRoutes(mux routeRegistrar, store *evidence.Store) {
 			return
 		}
 		defer sp.Discard() // idempotent; covers panics before Capture
+		// The posted result is retained and searchable, so it streams through the same
+		// fail-closed capture redactor as every other capture path; a server without a
+		// redactor refuses (503 redaction_unavailable) instead of retaining it unredacted.
+		redact := captureRedactor
+		if redact == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable",
+				"error": "capture is disabled until a streaming secret redactor is configured: captured originals are retained and searchable"})
+			return
+		}
+		if err := sp.SetRedactor(func(dst io.Writer) evidence.StreamRedactor { return &failClosed{next: redact(dst)} }); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable", "error": err.Error()})
+			return
+		}
 		h := sha256.New()
 		n, err := io.Copy(io.MultiWriter(sp, h), r.Body)
 		budget.NoteHashed(n)
 		if err != nil {
 			sp.Discard()
+			if errors.Is(err, errRedactionFailed) {
+				writeEvidenceError(w, err)
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
 			return
 		}
@@ -382,7 +435,7 @@ func registerEvidenceRoutes(mux routeRegistrar, store *evidence.Store) {
 		}
 		isError := q.Get("is_error") == "true" || status >= 400
 		actor, enforced := principalScope(r)
-		scope := workspaceops.WorkspaceRepoScope(dataDir(), ws)
+		scope := workspaceops.WorkspaceRepoScope(dataDirOf(r), ws)
 		ct := q.Get("content_type")
 		if ct == "" {
 			ct = r.Header.Get("Content-Type")
@@ -412,7 +465,7 @@ func registerEvidenceRoutes(mux routeRegistrar, store *evidence.Store) {
 		length, _ := strconv.Atoi(r.URL.Query().Get("length"))
 		ws := r.PathValue("workspace_id")
 		return evidence.ReadRequest{WorkspaceID: ws, Handle: r.PathValue("handle"), Actor: actor,
-			AuthEnforced: enforced, Offset: off, Length: length, RepoKey: repoIdentityFunc(ws)}
+			AuthEnforced: enforced, Offset: off, Length: length, RepoKey: repoIdentityFunc(dataDirOf(r), ws)}
 	}
 	mux.HandleFunc("GET /api/workspaces/{workspace_id}/evidence/{handle}", func(w http.ResponseWriter, r *http.Request) {
 		page, err := store.Read(r.Context(), readReq(r))
@@ -457,7 +510,7 @@ func registerEvidenceRoutes(mux routeRegistrar, store *evidence.Store) {
 // revoke removes nothing. A failure answers 500; the revoke is idempotent, so a retry
 // removes them.
 func forgetEvidenceOutcomes(w http.ResponseWriter, r *http.Request, handle string) bool {
-	if _, err := workspaceops.ForgetEvidenceOutcomes(r.Context(), dataDir(), r.PathValue("workspace_id"), handle); err != nil {
+	if _, err := workspaceops.ForgetEvidenceOutcomes(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), handle); err != nil {
 		log.Printf("evidence revoke: outcomes made from %q not removed: %v", handle, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the original is revoked, but the outcomes made from it were not removed; retry the revoke"})
 		return false

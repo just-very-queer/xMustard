@@ -27,10 +27,10 @@ func openTerminal(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	if !requireTerminalScope(w, r, dataDir(), request.WorkspaceID) {
+	if !requireTerminalScope(w, r, dataDirOf(r), request.WorkspaceID) {
 		return
 	}
-	result, err := workspaceops.OpenTerminal(dataDir(), request)
+	result, err := workspaceops.OpenTerminal(dataDirOf(r), request)
 	reply(w, result, err, notFoundWorkspace)
 }
 
@@ -39,7 +39,7 @@ func writeTerminal(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	if !requireTerminalScope(w, r, dataDir(), request.WorkspaceID) {
+	if !requireTerminalScope(w, r, dataDirOf(r), request.WorkspaceID) {
 		return
 	}
 	err := workspaceops.WriteTerminal(request.WorkspaceID, r.PathValue("terminal_id"), request.Data)
@@ -51,7 +51,7 @@ func resizeTerminal(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	if !requireTerminalScope(w, r, dataDir(), request.WorkspaceID) {
+	if !requireTerminalScope(w, r, dataDirOf(r), request.WorkspaceID) {
 		return
 	}
 	err := workspaceops.ResizeTerminal(request.WorkspaceID, r.PathValue("terminal_id"), request.Cols, request.Rows)
@@ -60,17 +60,17 @@ func resizeTerminal(w http.ResponseWriter, r *http.Request) {
 
 func readTerminal(w http.ResponseWriter, r *http.Request) {
 	workspaceID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
-	if !requireTerminalScope(w, r, dataDir(), workspaceID) {
+	if !requireTerminalScope(w, r, dataDirOf(r), workspaceID) {
 		return
 	}
 	offset, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
-	result, err := workspaceops.ReadTerminal(dataDir(), workspaceID, r.PathValue("terminal_id"), offset)
+	result, err := workspaceops.ReadTerminal(dataDirOf(r), workspaceID, r.PathValue("terminal_id"), offset)
 	reply(w, result, err, withStatus(http.StatusInternalServerError))
 }
 
 func closeTerminal(w http.ResponseWriter, r *http.Request) {
 	workspaceID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
-	if !requireTerminalScope(w, r, dataDir(), workspaceID) {
+	if !requireTerminalScope(w, r, dataDirOf(r), workspaceID) {
 		return
 	}
 	err := workspaceops.CloseTerminal(workspaceID, r.PathValue("terminal_id"))

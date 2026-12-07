@@ -126,12 +126,12 @@ func registerOutcomeRoutes(mux routeRegistrar, store *evidence.Store) {
 			if !ok {
 				return
 			}
-			result, err = workspaceops.RunFailureCommand(r.Context(), dataDir(), ws, workspaceops.CommandRequest{
+			result, err = workspaceops.RunFailureCommand(r.Context(), dataDirOf(r), ws, workspaceops.CommandRequest{
 				Command: body.Command, Argv: body.Argv, Cwd: body.Cwd, TimeoutSeconds: body.TimeoutSeconds,
 				Permit: permit, Actor: caller.actor(),
 			})
 		} else {
-			result, err = workspaceops.RecordFailureOutcome(r.Context(), dataDir(), ws, workspaceops.FailureRequest{
+			result, err = workspaceops.RecordFailureOutcome(r.Context(), dataDirOf(r), ws, workspaceops.FailureRequest{
 				EvidenceHandle: body.EvidenceHandle, Log: body.Log, Evidence: evidenceTail(r, store, ws), Actor: caller.actor(),
 			})
 		}
@@ -149,7 +149,7 @@ func registerOutcomeRoutes(mux routeRegistrar, store *evidence.Store) {
 			return
 		}
 		ws, open := r.PathValue("workspace_id"), q.Get("open") == "true"
-		list, err := workspaceops.ListRunOutcomes(r.Context(), dataDir(), ws, open, derefInt(limit))
+		list, err := workspaceops.ListRunOutcomes(r.Context(), dataDirOf(r), ws, open, derefInt(limit))
 		if err != nil {
 			respondError(w, err)
 			return
@@ -161,7 +161,7 @@ func registerOutcomeRoutes(mux routeRegistrar, store *evidence.Store) {
 			return
 		}
 		ws, id := r.PathValue("workspace_id"), r.PathValue("outcome_id")
-		if err := workspaceops.DeleteRunOutcome(r.Context(), dataDir(), ws, id); err != nil {
+		if err := workspaceops.DeleteRunOutcome(r.Context(), dataDirOf(r), ws, id); err != nil {
 			respondError(w, err)
 			return
 		}
@@ -205,7 +205,7 @@ func recordCaptureOutcome(r *http.Request, store *evidence.Store, ws string, ret
 	}
 	// Under memory pressure (the analysis window is refused) the capture answers without
 	// recording, as for any other failure.
-	if err := workspaceops.RecordCapturedOutcome(r.Context(), dataDir(), ws, c); err != nil {
+	if err := workspaceops.RecordCapturedOutcome(r.Context(), dataDirOf(r), ws, c); err != nil {
 		log.Printf("why_failed: capture outcome for workspace %s not recorded: %v", ws, err)
 	}
 }

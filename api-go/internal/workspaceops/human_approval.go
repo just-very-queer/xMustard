@@ -65,9 +65,12 @@ var tokenSources = map[string]bool{TokenTyped: true, TokenFile: true, TokenEnvir
 func HumanApprovalLabel(surface, assurance string) string { return surface + "/" + assurance }
 
 // IsHumanApprover reports whether p is a human approver: of kind human and holding the
-// human-approver role (admin holds it too).
+// human-approver role (admin holds it too). A delegated token is never a human approver
+// (WS-N13, OQ-N13 default): approval is never inherited, so a delegate of a human's token
+// cannot sign in its place, and this is the one predicate every approval surface and the
+// human-approval count agree on.
 func IsHumanApprover(p *Principal) bool {
-	return p != nil && p.Kind == PrincipalHuman && p.Has(RoleHumanApprover)
+	return p != nil && p.Kind == PrincipalHuman && strings.TrimSpace(p.DelegatedBy) == "" && p.Has(RoleHumanApprover)
 }
 
 // ErrHumanApproverRequired: the surface needs a human approver's token.
@@ -123,6 +126,13 @@ func AuthorizeHumanApprover(dataDir, workspaceID, raw, source string) (HumanAppr
 	if p.PresenceOnly {
 		assurance = AssuranceUserPresence
 	}
+	// A delegated token is never the human approver whose presence the approval needs
+	// (WS-N13): the human signs, and a delegate of their token is a separate principal
+	// acting from wherever it runs. It resolves like any delegate, but not as an approver.
+	if p.DelegatedBy != "" {
+		return deny(p.ID, fmt.Sprintf("principal %q is delegated by %s; an approval needs the human's own token, not a delegate's",
+			p.ID, p.DelegatedBy))
+	}
 	return HumanApprover{Principal: *p, Assurance: assurance}, nil
 }
 
@@ -134,7 +144,8 @@ func (h HumanApprover) Label() string { return HumanApprovalLabel(ApprovalSurfac
 // reached from here.
 func (h HumanApprover) actor() ContextActor {
 	p := h.Principal
-	return ContextActor{ID: p.ID, Owner: p.Owner, Kind: p.Kind, SessionID: "xmustard-ops", Approval: h.Label()}
+	return ContextActor{ID: p.ID, Owner: p.Owner, Kind: p.Kind, SessionID: "xmustard-ops", Approval: h.Label(),
+		DelegatedBy: p.DelegatedBy}
 }
 
 // HumanVerdict casts the approver's outcome, approve or reject, on an entry's served
@@ -239,6 +250,10 @@ const (
 	skipOwn       = "own"
 	skipVoted     = "voted"
 	skipSameOwner = "same_owner"
+	// skipDelegation is a delegation refusal: the vote this approver would cast is one
+	// the per-vote guard (checkDelegationDistinct) refuses, so the queue never offers it
+	// (WS-N13).
+	skipDelegation = "delegation"
 	// skipNotVisible is a scope refusal, not an approval rule: the entry exists and this
 	// approver could vote on it, but its scope names it as someone else's content
 	// (WS-29b round 4, r4-6).
@@ -311,6 +326,21 @@ func (q *ApprovalQueue) queuePage(ctx context.Context, r govstore.Reader, dataDi
 		case distinct[i] != nil:
 			return nil, distinct[i]
 		}
+		if h.Principal.DelegatedBy != "" {
+			// A delegate of an approver token cannot sign (AuthorizeHumanApprover refuses it),
+			// but a direct caller can build such an approver: offer no vote the per-vote guard
+			// would refuse (WS-N13). delegationBlock is the guard's read-only half, so the
+			// listing filters without writing an audit for a vote that never happens; an error
+			// from the read fails the listing closed rather than quietly skipping the row.
+			why, _, err := delegationBlock(ctx, r, dataDir, c.entry, c.revision, h.Principal.ID, h.Principal.DelegatedBy)
+			if err != nil {
+				return nil, err
+			}
+			if why != "" {
+				q.Skipped[skipDelegation]++
+				continue
+			}
+		}
 		// an unparseable time sorts first: the oldest is shown rather than hidden
 		c.at, _ = time.Parse(time.RFC3339Nano, header.CreatedAt)
 		c.header, c.votes = header, vs
@@ -327,7 +357,9 @@ func HumanApprovalQueue(dataDir, workspaceID string, h HumanApprover, limit, bas
 	limit, baselines = positiveOr(limit, 50), positiveOr(baselines, 10)
 	ctx := context.Background()
 	q := &ApprovalQueue{WorkspaceID: workspaceID, Approver: h.Principal.ID, Items: []ApprovalItem{},
-		Skipped: map[string]int{skipOwn: 0, skipVoted: 0, skipSameOwner: 0, skipNotVisible: 0}, IndexBaselines: []IndexBaselineRecord{}}
+		Skipped: map[string]int{skipOwn: 0, skipVoted: 0, skipSameOwner: 0, skipDelegation: 0,
+			skipNotVisible: 0},
+		IndexBaselines: []IndexBaselineRecord{}}
 	err := memoryView(ctx, dataDir, workspaceID, func(r govstore.Reader) error {
 		var eligible []queueCandidate
 		f := govstore.EntryFilter{WorkspaceID: workspaceID, Limit: storeListPage}

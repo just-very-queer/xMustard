@@ -375,8 +375,9 @@ func TestRecallCursorIsStableAcrossPages(t *testing.T) {
 func TestRecallPagesAreStableWithStaleEntriesAndBounded(t *testing.T) {
 	dir, ws, root := t.TempDir(), "wsStalePages", t.TempDir()
 	writeSnapshotWithRoot(t, dir, ws, root)
-	recallChangedFiles = func(context.Context, string, string) []string { return nil }
-	defer func() { recallChangedFiles = currentChangedFiles }()
+	origChanges := recallWorkingChanges
+	t.Cleanup(func() { recallWorkingChanges = origChanges })
+	recallWorkingChanges = func(context.Context, string, string) workingChange { return workingChange{} }
 	file := filepath.Join(root, "f.go")
 	if err := os.WriteFile(file, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)

@@ -7,7 +7,9 @@ what was measured, what is still missing, and what comes next.
 
 Updated 2026-09-28 for `v0.1.1`, cut from `feat/parity-v2` at `1c64982`. The full
 change list is in the [v0.1.1 release notes](releases/v0.1.1.md); the first release's
-are in the [v0.1.0 notes](releases/v0.1.0.md).
+are in the [v0.1.0 notes](releases/v0.1.0.md). Two facts were corrected on 2026-12-06
+after changes merged: the Pi adapter e2e now passes 21 of 21 (`9ea53650`), and the
+owner approved untracking `backend/data` (`fix/ws-26-untrack`).
 
 ## At a glance
 
@@ -152,10 +154,12 @@ What these numbers do not show:
   On the evaluation corpus's real repositories (pi-mono, cline), the process tree
   peaked at 91.7-120.9 MiB through the stdio shim, over the line in 5, 8 and 7 of 10
   runs. The final parity gate arrives with WS-50.
-- **The Pi adapter e2e passes in part: 9 of its 18 tests.** Its unit tests and the
-  WS-24 capture suite pass. Nine tests need a multi-page result from `impact` with no
-  arguments, which a freshly baselined fixture no longer produces; a large-result
-  fixture is an open WS-24 follow-up.
+- **The Pi adapter e2e passes.** The unit tests pass, and the e2e suite is 21 of 21
+  (merge `9ea53650`, 2026-10-24): the adapter sends `client=pi` on its evidence posts,
+  so Go applies Pi's projection profile, and the large cases seed one long-titled
+  recall entry whose result pages. At the v0.1.1 cut it passed 9 of 18, because the
+  nine large-result tests needed a multi-page `impact` answer that a freshly
+  baselined fixture no longer produced.
 - **The Claude Code plugin needs a source checkout.** Its hook client is not in the
   release archive. Index hits and syntax reports in hooks, and the watcher, need
   `XMUSTARD_CORE_WORKER=1`. A static hook client that gives up in the last ~20 ms of
@@ -216,8 +220,9 @@ What these numbers do not show:
 - **Checks, not guarantees.** The injection scan matches known instruction patterns,
   so a paraphrase passes. Merge attestations are records; they block a merge only where
   a hook or CI check runs `xmustard-ops review gate`.
-- **Tracked runtime data.** Files under `backend/data` are still tracked; `.gitignore`
-  now ignores the directory, and untracking the 80 files waits on the owner.
+- **Tracked runtime data.** Files under `backend/data` were tracked through v0.1.1;
+  `.gitignore` ignored the directory. The owner approved untracking the 80 files on
+  2026-12-06, and branch `fix/ws-26-untrack` does it (commit `eaa0c43e`).
 
 ## In progress
 
@@ -243,9 +248,17 @@ step of `make check-backend`.
   `stale_observed` and `needs_reverify`, `ground` lists `at_risk_memories`, and a distinct
   verifier's approval clears one. `recall` gains `as_of`, `valid_only` and `seed`
   (graph-proximity ranking with bounded diversity), and `explain` and `impact` carry the
-  memories anchored to what they describe. No schema change.
+  memories anchored to what they describe. No schema change. A follow-up (2026-12-07)
+  built the three deferred pieces additively: `refs_stale` on a recall entry (a dangling
+  `references` relation or prose entry id, with the target's lifecycle and fuzzy candidate
+  suggestions, read through a lean per-id lookup of only the ids a page references), `remember(valid_from)` to backdate a memory's interval
+  start (a backdated proposal is created rather than folded into a corroboration, so the
+  start is never dropped), and seeding a queryless recall from the working tree's changed
+  symbol (decoded from `dirty_symbols[].symbol` and qualified by path, from the same
+  working-changes read that supplies the focus paths). No schema change.
 - **WS-40a** (`221f81e`): Codex hooks (`integrations/codex`). `xmustard-hook codex <Event>` posts
-  eight Codex events to `/api/hooks/codex/<Event>`, and `xmustard-ops codex-hooks
+  ten Codex events to `/api/hooks/codex/<Event>` (`Stop` and `PreCompact` joined in
+  `ws40a`), and `xmustard-ops codex-hooks
   config|status|trust` writes `hooks.json` and records trust only after the user types
   `trust` at their own terminal. Needs a source build until the next release.
 - **WS-40b** (`2ad3315`): the OpenCode plugin (`integrations/opencode`), written against the 2.x
@@ -436,7 +449,13 @@ subjects differ.
 
 - **WS-38c-b** (`c9c5a498`): execution flows. `index flows` lists a repository's entry
   points, scores them by callers over callees, and walks the retained reachability set
-  from each seed, with every bound published in the answer. The workstream was
+  from each seed, with every bound published in the answer. Its freshness envelope
+  compares every result path, not only the first 50, and reports `dirty_paths_checked`,
+  `dirty_paths_omitted` and `dirty_paths_complete` so a dependency past the named list's
+  bound still marks the answer stale (grounding-map follow-up, 2026-12-07). PAR-SYM-09's
+  truncation stats are reported in the answer (the counters and the cap that hit), not
+  persisted here: the read path is read-only like `impact`, and a caller that stores the
+  answer owns any persistence (WS-38c-r4-5, decided 2026-12-06). The workstream was
   fast-forwarded onto the line, so its row cites the branch tip rather than a merge.
 - **WS-59c** (`8fb929c8`): `search mode=exact|regex`. The two modes read the working
   tree's bytes through the existing pread primitive and match them against the query,
@@ -470,6 +489,18 @@ subjects differ.
   command client `xmustard-cursor` posts to it, failing open: a stopped daemon, an
   unreadable event or a repository outside the token's workspaces costs an unreduced
   tool result and never the user's tool call.
+- WS-21B (pull request #53): hardening for `why_failed` command mode. The environment
+  scrub has one owner in the Rust core (`rust-core/src/childenv.rs`) for every `run-*`
+  subcommand, an allowed command is audited before it runs (a failed audit refuses it
+  with 503), and `docs/SECURITY.md` states the enforced policy (no sandbox; the closed
+  table narrows a command). See the WS-21B plan record.
+- WS-59f (branch `fix/w2-ws59`): `impact op=rename|delete`, read-only refactor plans. A rename returns the
+  `{path, range, old, new}` edits it would make, one per place the name occurs (an import
+  line and a re-export included), each with its provenance and a snippet; a delete
+  returns whether removing the symbol is safe and the references that block it, and is
+  never safe when the index does not declare the symbol. A plan is labelled `unsafe`
+  when its rows are not all bound edges, which today a rename's never are, because the
+  index binds no reference to its declaration. xMustard never applies an edit.
 
 **On workstream branches, not yet merged**
 
@@ -479,9 +510,6 @@ subjects differ.
 
 **Planned**
 
-- WS-21B: hardening for `why_failed` command mode.
-- A large-result fixture for the Pi adapter e2e (WS-24 follow-up; WS-41 removed the
-  `run --` dependency, the fixture itself is still missing).
 - Wave 3, including WS-50 (the parity evaluation suite and final parity-scale gate).
 
 ## Check it yourself

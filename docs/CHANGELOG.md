@@ -10,6 +10,35 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Operator-configurable hook matchers (WS-N16). `XMUSTARD_HOOK_MATCHERS` takes a JSON
+  array of `{"client","event","matcher"}` objects, compiled at startup into an
+  immutable set (`api-go/internal/hooks/matcher.go`); the syntax is Codex's own
+  (empty or `*` matches every call, a `|`-joined list of tool names is exact, anything
+  else is a Go RE2 regexp). An invalid pattern refuses startup instead of matching
+  every call; a call the matcher declines answers empty, so the client keeps its native
+  output. Unset means every event acts on every call as before, and the built-in
+  client matchers are unchanged.
+- The Rust workspace lint and dependency policy (WS-N28, OQ-N28). `rust-core/Cargo.toml`
+  sets `[workspace.lints.clippy]` `exhaustive_enums` and `exhaustive_structs` to `warn`,
+  so a public enum or struct that is exhaustive warns when a variant or field is added,
+  and `#[non_exhaustive]` is the opt-out for types expected to grow. The pair stays at
+  `warn`, not `deny`: the existing tree reports 64 enum and 238 struct warnings, and
+  `cargo clippy` must keep passing. `rust-core/DEPENDENCY_POLICY.md` states the
+  necessity, transitive footprint, optionality/feature-gating, maintenance and
+  security criteria a new dependency is reviewed against — a written rationale on the
+  dependency's manifest line, not an automatic compile rejection — with the measured
+  RSS and 50–100 MB process-tree lines as the budget a heavy dependency is held to.
+  No runtime or wire change; `rust-core/tests/lint_policy.rs` proves both warnings
+  fire on a fixture and stay quiet on `#[non_exhaustive]` types.
+- The freshness envelope's versioned commit vocabulary (WS-N2, OQ-N2). `search`,
+  `explain`, `impact` and `ground` carry `status_v2` beside `status` in every
+  `freshness` block. `status` keeps its four words (`current`, `behind`, `diverged`,
+  `unknown`) and folds the rollback case into `diverged`; `status_v2` adds `regressed`,
+  which means the indexed commit is ahead of HEAD and HEAD is one of its ancestors (the
+  branch moved back past the index). One `git rev-list --left-right --count` classifies
+  every relation, and the relation is still cached per indexed commit and invalidated
+  by a Git state change (a reset included). `xmustard://docs/tools` documents both
+  fields. Additive: an exhaustive client of `status` sees no new value.
 - The Cursor adapter (WS-40c, PAR-ADP-10, PAR-HAR-12). The daemon answers Cursor's
   four events — `sessionStart`, `preToolUse`, `postToolUse` and `preCompact` — in
   Cursor's own schema on `/api/hooks/cursor/<event>`, one gate row each. The command
@@ -103,6 +132,24 @@ review are listed in [Status](STATUS.md#in-progress).
   printed the generic `mcpServers` entry.
 
 ### Changed
+- The stdio relay (`xmustard-relay`) bounds every read from the daemon with
+  `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s) and every answer body with
+  `XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB, the Go shim's response cap); an
+  answer past either bound is a JSON-RPC error naming it rather than a hung client or a
+  silently truncated reply. It validates the bearer token, the workspace pin and any
+  session id the endpoint returns as header values before they can reach a request, so
+  a value with a line break refuses startup instead of being pasted in. The Pi extension
+  now reads `XMUSTARD_API_TOKEN`, the name every client reads, and keeps
+  `XMUSTARD_TOKEN` as a fallback.
+- The read freshness envelope compares every result path, not just the first 50
+  (grounding-map follow-up, 2026-12-07). `dirty_paths_touching_result` used to be
+  built from a 50-path prefix, so a dependency or scored candidate past it could shape
+  `index flows` (and any envelope-carrying read) and never be reported as changed; an
+  edit to it left the answer claiming `current`. The list is still bounded at 50
+  names, and the envelope now reports `dirty_paths_checked`, `dirty_paths_omitted` and
+  `dirty_paths_complete` so a shortened list is never read as the whole dirty set.
+  `dirty_paths_truncated` keeps its meaning and agrees with `complete`. Callers that
+  only read `dirty_paths_touching_result` are unchanged.
 - Budget gate v2 gates summed PSS of the xMustard-owned tree, owner decision G5.10
   (2026-10-23). It used to gate summed ps-RSS, which counts a page that N processes
   share N times. On a THP-always `ubuntu-latest` runner, one v1-workload run read
@@ -138,6 +185,21 @@ review are listed in [Status](STATUS.md#in-progress).
   such user could replace `index.db` even though the files in it are owner-only. Read
   and execute bits are still left as the operator chose them; only the group- and
   other-write bits (WS-FIX-11).
+
+### Fixed
+- Governance writes record the caller. `PUT .../policy` wrote no audit actor and
+  `PUT .../security/findings/{id}/disposition` took the actor from the request body's
+  `reviewer`, so a disposition event could name anyone. Both now record the
+  authenticated principal (`actorOf`), and the disposition's `reviewer` and
+  `risk_accepted_by` stay on the record as the analyst's notes, never as the event's
+  actor. The policy and disposition stores also take the package's `lockStore` now, so
+  two concurrent writes can no longer lose one another.
+- The run policy's `required_verification_profile_ids` is documented as recorded, not
+  enforced. Its comment claimed "must pass before complete" while no completion, review
+  or merge path read it. It is now described accurately (recorded and reported by the
+  workspace dashboard, not enforced) in the code, `docs/SECURITY.md` and
+  `docs/PLANNED_FEATURES.md`. Enforcement would need a written rule no plan or docs
+  section carries; the per-entry `verify` quorum is a separate, enforced rule.
 
 ### Fixed
 - `ground` degrades a failed index section instead of failing the whole call. A core or
@@ -266,6 +328,11 @@ measurements, upgrade steps and known limits:
   v0.1.0 after d771ea0 shipped `xmustard-hook` in the release archive and in
   `make build`/`make install`, and after 853e21f moved the formula to v0.1.1.
   Corrected the facts; no behavior changed.
+- The Pi adapter e2e claim ("9 of its 18 tests") was true at the v0.1.1 cut and is
+  stale since `9ea53650` (2026-10-24), which replaced the fixture; the suite passes
+  21 of 21. STATUS, FEATURES, `README.md`, `integrations/pi/README.md` and the parity
+  plan now say so (2026-12-06). The plan's WS-24 record also now carries the owner's
+  2026-12-06 ratification of the capture `target` contract.
 
 ## [0.1.0] - 2026-09-28
 

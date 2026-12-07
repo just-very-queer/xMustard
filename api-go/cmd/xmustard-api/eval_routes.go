@@ -9,10 +9,10 @@ import (
 	"xmustard/api-go/internal/workspaceops"
 )
 
-func registerEvalRoutes(mux routeRegistrar, dataDir string) {
+func registerEvalRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /api/workspaces/{workspace_id}/eval-scenarios", func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
-		result, err := workspaceops.ListEvalScenarios(dataDir, workspaceID, r.URL.Query().Get("issue_id"))
+		result, err := workspaceops.ListEvalScenarios(dataDirOf(r), workspaceID, r.URL.Query().Get("issue_id"))
 		if writeMissingResourceOrError(w, err, "Workspace not found") {
 			return
 		}
@@ -25,7 +25,7 @@ func registerEvalRoutes(mux routeRegistrar, dataDir string) {
 		if !decodeJSONBody(w, r, &request) {
 			return
 		}
-		result, err := workspaceops.SaveEvalScenario(dataDir, workspaceID, request)
+		result, err := workspaceops.SaveEvalScenario(dataDirOf(r), workspaceID, request)
 		if writeMissingResourceOrError(w, err, "Missing resource") {
 			return
 		}
@@ -35,7 +35,7 @@ func registerEvalRoutes(mux routeRegistrar, dataDir string) {
 	mux.HandleFunc("DELETE /api/workspaces/{workspace_id}/eval-scenarios/{scenario_id}", func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
 		scenarioID := r.PathValue("scenario_id")
-		err := workspaceops.DeleteEvalScenario(dataDir, workspaceID, scenarioID)
+		err := workspaceops.DeleteEvalScenario(dataDirOf(r), workspaceID, scenarioID)
 		if writeMissingResourceOrError(w, err, "Eval scenario not found") {
 			return
 		}
@@ -47,7 +47,7 @@ func registerEvalRoutes(mux routeRegistrar, dataDir string) {
 
 	mux.HandleFunc("GET /api/workspaces/{workspace_id}/eval-report", func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
-		result, err := workspaceops.GetEvalReport(dataDir, workspaceID, r.URL.Query().Get("scenario_id"))
+		result, err := workspaceops.GetEvalReport(dataDirOf(r), workspaceID, r.URL.Query().Get("scenario_id"))
 		if writeMissingResourceOrError(w, err, "Missing resource") {
 			return
 		}
@@ -64,7 +64,7 @@ func registerEvalRoutes(mux routeRegistrar, dataDir string) {
 		// the fresh runs are started for the caller, so each prompt carries only
 		// shared context this principal could recall
 		request.Caller = callerOf(r).ID
-		result, err := workspaceops.ReplayEvalScenarios(dataDir, workspaceID, issueID, request)
+		result, err := workspaceops.ReplayEvalScenarios(dataDirOf(r), workspaceID, issueID, request)
 		if writeMissingResourceOrError(w, err, "Missing resource") {
 			return
 		}
