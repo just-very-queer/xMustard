@@ -409,6 +409,12 @@ if [ "$1" = "run" ]; then
       echo '{"type":"message","text":"Done long run"}'
       exit 0
       ;;
+    *"slow retry"*)
+      echo '{"type":"message","text":"Starting slow run"}'
+      sleep 2
+      echo '{"type":"message","text":"Done slow run"}'
+      exit 0
+      ;;
     *)
       echo '{"type":"message","text":"Updated src/app.py"}'
       echo '{"type":"tool_use"}'

@@ -52,6 +52,11 @@ func TestMaterializePathSymbolsToPostgresUsesRustRows(t *testing.T) {
 	if !containsSubstring(fakeConn.execSQL, "insert into xmustard.symbols") || !containsSubstring(fakeConn.execSQL, "insert into xmustard.file_symbol_summaries") {
 		t.Fatalf("expected symbol and summary writes, got %#v", fakeConn.execSQL)
 	}
+	// The delete+insert+summary must be one transaction, so a half-deleted path never
+	// appears: exactly one BEGIN and one COMMIT on the connection.
+	if fakeConn.began != 1 || fakeConn.committed != 1 {
+		t.Fatalf("expected one transaction around the path materialization, got began=%d committed=%d rolledBack=%d", fakeConn.began, fakeConn.committed, fakeConn.rolledBack)
+	}
 	activityPath := filepath.Join(dataDir, "workspaces", workspaceID, "activity.jsonl")
 	activityContent, err := os.ReadFile(activityPath)
 	if err != nil {
@@ -116,6 +121,12 @@ type fakeSemanticConn struct {
 	querySQL  []string
 	execSQL   []string
 	execArgs  [][]any
+	// began/committed/rolledBack count the transactions runSemanticTransaction opens on
+	// this connection, so a test can prove a materialization took the transaction path.
+	began      int
+	committed  int
+	rolledBack int
+	commitErr  error
 }
 
 func (f *fakeSemanticConn) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -138,6 +149,38 @@ func (f *fakeSemanticConn) QueryRow(_ context.Context, sql string, _ ...any) pgx
 }
 
 func (f *fakeSemanticConn) Close(context.Context) error {
+	return nil
+}
+
+// Begin makes the fake a semanticTxRunner, so runSemanticTransaction records BEGIN /
+// COMMIT / ROLLBACK against it instead of running fn directly.
+func (f *fakeSemanticConn) Begin(context.Context) (semanticMaterializationTx, error) {
+	f.began++
+	return fakeSemanticTx{conn: f}, nil
+}
+
+type fakeSemanticTx struct{ conn *fakeSemanticConn }
+
+func (t fakeSemanticTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return t.conn.Exec(ctx, sql, args...)
+}
+
+func (t fakeSemanticTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return t.conn.QueryRow(ctx, sql, args...)
+}
+
+func (t fakeSemanticTx) Close(context.Context) error { return nil }
+
+func (t fakeSemanticTx) Commit(context.Context) error {
+	if t.conn.commitErr != nil {
+		return t.conn.commitErr
+	}
+	t.conn.committed++
+	return nil
+}
+
+func (t fakeSemanticTx) Rollback(context.Context) error {
+	t.conn.rolledBack++
 	return nil
 }
 

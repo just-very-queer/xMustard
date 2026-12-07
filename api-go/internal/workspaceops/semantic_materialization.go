@@ -153,6 +153,91 @@ var connectSemanticPostgres = func(ctx context.Context, dsn string) (semanticMat
 	return pgx.Connect(ctx, dsn)
 }
 
+// semanticTxRunner is the transaction seam for multi-statement materializations. pgx
+// transactions expose Exec and QueryRow with the same signatures as the connection, so
+// a materializer written against semanticMaterializationConn runs unchanged inside one.
+// The seam is behind an interface so a test can hand a recorder its own transaction.
+type semanticTxRunner interface {
+	Begin(context.Context) (semanticMaterializationTx, error)
+}
+
+type semanticMaterializationTx interface {
+	semanticMaterializationConn
+	Commit(context.Context) error
+	Rollback(context.Context) error
+}
+
+type pgxSemanticTx struct{ pgx.Tx }
+
+func (t pgxSemanticTx) Close(context.Context) error { return nil }
+
+// semanticTxRunnerFor returns the transaction runner a connection offers. A *pgx.Conn
+// (the production connection) begins a real transaction; anything else is wrapped in a
+// single-statement runner that runs fn directly (tests use fakes that hold no BEGIN).
+func semanticTxRunnerFor(connection semanticMaterializationConn) semanticTxRunner {
+	if runner, ok := connection.(semanticTxRunner); ok {
+		return runner
+	}
+	if conn, ok := connection.(*pgx.Conn); ok {
+		return pgxConnTxRunner{conn: conn}
+	}
+	return directSemanticRunner{connection: connection}
+}
+
+type pgxConnTxRunner struct{ conn *pgx.Conn }
+
+func (r pgxConnTxRunner) Begin(ctx context.Context) (semanticMaterializationTx, error) {
+	tx, err := r.conn.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return pgxSemanticTx{Tx: tx}, nil
+}
+
+// directSemanticRunner runs a materialization without a surrounding transaction. It is
+// what a fake connection (or any non-pgx connection) gets; production connections are
+// *pgx.Conn and always take the transaction path above.
+type directSemanticRunner struct{ connection semanticMaterializationConn }
+
+func (r directSemanticRunner) Begin(context.Context) (semanticMaterializationTx, error) {
+	return directSemanticTx{connection: r.connection}, nil
+}
+
+type directSemanticTx struct{ connection semanticMaterializationConn }
+
+func (t directSemanticTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return t.connection.Exec(ctx, sql, args...)
+}
+
+func (t directSemanticTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return t.connection.QueryRow(ctx, sql, args...)
+}
+
+func (t directSemanticTx) Close(context.Context) error    { return nil }
+func (t directSemanticTx) Commit(context.Context) error   { return nil }
+func (t directSemanticTx) Rollback(context.Context) error { return nil }
+
+// runSemanticTransaction runs fn against one connection inside a transaction: BEGIN,
+// fn, COMMIT; any error rolls the whole thing back so a half-written materialization
+// (symbols deleted, summaries not yet written; a run row without its rows) never
+// becomes visible. The connection is closed by the caller.
+func runSemanticTransaction(ctx context.Context, connection semanticMaterializationConn, fn func(semanticMaterializationConn) error) error {
+	runner := semanticTxRunnerFor(connection)
+	tx, err := runner.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin semantic transaction: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		_ = tx.Rollback(ctx)
+		return fmt.Errorf("commit semantic transaction: %w", err)
+	}
+	return nil
+}
+
 func SearchSemanticPattern(dataDir string, workspaceID string, pattern string, language string, pathGlob string, limit int) (*SemanticPatternQueryResult, error) {
 	return SearchSemanticPatternCtx(context.Background(), dataDir, workspaceID, pattern, language, pathGlob, limit)
 }
@@ -466,60 +551,72 @@ func applyPathSymbolMaterialization(
 		return nil, fmt.Errorf("connect Postgres: %w", err)
 	}
 	defer connection.Close(context.Background())
-	if err := upsertSemanticWorkspace(ctx, connection, schema, workspaceID, workspaceName, workspaceRoot); err != nil {
-		return nil, err
-	}
-	fileID, err := upsertSemanticFile(ctx, connection, schema, workspaceID, workspaceRoot, relativePath, fileSummaryRow.Language, "source")
-	if err != nil {
-		return nil, err
-	}
-	if _, err := connection.Exec(ctx, fmt.Sprintf("delete from %s.symbols where workspace_id = $1 and path = $2", schema), workspaceID, relativePath); err != nil {
-		return nil, fmt.Errorf("delete existing semantic symbols: %w", err)
-	}
+	// One path's materialization is delete + insert of its symbols plus the summary
+	// upsert. Run it in one transaction: an error partway cannot leave a path with its
+	// old symbols deleted and its new ones missing, or a summary pointing past the
+	// symbols it was written beside.
 	insertedSymbols := 0
-	for _, row := range symbolRows {
-		if _, err := connection.Exec(
+	err = runSemanticTransaction(ctx, connection, func(tx semanticMaterializationConn) error {
+		if err := upsertSemanticWorkspace(ctx, tx, schema, workspaceID, workspaceName, workspaceRoot); err != nil {
+			return err
+		}
+		fileID, err := upsertSemanticFile(ctx, tx, schema, workspaceID, workspaceRoot, relativePath, fileSummaryRow.Language, "source")
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, fmt.Sprintf("delete from %s.symbols where workspace_id = $1 and path = $2", schema), workspaceID, relativePath); err != nil {
+			return fmt.Errorf("delete existing semantic symbols: %w", err)
+		}
+		inserted := 0
+		for _, row := range symbolRows {
+			if _, err := tx.Exec(
+				ctx,
+				fmt.Sprintf(
+					"insert into %s.symbols (workspace_id, file_id, path, symbol, kind, language, line_start, line_end, enclosing_scope, signature_text, symbol_text) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+					schema,
+				),
+				row.WorkspaceID,
+				fileID,
+				row.Path,
+				row.Symbol,
+				row.Kind,
+				row.Language,
+				row.LineStart,
+				row.LineEnd,
+				row.EnclosingScope,
+				row.SignatureText,
+				row.SymbolText,
+			); err != nil {
+				return fmt.Errorf("insert semantic symbol row: %w", err)
+			}
+			inserted++
+		}
+		summaryJSON, err := json.Marshal(fileSummaryRow.SummaryJSON)
+		if err != nil {
+			return fmt.Errorf("encode file summary row: %w", err)
+		}
+		if _, err := tx.Exec(
 			ctx,
 			fmt.Sprintf(
-				"insert into %s.symbols (workspace_id, file_id, path, symbol, kind, language, line_start, line_end, enclosing_scope, signature_text, symbol_text) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+				"insert into %s.file_symbol_summaries (workspace_id, file_id, path, language, parser_language, symbol_source, symbol_count, summary_json) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) on conflict (workspace_id, path) do update set file_id = excluded.file_id, language = excluded.language, parser_language = excluded.parser_language, symbol_source = excluded.symbol_source, symbol_count = excluded.symbol_count, summary_json = excluded.summary_json, indexed_at = now()",
 				schema,
 			),
-			row.WorkspaceID,
+			workspaceID,
 			fileID,
-			row.Path,
-			row.Symbol,
-			row.Kind,
-			row.Language,
-			row.LineStart,
-			row.LineEnd,
-			row.EnclosingScope,
-			row.SignatureText,
-			row.SymbolText,
+			relativePath,
+			fileSummaryRow.Language,
+			fileSummaryRow.ParserLanguage,
+			fileSummaryRow.SymbolSource,
+			fileSummaryRow.SymbolCount,
+			string(summaryJSON),
 		); err != nil {
-			return nil, fmt.Errorf("insert semantic symbol row: %w", err)
+			return fmt.Errorf("upsert file symbol summary row: %w", err)
 		}
-		insertedSymbols++
-	}
-	summaryJSON, err := json.Marshal(fileSummaryRow.SummaryJSON)
+		insertedSymbols = inserted
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("encode file summary row: %w", err)
-	}
-	if _, err := connection.Exec(
-		ctx,
-		fmt.Sprintf(
-			"insert into %s.file_symbol_summaries (workspace_id, file_id, path, language, parser_language, symbol_source, symbol_count, summary_json) values ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) on conflict (workspace_id, path) do update set file_id = excluded.file_id, language = excluded.language, parser_language = excluded.parser_language, symbol_source = excluded.symbol_source, symbol_count = excluded.symbol_count, summary_json = excluded.summary_json, indexed_at = now()",
-			schema,
-		),
-		workspaceID,
-		fileID,
-		relativePath,
-		fileSummaryRow.Language,
-		fileSummaryRow.ParserLanguage,
-		fileSummaryRow.SymbolSource,
-		fileSummaryRow.SymbolCount,
-		string(summaryJSON),
-	); err != nil {
-		return nil, fmt.Errorf("upsert file symbol summary row: %w", err)
+		return nil, err
 	}
 	return &PostgresSemanticMaterializationResult{
 		Applied:           true,

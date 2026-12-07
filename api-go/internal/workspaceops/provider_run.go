@@ -167,19 +167,28 @@ func executeProviderRun(dataDir string, run *runRecord, chosenProvider, chosenMo
 	)
 }
 
-// retryProviderRun starts a fresh provider execution of a finished provider run's
-// prompt. It mirrors the CLI retry contract — a new queued record, an activity entry,
-// then execution — but through the provider path, because the runtime is not a CLI
-// one. A "route" runtime re-routes on the prompt, exactly as the original run did.
-func retryProviderRun(dataDir, workspaceID string, original *runRecord, provider string) (*runRecord, error) {
+// providerRetryStart is what RetryRun needs, after the origin's lock is released, to
+// start a provider retry whose record newProviderRetry already saved.
+type providerRetryStart struct {
+	origin   runRecord
+	provider string
+	model    string
+}
+
+// newProviderRetry builds and saves the queued record of a fresh provider execution of
+// a finished provider run's prompt, with RetryOf naming the origin. RetryRun calls it
+// under the origin's lock, so a concurrent retry sees the record; nothing here calls a
+// model. It returns the provider and model the retry will use (routed again when the
+// origin named no provider).
+func newProviderRetry(dataDir, workspaceID string, original *runRecord, provider string) (runRecord, string, string, error) {
 	model := original.Model
 	if provider == "" {
 		route, err := RouteModel(dataDir, RouteRequest{Prompt: original.Prompt})
 		if err != nil {
-			return nil, err
+			return runRecord{}, "", "", err
 		}
 		if route.Provider == "" {
-			return nil, fmt.Errorf("no provider available to route this run")
+			return runRecord{}, "", "", fmt.Errorf("no provider available to route this run")
 		}
 		provider, model = route.Provider, route.Model
 	}
@@ -190,11 +199,21 @@ func retryProviderRun(dataDir, workspaceID string, original *runRecord, provider
 	retried.RunbookID = original.RunbookID
 	retried.Worktree = original.Worktree
 	retried.GuidancePaths = append([]string{}, original.GuidancePaths...)
+	originRunID := original.RunID
+	retried.RetryOf = &originRunID
 	if err := saveRunRecord(dataDir, retried); err != nil {
-		return nil, err
+		return runRecord{}, "", "", err
 	}
+	return retried, provider, model, nil
+}
+
+// startProviderRetry records the retry's activity and runs it to its terminal status.
+// It runs outside the origin's lock: the model call can take a while, and
+// executeProviderRun locks only the new run.
+func startProviderRetry(dataDir string, original runRecord, retried *runRecord, provider, model string) {
+	runtimeLabel := "provider:" + provider
 	_ = appendRunActivityWithActor(
-		dataDir, workspaceID, retried.IssueID, retried.RunID, "run.retried",
+		dataDir, retried.WorkspaceID, retried.IssueID, retried.RunID, "run.retried",
 		fmt.Sprintf("Retried %s run for %s", original.Runtime, original.IssueID),
 		activityActor{
 			Kind:    "agent",
@@ -206,6 +225,5 @@ func retryProviderRun(dataDir, workspaceID string, original *runRecord, provider
 		},
 		map[string]any{"previous_run_id": original.RunID, "runtime": runtimeLabel, "model": model},
 	)
-	executeProviderRun(dataDir, &retried, provider, model, original.Prompt)
-	return &retried, nil
+	executeProviderRun(dataDir, retried, provider, model, original.Prompt)
 }

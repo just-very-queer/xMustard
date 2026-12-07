@@ -681,6 +681,19 @@ flagged stale when the file changed. The walk now tracks whether it opened a
 component (`TestConfinedReadOfEveryDepth`;
 [Architecture](ARCHITECTURE.md#fixed-since-v010)).
 
+The diagnostics run route (`POST .../diagnostics/run`, platform and proposer) is
+confined the same way. `input_path` is a caller-supplied workspace-relative path and
+goes through `ConfineWorkspacePath`: an absolute path, a `..` escape, or a symlink
+that leaves the root is refused and becomes a plan blocker, and the stat requires a
+regular file, so the route cannot be used to read an arbitrary host file. The
+confined file is then re-read through the symlink-refusing fd walk
+(`openWorkspaceFileBeneath`) into a private temp copy that the normalizer reads, so
+the check and the read cannot disagree: a symlink at any component is refused, and a
+swap after the check cannot redirect what is read. The authority is a Go-side option
+(`workspaceops.DiagnosticsOptions`), never a request field, so the HTTP caller cannot
+promote itself; only the local operator CLI (`xmustard-ops diagnostics run
+--input-path`) sets it to read its own filesystem directly.
+
 ## Commands why_failed runs (WS-21)
 
 **Command mode is off by default.** `why_failed` with `command` (`POST

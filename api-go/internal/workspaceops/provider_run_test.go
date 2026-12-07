@@ -139,6 +139,42 @@ func TestAFinishedProviderRunCanBeRetried(t *testing.T) {
 	}
 }
 
+// A provider retry is claimed under the origin's lock like a CLI retry: its record
+// names the origin in RetryOf, and while a retry of the origin is still in flight a
+// second retry is refused instead of starting another model call.
+func TestAProviderRetryIsClaimedUnderTheOriginsLock(t *testing.T) {
+	ws := "wsProv"
+	dir, _ := writeProviderFixture(t, ws)
+	run, err := StartProviderRun(dir, ws, "local", "qwen2.5-coder", "refactor the auth handler")
+	if err != nil {
+		t.Fatalf("StartProviderRun: %v", err)
+	}
+
+	retried, err := RetryRun(dir, ws, run.RunID)
+	if err != nil {
+		t.Fatalf("RetryRun: %v", err)
+	}
+	stored, err := ReadRun(dir, ws, retried.RunID)
+	if err != nil {
+		t.Fatalf("ReadRun: %v", err)
+	}
+	if stored.RetryOf == nil || *stored.RetryOf != run.RunID {
+		t.Fatalf("provider retry's RetryOf = %v, want %s", stored.RetryOf, run.RunID)
+	}
+
+	// A retry still in flight (its model call not yet finished) blocks the next one.
+	inFlight := *stored
+	inFlight.RunID = "run_inflight0001"
+	inFlight.Status = "queued"
+	inFlight.CompletedAt = nil
+	if err := saveRunRecord(dir, inFlight); err != nil {
+		t.Fatalf("save in-flight retry: %v", err)
+	}
+	if _, err := RetryRun(dir, ws, run.RunID); err == nil || !strings.Contains(err.Error(), "already has a retry in flight") {
+		t.Fatalf("a second provider retry while one is in flight: err = %v, want the in-flight refusal", err)
+	}
+}
+
 // A finished provider run can be reviewed like any finished run.
 func TestAFinishedProviderRunCanBeReviewed(t *testing.T) {
 	ws := "wsProv"
