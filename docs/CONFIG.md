@@ -84,7 +84,7 @@ These never come from `xmustard.toml`. The file loader refuses each of them wher
 | `standing_memory` | `XMUSTARD_MCP_STANDING_MEMORY` | `true` | — |
 | `trusted_run_key_principals` | `XMUSTARD_MEMORY_TRUSTED_RUN_KEY_PRINCIPALS` (comma-separated) | `[]` — trust nobody (WS-29b) | `trusted_run_key_principals` |
 
-The two reserved switches exist so the surface is named before their rows land: `semantic.enabled` is the WS-37 switch and ships off, and turning it on by default is G§5.12, an owner decision; `lsp.enabled` is the WS-45 pool switch. Until those rows merge, the overrides parse and change no behaviour. The `worker` default stays as it is today; whether it flips to default-on is G§5.9, an owner decision.
+The two reserved switches exist so the surface is named before their rows land: `semantic.enabled` is the WS-37 switch and ships off by the 2026-12-06 decision, and a later default-on flip remains a decision of its own that needs the retrieval gate's evidence; `lsp.enabled` is the WS-45 pool switch. Until those rows merge, the overrides parse and change no behaviour. The `worker` default stays as it is today; whether it flips to default-on is G§5.9, an owner decision.
 
 `trusted_run_key_principals` is the same setting `settings.json` holds (WS-29b). The goal row's "trusted run-key agents" switch is this environment variable and the `settings.json` key, both reported by `config check`. The default stays empty: with no principals configured anywhere, run-key scope assertions are refused. The effective value is the value from the highest-precedence source that sets it, never the union of sources — a union would silently re-add a principal an operator removed.
 
@@ -106,7 +106,7 @@ It changes nothing; it is a read-only validator and report. It runs against the 
 
 ## Boundaries (not decided here)
 
-- G§5.9 (worker default-on), G§5.11 (WS-21B isolation policy — the surface gains no isolation keys in v1), G§5.12 (semantic lane default-on), G§5.8 (thresholds and parity wording), G§5.13 (no third-party or hosted model keys). None of these is expressed as a config key here.
+- G§5.9 (worker default-on), G§5.11 (decided 2026-12-06: WS-21B's isolation policy is no sandbox and no isolation keys; the surface is unchanged), G§5.12 (semantic lane default-on), G§5.8 (thresholds and parity wording), G§5.13 (no third-party or hosted model keys). None of these is expressed as a config key here.
 - The surface adds no security guard and moves none: `secretpath`, `AdmitMemory`, the route-gate table, read-only mode and path confinement keep their guard shape and their refusal-path tests (§5.1 rule 7). A refused value stays refused; no key can turn a refusal into an acceptance, and no file can relax the exposure posture.
 - `.xmustard.yaml`/`.yml`/`.json` guidance files, `settings.json`'s admin API, `clientPolicies`, the route-gate table and `tools_list_budget.json` are unchanged by the code row, except that `config check` reads and reports them.
 - No existing environment variable is renamed, removed or reinterpreted. New variables follow `XMUSTARD_<SECTION>_<KEY>`, and each lands with a reader on a non-test path, a test, a documentation line and its WS-48 note (§6 A7).
