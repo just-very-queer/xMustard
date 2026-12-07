@@ -3172,18 +3172,23 @@ product source, no bound, no timeout, no retry, no dependency, no route or dispa
    carry no information. Areas are communities over resolved symbol edges, so a call from one
    subsystem into another really does cross one. (Corrected by WS-38c-b decision r3-8; the
    original text named the file-level layer and contradicted the code.)
-5. **Truncation stats**, reported in every answer and counted in the budget record, never
-   silently.
+5. **Truncation stats**, reported in every answer, never silently. The read path persists
+   nothing: PAR-SYM-09's "persisted" is met by the caller that stores the answer (38d/38e/38f),
+   not by `index flows`, which is read-only like `impact` (WS-38c-r4-5, decided 2026-12-06 and
+   recorded by goal §3.5j: the counters and the cap that hit are in the response, and no record
+   is written here).
 
 **Requirements.** PAR-SYM-09. Carried but not closed by this row: `impact`'s
 `affected_flows` and ground's orientation (38d, 38e) and the `xmustard://workspace/{id}/flows`
-resource (38f). PAR-SYM-08's symbol-granularity areas are named as the *intended* community
-layer; that is 38b's, and this row uses the file-level communities instead, below.
+resource (38f). PAR-SYM-08's symbol-granularity areas are the community layer this row
+classifies against; that is 38b's, and both are merged (38b as `79777848`, 38c as `ce6a810e`
+and its follow-ups).
 
 **Files.** `rust-core/src/index/flows.rs` (new), `rust-core/src/index/mod.rs` (the
-`index flows` dispatcher, the `--limit` and `--seed` flags, `USAGE`), `rust-core/src/index/reader.rs`
-(only the `resolved_files()` accessor, the same one WS-38b adds), `rust-core/tests/flows.rs`
-(new; `tests/areas_flows.rs` is 38b's and is not on this branch), this plan file.
+`index flows` dispatcher, its `--limit` flag and `USAGE`), `rust-core/src/index/reader.rs`
+(the `resolved_files()` accessor, the same one WS-38b adds, and `exported_by_symbol()`),
+`rust-core/tests/flows.rs` (new) and `rust-core/tests/flows_race.rs` (new, WS-38c-b's generation
+race; `tests/areas_flows.rs` is 38b's), this plan file.
 
 **Tests required.** Every one runs the real binary against a disposable Git repository.
 - Entry-point scoring: the ratio is computed as `calleeCount/(callerCount+1)`; a symbol with
@@ -3195,7 +3200,9 @@ layer; that is 38b's, and this row uses the file-level communities instead, belo
 - Dedup: two seeds with the same reachability set are one flow with two seeds listed.
 - Label: a shared name stem is the label; a set with no shared stem falls back to the seed's
   name, and the answer says which rule produced it.
-- Classification: a flow inside one file's community is `intra`; one crossing two is `cross`.
+- Classification: a flow whose steps and seed all sit in one symbol-level area is `intra`; one
+  crossing two is `cross` (the partition is 38b's areas, not the file-level communities;
+  WS-38c-b r3-8).
 - Truncation stats: a fixture over the depth, branching and step caps answers with
   `truncated=true` and non-zero `truncated_*` counts, and a small fixture answers
   `truncated=false` with every count 0.
@@ -3208,13 +3215,15 @@ the flows they reach, with the caps it applied and how many each bound stopped; 
 with no resolved CALLS answers zero flows rather than refusing; and every bound in
 `USAGE` is a constant in `flows.rs`, so §5.1 rule 10's "adding a subcommand is one table
 entry" holds. The read path is read-only like `impact`, so the row adds no writer, no schema
-migration and no `go-calls.txt` line (there is no Go caller; 38e/38f add the caller).
+migration and no `go-calls.txt` line (there is no Go caller; 38e/38f add the caller), and it
+persists nothing: PAR-SYM-09's persisted truncation stats are the calling row's, not this
+one's (WS-38c-r4-5, decided 2026-12-06).
 
-**Collision risk.** `rust-core/src/index/mod.rs` is also 38b's and WS-45a's file; 38b is
-parked and not merged, so this row's `mod.rs` diff was originally cut against a tree without
-`areas.rs`. Both subcommands are now merged and their flag arms sit side by side: `index
-areas` takes `--seed` and `index flows` takes `--limit`, and neither takes the other's.
-§1.7 rule 4 governs a future re-merge and plan-file conflicts keep both sections.
+**Collision risk.** `rust-core/src/index/mod.rs` is also 38b's and WS-45a's file; 38b was
+parked when this row's `mod.rs` diff was first cut against a tree without `areas.rs`, and
+merged later (`79777848`). Both subcommands are now merged and their flag arms sit side by
+side: `index areas` takes `--seed` and `index flows` takes `--limit`, and neither takes the
+other's. §1.7 rule 4 governs a future re-merge and plan-file conflicts keep both sections.
 
 **Implementation record (branch parity/ws-38c, 2026-10-04).**
 
@@ -3271,9 +3280,57 @@ areas` takes `--seed` and `index flows` takes `--limit`, and neither takes the o
   right in principle, but no fixture isolates it because such a seed either has no flow at all
   or shares an edge with the caller. Proposed owner: whichever row adds the caller-side check.
 
-**PARKED (2026-10-04).** Last sha `d988fa42` on `parity/ws-38c`, not merged. Round 4 is
-§4.6's cap for code and it ended with three majors open, so the row parks and no fifth round is
-opened.
+**MERGED (recorded 2026-12-07).** The code is on `main`, so the parking below is history and
+not the row's state: `ce6a810e` (the row's own commit) is on `main`'s first-parent chain, the
+WS-38c-b follow-ups `a9bd63be`, `42581361`, `c9c5a498` and `834783ed` are on it, and `93b9fbde`
+merged `parity/ap-fix-flows` (`6f35df70` and its three predecessors) into integration. The one
+piece that is not on `main` yet is `4a4eb95d`, which this worktree is based on: the
+freshness-envelope fix made after f7d495dd, and it is named where it is cited. What closed each
+open id, read from the tree rather than from the review record:
+
+- `WS-38c-r4-2` **fixed.** `MAX_RETAINED_STEPS` (200 × 50, neither published cap raised) is one
+  global cap on the retained steps across every seed's walk, reported as
+  `caps.max_retained_steps` and `truncation.dropped_retained`; a duplicate reachability set is
+  folded before the cap is charged. Tests:
+  `the_retained_step_set_is_bounded_by_one_published_global_cap` (`a9bd63be`),
+  `a_duplicate_reachability_set_is_folded_rather_than_charged_to_the_cap` (`834783ed`),
+  `a_single_walk_larger_than_the_retention_cap_keeps_its_seed_flow` (`60555f7f`),
+  and `retained_branching_walks_stay_under_the_process_tree_line` (`c9c5a498`), which measures
+  the child's own `wait4` `ru_maxrss` against the 95.4 MiB tree line. Fixtures reworked in
+  `8d97e010`, `db12ffc9` and `72a254df`; the measurement script `e1fa3f46` added was scratch
+  and is not at HEAD.
+- `WS-38c-r4-3` **fixed.** `exported_by_symbol` reads the flags through the snapshot's own text
+  connection inside one deferred read transaction that re-reads `meta.generation` and refuses on
+  a mismatch, so a build committing between the segment load and the flag read cannot mix
+  generations or shift the flags onto other symbols. Tests:
+  `a_store_generation_that_moved_past_the_segment_is_refused_rather_than_mixed` (`a9bd63be`) and
+  `exported_flag_row_mismatches_refuse_and_roll_back` (`36cd037f`) in `tests/flows.rs`, and
+  `real_build_between_segment_load_and_lazy_exported_read_is_refused` (`9617a3c3`) in
+  `tests/flows_race.rs`.
+- `WS-38c-r4-4` **fixed.** `candidate_paths` is every scored candidate's own file plus the
+  files of its callers and callees, collected before the 200-seed cut, so editing one of them
+  marks the answer stale; and the envelope now compares every result path, with
+  `dirty_paths_checked`/`_omitted`/`_complete` naming the bound on the NAMED list only
+  (`envelope.rs`). Tests: `an_unselected_callers_file_marks_the_answer_stale`
+  (`a9bd63be`, corrected by `834783ed` — the candidate's own file was missing),
+  `a_dependency_past_the_fiftieth_path_still_marks_the_answer_stale` and
+  `more_dirty_paths_than_the_named_bound_are_counted_and_mark_the_answer_incomplete`
+  (`4a4eb95d`, the freshness-envelope commit these worktree items are based on).
+- `WS-38c-r3-5` **fixed.** The seed's own area counts toward a flow's `communities`, so a seed
+  called from one area into a chain lying wholly inside another reads `cross`; the fixture is
+  `the_seeds_own_community_counts_toward_the_class`. Landed `a9bd63be`.
+- `WS-38c-r3-6` and `WS-38c-r3-8` **closed in the plan text** by `cbe7a7b8`, as deviations 1
+  and 2 above record.
+- `WS-38c-r4-5` **decided, and the row's text corrected here.** Goal §3.5j (2026-10-04) and the
+  owner's 2026-12-06 decision: the read path stays read-only. Truncation stats are reported in
+  the response — the counters and the cap each one hit — and persisted by nobody here; the
+  caller that stores the answer (38d, 38e, 38f) owns any persistence. Deliverable 5 and the
+  Acceptance paragraph above now say that, which is the `(b)` reading of the audit that raised
+  the id, not an implementation of persistence inside `index flows`.
+
+**PARKED (2026-10-04), superseded 2026-12-07.** The paragraph and bullets below are the row's
+own history at the round cap, kept for the §5.3 item 7 record. Round 4 is §4.6's cap for code
+and it ended with three majors open, so the row parked and no fifth round was opened.
 
 - **What works and is committed.** `f1f7ba2f` — the walk re-queues a symbol a shorter route
   reaches, so a symbol first listed nine hops out no longer loses the children the short route
@@ -3282,21 +3339,18 @@ opened.
   stopped. `47c8722c` — a re-queue past the cap no longer raises the reported depth above the
   cap printed beside it. `0c8012ff` — `USAGE` says which subcommand takes which flag.
   `d988fa42` — the two clippy warnings this branch added, so the count is back to the base's 6.
-- **Open ids.** `WS-38c-r4-2` (retained flow data is bounded by seeds × per-walk — reported by
-  three channels across three rounds and still unmeasured), `WS-38c-r4-3` (the exported flags can
-  come from a newer generation than the segment), `WS-38c-r4-5` (PAR-SYM-09 asks for persisted
-  truncation stats and this read-only path persists none — an owner question, since §5.1 rule 5
-  forbids touching the budget ledger). Minor and deferred: `WS-38c-r4-4`, `WS-38c-r3-5`,
-  `WS-38c-r3-6`, `WS-38c-r3-8`. All are written up with their evidence and a proposed owner in
-  `followups.md`.
-- **Next step.** Unpark by taking the two decidable items in order. `r4-5` first, because it is
-  an owner question and everything else waits on the answer: either `index flows` persists, or
-  persistence belongs to the caller and this row's Acceptance text is corrected. Then `r4-3`,
-  which is a snapshot-contract fix in `reader.rs` and touches no file another lane owns. `r4-2`
-  last and not by this row: it needs the `BUD` measurement, which belongs to WS-55, and until
-  that number exists neither a refactor nor a `MAX_FLOWS` change can be justified. Fix any of
-  them on a fresh branch off `feat/parity-v2` rather than reopening this one — it has spent its
-  four rounds, and the defects it carries are in code that is otherwise green.
+- **Open ids, as they stood on 2026-10-04 (all since closed; see MERGED above).**
+  `WS-38c-r4-2` (retained flow data was bounded by seeds × per-walk), `WS-38c-r4-3` (the
+  exported flags could come from a newer generation than the segment), `WS-38c-r4-5` (PAR-SYM-09
+  asks for persisted truncation stats and this read-only path persists none — an owner question,
+  since §5.1 rule 5 forbids touching the budget ledger). Minor and deferred at the time:
+  `WS-38c-r4-4`, `WS-38c-r3-5`, `WS-38c-r3-6`, `WS-38c-r3-8`. All were written up with their
+  evidence and a proposed owner in `followups.md`.
+- **Next step, as it stood on 2026-10-04.** Unpark by taking the two decidable items in order.
+  `r4-5` first, because it was an owner question and everything else waited on the answer:
+  either `index flows` persists, or persistence belongs to the caller and this row's text is
+  corrected — the caller owns it, so the text is corrected (see MERGED above). Then `r4-3` and
+  `r4-2`, both now implemented; `r4-2`'s `BUD` measurement still belongs to WS-55.
 
 ### WS-38c-b — `flows.rs` follow-on: the six open findings of WS-38c, decided
 

@@ -289,7 +289,10 @@ first-parent merge commit on `feat/parity-v2`.
   from each seed, with every bound published in the answer. Its freshness envelope
   compares every result path, not only the first 50, and reports `dirty_paths_checked`,
   `dirty_paths_omitted` and `dirty_paths_complete` so a dependency past the named list's
-  bound still marks the answer stale (grounding-map follow-up, 2026-12-07).
+  bound still marks the answer stale (grounding-map follow-up, 2026-12-07). PAR-SYM-09's
+  truncation stats are reported in the answer (the counters and the cap that hit), not
+  persisted here: the read path is read-only like `impact`, and a caller that stores the
+  answer owns any persistence (WS-38c-r4-5, decided 2026-12-06).
 - **WS-59c** (`8fb929c8`): `search mode=exact|regex`. The two modes read the working
   tree's bytes through the existing pread primitive and match them against the query,
   under three independent caps (reported lines, scanned bytes, elapsed time). The answer
