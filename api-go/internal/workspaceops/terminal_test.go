@@ -214,14 +214,16 @@ func TestTerminalShellDoesNotInheritDaemonSecrets(t *testing.T) {
 	t.Setenv("XMUSTARD_PG_DSN", dsn)
 
 	dataDir, workspaceID, session := newTerminalTestSession(t, 100, 28)
-	if err := WriteTerminal(workspaceID, session.TerminalID, "env; printf '__ENV_DONE__\\n'\n"); err != nil {
+	// The marker is assembled by printf, so the literal "__ENV_DONE__" appears only in
+	// output and never in the shell's echo of the typed command. Counting echoes is not
+	// reliable: readline may redraw a line that wraps at the terminal's width, echoing
+	// the command (and any literal marker in it) more than once before env runs.
+	if err := WriteTerminal(workspaceID, session.TerminalID, "env; printf '__ENV_%s__\\n' DONE\n"); err != nil {
 		t.Fatalf("write env: %v", err)
 	}
 	var offset int64
 	output, _ := waitForTerminal(t, dataDir, workspaceID, session.TerminalID, &offset, func(read *TerminalReadResult, content string) bool {
-		// the shell echoes the typed command, so the marker appears twice: once in
-		// the echo and once in env's own output that follows it
-		return strings.Count(content, "__ENV_DONE__") >= 2
+		return strings.Contains(content, "__ENV_DONE__")
 	})
 	for _, name := range []string{"XMUSTARD_AUTH_TOKENS", "XMUSTARD_PG_DSN"} {
 		if strings.Contains(output, name) {
