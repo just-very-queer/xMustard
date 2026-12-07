@@ -134,10 +134,32 @@ type PlanRejectRequest struct {
 	Reason string `json:"reason"`
 }
 
-// terminalRunStatuses are end states a run cannot transition out of.
+// runStatusCompleted is the canonical successful terminal status. The managed-run
+// finalize writes it, and a provider-backed run finishes with it too, so every reader
+// that decides whether a run is finished (cancel, retry, review, the review-ready
+// scan) agrees on one success value.
+const runStatusCompleted = "completed"
+
+// runStatusSucceededLegacy is the status provider runs persisted before they shared
+// runStatusCompleted. Records already on disk still carry it, so a run read maps it
+// onto runStatusCompleted (normalizeRunStatus), and a status that arrives without
+// passing through a run read is still recognised as terminal.
+const runStatusSucceededLegacy = "succeeded"
+
+// normalizeRunStatus maps a stored legacy successful status onto the canonical one, so
+// a provider run recorded before the fix reads as finished work everywhere a run record
+// is loaded (and is never reported as still running).
+func normalizeRunStatus(status string) string {
+	if strings.EqualFold(strings.TrimSpace(status), runStatusSucceededLegacy) {
+		return runStatusCompleted
+	}
+	return status
+}
+
+// isTerminalRunStatus reports end states a run cannot transition out of.
 func isTerminalRunStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "cancelled", "completed", "failed", "error", "interrupted":
+	case "cancelled", runStatusCompleted, runStatusSucceededLegacy, "failed", "error", "interrupted":
 		return true
 	}
 	return false
@@ -224,6 +246,12 @@ func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, err
 	snapshot, err := loadSnapshot(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
+	}
+	// A provider-backed run re-executes through the provider path: its runtime is not a
+	// CLI one, so buildRuntimeCommand would refuse it. The retry is a fresh record with
+	// the same prompt, finished with the canonical terminal status like the original.
+	if provider, ok := isProviderRuntime(run.Runtime); ok {
+		return retryProviderRun(dataDir, workspaceID, run, provider)
 	}
 	if err := validateRuntimeModel(dataDir, run.Runtime, run.Model); err != nil {
 		return nil, err
@@ -965,6 +993,15 @@ func runPlanningCommand(workspacePath string, timeout time.Duration, commandArgs
 	return runManagedCommandWithFallback(workspacePath, timeout, commandArgs)
 }
 
+// runManagedCommandWithFallback starts a planning or probe child through the Rust core's
+// run-managed-command, which is the only place a run-* child's environment is built
+// (rust-core/src/childenv.rs: the daemon's environment minus every XMUSTARD_* variable
+// and every credential-shaped value). There is no Go fallback that execs the child
+// directly: the daemon cannot serve without the core, and a direct exec would inherit the
+// daemon's whole environment, including its tokens, so it would be a path around the one
+// enforced policy this item ships. A core failure (a missing binary, a refused helper
+// slot, an oversized result, a decode error) is reported as the command's failure, never
+// retried past the scrub.
 func runManagedCommandWithFallback(workspacePath string, timeout time.Duration, commandArgs []string) *commandRunResult {
 	ctxTimeout := timeout + planningRustCoreBuffer
 	if ctxTimeout < timeout {
@@ -976,7 +1013,7 @@ func runManagedCommandWithFallback(workspacePath string, timeout time.Duration, 
 
 	result, err := runManagedCommand(ctx, workspacePath, durationSeconds(timeout), commandArgs)
 	if err != nil {
-		return runCommandWithTimeout(workspacePath, timeout, commandArgs)
+		return &commandRunResult{Err: fmt.Errorf("the bounded command runner failed; the command did not run: %w", err)}
 	}
 	return managedCommandResultToRunResult(result)
 }
@@ -986,33 +1023,6 @@ type commandRunResult struct {
 	ExitCode *int
 	TimedOut bool
 	Err      error
-}
-
-func runCommandWithTimeout(dir string, timeout time.Duration, commandArgs []string) *commandRunResult {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	command := exec.CommandContext(ctx, commandArgs[0], commandArgs[1:]...)
-	command.Dir = dir
-	output, err := command.CombinedOutput()
-	result := &commandRunResult{
-		Output:   strings.TrimSpace(string(output)),
-		TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded),
-		Err:      err,
-	}
-	if !result.TimedOut && command.ProcessState != nil {
-		exitCode := command.ProcessState.ExitCode()
-		result.ExitCode = &exitCode
-	}
-	if !result.TimedOut && result.ExitCode == nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			result.ExitCode = &exitCode
-		} else if err == nil {
-			exitCode := 0
-			result.ExitCode = &exitCode
-		}
-	}
-	return result
 }
 
 func managedCommandResultToRunResult(result *rustcore.ManagedCommandResult) *commandRunResult {

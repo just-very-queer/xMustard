@@ -190,7 +190,7 @@ func GetRunSessionInsight(dataDir string, workspaceID string, runID string) (*Ru
 			risks = append(risks, fmt.Sprintf("%d high-severity improvement suggestion(s) remain open.", highSeverity))
 			recommendations = append(recommendations, "Review the open high-severity improvement suggestions before treating the run as production-ready.")
 		}
-	} else if run.Status == "completed" {
+	} else if run.Status == runStatusCompleted {
 		recommendations = append(recommendations, "Generate a critique for completed runs so review feedback is preserved as an artifact.")
 	}
 
@@ -374,7 +374,7 @@ func GeneratePatchCritique(dataDir string, workspaceID string, runID string) (*P
 	if err != nil {
 		return nil, err
 	}
-	if run.Status != "completed" && run.Status != "failed" {
+	if run.Status != runStatusCompleted && run.Status != "failed" {
 		return nil, Invalid(fmt.Sprintf("cannot critique run in status %s", run.Status))
 	}
 	outputText := ""

@@ -39,7 +39,7 @@ var workspaceRoutes = []routeSpec{
 // deployment's allowlist admit, so a workspace-scoped token cannot enumerate other
 // tenants' repository roots.
 func listWorkspaces(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ListWorkspacesScoped(dataDir(), principalFromContext(r.Context()))
+	result, err := workspaceops.ListWorkspacesScoped(dataDirOf(r), principalFromContext(r.Context()))
 	if err != nil {
 		withStatus(http.StatusInternalServerError)(w, err)
 		return
@@ -63,7 +63,7 @@ func loadWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	dir := dataDir()
+	dir := dataDirOf(r)
 	result, err := workspaceops.LoadWorkspace(dir, request)
 	if !admitted.finish(w, r, request.RootPath, err) {
 		return
@@ -75,12 +75,12 @@ func loadWorkspace(w http.ResponseWriter, r *http.Request) {
 
 func listActivity(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	result, err := workspaceops.ListWorkspaceActivity(dataDir(), r.PathValue("workspace_id"), q.Get("issue_id"), q.Get("run_id"), queryInt(r, "limit", 100))
+	result, err := workspaceops.ListWorkspaceActivity(dataDirOf(r), r.PathValue("workspace_id"), q.Get("issue_id"), q.Get("run_id"), queryInt(r, "limit", 100))
 	reply(w, result, err, notFoundWorkspace)
 }
 
 func readActivityOverview(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ReadActivityOverview(dataDir(), r.PathValue("workspace_id"), queryInt(r, "limit", 200))
+	result, err := workspaceops.ReadActivityOverview(dataDirOf(r), r.PathValue("workspace_id"), queryInt(r, "limit", 200))
 	reply(w, result, err, notFoundWorkspace)
 }
 
@@ -89,7 +89,7 @@ func customizeGuidance(w http.ResponseWriter, r *http.Request) {
 		Kind string `json:"kind"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	result, err := workspaceops.BuildGuidanceCustomization(dataDir(), r.PathValue("workspace_id"), body.Kind)
+	result, err := workspaceops.BuildGuidanceCustomization(dataDirOf(r), r.PathValue("workspace_id"), body.Kind)
 	reply(w, result, err, respondError)
 }
 
@@ -102,6 +102,6 @@ func generateGuidanceStarter(w http.ResponseWriter, r *http.Request) {
 		respondError(w, workspaceops.Invalid("invalid JSON body"))
 		return
 	}
-	result, err := workspaceops.GenerateGuidanceStarter(dataDir(), r.PathValue("workspace_id"), body.TemplateID, body.Overwrite)
+	result, err := workspaceops.GenerateGuidanceStarter(dataDirOf(r), r.PathValue("workspace_id"), body.TemplateID, body.Overwrite)
 	reply(w, result, err, respondError)
 }

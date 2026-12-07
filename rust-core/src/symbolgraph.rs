@@ -1581,6 +1581,9 @@ fn build_graph(
 ) -> SymbolGraph {
     use crate::indexcache::{DirtyContent, source_identity};
 
+    // Retained-heap probe (WS-N17): inert outside a test. The body has several early
+    // returns, so the run is recorded on drop rather than at the single exit.
+    let _probe = crate::index::retained::RunScope::open();
     let (max_files, max_symbols) = graph_envelope(root);
     let listing = match id.layout.as_ref() {
         Some(layout) => ls_files_stage(root)
@@ -2076,6 +2079,13 @@ fn build_graph(
         // the stored snapshot carries this build's counters; hits replace them.
         work.elapsed_ms = started.elapsed().as_millis() as u64;
         graph.coverage.work = work.clone();
+        // Retained-heap probe (WS-N17): the per-file features were written to their
+        // cache above, so at this point only the graph itself is live; the probe records
+        // that the parsed trees are all gone (inert outside a test).
+        crate::index::retained::note_phase(crate::index::retained::Phase::Serialize);
+        crate::index::retained::note_checkpoint(
+            crate::index::retained::Checkpoint::BeforeGraphCacheStore,
+        );
         stored_temps += scope.store_graph(&id.key, &graph);
     }
     work.stale_temps_removed = stored_temps;

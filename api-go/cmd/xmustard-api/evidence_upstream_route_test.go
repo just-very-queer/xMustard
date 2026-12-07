@@ -24,6 +24,7 @@ func TestCaptureRouteUpstreamReference(t *testing.T) {
 	tok, _ := workspaceops.MintToken(f.dir, "alice", "agent")
 	root := t.TempDir()
 	t.Setenv("XMUSTARD_UPSTREAM_ROOTS", root)
+	f.reload(t) // read the root at load time, not per request
 	log := goTestLog(4000)
 	file := filepath.Join(root, "result.txt")
 	if err := os.WriteFile(file, []byte(log), 0o600); err != nil {
@@ -72,6 +73,7 @@ func TestCaptureRouteUpstreamReference(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("XMUSTARD_UPSTREAM_ROOTS", c.roots)
+			f.reload(t)
 			v := url.Values{}
 			for k, x := range q {
 				v[k] = x

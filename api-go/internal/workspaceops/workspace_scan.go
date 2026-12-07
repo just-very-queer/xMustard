@@ -720,7 +720,7 @@ func annotateReviewReady(issues []issueRecord, runs []runRecord, fixes []FixReco
 	}
 	pendingByIssue := map[string][]string{}
 	for _, run := range runs {
-		if run.IssueID == "workspace-query" || run.Status != "completed" {
+		if run.IssueID == "workspace-query" || run.Status != runStatusCompleted {
 			continue
 		}
 		if _, ok := fixedRunIDs[run.RunID]; ok {

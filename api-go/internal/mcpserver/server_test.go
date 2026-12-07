@@ -236,6 +236,11 @@ func goldenToolsListFor(profile SchemaProfile) []byte {
 // tools/list snapshot: annotations, outputSchema and closed input schemas for all nine
 // tools. Regenerate with XMUSTARD_UPDATE_GOLDEN=1 go test ./internal/mcpserver, then
 // update integrations/pi/src/tools.ts until its unit test passes.
+//
+// The two goldens are the latest-version slice of the generated published contract
+// (internal/mcpschema/testdata/tools_contract.json, WS-N29); this test is what pins
+// that slice byte-for-byte, and the mcpschema test pins the whole contract to the tool
+// table. A tool change must regenerate both.
 func TestToolsListSnapshot(t *testing.T) {
 	got := goldenToolsList()
 	if os.Getenv("XMUSTARD_UPDATE_GOLDEN") == "1" {

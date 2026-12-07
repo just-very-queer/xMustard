@@ -56,7 +56,7 @@ func TestImpactSchemaMirrorsWorkspaceopsAndToolbudget(t *testing.T) {
 		want []string
 	}{
 		{"relation_types", workspaceops.RelationTypes},
-		{"op", workspaceops.OccurrenceOps},
+		{"op", workspaceops.ImpactOps},
 		{"scope", workspaceops.ChangeScopes},
 	} {
 		arg, ok := impactTool.arg(tc.name)

@@ -30,7 +30,7 @@ This repository contains xMustard: shared, verified memory and repository intell
 
 ## Repository Structure
 
-- `api-go/`: Go module. `cmd/` holds `xmustard-api` (HTTP API, `/mcp` and the Claude Code hook routes), `xmustard-ops` (operator CLI, service setup, store backup), `xmustard-mcp` (older stdio shim), `xmustard-hook` (static hook client) and `xmustard-eval` (outcome executor). `internal/` holds `mcpserver`, `govstore` (SQLite governance store), `workspaceops`, `evidence`, `hooks`, `daemon`, `injection`, `redact`, `rustcore` (core bridge and worker supervisor), `budget`, `groundbudget`, `toolcompat`, `dedupe` (memory duplicate detection), `gitdiff` (the hardened Git diff policy), `anchor` (quoted-code placement for memory anchors and review findings) and `review` (review build tag only)
+- `api-go/`: Go module. `cmd/` holds `xmustard-api` (HTTP API, `/mcp` and the Claude Code hook routes), `xmustard-ops` (operator CLI, service setup, store backup), `xmustard-mcp` (older stdio shim), `xmustard-hook` (static hook client) and `xmustard-eval` (outcome executor). `internal/` holds `mcpserver`, `mcpschema` (the generated MCP tool contract and its drift check; regenerate with `go generate ./api-go/internal/mcpserver`), `govstore` (SQLite governance store), `workspaceops`, `evidence`, `hooks`, `daemon`, `injection`, `redact`, `rustcore` (core bridge and worker supervisor), `budget`, `groundbudget`, `toolcompat`, `dedupe` (memory duplicate detection), `gitdiff` (the hardened Git diff policy), `anchor` (quoted-code placement for memory anchors and review findings) and `review` (review build tag only)
 - `rust-core/`: Rust core — scanner, repo map, verification, diagnostics, lsp, goal runtime, the code index (`src/index/`: `index.db`, language packs, resolver, BM25 search), the resident worker (`serve.rs`) with its watcher (`src/index/watch.rs`), and the binaries `xmustard-core` and `xmustard-relay`
 - `integrations/pi/`: Pi extension, pinned to its runtime version
 - `integrations/claude-code/`: Claude Code plugin (hooks and MCP entry)
@@ -54,6 +54,7 @@ Backend work:
 
 `make check-backend` runs these checks:
 
+- `python3 scripts/test_check_peer_registry.py` and `python3 scripts/check-status-merges.py`
 - `cd api-go && go test ./...`
 - `cd api-go && go build ./...`
 - `cd api-go && go vet -tags review ...` and `go test -tags review -run 'Review|Merge' ...` on `cmd/xmustard-ops` and `internal/workspaceops` (the review build tag, off in the default build)

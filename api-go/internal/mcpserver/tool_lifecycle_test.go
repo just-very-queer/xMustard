@@ -16,6 +16,9 @@ func TestLifecycleArgumentsBuild(t *testing.T) {
 			`{"base_revision":3,"entry_id":"e1","new_string":"b","old_string":"a","op":"edit","reason":"moved"}`},
 		{rememberTool, map[string]string{"workspace_id": "w", "content": "c", "supersedes": "e1,e2", "expires": "2026-12-31"},
 			"/api/workspaces/w/context", `{"content":"c","expires":"2026-12-31","supersedes":["e1","e2"]}`},
+		// WS-28: valid_from reaches the request body only when set (PAR-PROV-02)
+		{rememberTool, map[string]string{"workspace_id": "w", "content": "c", "valid_from": "2026-01-01"},
+			"/api/workspaces/w/context", `{"content":"c","valid_from":"2026-01-01"}`},
 		{verifyTool, map[string]string{"workspace_id": "w", "entry_id": "e1", "outcome": "retract", "revision": "2"},
 			"/api/workspaces/w/context/e1/verify?approve=true", `{"outcome":"retract","revision":2}`},
 		// WS-19B provenance and evidence-bound votes

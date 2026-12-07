@@ -165,6 +165,26 @@ func notCorroborated(e *ContextEntry) bool {
 	return slices.ContainsFunc(e.Warnings, func(w string) bool { return strings.Contains(w, "was not corroborated") })
 }
 
+// A proposal that backdates its interval start (remember(valid_from)) must not be turned
+// into a corroboration: a corroboration records no start, so the requested one would be
+// dropped silently. The proposal is created instead, with the note naming why, and the
+// created entry carries the requested start.
+func TestValidFromBlocksCorroboration(t *testing.T) {
+	dir, ws := singleAgentDir(t), "wsValidFromDedupe"
+	// single-agent mode promotes on the author's word, so the served entry has a start
+	// and the restatement below is promoted too (the start lands on promotion)
+	served := propose(t, dir, ws, "author", "ports", portFact)
+	got := rememberAs(t, dir, ws, ContextActor{ID: "agent-b"}, portFact, func(r *RememberRequest) {
+		r.ValidFrom = "2026-01-01"
+	})
+	if got.Outcome != OutcomeCreated || got.ID == served.ID || dupIDs(got)[served.ID] != MatchExact || !notCorroborated(got) {
+		t.Fatalf("a backdated restatement was corroborated: %+v", got)
+	}
+	if !strings.HasPrefix(got.ValidFrom, "2026-01-01") {
+		t.Fatalf("the created entry did not take the requested start: %q", got.ValidFrom)
+	}
+}
+
 // Dedupe never launders quarantine: a write citing an untrusted capture is not a
 // corroboration of clean memory, and a clean restatement of quarantined memory leaves
 // it quarantined.

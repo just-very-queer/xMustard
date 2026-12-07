@@ -61,7 +61,7 @@ func holdForHuman(w http.ResponseWriter, r *http.Request, caller memoryCaller,
 		r.Header.Get(mcpserver.ApprovalDigestHeader) == c.Digest {
 		return &c, true
 	}
-	workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+	workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 		Action: "denied", Actor: caller.id(), Detail: "human approver's MCP write without the human's confirmation of digest " + c.Digest,
 		Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 	})
