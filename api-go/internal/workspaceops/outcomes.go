@@ -183,8 +183,11 @@ type RunOutcomeSummary struct {
 	Source string `json:"source"`
 	Status string `json:"status"`
 	Failed bool   `json:"failed"`
-	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status.
-	VerdictV2 string `json:"verdict_v2,omitempty"`
+	// VerdictV2 is the canonical run verdict (WS-N26), beside the legacy status. It is
+	// the bare verdict string (the why_failed response carries the full versioned
+	// object), and it is present on every row: a row written before the column existed
+	// reads back derived.
+	VerdictV2 string `json:"verdict_v2"`
 	// Infra failure classification, when one was recorded.
 	InfraReason string `json:"infra_reason,omitempty"`
 	InfraTier   string `json:"infra_tier,omitempty"`
@@ -215,8 +218,13 @@ func ListRunOutcomes(ctx context.Context, dataDir, workspaceID string, open bool
 	}
 	out := make([]RunOutcomeSummary, 0, len(recs))
 	for _, o := range recs {
+		// Every row carries a verdict: a row written before the column existed (or an
+		// unclassified one) is derived the same way why_failed derives it. The list's
+		// verdict_v2 is the bare verdict string; the why_failed response carries the
+		// full versioned object.
+		verdict := outcomeVerdict(o)
 		out = append(out, RunOutcomeSummary{ID: o.ID, Source: o.Source, Status: o.Status, Failed: o.Failed,
-			VerdictV2: o.VerdictV2, InfraReason: o.InfraReason, InfraTier: o.InfraTier,
+			VerdictV2: string(verdict.Verdict), InfraReason: verdictInfraReason(verdict), InfraTier: verdictInfraTier(verdict),
 			ExitCode: o.ExitCode, Command: o.Command, Tool: o.Tool, Principal: o.Principal, HeadSHA: o.HeadSHA,
 			RecordedAt: o.CreatedAt, ResolvedBy: o.ResolvedBy, ResolvedAt: o.ResolvedAt, OutputBytes: o.OutputBytes})
 	}

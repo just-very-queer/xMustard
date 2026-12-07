@@ -41,14 +41,30 @@ func verdictSignal(rec *RunRecord) runverdict.Signal {
 		s.TimedOut = rec.Client.TimedOut
 	}
 	// A step that failed without a usable process exit code: a harness error, an oracle
-	// that did not run, or a client error event.
+	// that did not run, or a client error event. An oracle that could not execute at all
+	// (exited 126 or 127, or was killed at its timeout) assessed nothing: only a run whose
+	// oracle executed and returned a genuine non-zero check result is a clean unresolved
+	// run, so the exit is a failed step like an error.
 	s.Failed = rec.Status == StatusError || rec.ClientError != "" ||
-		(rec.Oracle != nil && rec.Oracle.Error != "")
+		(rec.Oracle != nil && (rec.Oracle.Error != "" || rec.Oracle.TimedOut || unrunnableOracle(rec.Oracle.ExitCode) != ""))
 	// Positive evidence that the runner produced output: at least one transcript event
 	// the harness could read, or a recorded diff. A zero count is never evidence that a
 	// suite ran.
 	s.ProducedOutput = producedOutput(rec)
 	return s
+}
+
+// classifyRecord returns rec's canonical verdict and, unless the run is clean, its
+// post-hoc infrastructure classification. A clean run gets none: it executed to
+// completion with output and no failure, so ordinary text in its logs ("address
+// already in use" before a retry, "collected 0 items", "timed out" in a message) is not
+// an environment fault, and an advisory warning there would be wrong.
+func classifyRecord(rec *RunRecord) runverdict.V2 {
+	v := classifyRun(rec)
+	if v.Verdict != runverdict.Clean {
+		v.InfraFailure = classifyInfra(rec)
+	}
+	return v
 }
 
 // isUnreadableInput reports whether err is a failure to read or fetch a run's input.

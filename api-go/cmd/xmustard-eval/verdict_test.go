@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -18,6 +19,9 @@ func verdictRecord(task string) RunRecord {
 		Transcript: &Transcript{Events: 3, FinalEvent: true, UsageReported: true},
 		Oracle:     &CheckResult{ExitCode: 1}}
 }
+
+// ptrVerdict returns a pointer to v, for a record field.
+func ptrVerdict(v runverdict.V2) *runverdict.V2 { return &v }
 
 // A no-output runner is failed; an unreadable input is incomplete; a completed run with
 // a clean execution is clean. Each is the acceptance point stated on the record.
@@ -48,6 +52,14 @@ func TestClassifyRunVerdict(t *testing.T) {
 			func() RunRecord { r := verdictRecord("t"); r.Client.ExitCode = 3; return r }(), runverdict.Failed},
 		{"a harness error without a client is failed",
 			RunRecord{Schema: RunSchema, TaskID: "t", Arm: ArmBaseline, Status: StatusError, Reason: "create worktree: denied"}, runverdict.Failed},
+		// An oracle that never ran its check assessed nothing: only an oracle that
+		// executed and returned a genuine non-zero result is a clean unresolved run.
+		{"an oracle that exited 127 is failed",
+			func() RunRecord { r := verdictRecord("t"); r.Oracle.ExitCode = 127; return r }(), runverdict.Failed},
+		{"an oracle that exited 126 is failed",
+			func() RunRecord { r := verdictRecord("t"); r.Oracle.ExitCode = 126; return r }(), runverdict.Failed},
+		{"a timed-out oracle is failed",
+			func() RunRecord { r := verdictRecord("t"); r.Oracle.TimedOut = true; return r }(), runverdict.Failed},
 	}
 	for _, c := range cases {
 		if got := classifyRun(&c.rec).Verdict; got != c.want {
@@ -106,8 +118,10 @@ func TestInfraFailureNeverChangesTheDenominator(t *testing.T) {
 	}
 	env := verdictRecord("t1")
 	env.Arm, env.outDir, env.Artifacts = ArmBaseline, dir, filepath.ToSlash(filepath.Join("runs", "t1", "baseline", "r0"))
+	env.Client.ExitCode = 1 // a non-clean run is where the scan applies
 	amb := verdictRecord("t2")
 	amb.Arm, amb.outDir, amb.Artifacts = ArmBaseline, dir, filepath.ToSlash(filepath.Join("runs", "t2", "baseline", "r0"))
+	amb.Client.ExitCode = 1
 	writeLog := func(rec *RunRecord, body string) {
 		t.Helper()
 		dir := filepath.Join(rec.outDir, filepath.FromSlash(rec.Artifacts))
@@ -122,9 +136,16 @@ func TestInfraFailureNeverChangesTheDenominator(t *testing.T) {
 	writeLog(&amb, "Error: Cannot find module 'x'\n")
 	// The verdict is written with the record, as the executor writes it.
 	for _, rec := range []*RunRecord{&env, &amb} {
-		v := classifyRun(rec)
-		v.InfraFailure = classifyInfra(rec)
+		v := classifyRecord(rec)
 		rec.VerdictV2 = &v
+	}
+	// A clean run is never given a post-hoc fault, whatever its logs say.
+	clean := verdictRecord("t3")
+	clean.Arm, clean.outDir, clean.Artifacts = ArmBaseline, dir, filepath.ToSlash(filepath.Join("runs", "t3", "baseline", "r0"))
+	writeLog(&clean, "error: address already in use, retrying\ncollected 0 items (nothing to run)\n")
+	clean.VerdictV2 = ptrVerdict(classifyRecord(&clean))
+	if clean.VerdictV2.Verdict != runverdict.Clean || clean.VerdictV2.InfraFailure != nil {
+		t.Fatalf("a clean run got an infra fault: %+v", clean.VerdictV2)
 	}
 	m := syntheticManifest()
 	rep := buildReport(m, []RunRecord{env, amb})
@@ -169,8 +190,8 @@ func TestRecordedVerdictRoundTripsAndDerivesForLegacy(t *testing.T) {
 	// A legacy record with no verdict derives one and is never read clean silently.
 	legacy := verdictRecord("t")
 	legacy.VerdictV2 = nil
-	if got := ensureVerdict(&legacy); !got.Verdict.Valid() {
-		t.Fatalf("legacy record derived %q", got.Verdict)
+	if got := ensureVerdict(&legacy); got.Verdict != runverdict.Clean {
+		t.Fatalf("legacy record derived %q, want clean", got.Verdict)
 	}
 	// The unreadable-input classification uses the sentinel the repo prep wraps.
 	if !isUnreadableInput(ErrUnreadableInput) {
@@ -196,5 +217,30 @@ func TestAnUnreadableFixtureIsIncomplete(t *testing.T) {
 	}
 	if got := classifyRun(&rec).Verdict; got != runverdict.Incomplete {
 		t.Fatalf("unreadable fixture verdict = %q", got)
+	}
+}
+
+// The Execute path records an unreadable input end to end: a corpus whose fixture
+// disappeared after it was loaded writes runs.jsonl with unreadable_inputs set and the
+// run incomplete, not failed for a harness error.
+func TestExecuteRecordsAnUnreadableInputAsIncomplete(t *testing.T) {
+	path := writeFixtureCorpus(t, nil)
+	c := loadTestCorpus(t, path)
+	// The corpus is loaded; the fixture it names is gone when the run prepares its repo.
+	if err := os.RemoveAll(filepath.Join(c.Dir, "fixtures", "app")); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out")
+	cfg := prepared(t, &RunConfig{Driver: "fake:claude", Arms: []string{ArmBaselineNoMCP}, Tasks: []string{"flip"}}, c, out)
+	if _, err := Execute(context.Background(), cfg, c); err != nil {
+		t.Fatal(err)
+	}
+	recs := readRecords(t, out)
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want 1", len(recs))
+	}
+	r := recs[0]
+	if r.Status != StatusError || len(r.UnreadableInputs) != 1 || r.VerdictV2 == nil || r.VerdictV2.Verdict != runverdict.Incomplete {
+		t.Fatalf("an unreadable fixture must record an incomplete run: %+v", r)
 	}
 }

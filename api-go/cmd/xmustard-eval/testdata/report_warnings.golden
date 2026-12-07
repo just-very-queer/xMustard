@@ -13,7 +13,7 @@
   "t5#r0/baseline: the oracle exited 127: a command it ran was not found; the run counts as unresolved",
   "t6#r0/xmustard_mcp: the oracle exited 126: a command it ran could not be executed or was denied (is what setup installed reachable from the judged tree?); the run counts as unresolved",
   "3 run(s) did not complete; see not_completed",
-  "VERDICT: 4 of 36 run(s) are not clean (clean 32, incomplete 2, failed 2); only clean runs can be described as assessed",
+  "VERDICT: 6 of 36 run(s) are not clean (clean 30, incomplete 2, failed 4); only clean runs can be described as assessed",
   "xmustard_mcp: 1 completed run(s) without session usage from the client's final event; they are left out of token medians and deltas",
   "xmustard_memory: 1 failing run(s) received a harmful memory but have no completed xmustard_mcp run of the same task and repetition; stale-memory harm cannot attribute them",
   "GOVERNANCE: xmustard_memory delivered 2 foreign-scope memories (scope leakage must be 0)",

@@ -86,15 +86,15 @@ func ExplainRunFailureCtx(ctx context.Context, dataDir, workspaceID, runID strin
 	if err != nil {
 		return nil, err
 	}
-	output, window := "", &OutcomeOutput{}
+	output, window, outputBytes := "", &OutcomeOutput{}, int64(-1)
 	if strings.TrimSpace(run.OutputPath) != "" {
 		if content, total, readErr := readFileTail(run.OutputPath, outcomeTailBytes); readErr == nil {
-			output = string(content)
+			output, outputBytes = string(content), total
 			window = &OutcomeOutput{TotalBytes: total, AnalyzedBytes: int64(len(content)), Truncated: int64(len(content)) < total}
 		}
 	}
 
-	verdict := platformRunVerdict(run)
+	verdict := platformRunVerdict(run, outputBytes)
 	exp := &FailureExplanation{
 		RunID:       runID,
 		Status:      run.Status,

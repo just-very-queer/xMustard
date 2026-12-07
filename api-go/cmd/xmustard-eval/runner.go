@@ -365,9 +365,13 @@ type RunRecord struct {
 	// legacy status. Absent on a record written before the field existed; the report
 	// derives it then. It never changes status, exit_code or a denominator.
 	VerdictV2 *runverdict.V2 `json:"verdict_v2,omitempty"`
-	// UnreadableInputs names corpus inputs this run was meant to assess but could not
-	// read (an unreadable oracle source or reference patch). One of them makes the run
-	// incomplete. Empty on a run whose inputs were all readable.
+	// UnreadableInputs names the corpus input a run is built from that could not be
+	// read when its scratch repository was prepared: a fixture directory that could not
+	// be copied or a pinned source repository that could not be fetched
+	// (ErrUnreadableInput from prepareRepo). One of them makes the run incomplete.
+	// Failures later in a run — staging an oracle, reading a reference patch, the leak
+	// scan — end it as a harness error, not an unreadable input. Empty on a run whose
+	// inputs were all readable.
 	UnreadableInputs []string `json:"unreadable_inputs,omitempty"`
 	// outDir is where the run's artifacts and logs live; it is not published.
 	outDir       string         `json:"-"`
@@ -549,18 +553,15 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 					rec = ex.baseRecord(t, arm, rep, p.sha)
 					rec.Status, rec.Reason = StatusError, "prepare repository: "+p.err.Error()
 					if errors.Is(p.err, ErrUnreadableInput) {
-						// The input the run needed could not be read: classify it as an
+						// The corpus input the run needed could not be read: an
 						// unreadable input, so the verdict is incomplete, not failed.
 						rec.UnreadableInputs = append(rec.UnreadableInputs, p.err.Error())
 					}
 				} else {
 					rec = ex.runOne(ctx, t, arm, rep, p.repo, p.sha)
 				}
-				v := classifyRun(&rec)
+				v := classifyRecord(&rec)
 				rec.VerdictV2 = &v
-				if rec.VerdictV2.InfraFailure == nil && rec.Status != StatusSkipped {
-					rec.VerdictV2.InfraFailure = classifyInfra(&rec)
-				}
 				if err := ex.appendRecord(rec); err != nil {
 					return nil, err
 				}

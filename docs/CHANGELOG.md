@@ -19,8 +19,11 @@ review are listed in [Status](STATUS.md#in-progress).
   infrastructure fault is reported separately and never aggregated as an environment
   one. Outcomes store their verdict in `governance.db` (migration 6); a row written
   before the column existed reads back derived, never clean-by-default. The
-  `why_failed` response and the outcome list publish it; the eval report gains
-  `verdicts`, `infra_failures`, a clean-run headline and a verdict per incomplete run.
+  `why_failed` response publishes the versioned object and the outcome list the bare
+  verdict string; the eval report gains `verdicts`, `infra_failures`, a clean-run
+  headline and a verdict per incomplete run. A recorded exit code is evidence the
+  runner executed, so a passing command that prints nothing is clean, and an oracle
+  that never ran (126, 127, or its timeout) is a failed run, not a clean non-resolve.
 - The Cursor adapter (WS-40c, PAR-ADP-10, PAR-HAR-12). The daemon answers Cursor's
   four events — `sessionStart`, `preToolUse`, `postToolUse` and `preCompact` — in
   Cursor's own schema on `/api/hooks/cursor/<event>`, one gate row each. The command

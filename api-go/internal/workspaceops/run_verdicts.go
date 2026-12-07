@@ -17,20 +17,24 @@ import (
 
 // platformRunVerdict classifies a platform run with the same rules: a queued, planning,
 // running, cancelled or interrupted run assessed nothing (incomplete), a completed run
-// with an output file and a zero exit is clean, and a failed or errored run is failed.
-func platformRunVerdict(run *runRecord) runverdict.V2 {
+// that wrote an output and a zero exit is clean, and a failed or errored run is failed.
+// outputBytes is the size of the run's output file as read, or a negative value when it
+// could not be read; only then does the recorded path stand in for it, because every
+// run is created with one whether or not anything was written.
+func platformRunVerdict(run *runRecord, outputBytes int64) runverdict.V2 {
+	produced := outputBytes > 0 || (outputBytes < 0 && strings.TrimSpace(run.OutputPath) != "")
 	s := runverdict.Signal{ExitCode: run.ExitCode}
 	switch strings.ToLower(strings.TrimSpace(run.Status)) {
 	case "completed", "succeeded", "success", "done":
 		s.Ran = true
 		s.Failed = run.Error != nil && strings.TrimSpace(*run.Error) != ""
-		s.ProducedOutput = strings.TrimSpace(run.OutputPath) != ""
+		s.ProducedOutput = produced
 	case "failed", "error", "errored":
 		s.Ran = true
 		// A recorded failure status is the failure itself, whatever the exit code or
 		// output says; Classify's own failure tests then order the reason.
 		s.Failed = true
-		s.ProducedOutput = strings.TrimSpace(run.OutputPath) != "" || run.ExitCode != nil
+		s.ProducedOutput = produced || run.ExitCode != nil
 	case "cancelled", "canceled", "interrupted":
 		s.SkipReason = "run " + run.Status
 	case "queued", "planning", "running":
@@ -54,29 +58,47 @@ func outcomeVerdict(rec govstore.RunOutcome) runverdict.V2 {
 	return runverdict.Classify(verdictSignalFor(rec))
 }
 
-// verdictSignalFor is the classification input of a stored outcome.
+// verdictInfraReason and verdictInfraTier are the optional post-hoc classification's
+// parts, "" when the verdict carries none.
+func verdictInfraReason(v runverdict.V2) string {
+	if v.InfraFailure == nil {
+		return ""
+	}
+	return v.InfraFailure.Reason
+}
+
+func verdictInfraTier(v runverdict.V2) string {
+	if v.InfraFailure == nil {
+		return ""
+	}
+	return v.InfraFailure.Tier
+}
+
+// verdictSignalFor is the classification input of a stored outcome. An outcome row
+// exists because some output was read, pasted or captured, and a recorded exit code is
+// itself positive evidence that the runner executed: a silent passing command (a vet or
+// format check that prints nothing) is clean, not failed for having no output.
 func verdictSignalFor(rec govstore.RunOutcome) runverdict.Signal {
-	// An outcome row exists because some output was read, pasted or captured, which is
-	// the positive evidence that a runner produced output.
 	return runverdict.Signal{
 		Ran:            rec.Status != "",
 		TimedOut:       rec.Status == govstore.RunTimedOut,
 		ExitCode:       rec.ExitCode,
 		Failed:         rec.Failed,
-		ProducedOutput: rec.OutputBytes > 0 || rec.Tail != "",
+		ProducedOutput: rec.OutputBytes > 0 || rec.Tail != "" || rec.ExitCode != nil,
 	}
 }
 
 // classifiedOutcome stamps out.in with the verdict and the optional infra
 // classification derived from its analyzed output. It runs after the status and the
-// analysis are set, and it reads them only.
+// analysis are set, and it reads them only. A recorded exit code counts as the
+// runner's execution even when the command printed nothing.
 func classifiedOutcome(out *collectedOutput) {
 	v := runverdict.Classify(runverdict.Signal{
 		Ran:            true,
 		TimedOut:       out.analysis.TimedOut || out.in.Status == govstore.RunTimedOut,
 		ExitCode:       out.in.ExitCode,
 		Failed:         out.in.Status == govstore.RunFailed,
-		ProducedOutput: out.in.OutputBytes > 0 || out.in.Tail != "",
+		ProducedOutput: out.in.OutputBytes > 0 || out.in.Tail != "" || out.in.ExitCode != nil,
 	})
 	out.in.VerdictV2 = string(v.Verdict)
 	// The post-hoc classification reads the analyzed text the outcome already holds.

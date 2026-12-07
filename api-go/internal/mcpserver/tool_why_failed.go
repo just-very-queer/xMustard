@@ -33,7 +33,14 @@ var whyFailedTool = &Tool{
 		"and then runs only for an authenticated admin; every other caller gets 403. Enabled, it is trusted execution of " +
 		"the repository's code on the server host by admin credentials: the closed table of test, build and lint programs " +
 		"is defense in depth, not a sandbox. `evidence_handle` and `log` never run anything and need the proposer role; " +
-		"a call naming more than one source is refused.\n",
+		"a call naming more than one source is refused.\n\n" +
+		"### Result members not in outputSchema\n\n" +
+		"`verdict_v2` is published in the result and not declared in outputSchema (which is open): the canonical " +
+		"pipeline-run verdict object `{schema: \"xmustard.verdict/v2\", verdict: clean|incomplete|failed, reason?, " +
+		"infra_failure?: {reason, tier: environment|ambiguous}}`, beside the legacy `status` and `exit_code`. The " +
+		"verdict never changes either, and an ambiguous infrastructure fault is never reported as environment. " +
+		"`infra_reason`, `infra_tier`, `source`, `command`, `output` and `unknown` are other members a client reads " +
+		"from the result.\n",
 	WriteArgs: whyFailedWriteArgs,
 	PathArg:   "cwd",
 	// A command can change the working tree (a build writes outputs, make clean deletes
