@@ -247,7 +247,7 @@ first-parent merge commit on `feat/parity-v2`.
   `trust` at their own terminal. Needs a source build until the next release.
 - **WS-40b** (`2ad3315`): the OpenCode plugin (`integrations/opencode`), written against the 2.x
   plugin API and checked against OpenCode 2.0.1 (and, for the capabilities added on the
-  second row, 2.4.5), with a 1.x entrypoint. It adds the MCP entry, reduces large tool
+  second row, `b531a919`, 2.4.5), with a 1.x entrypoint. It adds the MCP entry, reduces large tool
   results through `POST .../evidence/capture?format=opencode`, masks older results on 2.x
   and 1.x, injects the ground line into the request's system parts once per session,
   supplies the ≤2 KiB compaction snapshot in place of the model's summary, and trims

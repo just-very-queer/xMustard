@@ -24,6 +24,13 @@ export const GROUND_PREFIX = "[xmustard ground] ";
 // model request for a slow daemon.
 export const SYSTEM_LOOKUP_MS = 1_500;
 const GROUND_MAX_BYTES = 64 << 10;
+// The response is requested budgeted (`sections` and `max_chars`), so a large session
+// history can never push it past GROUND_MAX_BYTES into `too_large`, which would
+// silently drop the ground line for the sessions that need it most. The budget keeps
+// every failure, stale or trust signal as a count or flag even when its section is
+// reduced, so `recent_failed_runs`, `stale_memory`, `pending_for_you` and
+// `blocked_by_failing_verification` — all this line renders — survive.
+export const GROUND_QUERY = "sections=summary,runs,memory&max_chars=6000";
 // Most session ids a process remembers having injected, so a long-lived server never
 // grows without bound.
 const MAX_INJECTED_SESSIONS = 256;
@@ -46,20 +53,32 @@ export interface GroundingView {
 	stale_memory?: number | null;
 	pending_for_you?: number | null;
 	blocked_by_failing_verification?: boolean | null;
+	// the budget's report, present on a budgeted request: a section it reduced to counts
+	// reports its signal here (the list's length) instead of in the section
+	output_budget?: { signals?: Readonly<Record<string, unknown>> };
 }
 
 const count = (n: number | null | undefined): string => (typeof n === "number" ? String(n) : "?");
+
+// signalCount reads a numeric signal the budget reported for a reduced section.
+const signalCount = (g: GroundingView, member: string): number | undefined => {
+	const v = g.output_budget?.signals?.[member];
+	return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+};
 
 // groundLine renders ground's summary as the hook does (hooks_routes.go groundLine):
 // workspace, root, failed runs with up to five ids, stale memory and pending memory.
 export function groundLine(g: GroundingView, workspaceID: string, root: string): string {
 	let runs = "?";
-	if (typeof g.blocked_by_failing_verification === "boolean" || Array.isArray(g.recent_failed_runs)) {
-		const ids = Array.isArray(g.recent_failed_runs) ? g.recent_failed_runs : [];
+	if (Array.isArray(g.recent_failed_runs)) {
+		const ids = g.recent_failed_runs;
 		runs = String(ids.length);
 		if (ids.length > 0) runs += ` (${ids.slice(0, 5).join(", ")})`;
+	} else if (typeof g.blocked_by_failing_verification === "boolean") {
+		// the budget reduced the runs section to a count: use it rather than "0"
+		runs = String(signalCount(g, "recent_failed_runs") ?? (g.blocked_by_failing_verification ? "?" : 0));
 	}
-	return `${GROUND_PREFIX}workspace ${workspaceID} at ${root}: ${runs} failed run(s), ${count(g.stale_memory)} stale memory, ${count(g.pending_for_you)} pending memory await your verification. ` +
+	return `${GROUND_PREFIX}workspace ${workspaceID} at ${root}: ${runs} failed run(s), ${count(g.stale_memory ?? signalCount(g, "stale_memory"))} stale memory, ${count(g.pending_for_you ?? signalCount(g, "pending_for_you"))} pending memory await your verification. ` +
 		"Changes, drift and index coverage are not sampled by hooks; the xmustard ground tool reports them.";
 }
 
@@ -94,7 +113,12 @@ export class GroundInjector {
 			if (this.seen.has(ctx.sessionID)) return;
 			const ws = await this.workspace();
 			if (!ws) return;
-			const g = (await getJSON(this.cfg, `/api/workspaces/${encodeURIComponent(ws)}/session-grounding`, SYSTEM_LOOKUP_MS, GROUND_MAX_BYTES)) as GroundingView | undefined;
+			const g = (await getJSON(
+				this.cfg,
+				`/api/workspaces/${encodeURIComponent(ws)}/session-grounding?${GROUND_QUERY}`,
+				SYSTEM_LOOKUP_MS,
+				GROUND_MAX_BYTES,
+			)) as GroundingView | undefined;
 			if (!g || typeof g !== "object") return;
 			const root = await this.rootOf(ws);
 			ctx.system = [{ type: "text", text: groundLine(g, ws, root) }, ...ctx.system];

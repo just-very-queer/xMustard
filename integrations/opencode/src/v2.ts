@@ -24,7 +24,7 @@ import { Masker } from "./mask.ts";
 import { mcpEntry } from "./mcp.ts";
 import { Reducer, type Replacement } from "./reduce.ts";
 import { GroundInjector } from "./system.ts";
-import { trimmedDescription, type ToolView } from "./trim.ts";
+import { type ToolEditorView, trimmedDescription } from "./trim.ts";
 import { WorkspaceResolver } from "./workspace.ts";
 
 export const CODE_MODE_TOOL = "execute";
@@ -133,10 +133,14 @@ export async function setupV2(ctx: PluginV2.Context): Promise<PluginV2.Cleanup> 
 	if (cfg.trim.enabled) {
 		registrations.push(
 			await ctx.tool.transform((editor) => {
-				// list() names the effective tools; update() writes the ones we shorten
-				for (const t of editor.list() as ReadonlyArray<ToolView>) {
-					const desc = trimmedDescription(t, cfg.serverName, cfg.trim.maxBytes);
-					if (desc !== undefined) editor.update(t.id, (tool) => void (tool.description = desc));
+				// list() names the effective tools; update() writes the ones we shorten. The
+				// server names, when the editor reports them, bound the fallback heuristic: an
+				// underscored id under none of them is another plugin's tool, left alone.
+				const view = editor as unknown as ToolEditorView;
+				const servers = typeof view.servers === "function" ? [...view.servers()] : undefined;
+				for (const t of view.list()) {
+					const desc = trimmedDescription(t, cfg.serverName, cfg.trim.maxBytes, servers);
+					if (desc !== undefined) view.update(t.id, (tool) => void (tool.description = desc));
 				}
 			}),
 		);

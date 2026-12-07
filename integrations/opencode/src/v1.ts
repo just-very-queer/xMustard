@@ -18,7 +18,7 @@
 import { Capturer, scalarMetadata, textOf, type ToolOutcome } from "./capture.ts";
 import { loadConfig, SETUP_LOOKUP_MS } from "./config.ts";
 import { mcpEntry } from "./mcp.ts";
-import { type EvidenceRecord, Reducer } from "./reduce.ts";
+import { type EvidenceRecord, isLive, Reducer } from "./reduce.ts";
 import { WorkspaceResolver } from "./workspace.ts";
 
 export interface V1PluginInput {
@@ -124,13 +124,17 @@ export class V1Masker {
 	private readonly minBytes: number;
 	private readonly reducer: Reducer;
 	private readonly workspace: () => Promise<string>;
-	private readonly stubs = new Map<string, string>();
+	private readonly now: () => number;
+	// the stub and the handle's expiry, so an expired stub is dropped from the request
+	// rather than naming a handle the model can no longer recover (mask.ts does the same)
+	private readonly stubs = new Map<string, { text: string; expiresAt?: string }>();
 
-	constructor(cfg: { afterTurns: number; minBytes: number }, reducer: Reducer, workspace: () => Promise<string>) {
+	constructor(cfg: { afterTurns: number; minBytes: number }, reducer: Reducer, workspace: () => Promise<string>, now: () => number = Date.now) {
 		this.afterTurns = cfg.afterTurns;
 		this.minBytes = cfg.minBytes;
 		this.reducer = reducer;
 		this.workspace = workspace;
+		this.now = now;
 	}
 
 	async apply(output: { messages: { info: { role: string }; parts: V1Part[] }[] }, sessionID: string): Promise<void> {
@@ -143,17 +147,23 @@ export class V1Masker {
 				if (!this.reducer.maskable(r.tool)) continue;
 				if (r.text.startsWith(V1_MASK_PREFIX)) continue;
 				let stub = this.stubs.get(r.id);
+				if (stub !== undefined && !isLive(stub.expiresAt, this.now())) {
+					// an expired stub names a handle the model can no longer expand: drop it and
+					// retain a fresh one below, as mask.ts does
+					this.stubs.delete(r.id);
+					stub = undefined;
+				}
 				if (stub === undefined) {
 					if (Buffer.byteLength(r.text, "utf8") < this.minBytes) continue;
 					const outcome = { tool: r.tool, sessionID, callID: r.id, input: r.input ?? {}, ...(r.isError ? { error: r.text } : { text: r.text }) };
 					const rec: EvidenceRecord | undefined = this.reducer.handle(r.id) ?? (await this.reducer.retain(outcome));
 					if (!rec) continue;
-					stub = this.stubFor(r, rec);
+					stub = { text: this.stubFor(r, rec), expiresAt: rec.expires_at };
 					this.stubs.set(r.id, stub);
 				}
 				const parts = output.messages[r.message].parts;
 				const p = parts[r.part];
-				parts[r.part] = { ...p, state: { ...p.state, status: r.isError ? "error" : "completed", ...(r.isError ? { error: stub } : { output: stub }) } };
+				parts[r.part] = { ...p, state: { ...p.state, status: r.isError ? "error" : "completed", ...(r.isError ? { error: stub.text } : { output: stub.text }) } };
 			}
 		} catch {
 			// fail open

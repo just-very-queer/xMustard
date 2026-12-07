@@ -187,6 +187,37 @@ function check(name, ok, detail) {
 	if (!ok) process.exitCode = 1;
 }
 
+// semverAtLeast reports whether the running ["2","4","5"] is at least want.
+function semverAtLeast(version, want) {
+	const got = String(version ?? "").split(".").map((n) => Number.parseInt(n, 10));
+	for (let i = 0; i < want.length; i++) {
+		if ((got[i] ?? 0) !== want[i]) return (got[i] ?? 0) > want[i];
+	}
+	return true;
+}
+
+// isTailPreview201 is 2.0.1's shell preview of `seq 1 3000`: the last 2,000 lines
+// (starting at 1001), then the note naming the full-output file, then the exit line.
+// Every element is required, so a body that merely starts at 1001 and ends at 3000
+// does not pass.
+function isTailPreview201(text) {
+	return text.startsWith("1001\n") && text.includes("\n[output truncated; full output saved to: ") && text.endsWith(".out]\nCommand exited with code 0.");
+}
+
+// isHeadTailPreview245 is 2.4.5's shell preview of `seq 1 3000`: the first 1,000 lines
+// and the last 1,000, separated by one bracketed note naming the cut range and the
+// full-output file, and no exit line. It asserts the note and both boundaries, which a
+// body that only starts at 1 and ends at 3000 does not satisfy.
+function isHeadTailPreview245(text) {
+	const lines = text.split("\n");
+	const cut = lines.findIndex((l) => l.trim().startsWith("[lines 1001-2000 of 3000 cut (") && l.includes("); full output saved to ") && l.trim().endsWith(".out]"));
+	if (cut < 1 || cut >= lines.length - 1) return false;
+	// the note sits alone between two blank lines, after line 1000 and before 2001
+	const before = lines[cut - 1] === "" ? lines[cut - 2] : lines[cut - 1];
+	const after = lines[cut + 1] === "" ? lines[cut + 2] : lines[cut + 1];
+	return lines[0] === "1" && before === "1000" && after === "2001" && lines.at(-1) === "3000" && !lines.some((l) => l.startsWith("Command exited"));
+}
+
 function opsConfig(ws) {
 	if (process.env.OPS_BIN) return JSON.parse(execFileSync(process.env.OPS_BIN, ["mcp-config", "--workspace-id", ws, "--client", "opencode", "--api", api], { encoding: "utf8" }));
 	// the form api-go/cmd/xmustard-ops/mcp_config.go writeOpenCodeJSON prints
@@ -288,17 +319,15 @@ try {
 		check("A: capture query", q.format === "opencode" && q.client === "opencode" && q.tool === "shell" && q.tool_version === `opencode/${version}` && q.is_error === "false" && q.target === "4096", q);
 		// the shell hands the hook its own preview: the last 2,000 lines, a note naming
 		// the file with the full output, the exit line; metadata truncated: true. OpenCode
-		// 2.4.5 no longer writes that file: it prefixes the head with an ellipsis and
-		// still sets metadata.truncated.
+		// 2.4.5 no longer writes that file: it keeps the head and the tail around a single
+		// ellipsis line and appends no exit line when it truncated.
 		const text = cap.body.content;
-		// 2.0.1 hands the hook the last 2,000 lines, a note naming the file with the full
-		// output, and the exit line. 2.4.5 no longer writes that file: it keeps the head and
-		// the tail around a single ellipsis line and appends no exit line when it
-		// truncated. Either way metadata.truncated is set.
-		const preview =
-			(text.startsWith("1001\n") && text.includes("\n[output truncated; full output saved to: ") && text.endsWith(".out]\nCommand exited with code 0.")) ||
-			(text.startsWith("1\n") && text.endsWith("\n3000"));
-		check("A: capture body: the model text and scalar metadata only", preview && cap.body.id === "call_smoke_0" && !("output" in cap.body) && cap.body.metadata?.exit === 0 && cap.body.metadata?.truncated === true, { ...cap.body, content: `${text.slice(0, 40)}…${text.slice(-60)}` });
+		// each version's shape is asserted only on that version, so neither form can pass
+		// on the other's body: 2.0.1 keeps the last 2,000 lines after a head cut with the
+		// saved-output note and the exit line; 2.4.5 keeps the first lines and the last,
+		// separated by an ellipsis-only line, and appends no exit line.
+		const preview = semverAtLeast(version, [2, 4, 0]) ? isHeadTailPreview245(text) : isTailPreview201(text);
+		check("A: capture body: the model text and scalar metadata only", preview && cap.body.id === "call_smoke_0" && !("output" in cap.body) && cap.body.metadata?.exit === 0 && cap.body.metadata?.truncated === true, { ...cap.body, content: `${text.slice(0, 60)}…${text.slice(-60)}` });
 	}
 	const sent = seen.model.flatMap((m) => m.results).find((r) => r.id === "call_smoke_0")?.text;
 	check("A: the model read the replacement instead of the output", sent === replacement("xm1.call_smoke_0"), { sent: sent?.slice(0, 300) });
@@ -306,6 +335,7 @@ try {
 	// the system hook injects the ground line as SessionStart would; it is pushed once per
 	// session, so only the first request carries it
 	const systems = seen.model.map((m) => m.system ?? []).flat();
+	check("A: the ground request is budgeted", seen.ground.length >= 1 && /[?&]sections=/.test(seen.ground[0].query ?? "") && /[?&]max_chars=/.test(seen.ground[0].query ?? ""), seen.ground.map((g) => g.query));
 	check("A: the ground line reached the model (system injection)", seen.ground.length >= 1 && systems.some((t) => t.startsWith("[xmustard ground] workspace ws-smoke at ")), { ground: seen.ground, systems: systems.map((t) => t.slice(0, 80)) });
 	check("A: the ground line is pushed once", seen.model.filter((m) => (m.system ?? []).some((t) => t.startsWith("[xmustard ground]"))).length === 1, seen.model.map((m) => (m.system ?? []).length));
 

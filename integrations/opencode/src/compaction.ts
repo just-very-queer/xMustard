@@ -12,7 +12,10 @@
 //
 // Nothing the summary replaces is left unrecoverable: every tool result of 1 KiB or
 // more (Go issues no handle below that) is retained through the capture route behind
-// its own handle. When any retention fails, or capture is paused, this returns a
+// its own handle. The summary can name only MAX_SNAPSHOT_HANDLES of them, so when
+// more exist the whole handle list is retained as one index document, behind the
+// extra handle the summary's header names; the summary then says how many outputs
+// that index carries. When any retention fails, or capture is paused, this returns a
 // fallback and the caller leaves compaction to OpenCode, which is a worse summary
 // but never a silent loss.
 
@@ -26,8 +29,40 @@ export const SNAPSHOT_HEADER = "[xmustard compaction snapshot]";
 export const RETAIN_MIN_BYTES = (1 << 10) + 1;
 // Most outputs one compaction retains; beyond it OpenCode's own compaction runs.
 export const MAX_RETAIN_PER_COMPACTION = 256;
-// The retained index document can name at most this many handles in its details.
+// The summary (and metadata) can name at most this many handles inline; beyond it the
+// whole list goes into a retained index document the summary points at.
 export const MAX_SNAPSHOT_HANDLES = 64;
+// The retained index document's tool name: it is never a built-in or MCP name, so the
+// capture route's family selection leaves it to the text family.
+export const INDEX_TOOL = "xmustard_compaction_index";
+export const INDEX_HEADER = "[xmustard compaction index]";
+// Most handles one compactor process remembers having issued, so a long-lived server
+// never grows without bound.
+const MAX_INDEX_CACHE = 64;
+// Most retentions in flight at once: a slow daemon must not hold the compaction hook
+// for one round trip per output.
+const RETAIN_CONCURRENCY = 4;
+
+// mapLimit runs fn over items with at most `limit` in flight, keeping order; the
+// first rejection stops new work from starting and is rethrown.
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+	const out = new Array<R>(items.length);
+	let next = 0;
+	let failed: unknown;
+	const worker = async () => {
+		while (failed === undefined && next < items.length) {
+			const i = next++;
+			try {
+				out[i] = await fn(items[i]);
+			} catch (err) {
+				failed = err;
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+	if (failed !== undefined) throw failed;
+	return out;
+}
 
 // CompactionView is the 2.x "compaction" hook input: a SessionContext plus an
 // optional `result` OpenCode reads after the hooks ran. `system` is unused here and
@@ -37,6 +72,9 @@ export interface CompactionView {
 	readonly system?: ReadonlyArray<{ readonly type?: string; readonly text?: string }>;
 	messages: MessageView[];
 	result?: { summary: string; metadata?: Record<string, unknown> };
+	// OpenCode passes its hook an abort signal on some versions; retention stops when
+	// it fires and compaction is left to OpenCode rather than half-retained.
+	readonly signal?: AbortSignal;
 }
 
 export interface CompactionConfigView {
@@ -217,11 +255,43 @@ export interface HandleLine {
 	handle: string;
 }
 
-// renderSnapshot renders the snapshot within maxBytes, highest tier first.
-export function renderSnapshot(snap: Snapshot, handles: readonly HandleLine[], workspaceId: string | undefined, maxBytes: number, failureHandles: ReadonlyMap<string, string> = new Map()): string {
+// handleRef names one handle in the summary: expand it through the MCP evidence
+// resource (the model reaches resources/read on the xMustard server; Pi's
+// xmustard_expand is Pi's name for the same retrieval).
+function handleRef(handle: string, workspaceId: string | undefined): string {
+	return workspaceId ? `xmustard://evidence/${handle}?workspace_id=${workspaceId}` : `xmustard://evidence/${handle}`;
+}
+
+// indexBody is the retained document listing every recoverable output, newest first.
+export function indexBody(lines: readonly HandleLine[], workspaceId: string | undefined): string {
+	const out = [
+		`${INDEX_HEADER} ${COMPACTION_VERSION}. Derived from this OpenCode session by the xMustard plugin; not verified memory.`,
+		`It lists every tool output this compaction removed from model context, newest first (${lines.length} in all), each behind a live handle.`,
+		workspaceId ? `Read one with resources/read uri=<handle> (workspace_id ${workspaceId}).` : "Read one with resources/read uri=<handle>.",
+		"Recoverable outputs (newest first):",
+		...[...lines].reverse().map((h) => `- ${h.label}, ${h.bytes} B → ${handleRef(h.handle, workspaceId)}`),
+	];
+	return out.join("\n");
+}
+
+// renderSnapshot renders the snapshot within maxBytes, highest tier first. indexRef,
+// when set, names the retained index document that lists every handle this compaction
+// issued, and overflow says how many handles the summary itself does not name; both
+// are stated in the header and on a trailing line so nothing is silently dropped.
+export function renderSnapshot(
+	snap: Snapshot,
+	handles: readonly HandleLine[],
+	workspaceId: string | undefined,
+	maxBytes: number,
+	failureHandles: ReadonlyMap<string, string> = new Map(),
+	indexRef?: string,
+	overflow = 0,
+): string {
 	const L = new Lines(maxBytes);
+	const total = handles.length + overflow;
+	const extra = indexRef ? ` (all ${total} through ${handleRef(indexRef, workspaceId)})` : "";
 	L.add(`${SNAPSHOT_HEADER} Derived from this OpenCode session by the xMustard plugin; not verified memory.${
-		handles.length ? ` ${handles.length} earlier tool output(s) are recoverable with xmustard_expand(workspace_id${workspaceId ? `="${workspaceId}"` : ""}, handle).` : ""
+		handles.length ? ` ${handles.length} earlier tool output(s) are named below${extra}.` : ""
 	}`);
 	if (snap.goal) L.add(`Goal: ${snap.goal}`);
 	if (snap.latest_request) L.add(`Latest request: ${snap.latest_request}`);
@@ -233,17 +303,28 @@ export function renderSnapshot(snap: Snapshot, handles: readonly HandleLine[], w
 	L.section("Memory proposals awaiting a distinct verifier:", snap.proposals);
 	L.section("Memory decisions this session:", snap.decisions);
 	const shown = [...handles].reverse();
-	const more = `(+${shown.length} more; retain fewer outputs or widen XMUSTARD_OPENCODE_SNAPSHOT_BYTES)`;
-	L.reserve = bytesOf(more) + 1;
+	// The line that must follow the list: the index, which is the only path to the
+	// outputs the budget cut, or, with nothing cut for lack of room, the count.
+	const tail = overflow && indexRef ? `(+${overflow} older output(s) not named here; ${handleRef(indexRef, workspaceId)} lists all ${total})` : "";
+	L.reserve = bytesOf(tail) + 1;
 	const n = L.section("Recoverable outputs (newest first):", shown.map((h) => `- ${h.label}, ${h.bytes} B → ${h.handle}`));
 	L.reserve = 0;
-	if (n < shown.length) L.add(more);
+	if (tail) L.add(tail);
+	else if (n < shown.length) L.add(`(+${shown.length - n} more; retain fewer outputs or widen XMUSTARD_OPENCODE_SNAPSHOT_BYTES)`);
 	return L.text();
 }
 
 export interface CompactionOutcome {
 	summary: string;
 	metadata: Record<string, unknown>;
+}
+
+// CompactionOptions bounds one build: a signal stops retention early (the hook leaves
+// compaction to OpenCode), and an optional cache reuses an index document already
+// retained for the same handle list, so a re-run of the hook captures nothing twice.
+export interface CompactionOptions {
+	signal?: AbortSignal;
+	indexCache?: Map<string, string>;
 }
 
 // buildCompaction assembles the snapshot, or returns a reason to leave compaction to
@@ -253,7 +334,10 @@ export async function buildCompaction(
 	reducer: Reducer,
 	cfg: CompactionConfigView,
 	workspaceId: string | undefined,
+	opts: CompactionOptions = {},
 ): Promise<CompactionOutcome | { fallback: string }> {
+	const signal = opts.signal;
+	if (signal?.aborted) return { fallback: "compaction aborted" };
 	const snap = snapshotOf(view.messages);
 	const { results } = analyze(view.messages);
 	const summarized = results.filter((r) => bytesOf(r.text) >= RETAIN_MIN_BYTES);
@@ -273,22 +357,54 @@ export async function buildCompaction(
 	if (needs.length > 0 && reducer.capturer.paused) {
 		return { fallback: `capture paused: ${reducer.capturer.paused}` };
 	}
-	for (const r of needs) {
-		const outcome = { tool: r.tool, sessionID: view.sessionID, callID: r.id, input: r.input ?? {}, ...(r.isError ? { error: r.text } : { text: r.text }) };
-		const rec: EvidenceRecord | undefined = await reducer.retain(outcome);
-		if (!rec) return { fallback: `no handle for ${labelOf(r)}` };
-		handles.set(r.id, rec.handle);
+	try {
+		const retained = await mapLimit(needs, RETAIN_CONCURRENCY, async (r) => {
+			if (signal?.aborted) throw new Error("compaction aborted");
+			const outcome = { tool: r.tool, sessionID: view.sessionID, callID: r.id, input: r.input ?? {}, ...(r.isError ? { error: r.text } : { text: r.text }) };
+			const rec: EvidenceRecord | undefined = await reducer.retain(outcome);
+			if (!rec) throw new Error(`no handle for ${labelOf(r)}`);
+			return rec.handle;
+		});
+		needs.forEach((r, i) => handles.set(r.id, retained[i]));
+	} catch (err) {
+		return { fallback: err instanceof Error ? err.message : String(err) };
 	}
+	if (signal?.aborted) return { fallback: "compaction aborted" };
 	// name a handle on a failure line too, so the model can recover what failed
 	const failureHandles = new Map<string, string>();
 	for (const f of snap.failures) {
 		const h = handles.get(f.id);
 		if (h) failureHandles.set(f.id, h);
 	}
-	const lines: HandleLine[] = summarized
-		.slice(-MAX_SNAPSHOT_HANDLES)
-		.map((r) => ({ label: labelOf(r), bytes: bytesOf(r.text), handle: handles.get(r.id) as string }));
-	const summary = renderSnapshot(snap, lines, workspaceId, cfg.snapshotBytes, failureHandles);
+	const all: HandleLine[] = summarized.map((r) => ({ label: labelOf(r), bytes: bytesOf(r.text), handle: handles.get(r.id) as string }));
+	// The summary names the newest MAX_SNAPSHOT_HANDLES. Anything older still has a
+	// live handle, so more than that many means one index document is retained to name
+	// every one: nothing the summary replaces is left unrecoverable.
+	let lines = all.slice(-MAX_SNAPSHOT_HANDLES);
+	let overflow = all.length - lines.length;
+	let indexHandle: string | undefined;
+	if (overflow > 0) {
+		const body = indexBody(all, workspaceId);
+		const key = `${workspaceId ?? ""}\u0000${all.map((h) => h.handle).join(",")}`;
+		indexHandle = opts.indexCache?.get(key);
+		if (indexHandle === undefined) {
+			try {
+				const rec = await reducer.retain({ tool: INDEX_TOOL, sessionID: view.sessionID, callID: `compaction-index:${all[0].handle}`, input: {}, text: body });
+				if (!rec) return { fallback: "no handle for the compaction index" };
+				indexHandle = rec.handle;
+			} catch (err) {
+				return { fallback: `retaining the compaction index: ${err instanceof Error ? err.message : String(err)}` };
+			}
+			if (opts.indexCache) {
+				opts.indexCache.set(key, indexHandle);
+				for (const oldest of opts.indexCache.keys()) {
+					if (opts.indexCache.size <= MAX_INDEX_CACHE) break;
+					opts.indexCache.delete(oldest);
+				}
+			}
+		}
+	}
+	const summary = renderSnapshot(snap, lines, workspaceId, cfg.snapshotBytes, failureHandles, indexHandle, overflow);
 	return {
 		summary,
 		metadata: {
@@ -297,7 +413,9 @@ export async function buildCompaction(
 				derived: true,
 				verified_memory: false,
 				...(workspaceId ? { workspace_id: workspaceId } : {}),
-				handles: lines.map((h) => h.handle),
+				// every handle this compaction issued: the named ones, then the index
+				handles: [...lines.map((h) => h.handle), ...(indexHandle ? [indexHandle] : [])],
+				...(overflow > 0 ? { overflow, index_handle: indexHandle } : {}),
 				summary_bytes: bytesOf(summary),
 			},
 		},
@@ -307,11 +425,12 @@ export async function buildCompaction(
 // createCompactor returns the 2.x "compaction" hook: it sets `view.result` when it
 // can carry the handles, and leaves it unset (OpenCode's own summary) otherwise.
 export function createCompactor(cfg: CompactionConfigView, reducer: Reducer, workspace: () => Promise<string | undefined>) {
+	const indexCache = new Map<string, string>();
 	return async (view: CompactionView): Promise<void> => {
 		if (!cfg.enabled) return;
 		try {
 			const ws = await workspace().catch(() => undefined);
-			const out = await buildCompaction(view, reducer, cfg, ws);
+			const out = await buildCompaction(view, reducer, cfg, ws, { signal: view.signal, indexCache });
 			if ("fallback" in out) return;
 			view.result = { summary: out.summary, metadata: out.metadata };
 		} catch {

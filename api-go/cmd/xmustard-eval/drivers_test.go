@@ -105,6 +105,30 @@ func TestParseOpenCodeFinalEvent(t *testing.T) {
 	}
 }
 
+func TestParseOpenCodeFailedToolIsRecorded(t *testing.T) {
+	// a failed xMustard call is state.error, not a completed metadata.content: it must be
+	// recorded with IsError so memoryMetrics counts it as failed, not absent
+	stream := `{"type":"tool_use","timestamp":1,"sessionID":"ses_x","part":{"type":"tool","id":"call_e","tool":"xmustard_verify","state":{"status":"error","input":{"entry_id":"m1"},"error":"entry not found"}}}
+{"type":"tool_use","timestamp":2,"sessionID":"ses_x","part":{"type":"tool","id":"call_f","tool":"github_issue","state":{"status":"error","input":{},"error":[{"type":"text","text":"401 "},{"type":"text","text":"unauthorized"}]}}}
+{"type":"tool_use","timestamp":3,"sessionID":"ses_x","part":{"type":"tool","id":"call_s","tool":"shell","state":{"status":"completed","input":{},"output":"ok\n"}}}
+`
+	tr := opencodeDriver{}.Parse(strings.NewReader(stream), "xmustard")
+	if len(tr.XmResults) != 1 || tr.XmResults[0].Tool != "verify" || !tr.XmResults[0].IsError || tr.XmResults[0].Text != "entry not found" {
+		t.Fatalf("xmustard failed result %+v", tr.XmResults)
+	}
+	if len(tr.PeerResults) != 1 || tr.PeerResults[0].Tool != "github_issue" || !tr.PeerResults[0].IsError || tr.PeerResults[0].Text != "401 unauthorized" {
+		t.Fatalf("peer failed result %+v", tr.PeerResults)
+	}
+	if tr.ToolCalls["shell"] != 1 {
+		t.Fatalf("a built-in's failed/completed call is still counted: %v", tr.ToolCalls)
+	}
+	// the stream carries no MCP server inventory: the report's baseline guard cannot see
+	// this driver's servers, which the driver comment says
+	if len(tr.MCPServers) != 0 {
+		t.Fatalf("servers %v", tr.MCPServers)
+	}
+}
+
 const codexStream = `{"type":"thread.started","thread_id":"abc"}
 {"type":"turn.started"}
 {"type":"item.completed","item":{"id":"i1","type":"mcp_tool_call","server":"xmustard","tool":"recall","arguments":{"workspace_id":"w"},"result":{"content":[{"type":"text","text":"memories"}]},"status":"completed"}}

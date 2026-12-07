@@ -10,7 +10,7 @@ import path from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Capturer, captureBody, scalarMetadata, textOf } from "../src/capture.ts";
-import { buildCompaction, createCompactor, type CompactionView, labelOf, lastLine, renderSnapshot, snapshotOf, SNAPSHOT_HEADER } from "../src/compaction.ts";
+import { buildCompaction, createCompactor, type CompactionView, INDEX_HEADER, INDEX_TOOL, indexBody, labelOf, lastLine, MAX_SNAPSHOT_HANDLES, renderSnapshot, snapshotOf, SNAPSHOT_HEADER } from "../src/compaction.ts";
 import {
 	DEFAULT_COMPACTION_BYTES,
 	DEFAULT_TOOLS,
@@ -25,7 +25,7 @@ import { analyze, type MessageView, Masker, MASK_PREFIX } from "../src/mask.ts";
 import { mcpEntry } from "../src/mcp.ts";
 import { Reducer } from "../src/reduce.ts";
 import { analyzeV1, applyV1, outcomeV1, serverV1, V1Masker, V1_MASK_PREFIX } from "../src/v1.ts";
-import { GroundInjector, groundLine, injected } from "../src/system.ts";
+import { GROUND_QUERY, GroundInjector, groundLine, injected } from "../src/system.ts";
 import { DESCRIPTION_MAX_BYTES, shorten, trimmedDescription, isMcpTool, ownTool } from "../src/trim.ts";
 import { type AfterInput, afterV2, CodeModeCalls, outcomeV2, setupV2, withMessage } from "../src/v2.ts";
 
@@ -112,14 +112,16 @@ after(() => api.stop());
 beforeEach(() => {
 	api.captures = [];
 	api.answer = (c) => ({ status: 200, json: observation(c) });
+	reducerClock = Date.now;
 });
 
 function config(over: Partial<PluginConfig> = {}): PluginConfig {
 	return { ...loadConfig({}, { XMUSTARD_API_BASE: api.base, XMUSTARD_API_TOKEN: "tok" }), ...over };
 }
 
+let reducerClock = Date.now;
 function reducer(cfg = config()): Reducer {
-	return new Reducer(cfg, new Capturer(cfg), async () => "ws-1", "opencode/2.0.1");
+	return new Reducer(cfg, new Capturer(cfg), async () => "ws-1", "opencode/2.0.1", () => reducerClock());
 }
 
 const big = (n = POLICY_TARGET + 100) => "x".repeat(n);
@@ -318,7 +320,7 @@ describe("2.x setup", () => {
 		const hooks = new Map<string, (i: unknown) => unknown>();
 		let disposed = 0;
 		const reg = () => ({ dispose: async () => void disposed++ });
-		const tools = new Map<string, { id: string; description: string }>();
+		const tools = new Map<string, { id: string; description: string; namespace?: string }>();
 		const transforms: string[] = [];
 		const ctx = {
 			app: { name: "opencode", version: "2.0.1", channel: "latest" },
@@ -334,7 +336,11 @@ describe("2.x setup", () => {
 				hook: async (name: string, cb: (i: unknown) => unknown) => (hooks.set(`tool.${name}`, cb), reg()),
 				transform: async (cb: (e: unknown) => void) => {
 					transforms.push("tool.transform");
-					cb({ list: () => [...tools.values()], update: (id: string, fn: (t: unknown) => void) => (tools.has(id) && fn(tools.get(id)), undefined) });
+					cb({
+						list: () => [...tools.values()],
+						update: (id: string, fn: (t: unknown) => void) => (tools.has(id) && fn(tools.get(id)), undefined),
+						servers: () => ["xmustard", "github"],
+					});
 					return reg();
 				},
 			},
@@ -364,6 +370,19 @@ describe("2.x setup", () => {
 		f.ctx.location.directory = "/Users/dev/elsewhere";
 		await setupV2(f.ctx as never);
 		assert.deepEqual(f.servers.get("xmustard"), { type: "remote", url: "user" });
+	});
+	test("the tool transform shortens a peer server's description when its callback runs", async () => {
+		// the registration alone proves nothing: drive the transform callback the setup
+		// registered, with a peer tool whose description is over the cap
+		const f = fakeContext();
+		const long = `${"word ".repeat(400)}end.`;
+		f.tools.set("github_search", { id: "github_search", namespace: "github", description: long });
+		f.tools.set("xmustard_recall", { id: "xmustard_recall", description: long });
+		f.tools.set("acme_deploy", { id: "acme_deploy", description: long });
+		await setupV2(f.ctx as never);
+		assert.ok(Buffer.byteLength(f.tools.get("github_search")?.description ?? "", "utf8") < 1_024, "the peer tool's description was shortened");
+		assert.equal(f.tools.get("xmustard_recall")?.description, long, "xMustard's own tools are never touched");
+		assert.equal(f.tools.get("acme_deploy")?.description, long, "a plugin namespace no server backs is left alone");
 	});
 	test("the default export serves both plugin APIs", () => {
 		assert.equal(plugin.id, "xmustard");
@@ -558,6 +577,70 @@ describe("2.x compaction snapshot", () => {
 		assert.ok(Buffer.byteLength(out.summary, "utf8") <= 512);
 		assert.match(out.summary, /Recoverable outputs/);
 	});
+	test("more handles than the summary names are all reachable through one retained index", async () => {
+		// 70 large results: routine once read results count. Each beyond the named cap has a
+		// live handle, so the summary must not silently lose the model's pointer to them.
+		const total = MAX_SNAPSHOT_HANDLES + 6;
+		const r = reducer();
+		const out = await buildCompaction(view(total), r, { enabled: true, snapshotBytes: 8192 }, "ws-1");
+		assert.ok(!("fallback" in out), JSON.stringify(out));
+		const meta = out.metadata.xmustard as { handles: string[]; overflow: number; index_handle: string };
+		assert.equal(meta.overflow, total - MAX_SNAPSHOT_HANDLES, "the unnamed count is stated");
+		assert.equal(meta.handles.length, MAX_SNAPSHOT_HANDLES + 1, "the named handles plus the index");
+		// every output was retained: one capture per result, plus one for the index
+		assert.equal(api.captures.length, total + 1);
+		const indexCapture = api.captures.at(-1);
+		assert.equal(indexCapture?.query.get("tool"), INDEX_TOOL);
+		assert.ok((indexCapture?.body ?? "").includes(`${INDEX_HEADER} xmustard.opencode-compaction/v1.`), "the index document starts with its header");
+		// the index lists every handle, including the ones the summary did not name
+		for (const h of [...Array(total).keys()].map((i) => `xm1.c${i + 1}`)) {
+			assert.ok((indexCapture?.body ?? "").includes(h), `${h} is in the index`);
+		}
+		// the summary points at it, so the model can recover every output
+		assert.match(out.summary, new RegExp(`all ${total} through xmustard://evidence/${meta.index_handle}`));
+		assert.match(out.summary, new RegExp(`\\+${meta.overflow} older output\\(s\\) not named here`));
+	});
+	test("the index document is retained once across two hook runs on the same handle list", async () => {
+		const compactor = createCompactor({ enabled: true, snapshotBytes: 8192 }, reducer(), async () => "ws-1");
+		const total = MAX_SNAPSHOT_HANDLES + 2;
+		const first = view(total);
+		await compactor(first);
+		const capsAfterFirst = api.captures.length;
+		assert.equal(capsAfterFirst, total + 1);
+		// a second run replays the same messages: the handles are reused and the index is
+		// not captured again
+		const second = view(total);
+		await compactor(second);
+		assert.equal(api.captures.length, capsAfterFirst);
+		assert.equal((second.result?.metadata?.xmustard as { overflow: number }).overflow, total - MAX_SNAPSHOT_HANDLES);
+	});
+	test("an aborted compaction leaves OpenCode's summary to run", async () => {
+		const ac = new AbortController();
+		ac.abort();
+		const v: CompactionView = { ...view(3), signal: ac.signal };
+		await createCompactor({ enabled: true, snapshotBytes: DEFAULT_COMPACTION_BYTES }, reducer(), async () => "ws-1")(v);
+		assert.equal(v.result, undefined);
+		assert.equal(api.captures.length, 0, "nothing was retained after the abort");
+	});
+	test("indexBody lists every handle newest first with its expand URI", () => {
+		const body = indexBody([{ label: "shell `a`", bytes: 10, handle: "xm1.a" }, { label: "shell `b`", bytes: 20, handle: "xm1.b" }], "ws-1");
+		assert.match(body, /^\[xmustard compaction index\] xmustard\.opencode-compaction\/v1/);
+		assert.ok(body.indexOf("xm1.b") < body.indexOf("xm1.a"), "newest first");
+		assert.match(body, /xmustard:\/\/evidence\/xm1\.a\?workspace_id=ws-1/);
+	});
+	describe("renderSnapshot", () => {
+		const snap = { failures: [], modified_files: [], read_files: [], proposals: [], decisions: [] };
+		test("without overflow it names the handles and says nothing about an index", () => {
+			const s = renderSnapshot(snap, [{ label: "shell `a`", bytes: 10, handle: "xm1.a" }], "ws-1", 2048);
+			assert.match(s, /1 earlier tool output\(s\) are named below\./);
+			assert.doesNotMatch(s, /compaction index|not named here/);
+		});
+		test("with overflow the header and trailing line both name the index", () => {
+			const s = renderSnapshot(snap, [{ label: "shell `a`", bytes: 10, handle: "xm1.a" }], "ws-1", 2048, new Map(), "xm1.idx", 3);
+			assert.match(s, /all 4 through xmustard:\/\/evidence\/xm1\.idx\?workspace_id=ws-1/);
+			assert.match(s, /\(\+3 older output\(s\) not named here; xmustard:\/\/evidence\/xm1\.idx\?workspace_id=ws-1 lists all 4\)/);
+		});
+	});
 });
 
 // ---- 2.x system injection (the SessionStart substitute) -------------------------------
@@ -613,6 +696,22 @@ describe("2.x system injection", () => {
 			await new Promise<void>((r) => server.close(() => r()));
 		}
 	});
+	test("the ground request is budgeted so a large history cannot overflow the read cap", () => {
+		// the unbudgeted result can exceed the plugin's 64 KiB cap on a large session
+		// history, raising too_large and silently dropping the line; sections and max_chars
+		// make the route budget it, and the budget keeps every count the line renders
+		const q = new URLSearchParams(GROUND_QUERY);
+		assert.ok(q.has("sections") && q.has("max_chars"), GROUND_QUERY);
+		assert.ok((q.get("sections") ?? "").includes("runs") && (q.get("sections") ?? "").includes("memory"), GROUND_QUERY);
+		assert.ok(Number(q.get("max_chars")) <= 6000);
+	});
+	test("a section the budget reduced to counts still renders its count", () => {
+		// the runs list omitted at the counts stage moves its length to output_budget.signals
+		const g = { summary: "", blocked_by_failing_verification: true, stale_memory: 2, pending_for_you: 1, output_budget: { signals: { recent_failed_runs: 7 } } };
+		assert.match(groundLine(g, "ws-1", "/repo"), /: 7 failed run\(s\), 2 stale memory, 1 pending memory/);
+		const noRunSignal = { blocked_by_failing_verification: true, stale_memory: null, pending_for_you: null, output_budget: { signals: { stale_memory: 4, pending_for_you: 5 } } };
+		assert.match(groundLine(noRunSignal, "w", "/r"), /: \? failed run\(s\), 4 stale memory, 5 pending memory/);
+	});
 	test("an unreachable daemon leaves the system parts alone", async () => {
 		const cfg = config({ apiBase: "http://127.0.0.1:9" });
 		const inj = new GroundInjector(cfg, async () => "ws-1");
@@ -652,6 +751,18 @@ describe("tool description trimming (O13)", () => {
 		assert.ok(ownTool("xmustard_recall", "xmustard") && !ownTool("github_search", "xmustard"));
 		assert.ok(isMcpTool({ id: "github_search" }) && !isMcpTool({ id: "read" }));
 	});
+	test("the editor's namespace decides; without it only a configured server's prefix qualifies", () => {
+		const desc = sentence(400);
+		// a plugin's <namespace>_<tool> is another integration's surface: left alone when the
+		// configured servers do not include it
+		assert.equal(trimmedDescription({ id: "acme_deploy", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["github"]), undefined);
+		// a configured MCP server's tool is shortened even without a namespace
+		assert.ok(trimmedDescription({ id: "github_search", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["github"]));
+		// an explicit namespace always marks an MCP tool
+		assert.ok(trimmedDescription({ id: "widgets_list", namespace: "widgets", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["xmustard"]));
+		// an underscored built-in stays untouched
+		assert.ok(!isMcpTool({ id: "apply_patch" }, ["github"]));
+	});
 });
 
 // ---- 1.x masking --------------------------------------------------------------------
@@ -664,11 +775,12 @@ describe("1.x masking", () => {
 		tool?: string;
 		state?: { status?: string; input?: unknown; output?: unknown; error?: unknown };
 	}
-	// In 1.x a tool part lives in the assistant message's parts, one per turn.
+	// In 1.x a tool part lives in the tool message, one per turn (session/tools.ts).
 	function v1History(turns: number, text: (t: number) => string): { info: { role: string; sessionID?: string }; parts: P[] }[] {
 		const out: { info: { role: string; sessionID?: string }; parts: P[] }[] = [{ info: { role: "user", sessionID: "ses_v1" }, parts: [{ type: "text" }] }];
 		for (let t = 1; t <= turns; t++) {
-			out.push({ info: { role: "assistant", sessionID: "ses_v1" }, parts: [{ type: "tool", id: `p${t}`, callID: `c${t}`, tool: "shell", state: { status: "completed", input: { command: `step ${t}` }, output: text(t) } }] });
+			out.push({ info: { role: "assistant", sessionID: "ses_v1" }, parts: [{ type: "text" }] });
+			out.push({ info: { role: "tool", sessionID: "ses_v1" }, parts: [{ type: "tool", id: `p${t}`, callID: `c${t}`, tool: "shell", state: { status: "completed", input: { command: `step ${t}` }, output: text(t) } }] });
 		}
 		return out;
 	}
@@ -680,17 +792,68 @@ describe("1.x masking", () => {
 		const masked = results.filter((r) => r.text.startsWith(V1_MASK_PREFIX)).map((r) => r.id);
 		assert.deepEqual(masked, ["c1", "c2"]);
 		assert.match(results[0].text, /^\[xmustard masked: 2 lines, 3016 bytes of shell output; turn 1; handle xm1\.c1;/);
-		assert.ok(messages[3].parts[0].state?.output === `first line of 3\n${"y".repeat(3000)}`);
+		assert.ok(messages[6].parts[0].state?.output === `first line of 3\n${"y".repeat(3000)}`);
 	});
 	test("a failed call is masked through state.error and the latest failure is never masked", async () => {
 		const masker = new V1Masker({ afterTurns: 1, minBytes: 512 }, reducer(), async () => "ws-1");
 		const messages = v1History(2, (t) => `out ${t}\n${"y".repeat(1000)}`);
 		// turn 2 fails; turn 1 is a large success that may be masked
-		messages[2].parts[0].state = { status: "error", input: { command: "step 2" }, error: `boom\n${"z".repeat(1000)}` };
+		messages[4].parts[0].state = { status: "error", input: { command: "step 2" }, error: `boom\n${"z".repeat(1000)}` };
 		await masker.apply({ messages }, "ses_v1");
 		const { results } = analyzeV1(messages);
 		const byId = new Map(results.map((r) => [r.id, r.text]));
 		assert.match(byId.get("c1") ?? "", /^\[xmustard masked:/);
 		assert.ok((byId.get("c2") ?? "").startsWith("boom"), "the latest failure stays whole");
+	});
+	test("the serverV1 messages transform masks through the hook and keeps the latest failure", async () => {
+		// drives the real wiring, not just the masker: the transform's input carries no
+		// session id, so v1SessionID must read it from the messages, cfg.mask gates the
+		// work, and the hook writes back state.output / state.error on the message parts
+		const hooks = await serverV1({ directory: "/Users/dev/repo" }, { mcp: false, mask: { afterTurns: 1, everyTurns: 1, minBytes: 2048 } });
+		const messages = v1History(3, (t) => `first ${t}\n${"y".repeat(3000)}`);
+		messages[6].parts[0].state = { status: "error", input: { command: "step 3" }, error: `boom\n${"z".repeat(3000)}` };
+		const output = { messages };
+		await hooks["experimental.chat.messages.transform"]({}, output);
+		const results = analyzeV1(output.messages).results;
+		assert.deepEqual(results.filter((r) => r.text.startsWith(V1_MASK_PREFIX)).map((r) => r.id), ["c1", "c2"]);
+		assert.ok(results.at(-1)?.text.startsWith("boom"), "the latest failure stays whole");
+		assert.equal(api.captures[0].query.get("call_id"), "c1", "the transform retained the result it masked");
+	});
+	test("serverV1 with mask off returns the messages unchanged", async () => {
+		const hooks = await serverV1({ directory: "/Users/dev/repo" }, { mcp: false, mask: false });
+		const messages = v1History(3, (t) => `first ${t}\n${"y".repeat(3000)}`);
+		const before = messages[2].parts[0].state?.output;
+		await hooks["experimental.chat.messages.transform"]({}, { messages });
+		assert.equal(messages[2].parts[0].state?.output, before);
+		assert.equal(api.captures.length, 0);
+	});
+	test("a stub whose handle has expired is dropped and retained again", async () => {
+		// a stub naming a dead handle must not stay in the request: the masker re-checks
+		// expiry, as mask.ts does, and retains a fresh handle for the same result
+		let clock = Date.parse("2025-01-01T00:00:00Z");
+		reducerClock = () => clock;
+		const masker = new V1Masker({ afterTurns: 1, minBytes: 2048 }, reducer(), async () => "ws-1", () => clock);
+		const messages = v1History(3, (t) => `first ${t}\n${"y".repeat(3000)}`);
+		// the first retain answers with a handle that expires within the margin
+		const realAnswer = api.answer;
+		api.answer = (c) => {
+			const json = realAnswer(c).json as Record<string, unknown>;
+			return { status: 200, json: { ...json, expires_at: "2025-01-01T01:30:00Z" } };
+		};
+		try {
+			await masker.apply({ messages }, "ses_v1");
+			assert.equal(api.captures.length, 2);
+			// past the expiry margin: the reducer no longer hands back the dead handle, so a
+			// fresh capture is taken and the stub names the live one
+			clock = Date.parse("2025-01-01T03:00:00Z");
+			api.answer = realAnswer;
+			const again = v1History(3, (t) => `first ${t}\n${"y".repeat(3000)}`);
+			await masker.apply({ messages: again }, "ses_v1");
+			assert.equal(api.captures.length, 4, "both results were retained again");
+			const stub = analyzeV1(again).results[0].text;
+			assert.match(stub, /handle xm1\.c1;/);
+		} finally {
+			api.answer = realAnswer;
+		}
 	});
 });

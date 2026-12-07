@@ -514,7 +514,12 @@ func (piDriver) Parse(r io.Reader, _ string) Transcript {
 // into their store, and the harness removes the tree with the workRoot. The JSON stream
 // (checked against 2.4.5) emits step_start, text, reasoning, tool_use, step_finish and
 // error events; each step_finish carries the step's `tokens` and `cost`, which summed
-// are the session's accounting, and each tool_use carries the call's model text.
+// are the session's accounting, and each tool_use carries the call's model text (a
+// failed call's text is its state.error, recorded with IsError). The stream names no
+// MCP server inventory, so Parse leaves Transcript.MCPServers empty: the report's
+// baseline-contamination guard ("baseline run had an operator MCP server") does not
+// cover this driver, and a baseline opencode run's hygiene rests on the harness's
+// isolation (a private OPENCODE_CONFIG holding only the arm's servers).
 type opencodeDriver struct{}
 
 func (opencodeDriver) Interactive() bool { return false }
@@ -589,19 +594,27 @@ func (opencodeDriver) Parse(r io.Reader, xmServer string) Transcript {
 			name := str(part["tool"])
 			t.ToolCalls[name]++
 			state := obj(part["state"])
-			if str(state["status"]) != "completed" {
+			isErr := str(state["status"]) == "error"
+			var text string
+			if isErr {
+				// a failed call's model text is state.error (a string or content blocks); it is
+				// recorded with IsError so memoryMetrics counts a failed remember/verify as
+				// failed, not absent, as the other drivers do
+				text = contentText(state["error"])
+			} else if str(state["status"]) == "completed" {
+				// OpenCode registers another server's MCP tool as "<server>_<tool>" and carries
+				// its `metadata.content` text blocks; a built-in's output is `state.output`.
+				text = contentText(obj(state["metadata"])["content"])
+			}
+			if !isErr && text == "" {
 				return
 			}
-			// OpenCode registers another server's MCP tool as "<server>_<tool>" and carries
-			// its `metadata.content` text blocks; a built-in's output is `state.output`.
-			if text := contentText(obj(state["metadata"])["content"]); text != "" {
-				res := ToolResult{Tool: name, Text: text, Bytes: len(text)}
-				if xmServer != "" && strings.HasPrefix(name, xmServer+"_") {
-					res.Tool = strings.TrimPrefix(name, xmServer+"_")
-					t.XmResults = append(t.XmResults, res)
-				} else if strings.Contains(name, "_") {
-					t.PeerResults = append(t.PeerResults, res)
-				}
+			res := ToolResult{Tool: name, Text: text, Bytes: len(text), IsError: isErr}
+			if xmServer != "" && strings.HasPrefix(name, xmServer+"_") {
+				res.Tool = strings.TrimPrefix(name, xmServer+"_")
+				t.XmResults = append(t.XmResults, res)
+			} else if strings.Contains(name, "_") {
+				t.PeerResults = append(t.PeerResults, res)
 			}
 		case "step_finish":
 			tok := obj(part["tokens"])
