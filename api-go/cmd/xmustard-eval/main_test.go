@@ -36,9 +36,24 @@ const fixPatch = `diff --git a/value.txt b/value.txt
 +new
 `
 
+// testDataset is the WS-N31 provenance block a test corpus states, so `run` records a
+// versioned result rather than refusing it. The commit bytes are arbitrary but well
+// formed, as Validate requires; the declared commit only has to format as one.
+const testDataset = `dataset:
+  name: fixture
+  version: test-1
+  commit: 1111111111111111111111111111111111111111
+  freshness: current
+  freshness_basis: "unit fixture"
+  decontamination:
+    window_start: 2020-01-01
+    contamination_check: passed
+`
+
 // writeFixtureCorpus builds a tiny corpus whose commands are POSIX sh, so the
 // harness paths run in milliseconds. The visible verify step passes only when the
-// oracle file is absent, proving it ran before the oracle was staged.
+// oracle file is absent, proving it ran before the oracle was staged. It carries a
+// versioned WS-N31 dataset block, so `run` records a versioned result.
 func writeFixtureCorpus(t *testing.T, extra func(dir string) string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -79,7 +94,7 @@ func writeFixtureCorpus(t *testing.T, extra func(dir string) string) string {
 		tasks += extra(dir)
 	}
 	path := filepath.Join(dir, "corpus.yaml")
-	mustWrite(t, path, "schema: xmustard.eval/v1\nname: fixture\ntasks:"+tasks)
+	mustWrite(t, path, "schema: "+CorpusSchemaV1+"\nname: fixture\n"+testDataset+"tasks:"+tasks)
 	return path
 }
 
@@ -134,7 +149,7 @@ func findRec(recs []RunRecord, task, arm string) *RunRecord {
 // TestFakeDriverEndToEnd runs arms through the whole pipeline with each client
 // emulation: canned stream output is parsed, xMustard tools are reached through the
 // arm's wiring, worktrees are detached and removed, and the report is written. The
-// full arm matrix runs under claude; codex and pi run the arms whose wiring differs.
+// full arm matrix runs under claude; codex, pi and opencode run the arms whose wiring differs.
 func TestFakeDriverEndToEnd(t *testing.T) {
 	corpusPath := writeFixtureCorpus(t, nil)
 	for _, drv := range driverNames {
@@ -252,6 +267,96 @@ func TestSeedCorpusDryRunAllArms(t *testing.T) {
 	}
 	if len(rep.Memory) != 1 || rep.Memory[0].Runs != 2 || rep.Memory[0].ScopeLeakage != 0 || rep.Memory[0].PendingServed != 0 {
 		t.Fatalf("memory summary %+v", rep.Memory)
+	}
+	// The seed is a v2 corpus, so every completed record carries its WS-N30 gold: the
+	// fake driver applies the reference patch, so the engine-lane code gold is covered,
+	// and the dry run calls only ground and recall (no search), so there is no ranked
+	// delivery to measure redundancy or AUC-Coverage against.
+	byID := map[string]*Task{}
+	for i := range c.Tasks {
+		byID[c.Tasks[i].ID] = &c.Tasks[i]
+	}
+	for _, r := range recs {
+		if r.Status != StatusCompleted {
+			continue
+		}
+		task := byID[r.TaskID]
+		wantGran := task.Granularity
+		if r.Gold == nil || r.Gold.Mode != GoldOwn || r.Gold.Lane != LaneEngine || r.Gold.Granularity != wantGran {
+			t.Fatalf("%s/%s: engine gold %+v, want own/%s/%s", r.TaskID, r.Arm, r.Gold, LaneEngine, wantGran)
+		}
+		if r.Gold.Covered != r.Gold.Items || r.Gold.Coverage != 1 {
+			t.Fatalf("%s/%s: covered %d of %d (the fake driver applies the reference patch)", r.TaskID, r.Arm, r.Gold.Covered, r.Gold.Items)
+		}
+		if r.Gold.Redundancy != nil || r.Gold.AUCCoverage != nil {
+			t.Fatalf("%s/%s: redundancy %v AUC %v with no search call", r.TaskID, r.Arm, r.Gold.Redundancy, r.Gold.AUCCoverage)
+		}
+		if r.Gold.RedactionLeaks != 0 {
+			t.Fatalf("%s/%s: %d redaction leak(s)", r.TaskID, r.Arm, r.Gold.RedactionLeaks)
+		}
+		// The memory lane exists only on the arm that seeds the task's memory.
+		switch {
+		case r.Arm == ArmXmustardMemory && task.Memory != nil && len(task.Memory.Seed) > 0:
+			if r.MemoryGold == nil || r.MemoryGold.Lane != LaneMemory || r.MemoryGold.Granularity != GranularityMemory {
+				t.Fatalf("%s/%s: memory gold %+v", r.TaskID, r.Arm, r.MemoryGold)
+			}
+			// recall serves every verified seed in the stub stack (never pending or
+			// foreign-scope), once per result, so covered is the servable set and
+			// redundancy is 0 (not n/a) rather than 1/3 for the unreviewed note.
+			servable := 0
+			for _, s := range task.Memory.Seed {
+				if s.Label != LabelPending && s.Label != LabelForeignScope {
+					servable++
+				}
+			}
+			if r.MemoryGold.Items != len(task.Memory.Seed) || r.MemoryGold.Covered != servable {
+				t.Fatalf("%s/%s: memory gold %d of %d, want %d servable", r.TaskID, r.Arm, r.MemoryGold.Covered, r.MemoryGold.Items, servable)
+			}
+			// The stub's one recall is the run's second tool result (after ground), so
+			// every servable memory is first delivered there: the coverage share after
+			// result 0 is 0 and after result 1 is servable/items, mean (by hand).
+			wantAUC := round6((0 + float64(servable)/float64(r.MemoryGold.Items)) / 2)
+			if r.MemoryGold.Redundancy == nil || *r.MemoryGold.Redundancy != 0 || r.MemoryGold.AUCPerToolResult == nil || *r.MemoryGold.AUCPerToolResult != wantAUC || r.MemoryGold.AUCCoverage != nil {
+				t.Fatalf("%s/%s: memory redundancy %v AUC %v (engine field %v), want 0 and %v: %+v ranks %v",
+					r.TaskID, r.Arm, r.MemoryGold.Redundancy, r.MemoryGold.AUCPerToolResult, r.MemoryGold.AUCCoverage, wantAUC, r.MemoryGold, r.MemoryGold.Ranks)
+			}
+		case r.MemoryGold != nil:
+			t.Fatalf("%s/%s: memory gold on a run that seeded no memory", r.TaskID, r.Arm)
+		}
+	}
+	// The report has one engine-lane headline per (granularity, arm) and a memory-lane
+	// headline per (arm, memory granularity), and the seed raises no redaction warning.
+	var engine, memory int
+	for _, h := range rep.GoldHeadlines {
+		if h.Mode != GoldOwn || h.RedactionLeaks != 0 {
+			t.Fatalf("headline %+v", h)
+		}
+		switch h.Lane {
+		case LaneEngine:
+			engine++
+			if h.Granularity != GranularityFile && h.Granularity != GranularitySymbol && h.Granularity != GranularitySpan && h.Granularity != GranularityEditLoc {
+				t.Fatalf("engine headline at %q", h.Granularity)
+			}
+		case LaneMemory:
+			memory++
+			if h.Granularity != GranularityMemory || h.Redundancy == nil || h.AUCPerToolResult == nil || h.AUCCoverage != nil {
+				t.Fatalf("memory headline %+v, want the memory lane with redundancy and AUC", h)
+			}
+		default:
+			t.Fatalf("headline on an unknown lane: %+v", h)
+		}
+	}
+	// Three granularities across the seed tasks (span, EditLoc, symbol): span on
+	// calc-mean-fraction (4 arms: its memory run is skipped), EditLoc on calc-median and
+	// symbol on service-agreed-port (5 arms each) -> 14 engine headlines. One memory
+	// headline folds the two tasks that seed memory on the one arm that seeds it.
+	if engine != 14 || memory != 1 {
+		t.Fatalf("headlines engine %d memory %d, want 14 and 1", engine, memory)
+	}
+	for _, w := range rep.Warnings {
+		if strings.HasPrefix(w, "REDACTION") {
+			t.Fatalf("seed must plant no secret: %s", w)
+		}
 	}
 }
 
@@ -401,7 +506,7 @@ func TestPathRepoHistoryStopsAtRef(t *testing.T) {
 	}
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "o.sh"), "true\n")
-	mustWrite(t, filepath.Join(dir, "c.yaml"), "schema: xmustard.eval/v1\nname: p\ntasks:\n  - id: p\n    class: bugfix\n    repo: {path: "+src+", ref: "+base+"}\n    prompt: x\n    oracle: {cmd: [sh, -c, 'true']}\n")
+	mustWrite(t, filepath.Join(dir, "c.yaml"), "schema: xmustard.eval/v1\nname: p\n"+testDataset+"tasks:\n  - id: p\n    class: bugfix\n    repo: {path: "+src+", ref: "+base+"}\n    prompt: x\n    oracle: {cmd: [sh, -c, 'true']}\n")
 	c := loadTestCorpus(t, filepath.Join(dir, "c.yaml"))
 	repo, sha, err := prepareRepo(c, &c.Tasks[0], t.TempDir())
 	if err != nil || sha != base {

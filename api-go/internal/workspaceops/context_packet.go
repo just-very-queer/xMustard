@@ -1,6 +1,7 @@
 package workspaceops
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -160,7 +161,79 @@ type IssueContextPacket struct {
 	RepoConfig                    *RepoConfigRecord                   `json:"repo_config,omitempty"`
 	MatchedPathInstructions       []RepoPathInstructionMatch          `json:"matched_path_instructions"`
 	Worktree                      *WorktreeStatus                     `json:"worktree,omitempty"`
-	Prompt                        string                              `json:"prompt"`
+	// EditLocations is the opt-in issue-to-edit-location prediction (WS-N18). It is
+	// absent unless the caller asked for it (`?edit_locations=true`), so the default
+	// packet is byte-identical to before this field existed (OQ-N18: opt-in).
+	EditLocations *EditLocationResult `json:"edit_locations,omitempty"`
+	Prompt        string              `json:"prompt"`
+}
+
+// EditLocationOptions carries the opt-in edit-location prediction into the packet build.
+type EditLocationOptions struct {
+	// Enabled asks for the prediction; the zero value leaves the packet unchanged.
+	Enabled bool
+	// Limit is the candidate page size; 0 takes the core's cap.
+	Limit int
+}
+
+// BuildIssueContextPacketWith is BuildIssueContextPacket with the opt-in
+// edit-location prediction (WS-N18). A disabled option builds exactly the default
+// packet: the prediction costs one extra core read, so it is never on by accident. The
+// ctx bounds that core call (a client disconnect cancels it) and carries the request's
+// budget scope; a disabled option never calls the core at all.
+func BuildIssueContextPacketWith(ctx context.Context, dataDir string, workspaceID string, issueID string, edit EditLocationOptions) (*IssueContextPacket, error) {
+	packet, err := BuildIssueContextPacket(dataDir, workspaceID, issueID)
+	if err != nil {
+		return nil, err
+	}
+	if !edit.Enabled {
+		return packet, nil
+	}
+	// The prediction is additive evidence: a core that cannot answer it (no index, a
+	// degraded store) is reported in its own causes, never as an error of the packet.
+	result, err := PredictEditLocations(ctx, dataDir, workspaceID, EditLocationRequest{
+		IssueText: editLocationPrompt(packet.Issue),
+		Limit:     edit.Limit,
+	})
+	if err != nil {
+		result = &EditLocationResult{
+			Candidates:   []EditLocationCandidate{},
+			Completeness: "lower_bound",
+			Causes:       []string{"the edit-location prediction could not run: " + err.Error()},
+		}
+	}
+	packet.EditLocations = result
+	packet.Prompt = packet.Prompt + renderEditLocations(result)
+	return packet, nil
+}
+
+// renderEditLocations renders the prediction as one prompt section, so an agent that
+// reads the prompt sees the same candidates the JSON carries.
+func renderEditLocations(result *EditLocationResult) string {
+	if result == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\nEdit locations (" + result.Completeness + "):")
+	if len(result.Causes) > 0 {
+		b.WriteString("\nUncertainty:")
+		for _, cause := range result.Causes {
+			b.WriteString("\n- " + cause)
+		}
+	}
+	if len(result.Candidates) == 0 {
+		b.WriteString("\n- none")
+		return b.String()
+	}
+	for _, candidate := range result.Candidates {
+		line := "\n- " + candidate.Path
+		if candidate.Symbol != nil && *candidate.Symbol != "" {
+			line += " " + *candidate.Symbol
+		}
+		line += fmt.Sprintf(":%d-%d (%s, score %d)", candidate.LineSpan[0], candidate.LineSpan[1], candidate.Granularity, candidate.Score)
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 func BuildIssueContextPacket(dataDir string, workspaceID string, issueID string) (*IssueContextPacket, error) {

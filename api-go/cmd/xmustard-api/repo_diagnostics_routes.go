@@ -20,7 +20,7 @@ var diagnosticsRoutes = []routeSpec{
 
 // readDiagnostics serves the diagnostics tool.
 func readDiagnostics(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ReadDiagnosticsCtx(r.Context(), dataDir(), r.PathValue("workspace_id"), r.URL.Query().Get("diagnostic_run_id"))
+	result, err := workspaceops.ReadDiagnosticsCtx(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), r.URL.Query().Get("diagnostic_run_id"))
 	reply(w, result, err, diagnosticsReadFailure)
 }
 
@@ -38,12 +38,14 @@ func diagnosticsReadFailure(w http.ResponseWriter, err error) {
 }
 
 func readDiagnosticsStatus(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ReadDiagnosticsStatus(dataDir(), r.PathValue("workspace_id"))
-	reply(w, result, err, notFoundWorkspace)
+	result, err := workspaceops.ReadDiagnosticsStatus(dataDirOf(r), r.PathValue("workspace_id"))
+	// A malformed settings postgres_schema reaches the SQL builder's validation as an
+	// invalid-input error; answer 400 for it like the run route, not 500.
+	reply(w, result, err, notFound("Workspace not found", workspaceops.ErrInvalidDiagnosticsRequest))
 }
 
 func readLiveDiagnostics(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ReadLiveDiagnostics(dataDir(), r.PathValue("workspace_id"), r.URL.Query().Get("path"))
+	result, err := workspaceops.ReadLiveDiagnostics(dataDirOf(r), r.PathValue("workspace_id"), r.URL.Query().Get("path"))
 	reply(w, result, err, notFound("Workspace or path not found", workspaceops.ErrInvalidSemanticRequest))
 }
 
@@ -52,6 +54,6 @@ func runDiagnostics(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.RunDiagnostics(dataDir(), r.PathValue("workspace_id"), request)
+	result, err := workspaceops.RunDiagnostics(dataDirOf(r), r.PathValue("workspace_id"), request)
 	reply(w, result, err, notFound("Workspace not found", workspaceops.ErrInvalidDiagnosticsRequest))
 }

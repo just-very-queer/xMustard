@@ -1,7 +1,7 @@
 // xmustard-eval is the paired outcome-evaluation executor (PAR-EVAL-01). It runs a
 // task corpus under several arms (baseline, baseline_nomcp, xmustard_mcp,
 // xmustard_mcp_hooks, xmustard_memory, peer:<name>) with a real headless client
-// (claude -p stream-json, codex exec --json, pi --mode rpc), one fresh detached
+// (claude -p stream-json, codex exec --json, pi --mode rpc, opencode run --format json), one fresh detached
 // worktree per run, a hidden harness-owned oracle deciding resolution, tokens and
 // cost from the clients' final events, diff churn, sampled RSS of the xMustard
 // process tree, and coding-memory lifecycle metrics (PAR-EVAL-02). The report reuses
@@ -12,7 +12,7 @@
 //	xmustard-eval validate --corpus eval/tasks/seed.yaml [--oracles] [--out DIR]
 //	xmustard-eval report   --out DIR
 //
-// A dry run needs no credentials: --driver fake:claude (or fake:codex, fake:pi).
+// A dry run needs no credentials: --driver fake:claude (or fake:codex, fake:pi, fake:opencode).
 // See eval/tasks/README.md for the corpus schema and the real-model operator step.
 package main
 
@@ -71,7 +71,7 @@ func realMain(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  xmustard-eval run --corpus FILE --out DIR [--config FILE] [--driver claude|codex|pi|fake:<driver>]
+  xmustard-eval run --corpus FILE --out DIR [--config FILE] [--driver claude|codex|pi|opencode|fake:<driver>]
                     [--model M] [--arms a,b] [--repeats N] [--seed S] [--tasks id,id]
                     [--stack real|stub|none] [--api-bin P] [--mcp-bin P] [--core-bin P]
                     [--containment auto|sandbox-exec|bwrap|none] [--fake-fail-arms a,b] [--keep-worktrees]
@@ -97,7 +97,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	corpusPath := fs.String("corpus", "", "task corpus YAML")
 	outDir := fs.String("out", "", "output directory (must not already hold runs.jsonl)")
 	configPath := fs.String("config", "", "run config YAML")
-	driver := fs.String("driver", "", "claude | codex | pi | fake:<driver>")
+	driver := fs.String("driver", "", "claude | codex | pi | opencode | fake:<driver>")
 	model := fs.String("model", "", "fixed model for every run")
 	arms := fs.String("arms", "", "comma-separated arms")
 	repeats := fs.Int("repeats", 0, "repetitions per task and arm")

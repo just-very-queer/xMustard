@@ -29,7 +29,7 @@ var searchTool = &Tool{
 	// "exact/regex (spans)", "symbol: name path", "snippets"), which the `mode` enum's own
 	// values and `xmustard://docs/tools` already carry; `Doc` is not rendered in
 	// tools/list, so moving text there costs nothing there.
-	Description: "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
+	Description: "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
 	Args: []Arg{
 		workspaceArg,
 		{Name: "q", Type: typeString, Required: true, Desc: "the query"},
@@ -149,11 +149,11 @@ const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes determi
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean
 // tools/list has zero byte headroom, and `Doc` is printed at xmustard://docs/tools instead,
 // which is where §5.1 rule 9 says an Advanced argument's documentation lives.
-const modesDoc = "### modes\n\n`hybrid` (default) fuses six lanes. `text` is the body lane alone: a chunk's own text, " +
+const modesDoc = "### modes\n\n`hybrid` (default) fuses seven lanes. `text` is the body lane alone: a chunk's own text, " +
 	"not its path or its declared names. `exact` and `regex` do not rank at all — they match " +
 	"`q` against the working tree's bytes and report one `spans` entry per occurrence " +
 	"(`path`, `line`, `column`, `byte`, `len`); two occurrences on one line are two spans. " +
-	"`pattern` is an ast-grep structural query and `symbol` is a name path. `intent` requests the opt-in intent lane; this fixture-only build reports `semantic_unavailable`.\n\n" +
+	"`pattern` is an ast-grep structural query and `symbol` is a name path. `intent` requests the opt-in intent lane; unless an operator enabled it, acknowledged the egress notice and recorded a fixture, it answers the deterministic hits with `semantic_unavailable`.\n\n" +
 	"The hybrid's rerank lane adds `identifier match`: a declaration naming the query's words ranks ahead of a " +
 	"body that merely mentions them (WS-18's reranker, `rust-core/src/index/rerank.rs`). It is the default lane " +
 	"and has no mode of its own; the lean description's byte cap omits the phrase, and this paragraph is where it " +

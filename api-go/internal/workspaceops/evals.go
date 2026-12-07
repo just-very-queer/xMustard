@@ -243,6 +243,10 @@ type EvalScenarioReplayRequest struct {
 	Instruction *string  `json:"instruction"`
 	RunbookID   *string  `json:"runbook_id"`
 	Planning    bool     `json:"planning"`
+	// Caller is the principal the replay's fresh runs are started for, set by the
+	// HTTP layer and never decoded from a client; it scopes the shared context each
+	// run's prompt carries (see RunRequest.Caller).
+	Caller string `json:"-"`
 }
 
 type EvalScenarioReplayResult struct {
@@ -424,6 +428,7 @@ func ReplayEvalScenarios(
 			EvalScenarioID:    &scenario.ScenarioID,
 			EvalReplayBatchID: ptr(batchID),
 			Planning:          request.Planning,
+			Caller:            request.Caller,
 		})
 		if err != nil {
 			return nil, err
@@ -609,7 +614,7 @@ func buildEvalScenarioReport(dataDir string, workspaceID string, scenario EvalSc
 	successRuns := 0
 	failedRuns := 0
 	for _, run := range selectedRuns {
-		if run.Status == "completed" {
+		if run.Status == runStatusCompleted {
 			successRuns++
 		} else if run.Status == "failed" {
 			failedRuns++
@@ -1520,7 +1525,7 @@ func buildEvalVariantRollups(dataDir string, workspaceID string, scenarios []Eva
 		current.SuccessRuns = 0
 		current.FailedRuns = 0
 		for _, run := range bucketRuns[variantKey] {
-			if run.Status == "completed" {
+			if run.Status == runStatusCompleted {
 				current.SuccessRuns++
 			} else if run.Status == "failed" {
 				current.FailedRuns++
@@ -1734,7 +1739,7 @@ func buildEvalRunDimensionBreakdown(
 			buckets[key] = current
 		}
 		current.TotalRuns++
-		if run.Status == "completed" {
+		if run.Status == runStatusCompleted {
 			current.SuccessRuns++
 		} else if run.Status == "failed" {
 			current.FailedRuns++

@@ -103,7 +103,8 @@ func ReviewActor(dataDir, workspaceID, raw string, roles ...string) (ContextActo
 	case !slices.ContainsFunc(roles, p.Has):
 		return ContextActor{}, fmt.Errorf("%s needs the %s role", p.ID, strings.Join(roles, " or "))
 	}
-	return ContextActor{ID: p.ID, Owner: p.Owner, Kind: p.Kind, SessionID: "xmustard-ops", Verifier: p.Has(RoleVerifier)}, nil
+	return ContextActor{ID: p.ID, Owner: p.Owner, Kind: p.Kind, SessionID: "xmustard-ops", Verifier: p.Has(RoleVerifier),
+		DelegatedBy: p.DelegatedBy}, nil
 }
 
 // RecordReview records actor's review of the change from the merge base of sub.BaseRef

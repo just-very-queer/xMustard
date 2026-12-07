@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 
 	"xmustard/api-go/internal/rustcore"
 )
@@ -204,27 +205,33 @@ func signOffset(ranking []byte, offset int) string {
 // followed is worse than none, because a client follows it and gets the same page again.
 // A page the budget did not cut is returned unchanged.
 func ReconcileOccurrencePaging(workspaceID, symbol, op string, out []byte) []byte {
+	return reconcilePagedList(workspaceID, symbol, op, "occurrences", out)
+}
+
+// reconcilePagedList is the shared reconciler: an occurrence page (WS-59d) and a plan
+// page (WS-59f, `edits` or `blocking_refs`) are the same contract over a different
+// member. The member is the discriminator: an impact page of this shape is the only
+// result that carries the list, the rung that renamed it (`<list>_by_path`), or the
+// ladder's own report that it ran. The counts rung RENAMES the list and the total rung
+// DROPS it, so a guard that only knew the original member returned before clearing the
+// cursor on exactly the rungs that removed the rows the cursor described (WS-59d-r6-1).
+func reconcilePagedList(workspaceID, symbol, op, list string, out []byte) []byte {
 	var res map[string]json.RawMessage
 	if json.Unmarshal(out, &res) != nil || res == nil {
 		return out
 	}
-	// The member is the discriminator: an occurrence page is the only impact result
-	// that carries `occurrences`, the rung that renamed it, or the ladder's own report
-	// that it ran. The counts rung RENAMES the list and the total rung DROPS it, so a
-	// guard that only knew the original member returned before clearing the cursor on
-	// exactly the rungs that removed the rows the cursor described (WS-59d-r6-1).
-	_, hasList := res["occurrences"]
-	_, hasCounts := res["occurrences_by_path"]
-	if !hasList && !hasCounts && !occurrenceRungsRemovedTheList(res) {
+	_, hasList := res[list]
+	_, hasCounts := res[list+"_by_path"]
+	if !hasList && !hasCounts && !rungsRemovedTheList(res, list) {
 		return out
 	}
-	next, cut, more, trimmed := occurrencePageOffset(res)
+	next, cut, more, trimmed := occurrencePageOffset(res, list)
 	delete(res, "next_cursor")
 	switch {
 	case cut:
 		// the budget replaced the rows with counts, so the list cannot be continued
 		// from here and the cut is named instead of being papered over
-		res["truncated"] = json.RawMessage(strconv.Quote("occurrences_removed"))
+		res["truncated"] = json.RawMessage(strconv.Quote(list + "_removed"))
 	case more || trimmed:
 		// A cursor is signed when the core had more rows OR when the budget cut this
 		// page's rows. The second case is the one a page's own next_cursor cannot
@@ -253,12 +260,13 @@ func ReconcileOccurrencePaging(workspaceID, symbol, op string, out []byte) []byt
 	return reconciled
 }
 
-// occurrenceRungsRemovedTheList names the rungs that reduce the occurrences list to
-// something other than rows. The total rung drops `occurrences` and leaves nothing but
-// its own stage report behind, so the report is the only trace that this answer was ever
-// an occurrence page. It reads the ladder's rung names rather than inventing a marker, so
-// a rung added to toolbudget is recognised here without a second edit.
-func occurrenceRungsRemovedTheList(res map[string]json.RawMessage) bool {
+// rungsRemovedTheList names the rungs that reduce a paged list (`occurrences`, `edits` or
+// `blocking_refs`) to something other than rows. The total rung drops the list and leaves
+// nothing but its own stage report behind, so the report is the only trace that this
+// answer was ever a page of that list. It reads the ladder's rung names rather than
+// inventing a marker, so a rung added to toolbudget is recognised here without a second
+// edit.
+func rungsRemovedTheList(res map[string]json.RawMessage, list string) bool {
 	raw, ok := res["output_budget"]
 	if !ok {
 		return false
@@ -269,9 +277,13 @@ func occurrenceRungsRemovedTheList(res map[string]json.RawMessage) bool {
 	if json.Unmarshal(raw, &report) != nil {
 		return false
 	}
+	// The occurrence ladder names its rungs counts and total; a plan names them
+	// edits_counts, blocking_counts, edits_total and blocking_total, because a paged
+	// list's rung is prefixed by its member. Either name is a rung that replaced the
+	// rows with something other than themselves.
+	counts, total := list+"_counts", list+"_total"
 	for _, s := range report.Stages {
-		switch s {
-		case "counts", "total":
+		if s == "counts" || s == "total" || s == counts || s == total {
 			return true
 		}
 	}
@@ -288,19 +300,22 @@ func occurrenceRungsRemovedTheList(res map[string]json.RawMessage) bool {
 // from this page, which the last page needs as much as a middle one: the ladder promises
 // that next_cursor continues at the first occurrence not returned, and on a trimmed last
 // page that row is the one the core had already counted as beyond the list.
-func occurrencePageOffset(res map[string]json.RawMessage) (next int, cut, more, trimmed bool) {
-	// The map came from a decoded object, so re-marshalling it cannot fail, and reading
-	// it into one typed struct is what makes the empty-list case distinguishable from a
-	// member the answer never had.
-	raw, err := json.Marshal(res)
-	if err != nil {
-		return 0, false, false, false
+func occurrencePageOffset(res map[string]json.RawMessage, list string) (next int, cut, more, trimmed bool) {
+	// The list's member name is the caller's, so it is read from the map: a typed struct
+	// tag cannot name a member chosen at run time. The paging members are shared by every
+	// shape, so they come from one typed read that keeps the empty-list case
+	// distinguishable from a member the answer never had.
+	var rows *[]json.RawMessage
+	if raw, ok := res[list]; ok {
+		var parsed []json.RawMessage
+		if json.Unmarshal(raw, &parsed) == nil {
+			rows = &parsed
+		}
 	}
 	var page struct {
-		Offset      *int               `json:"offset"`
-		Occurrences *[]json.RawMessage `json:"occurrences"`
-		NextCursor  *string            `json:"next_cursor"`
-		Budget      *struct {
+		Offset     *int    `json:"offset"`
+		NextCursor *string `json:"next_cursor"`
+		Budget     *struct {
 			Stage string `json:"degraded_stage"`
 			Lists map[string]struct {
 				Kept  int `json:"kept"`
@@ -308,7 +323,8 @@ func occurrencePageOffset(res map[string]json.RawMessage) (next int, cut, more, 
 			} `json:"lists"`
 		} `json:"output_budget"`
 	}
-	if json.Unmarshal(raw, &page) != nil || page.Offset == nil {
+	raw, err := json.Marshal(res)
+	if err != nil || json.Unmarshal(raw, &page) != nil || page.Offset == nil {
 		return 0, false, false, false
 	}
 	// The counts rung renamed the list and the total rung dropped it, so a page with
@@ -316,14 +332,24 @@ func occurrencePageOffset(res map[string]json.RawMessage) (next int, cut, more, 
 	// from and the cut is named. Returning early on the missing member instead would let
 	// the caller's own guard decide, and it decides by leaving the cursor in place
 	// (WS-59d-r6-1).
-	if page.Occurrences == nil {
+	if rows == nil {
 		return 0, true, page.NextCursor != nil, false
 	}
-	_, counted := res["occurrences_by_path"]
-	if page.Budget != nil && page.Budget.Stage == "trimmed" {
-		if l, ok := page.Budget.Lists["occurrences"]; ok {
+	_, counted := res[list+"_by_path"]
+	if page.Budget != nil && trimmedStage(page.Budget.Stage) {
+		if l, ok := page.Budget.Lists[list]; ok {
 			trimmed = l.Kept < l.Total
 		}
 	}
-	return *page.Offset + len(*page.Occurrences), counted, page.NextCursor != nil, trimmed
+	return *page.Offset + len(*rows), counted, page.NextCursor != nil, trimmed
+}
+
+// trimmedStage reports whether a rung dropped rows from a paged list rather than
+// renaming or removing it. The occurrence ladder names its rung "trimmed"; a plan's
+// list rung is prefixed by its member ("edits_trimmed", "blocking_trimmed"), so a
+// check for the bare name alone would miss the cut on every plan page. The counts and
+// total rungs are excluded: they replace the rows rather than delivering fewer of them,
+// and the caller's cut branch handles them.
+func trimmedStage(stage string) bool {
+	return stage == "trimmed" || strings.HasSuffix(stage, "_trimmed")
 }

@@ -35,7 +35,8 @@ func TestIntegrationRouteInventoryMatchesWorkspaceOps(t *testing.T) {
 
 func TestRegisterIntegrationRoutesMountsExpectedHandlers(t *testing.T) {
 	mux := http.NewServeMux()
-	registerIntegrationRoutes(mux, t.TempDir())
+	t.Setenv("XMUSTARD_DATA_DIR", t.TempDir())
+	registerIntegrationRoutes(mux)
 
 	testCases := []struct {
 		name   string

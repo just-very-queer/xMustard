@@ -294,6 +294,35 @@ var explainLadders = []*Ladder{
 
 var impactLadders = []*Ladder{
 	{
+		// impact op=rename|delete (WS-59f, PAR-IMP-09): a read-only refactor plan. A
+		// rename's edits and a delete's blocking refs are the same paged shape over a
+		// different member; the list is detected by whichever member the plan carries,
+		// and the ladder keeps the safety label and the provenance envelope while it
+		// reduces rows. Like the occurrences it is not a Paged list: impact's own
+		// limit/cursor page it, so the budget layer must not claim to continue it.
+		Shape: "plan (op)", Match: "safety",
+		Lists:   []List{{Member: "edits", GroupBy: "path"}, {Member: "blocking_refs", GroupBy: "path"}},
+		Signals: append([]string{"epistemic"}, envelope...),
+		Keep:    envelopeKeep,
+		Rungs: []Rung{
+			signalCounts,
+			signalFlags,
+			{Name: "edits_no_snippets", List: "edits", Drop: []string{"snippet"},
+				Doc: "rename edits lose their snippet; line says where to read"},
+			{Name: "blocking_no_snippets", List: "blocking_refs", Drop: []string{"snippet"},
+				Doc: "blocking refs lose their snippet; line says where to read"},
+			{Name: "edits_trimmed", Op: opFit, List: "edits",
+				Doc: "fewer rename edits, in index order; next_cursor continues at the first edit not returned"},
+			{Name: "blocking_trimmed", Op: opFit, List: "blocking_refs",
+				Doc: "fewer blocking refs; next_cursor continues at the first ref not returned"},
+			{Name: "edits_counts", Op: opCount, List: "edits", Doc: "rename edits become edits_by_path"},
+			{Name: "blocking_counts", Op: opCount, List: "blocking_refs", Doc: "blocking refs become blocking_refs_by_path"},
+			{Name: "edits_total", Op: opTotal, List: "edits", Doc: "only total remains"},
+			{Name: "blocking_total", Op: opTotal, List: "blocking_refs", Doc: "only total remains"},
+		},
+		More: "next_cursor continues the list; a smaller max_chars keeps fewer rows, each in full; max_chars up to 65536",
+	},
+	{
 		// impact op= (WS-59d, PAR-IMP-03): the symbol-level occurrences. Staged as the
 		// requirement names it: snippets go, then the lines, then fewer rows, then
 		// per-file counts, then the total. The list is not Paged: impact's own

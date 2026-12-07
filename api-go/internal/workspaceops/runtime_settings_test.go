@@ -2,6 +2,8 @@ package workspaceops
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -278,5 +280,49 @@ func TestStartIssueRunRejectsUnavailableRuntimeModel(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "runtime") {
 		t.Fatalf("expected runtime error, got %v", err)
+	}
+}
+
+// A core failure in the runtime probe is reported as the probe's failure and is not
+// re-run from Go: the direct exec inherited the daemon's environment (WS-21B).
+func TestProbeRuntimeReportsACoreFailureWithoutRerunningTheChild(t *testing.T) {
+	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, false)
+	marker := filepath.Join(t.TempDir(), "the-probe-ran")
+	// The `models` probe of validateRuntimeModel runs directly (it is a listing, not the
+	// agent probe), so it must not leave the marker: only the `run` subcommand does.
+	opencodeBin := writeExecutableScript(t, "opencode", `#!/bin/sh
+if [ "$1" = "models" ]; then
+  echo "fake/test-model"
+  exit 0
+fi
+touch "`+marker+`"
+exit 0
+`)
+	if _, err := UpdateSettings(dataDir, AppSettings{
+		LocalAgentType: "opencode",
+		OpencodeBin:    &opencodeBin,
+		OpencodeModel:  stringPtr("fake/test-model"),
+	}); err != nil {
+		t.Fatalf("update settings: %v", err)
+	}
+
+	original := runManagedCommand
+	runManagedCommand = func(ctx context.Context, workspaceRoot string, timeoutSeconds int, commandArgs []string) (*rustcore.ManagedCommandResult, error) {
+		return nil, errors.New("core unavailable")
+	}
+	defer func() { runManagedCommand = original }()
+
+	probe, err := ProbeRuntime(dataDir, workspaceID, "opencode", "fake/test-model")
+	if err != nil {
+		t.Fatalf("probe runtime: %v", err)
+	}
+	if probe.OK {
+		t.Fatalf("a core failure must not probe OK: %#v", probe)
+	}
+	if probe.Error == nil || !strings.Contains(*probe.Error, "did not run") {
+		t.Fatalf("expected the core failure in the probe's error: %#v", probe.Error)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("a core failure re-ran the probe directly (%v); it must not", statErr)
 	}
 }

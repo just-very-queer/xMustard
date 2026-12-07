@@ -1,4 +1,4 @@
-"""12-query internal retrieval regression gate (plan Stage 5, extended by WS-18).
+"""12-query internal retrieval regression gate (plan Stage 5, extended by WS-18 and WS-N30).
 
 Runs the committed gold fixture (scripts/bench/gold) through the real API and Rust
 core, cold then warm, then after a one-file edit. Requires >= pass_min/12 gold paths in
@@ -6,9 +6,15 @@ the top five on every pass, >= span_min gold spans, a gold-path MRR@top_k of at 
 mrr_min over the ten search queries, >= body_pass_min body queries (terms only a
 function body holds) with their gold span in the top five, explicit coverage loss for
 every omitted/unreadable fixture file, unchanged or improved recall after the edit
-without reparsing unchanged files, and no stale hit presented as current. Internal
-regression gate only: not competitor parity and not proof of task success. No model or
-provider calls.
+without reparsing unchanged files, and no stale hit presented as current. WS-N30 adds
+the engine lane's AUC-Coverage, computed by the same arithmetic
+api-go/cmd/xmustard-eval/gold.go uses, gated against the measured baseline. This pass
+runs each query once, so a (query, gold item) pair is delivered at most once and a
+Redundancy here would be a constant 0: each pass records `redundancy: 0.0` (with a note,
+not gated) so the field exists if the pass shape changes, and the engine and memory
+lanes' measured Redundancy headlines are the eval report's, where a run makes several
+tool results. Internal regression gate only: not competitor parity
+and not proof of task success. No model or provider calls.
 """
 
 import argparse
@@ -51,6 +57,59 @@ def reciprocal_rank(q, body, top_k):
     return 0.0
 
 
+def auc_coverage(ranks, items, delivered):
+    """Mean, over the ranked deliveries, of the fraction of gold covered by that delivery.
+
+    Mirrors api-go/cmd/xmustard-eval/gold.go's aucCoverage: step x is the fraction of
+    gold covered by the first x deliveries, and the score is their average. Every item
+    found by the first delivery scores 1.0; several items sharing a rank are counted at
+    once, and the score is bounded by 1 by construction (no clamp). None when nothing
+    was ranked.
+    """
+    if not items or not ranks:
+        return None
+    # The x axis is the deliveries that happened, not the gold set: a run that found
+    # every item by its first delivery scores 1.0 however many items there are.
+    n = max(delivered, 1)
+    found_at = [0] * n
+    for r in ranks:
+        if 0 <= r < n:
+            found_at[r] += 1
+    covered, total = 0, 0.0
+    for x in range(1, n + 1):
+        covered += found_at[x - 1]
+        total += covered / items
+    return round(total / n, 6)
+
+
+def lane_scores(spec, hits_per_query):
+    """The engine lane's figure for one pass: AUC-Coverage over each search query's gold
+    item, plus the Redundancy field. Each query's gold is one item (a path and span),
+    ranked by the position of the first hit on that span. Redundancy is reported as 0.0
+    but not gated: a pass runs each query once, so a (query, gold item) pair is delivered
+    at most once and the figure is a constant 0 today. The field exists so that a pass
+    shape that ever runs a query twice has a figure to gate, and the eval report's
+    headline remains where the measured Redundancy lives. The memory lane has no
+    fixtures here."""
+    ranks, items = [], 0
+    for q in spec["queries"]:
+        if q.get("kind") != "search":
+            continue
+        items += 1
+        hits = hits_per_query.get(q["id"], [])
+        gold = q["gold"]["path"]
+        lo, hi = q["gold"]["span"]
+        for i, h in enumerate(hits):
+            if h.get("path") == gold and h.get("line") and lo <= h["line"] <= hi:
+                ranks.append(i)
+                break
+    if items == 0:
+        return {"auc_coverage": None, "gold_items": 0, "redundancy": 0.0,
+                "redundancy_note": "one run per query: no pair is delivered twice by construction"}
+    return {"auc_coverage": auc_coverage(ranks, items, items), "gold_items": items, "redundancy": 0.0,
+            "redundancy_note": "one run per query: no pair is delivered twice by construction"}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--report")
@@ -58,6 +117,7 @@ def main():
     args = ap.parse_args()
     spec = json.load(open(os.path.join(GOLD, "queries.json")))
     top_k, pass_min = spec["top_k"], spec["pass_min"]
+    lane_min_auc = spec.get("lane_min_auc", 0.0)
     span_min, mrr_min = spec.get("span_min", 0), spec.get("mrr_min", 0.0)
     body_queries, body_pass_min = spec.get("body_queries", []), spec.get("body_pass_min", 0)
     checks = Checks("retrieval-gate")
@@ -96,6 +156,7 @@ def main():
 
         def run_pass(label):
             score, spans, rows, coverage, latencies, rr = 0, 0, [], None, [], []
+            hits_by_query = {}  # top hits per search query, for the WS-N30 lane scores
             for q in spec["queries"]:
                 ok, detail = False, ""
                 if q["kind"] == "search":
@@ -105,6 +166,7 @@ def main():
                     ok, span_ok, top = judge_search(q, body, top_k)
                     spans += span_ok
                     rr.append(reciprocal_rank(q, body, top_k))
+                    hits_by_query[q["id"]] = (body or {}).get("hits") or []
                     detail = f"top{top_k}={top}"
                 elif q["kind"] == "failure_evidence":
                     log = "".join(f"PASS web/src/suite_{i:04d}.test.ts > case {i} ok\n" for i in range(q["log"]["passing_lines"]))
@@ -139,12 +201,22 @@ def main():
                 body_score += span_ok
                 body_rows.append({"id": q["id"], "ok": span_ok, "detail": f"top{top_k}={top}"})
             mrr = sum(rr) / len(rr)
+            lane = lane_scores(spec, hits_by_query)
             results["passes"][label] = {"score": score, "span_hits": spans, "mrr": round(mrr, 4), "rows": rows,
                                          "body_score": body_score, "body_rows": body_rows,
+                                         "auc_coverage": lane["auc_coverage"], "gold_items": lane["gold_items"],
+                                         "redundancy": lane["redundancy"], "redundancy_note": lane["redundancy_note"],
                                          "search_latency_s": {"mean": sum(latencies) / len(latencies), "max": max(latencies)}}
             checks.check(f"{label}: >= {pass_min}/12 gold in top {top_k}", score >= pass_min, f"{score}/12, spans {spans}/10; misses {[r['id'] for r in rows if not r['ok']]}")
             checks.check(f"{label}: >= {span_min}/10 gold spans in top {top_k}", spans >= span_min, f"{spans}/10")
             checks.check(f"{label}: gold-path MRR@{top_k} >= {mrr_min}", mrr >= mrr_min, f"{mrr:.4f}")
+            # lane_min_auc is the measured baseline: a pass that keeps every gold span
+            # in the top k (span_min) with gold-path MRR 1.0 finds each item on its
+            # first delivery, so AUC-Coverage is 1.0. Lowering it is a scoring
+            # regression, and the gate fails rather than only reporting it.
+            checks.check(f"{label}: engine-lane AUC-Coverage >= {lane_min_auc} over {lane['gold_items']} gold items",
+                         lane["auc_coverage"] is not None and lane["auc_coverage"] >= lane_min_auc,
+                         f"AUC-Coverage={lane['auc_coverage']}")
             if body_queries:
                 checks.check(f"{label}: >= {body_pass_min}/{len(body_queries)} body queries with the gold span in top {top_k}",
                              body_score >= body_pass_min, f"{body_score}/{len(body_queries)}; misses {[r['id'] for r in body_rows if not r['ok']]}")

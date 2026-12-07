@@ -6,8 +6,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"xmustard/api-go/internal/workspaceops"
 )
 
 // `mode=text` is its own lane, not the hybrid under another name: the core is asked
@@ -310,6 +313,110 @@ func TestSearchPassesWellFormedScanCaps(t *testing.T) {
 		}
 		if !strings.Contains(string(args), "--max-bytes=1\n") {
 			t.Errorf("%s: missing --max-bytes=1 in core args %q", raw, args)
+		}
+	}
+}
+
+// `mode=intent` without the operator's switch answers the deterministic hits and names
+// the held lane; it never sends a fixture flag and never reaches a provider (WS-N34).
+func TestSearchIntentIsHeldByDefault(t *testing.T) {
+	dir := t.TempDir()
+	seedCoreWorkspace(t, dir, "ws")
+	argsFile := dir + "/intent-held-args"
+	reply := `{"workspace_id":"ws","query":"behavior","total":0,"hits":[]}`
+	core := writeScript(t, "if [ \"$1\" = search ]; then printf '%s\\n' \"$@\" > "+argsFile+"; fi\ncat <<'EOF'\n"+reply+"\nEOF\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?mode=intent&q=behavior")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode=intent: status %d; log:\n%s", resp.StatusCode, p.stderr.String())
+	}
+	var out struct {
+		Degradations []string `json:"degradations"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Degradations) != 1 || out.Degradations[0] != "semantic_unavailable" {
+		t.Fatalf("a held lane must report only semantic_unavailable, got %v", out.Degradations)
+	}
+	args, readErr := os.ReadFile(argsFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.Contains(string(args), "--intent-") {
+		t.Fatalf("a held lane sent a provider flag: %q", args)
+	}
+}
+
+// With the switch, the recorded notice and a recording in force, the route forwards the
+// fixture and question the operator selected (WS-N34).
+func TestSearchIntentSendsTheOperatorFixture(t *testing.T) {
+	dir := t.TempDir()
+	// The workspace root is the data directory: the fixture lives outside it, because a
+	// recording inside a repository is refused (a repository file never selects egress).
+	root := dir
+	snap, _ := json.Marshal(map[string]any{"workspace": map[string]any{"workspace_id": "ws", "root_path": root}})
+	if err := os.MkdirAll(filepath.Join(dir, "workspaces", "ws"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workspaces", "ws", "snapshot.json"), snap, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspaceops.RecordSemanticNotice(dir); err != nil {
+		t.Fatal(err)
+	}
+	fixtureDir := t.TempDir()
+	fixture := filepath.Join(fixtureDir, "intent.json")
+	if err := os.WriteFile(fixture, []byte(`{"behavior":{"file:a.go":0.9}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := dir + "/intent-enabled-args"
+	reply := `{"workspace_id":"ws","query":"behavior","total":0,"hits":[]}`
+	core := writeScript(t, "if [ \"$1\" = search ]; then printf '%s\\n' \"$@\" > "+argsFile+"; fi\ncat <<'EOF'\n"+reply+"\nEOF\n")
+	p := startAPIProc(t, map[string]string{
+		"XMUSTARD_DATA_DIR":                dir,
+		"XMUSTARD_CORE_BIN":                core,
+		workspaceops.SemanticEnabledEnv:    "1",
+		workspaceops.SemanticFixtureEnv:    fixture,
+		workspaceops.SemanticQuestionIDEnv: "behavior",
+	})
+
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?mode=intent&q=behavior")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode=intent: status %d; log:\n%s", resp.StatusCode, p.stderr.String())
+	}
+	args, readErr := os.ReadFile(argsFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, want := range []string{"--intent-fixture=" + fixture, "--intent-question=behavior"} {
+		if !strings.Contains(string(args), want+"\n") {
+			t.Fatalf("an enabled lane must send %q, got %q", want, args)
+		}
+	}
+	var out struct {
+		Degradations []string `json:"degradations"`
+	}
+	resp2, err := testClient.Get(p.base + "/api/workspaces/ws/search?mode=intent&q=behavior")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if err := json.NewDecoder(resp2.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range out.Degradations {
+		if d == "semantic_unavailable" {
+			t.Fatalf("an enabled lane must not be held: %v", out.Degradations)
 		}
 	}
 }

@@ -112,6 +112,11 @@ describe("tool specs mirror the MCP server", () => {
 		// every argument reaches the API, which refuses symbol with from and to
 		assert.equal(spec("impact").build({ workspace_id: "w", symbol: "S", from: "A", to: "B" }).path, "/api/workspaces/w/changes/since-index?symbol=S&from=A&to=B&max_chars=8000");
 		assert.equal(spec("impact").build({ workspace_id: "w", max_depth: 2 }).path, "/api/workspaces/w/changes/since-index?depth=2&max_chars=8000");
+		// WS-59f: op=rename carries its new_name to the API as the plan's own argument
+		assert.equal(
+			spec("impact").build({ workspace_id: "w", symbol: "S", op: "rename", new_name: "Open" }).path,
+			"/api/workspaces/w/changes/since-index?symbol=S&op=rename&new_name=Open&max_chars=8000",
+		);
 		// run_id reads (GET); without it the call reaches the recording route, as Go's Build does
 		assert.deepEqual(spec("why_failed").build({ workspace_id: "w", run_id: "oc_1" }), { method: "GET", path: "/api/workspaces/w/runs/oc_1/why-failed" });
 		assert.deepEqual(spec("why_failed").build({ workspace_id: "w" }), { method: "POST", path: "/api/workspaces/w/why-failed", body: "{}" });
@@ -403,6 +408,16 @@ describe("config", () => {
 		assert.equal(c.apiBase, "http://127.0.0.1:8042");
 		assert.equal(c.workspaceId, undefined);
 		assert.equal(loadConfig({ XMUSTARD_WORKSPACE_ID: " ws-1 " }).workspaceId, "ws-1");
+	});
+	test("the token comes from XMUSTARD_API_TOKEN, with XMUSTARD_TOKEN as the fallback", () => {
+		// the name every other client reads wins, so one variable serves every adapter
+		assert.equal(loadConfig({ XMUSTARD_API_TOKEN: "api", XMUSTARD_TOKEN: "legacy" }).token, "api");
+		// an existing Pi setup that only sets the old name keeps working
+		assert.equal(loadConfig({ XMUSTARD_TOKEN: "legacy" }).token, "legacy");
+		assert.equal(loadConfig({ XMUSTARD_API_TOKEN: " api " }).token, "api");
+		// a blank API token does not mask a set legacy one
+		assert.equal(loadConfig({ XMUSTARD_API_TOKEN: "  ", XMUSTARD_TOKEN: "legacy" }).token, "legacy");
+		assert.equal(loadConfig({}).token, undefined);
 	});
 });
 

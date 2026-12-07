@@ -5,10 +5,11 @@ scratch repositories and data roots. None of them talks to a model provider.
 
 | Gate | Command | What passes |
 |---|---|---|
-| Retrieval | `make bench-retrieval` (`retrieval-gate.sh`) | 12/12 gold queries and 10/10 spans in the top 5, gold-path MRR@5 1.0, 6/6 body-term queries, cold, warm and after a one-file edit (thresholds in `gold/queries.json`, WS-18) |
+| Retrieval | `make bench-retrieval` (`retrieval-gate.sh`) | 12/12 gold queries and 10/10 spans in the top 5, gold-path MRR@5 1.0, 6/6 body-term queries, cold, warm and after a one-file edit (thresholds in `gold/queries.json`, WS-18); WS-N30 also gates the engine lane's AUC-Coverage per pass against the measured baseline (`lane_min_auc` in `gold/queries.json`; a path shared by several queries is one item per query). It does not gate Redundancy: each query runs once per pass, so a (query, gold item) pair is delivered at most once and each pass records `redundancy: 0.0` with a note for a future pass shape — both lanes' measured Redundancy headlines are the eval report's `gold_headlines` |
 | Budget v1 (frozen at `6411f391`) | `rss.sh` | sampled tree peak ≤ 100,000,000 bytes on the 501-file workload |
 | Budget v2 | `make bench-gate` (CI suite), `make bench-parity` (parity-scale suite) | summed PSS of the xMustard-owned tree ≤ 95.4 MiB on a valid, complete workload (summed ps-RSS where the platform has no PSS) |
 | Gate v2 unit tests | `make bench-test` | stdlib `unittest`, no binaries needed |
+| Edit-location gold (WS-N18) | `make bench-editloc` (`editloc_gold.py`) | not a gate: coverage@1 and precision@k of `symbolgraph edit-location` over a checked-in 10-case own gold (`editloc-gold/cases.json`), with the `exact\|lower_bound` marker pinned per case; a regression floor for the stage, not ContextBench's verified subset (whose measurement is open under OQ-N18), never a competitor claim |
 | Streaming-runtime baseline (WS-RT1, box only) | `rt_fixtures.sh <dir> nested t100k t1m u200k`, then `rt_baseline.sh <dir> <out> <case>...` | not a gate: records wall time, peak RSS and the core's `pass_counters` per call, and the API's `core_passes` growth per API call |
 
 ## Budget gate v2 (`rss_bench_v2.py`)
@@ -132,7 +133,12 @@ deliberate commit bump.
 
 `rss_v2.sh ledger` reconciles the design lines, the §7.3 items and the workstream lines
 against the measured p50 and exits nonzero while any process is projected over its design
-line. The lines of workstreams already merged into the measured revision
+line. Its bare form exits 1 on today's ledger (the `reconciliation` block records why,
+and the owner's decision clears it); it is the `make bench-reconcile` target, which
+`.github/workflows/check.yml`'s `bench-unit` job runs on every pull request, so the
+number is reported and no pull request has to discover it locally. It does not fail the
+job yet: the decision is open, so a red there would block every pull request on a budget
+the owner has not set. The lines of workstreams already merged into the measured revision
 (`reference_measurement.included`) are inside the measurement and are not projected
 again. With `--workstream WS-NN` (on `run` with `--baseline`, or on `ledger` with
 `--head` and `--baseline`), each common scenario is checked:
@@ -183,8 +189,12 @@ starting `ws-NN`). What blocks the pull request (`gate_blocking` in the report):
 - a CI-suite scenario's own gate verdict: any repeat whose summed PSS is over 95.4 MiB, or
   an invalid run;
 - a designated scenario outside the CI suite only on a regression beyond noise: the base's
-  median gate peak was within the gate, the head's is over it, and the peak delta (the
-  smaller of the median and max deltas) is over `tolerance.tree_peak_mib` (10 MiB).
+  median gate peak (the gated metric, summed PSS since G5.10) was within the gate, the
+  head's is over it, and the owned ps-RSS peak delta (the smaller of the median and max
+  deltas, `tree_peak_key`) is over `tolerance.tree_peak_mib` (10 MiB). The delta is taken
+  on ps-RSS, not on the PSS gate median: the tolerance was calibrated on ps-RSS tree peaks
+  and is not a PSS median allowance (G5.10 moved only the gate). A report from before
+  G5.10 has no ps-RSS series, so its gate peak — ps-RSS then — is the delta's basis.
   Identical code blocked 140 of the 729 combinations of three repeats drawn from agents-2's
   recorded darwin peaks (79.4, 87.2, 97.0 MiB) under the medians-only rule, 49 with a 10
   MiB margin on the medians, and 7 now. On Linux agents-2 sits at the gate and its peak
@@ -205,12 +215,21 @@ starting `ws-NN`). What blocks the pull request (`gate_blocking` in the report):
 
 The check uses the base revision's ledger; a pull request that changes any non-prose
 ledger value (`rss_v2.sh ledger --diff BASE_LEDGER`) fails unless a maintainer adds the
-`budget-ledger-change` label. The measuring code and the workflow still come from the pull
+`budget-ledger-change` label. A base that has no ledger does not fall back to the head's
+silently: a pull request that adds one is measured against its own file (there is no
+other) and fails until the label approves it, since its own file is the governance
+artifact it is writing. The measuring code and the workflow still come from the pull
 request, so `.github/CODEOWNERS` names the owner for `scripts/bench/` and `.github/`.
 There is one owner, who also authors these pull requests, and GitHub does not count an
 author's own approval: until a second code owner exists, changes to the gate and the
 workflow are self-reviewed, and "Require review from Code Owners" (not enabled on `main`
 or `feat/parity-v2` as of 2026-09-25) could only be met by an admin bypass.
+
+The base revision is measured before the head, and its exit status is kept
+(`bench-out/base-status`) rather than discarded: a base FAIL is the inherited overrun the
+head's regression rule compares against, so it does not end the job, but a base that
+produced no measurement (any other nonzero exit, or a report with no scenario that ran)
+fails it — a broken run is not a baseline to compare the head with.
 
 `reference_measurement` was measured on Linux (a shared 6-core Ubuntu box, not a GitHub
 runner) by the budget-gate job's own commands: the base run of a pull request from
@@ -218,9 +237,10 @@ runner) by the budget-gate job's own commands: the base run of a pull request fr
 `gate_peak_mib` (69.1) is a summed ps-RSS gate peak from before G5.10; `footprint_peak_mib`
 (54.9) is the summed PSS peak. The tolerances were measured on a loaded M1 (darwin, where
 footprint is `phys_footprint`); the Linux observations are in `tolerance.basis`. The
-10 MiB tree tolerance was set on ps-RSS peaks before G5.10 and is not recalibrated on PSS,
-yet the regression rule now applies it to PSS medians. Replace both with data from the
-first CI runs before relying on the design and cumulative bounds there.
+10 MiB tree tolerance was set on ps-RSS peaks before G5.10; the regression rule applies it
+to ps-RSS peak deltas (not to PSS medians), the same basis ledger_check's tree check uses.
+Replace both with data from the first CI runs before relying on the design and cumulative
+bounds there.
 
 ### First CI run (owner or orchestrator)
 
@@ -251,4 +271,7 @@ pull request from `parity/ws-10` into `feat/parity-v2` (both pushed first):
 5. Enable branch protection on `main` and `feat/parity-v2` with this workflow's jobs as
    required checks, and add a second code owner or keep the self-review note above.
 6. `rss_v2.sh ledger` exits 1 until the owner records the reconciliation decision in
-   `budget_ledger.json` (`reconciliation`); CI does not run it, so it blocks nothing.
+   `budget_ledger.json` (`reconciliation`). CI runs it now (`make bench-reconcile` in
+   `bench-unit`) and reports it; the step is `continue-on-error`, so the red blocks
+   nothing until the decision lands — then drop `continue-on-error` and the bare ledger
+   becomes the gate the ledger describes.

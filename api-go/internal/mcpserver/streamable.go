@@ -201,7 +201,8 @@ func (h *StreamableHTTP) initialize(w http.ResponseWriter, r *http.Request, m rp
 		return
 	}
 	client := newHTTPClient()
-	hs := &httpSession{id: NewSessionID(""), owner: h.opts.Owner(r), sess: srv.NewSession(client), client: client,
+	id := NewSessionID("")
+	hs := &httpSession{id: id, owner: h.opts.Owner(r), sess: srv.namedSession(client, id), client: client,
 		slots: make(chan struct{}, h.opts.MaxInflight), lastUsed: time.Now(), inflight: map[string]context.CancelFunc{}}
 	result, rerr := hs.sess.Handle(r.Context(), m.Method, m.Params)
 	if rerr != nil {

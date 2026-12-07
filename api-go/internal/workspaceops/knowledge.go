@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"unicode/utf8"
@@ -113,13 +114,17 @@ type SearchRequest struct {
 	ScanLines     int
 	ScanBytes     int
 	ScanTimeoutMS int
+	// SemanticToken binds a cursor to the intent lane's settings (WS-N34): the
+	// question, the recorded fixture's hash and whether the lane is enabled at all. Empty
+	// for every mode but intent and for an intent call with no provider.
+	SemanticToken string
 }
 
 // rankingKey names the ranking a cursor pages: the workspace and every argument that
 // orders or filters it. The page size may change between pages.
 func (r SearchRequest) rankingKey(workspaceID string) []byte {
 	b, _ := json.Marshal([]string{workspaceID, r.Query, r.Seed, r.PathGlob, r.Lang, r.Mode, r.Rev,
-		strconv.Itoa(r.ScanLines), strconv.Itoa(r.ScanBytes), strconv.Itoa(r.ScanTimeoutMS)})
+		strconv.Itoa(r.ScanLines), strconv.Itoa(r.ScanBytes), strconv.Itoa(r.ScanTimeoutMS), r.SemanticToken})
 	return b
 }
 
@@ -186,12 +191,26 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 			return nil, fmt.Errorf("rev= cannot be combined with seed=: a revision read does not rank the graph: %w", ErrInvalidInput)
 		}
 	}
-	ranking := req.rankingKey(workspaceID)
-	offset, err := decodeSearchCursor(req.Cursor, ranking)
+	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
 	if err != nil {
 		return nil, err
 	}
-	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
+	// The intent lane's Go-owned switch (WS-N34, OQ-N34). The plan is resolved from the
+	// environment and the recorded fixture only; a held plan sends no provider and the
+	// answer's deterministic hits stand with an added `semantic_unavailable`. A caller
+	// (the budget layer) may have signed this page's cursor with the same token, and the
+	// token is recomputed here for an intent call, so both agree.
+	intent := IntentPlan{}
+	if req.Mode == SearchModeIntent {
+		acknowledged := false
+		if record := ReadSemanticNotice(dataDir); record != nil {
+			acknowledged = record.Version == SemanticNoticeVersion
+		}
+		intent = resolveSemanticIntentPlan(root, acknowledged, os.Getenv)
+		req.SemanticToken = intent.Token
+	}
+	ranking := req.rankingKey(workspaceID)
+	offset, err := decodeSearchCursor(req.Cursor, ranking)
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +225,11 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	coreArgs := read.flags()
 	if offset > 0 {
 		coreArgs = append(coreArgs, "--offset="+strconv.Itoa(offset))
+	}
+	if intent.Enabled {
+		coreArgs = append(coreArgs,
+			"--intent-fixture="+intent.FixturePath,
+			"--intent-question="+intent.QuestionID)
 	}
 	if req.PathGlob != "" {
 		coreArgs = append(coreArgs, "--path-glob="+req.PathGlob)
@@ -255,6 +279,9 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 			}
 		}
 		return nil, err
+	}
+	if req.Mode == SearchModeIntent && !intent.Enabled {
+		out = withIntentDegradation(out)
 	}
 	return withListCursor(read.annotate(out), "hits", offset, ranking), nil
 }

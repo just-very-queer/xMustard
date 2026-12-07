@@ -74,7 +74,7 @@ func TestActiveContextInjectedIntoPrompt(t *testing.T) {
 	writeTestSettings(t, dir, appSettings{RequireMultiAgentVerification: &disable})
 
 	// no promoted entries → prompt unchanged
-	if got := applyActiveContextToPrompt(dir, ws, "BASE"); got != "BASE" {
+	if got := applyActiveContextToPrompt(dir, ws, "BASE", ""); got != "BASE" {
 		t.Fatalf("empty context should pass through, got %q", got)
 	}
 
@@ -84,7 +84,7 @@ func TestActiveContextInjectedIntoPrompt(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	got := applyActiveContextToPrompt(dir, ws, "BASE PROMPT")
+	got := applyActiveContextToPrompt(dir, ws, "BASE PROMPT", "")
 	if !strings.Contains(got, "Verified shared context") || !strings.Contains(got, "/api") || !strings.HasSuffix(got, "BASE PROMPT") {
 		t.Fatalf("verified context not injected: %q", got)
 	}

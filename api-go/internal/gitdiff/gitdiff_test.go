@@ -3,6 +3,7 @@ package gitdiff
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,5 +89,37 @@ func TestResolveCommitReadsOnlyCommits(t *testing.T) {
 		if _, err := ResolveCommit(ctx, dir, bad, time.Minute); !errors.Is(err, ErrBadRef) {
 			t.Fatalf("%q: want ErrBadRef, got %v", bad, err)
 		}
+	}
+}
+
+// A run the context ended reports the context's class, never the exit status of the Git
+// it killed: a Git told to run past a deadline exits non-zero, and Cmd.Run prefers that
+// exit error. A caller that classified by it alone would retry a timed-out read, so
+// both Run and ResolveCommit keep the context's error.
+func TestTimedOutRunsKeepTheContextsClass(t *testing.T) {
+	dir := t.TempDir()
+	// A deadline that has already passed: the Git is never started, and the run answers
+	// the context, not "not started" or an exit status.
+	ctx, cancel := context.WithDeadline(context.Background(), time.Time{})
+	defer cancel()
+	for name, run := range map[string]func(time.Duration) error{
+		"Run": func(d time.Duration) error { return Run(ctx, dir, io.Discard, d, "rev-parse", "HEAD") },
+		"ResolveCommit": func(d time.Duration) (err error) {
+			_, err = ResolveCommit(ctx, dir, "HEAD", d)
+			return err
+		},
+	} {
+		if err := run(time.Minute); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrBadRef) {
+			t.Fatalf("%s after the deadline: %v", name, err)
+		}
+	}
+	// A cancel in flight (not a wait for Git to notice it) is the same class.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if err := Run(cctx, dir, io.Discard, time.Minute, "rev-parse", "HEAD"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled run: %v", err)
+	}
+	if _, err := ResolveCommit(cctx, dir, "HEAD", time.Minute); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled resolve: %v", err)
 	}
 }

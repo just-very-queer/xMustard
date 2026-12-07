@@ -6,9 +6,23 @@
 # in shared memory. They are for dry runs and harness checks, not for parity claims; the
 # evaluation corpus proper (Apache/MIT repositories, oracles validated to fail on the
 # starting state and pass on the reference) is parity/corpus.yaml (WS-63).
-schema: xmustard.eval/v1
+schema: xmustard.eval/v2
 name: seed
 description: Harness seed tasks (bugfix, feature, memory lifecycle) on generated Go fixtures.
+# WS-N31 provenance. The seed is a harness fixture, not an evaluation corpus: current
+# is claimed only for harness purposes and the basis says so. The commit is the
+# revision of the checkout the corpus is read from, recorded by the loader (with
+# -dirty when this file's bytes differ from it); it is never a fixed placeholder.
+dataset:
+  name: seed
+  version: seed-1
+  freshness: current
+  freshness_basis: "harness fixtures regenerated from this file; not an evaluation dataset"
+  decontamination:
+    window_start: 2026-12-07
+    contamination_check: passed
+    checked_at: 2026-12-07
+    method: "generated fixtures: no model output is in the corpus, so no contamination channel exists"
 defaults:
   timeout_sec: 900
   repeats: 1
@@ -30,8 +44,11 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./calc/]
     reference:
       patch: references/calc-mean.patch
+    ground_truth_mode: own
+    granularity: span
     gold_files: [calc/calc.go]
-
+    gold_spans:
+      - {path: calc/calc.go, start: 14, end: 16}
   - id: calc-median
     class: feature
     repo:
@@ -49,7 +66,11 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./calc/]
     reference:
       patch: references/calc-median.patch
+    ground_truth_mode: own
+    granularity: EditLoc
     gold_files: [calc/calc.go]
+    gold_edit_locs:
+      - {path: calc/calc.go, start: 31, end: 49}
     memory:
       recall_k: 3
       seed:
@@ -86,7 +107,15 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./server/]
     reference:
       patch: references/service-port.patch
+    # Own gold (OQ-N30): the gold is written and versioned here; ContextBench
+    # (arxiv 2602.05892) is the methodology this lane cites as a reference, not proof.
+    # A reference-mode row (mode: reference, gold_reference:) exists for external sets
+    # and is validated by the schema tests; none of the seed tasks adopts one.
+    ground_truth_mode: own
+    granularity: symbol
     gold_files: [server/config.go]
+    gold_symbols:
+      - {path: server/config.go, name: DefaultPort, start: 5, end: 5}
     memory:
       seed:
         - key: port-decision

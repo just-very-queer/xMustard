@@ -105,8 +105,10 @@ mkdir -p ~/.local/bin && cp $A/xmustard-* ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"  # add this line to your shell profile as well
 ```
 
-The archive holds six binaries: `xmustard-api`, `xmustard-ops`, `xmustard-relay`,
-`xmustard-core`, `xmustard-mcp` and `xmustard-hook` (the Claude Code plugin's hook client). The macOS ones are ad-hoc signed, not notarized: `curl`
+The v0.1.1 archive holds six binaries: `xmustard-api`, `xmustard-ops`, `xmustard-relay`,
+`xmustard-core`, `xmustard-mcp` and `xmustard-hook` (the Claude Code plugin's hook client).
+A `make release` from the current tree adds a seventh, `xmustard-cursor` (the Cursor hook client,
+merged after v0.1.1; `Makefile`'s `RUST_BINS` and `GO_BINS` are the list). The macOS ones are ad-hoc signed, not notarized: `curl`
 downloads run as they are, but after a browser download run
 `xattr -d com.apple.quarantine ~/.local/bin/xmustard-*`.
 
@@ -301,12 +303,13 @@ Pi gets an in-repo extension instead of MCP: the nine tools as direct HTTP calls
 
 ```bash
 cd integrations/pi && npm ci --ignore-scripts
-XMUSTARD_API_BASE=http://127.0.0.1:8042 XMUSTARD_TOKEN=<token> ./node_modules/.bin/pi -e ./src/index.ts
+XMUSTARD_API_BASE=http://127.0.0.1:8042 XMUSTARD_API_TOKEN=<token> ./node_modules/.bin/pi -e ./src/index.ts
 ```
 
-Pi reads `XMUSTARD_TOKEN`, not `XMUSTARD_API_TOKEN`, and needs it only once auth is on. It never
-registers a repository, so run `workspace load` first. Its built-in tool reduction, masking and
-compaction go through the API's redacting capture. See [integrations/pi](integrations/pi/README.md).
+Pi reads `XMUSTARD_API_TOKEN`, the name every other client reads, with `XMUSTARD_TOKEN` kept as a
+fallback for older setups; it needs a token only once auth is on. It never registers a repository,
+so run `workspace load` first. Its built-in tool reduction, masking and compaction go through the
+API's redacting capture. See [integrations/pi](integrations/pi/README.md).
 
 </details>
 
@@ -382,7 +385,10 @@ xmustard-ops uninstall                    # keeps the data dir and the logs
 ```
 
 On Linux, `loginctl enable-linger` keeps the daemon running without a login session. Through
-the relay, calls wait up to 10 s for a restarting daemon.
+the relay, calls wait up to 10 s for a restarting daemon. Each relay read from the daemon waits
+at most `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s), and a single answer is capped at
+`XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB, matching the Go stdio shim's response cap);
+an answer past either bound is a JSON-RPC error naming it, never a truncated reply.
 
 Keep the xMustard binaries and data directory on the boot data volume (for example,
 `~/.local/xmustard/`), not on removable or separately mounted `/Volumes/*` storage. A volume
@@ -447,8 +453,7 @@ means proposer plus verifier.
   gives up in the last ~20 ms of its budget on a loaded host drops an answer the API counted as
   delivered, so those memories are not pushed again until compaction. Codex, Cursor and
   OpenCode get MCP configuration only; their hook adapters are planned. The Pi extension's
-  end-to-end suite passes 9 of its 18 tests; the other nine need a multi-page `impact` result
-  that its fixture no longer produces.
+  end-to-end suite passes 21 of 21 since `9ea53650` (2026-10-24).
 - **Redaction is pattern-based.** Captured output is redacted before it is kept, but a secret
   no rule recognizes is kept as written. A secret file read through a shell (`cat .env`) or
   matched by a directory search is checked by content only, and a secret split across two
@@ -523,7 +528,8 @@ compares xMustard with another tool.
 - **Least privilege.** Tokens carry roles, roles gate every route, and `tools/list` shows each
   caller only its tools. `why_failed` runs no commands unless you set
   `XMUSTARD_WHY_FAILED_COMMANDS=1` and call it with an admin token; command mode is host-code
-  execution, not a sandbox.
+  execution, not a sandbox, and every allowed command is audited. The Rust core runs it with
+  an environment scrubbed of the daemon's configuration and secrets.
 - **Secrets stay out.** Memory is redacted on ingest, and captured tool output before a byte is
   kept. Search and capture refuse secret paths such as `.env`, and snippets mask
   credential-shaped words. Capture fails closed without a working redactor. By default, the
@@ -557,8 +563,9 @@ workstream: [build plan](docs/plans/2026-09-25-parity-build-plan.md).
 
 ## Build from source
 
-With Go 1.26 and stable Rust (the release workflow pins 1.93.1), `make build` builds all six
-binaries. `make install` copies them into `$PREFIX/bin`; the default `PREFIX=/usr/local` usually
+With Go 1.26 and stable Rust (the release workflow pins 1.93.1), `make build` builds all seven
+binaries (`xmustard-core`, `xmustard-relay`, `xmustard-cursor`, `xmustard-api`, `xmustard-mcp`,
+`xmustard-ops`, `xmustard-hook`). `make install` copies them into `$PREFIX/bin`; the default `PREFIX=/usr/local` usually
 needs `sudo`, and `make install PREFIX=$HOME/.local` does not. `make release VERSION=v0.1.1`
 builds the release archive for your platform. The Homebrew formula in
 [`packaging/homebrew/xmustard.rb`](packaging/homebrew/xmustard.rb) installs the v0.1.1 archive on

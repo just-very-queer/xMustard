@@ -24,6 +24,17 @@
         ]
       }
     ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "xmustard-hook codex PreCompact",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash|apply_patch",
@@ -53,6 +64,17 @@
           {
             "type": "command",
             "command": "xmustard-hook codex SessionStart",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "xmustard-hook codex Stop",
             "timeout": 5
           }
         ]

@@ -29,9 +29,10 @@ func TestCoreCommandEnvHygiene(t *testing.T) {
 
 // The arena cap is for the Rust core alone. Subcommands that run external programs (a
 // managed or verification command, a live language server) inherit the operator's
-// environment unchanged, because the core passes its environment to what it spawns:
-// with the Linux answer stood in, a managed command's core never sees the variable,
-// while a search core does.
+// environment unchanged: the core builds its child's environment itself
+// (rust-core/src/childenv.rs, WS-21B), so a Go-side cap on the core process would shape
+// the core's own malloc and not what the child sees. With the cap stood in, a managed
+// command's core never sees the variable, while a search core does.
 func TestArenaCapNeverReachesExternalPrograms(t *testing.T) {
 	withPool(t, 64<<20)
 	t.Setenv("MALLOC_ARENA_MAX", "")

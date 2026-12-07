@@ -40,7 +40,7 @@ func search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := queryInt(r, "limit", workspaceops.DefaultSearchLimit)
-	dd, ws := dataDir(), r.PathValue("workspace_id")
+	dd, ws := dataDirOf(r), r.PathValue("workspace_id")
 	// `rev=` reads a committed tree. Only the lanes that can honour it take it (the
 	// lexical modes answer from the core's revision read, the history modes narrow the
 	// log by it, and task search refuses it itself). `symbol` and `pattern` have no
@@ -131,6 +131,9 @@ func search(w http.ResponseWriter, r *http.Request) {
 			Query: query, Seed: q.Get("seed"), PathGlob: q.Get("path_glob"), Lang: q.Get("lang"),
 			Mode: q.Get("mode"), Rev: q.Get("rev"), Cursor: q.Get("cursor"), Limit: limit,
 			ScanLines: maxLines, ScanBytes: maxBytes, ScanTimeoutMS: timeoutMS,
+			// The intent lane's settings ride the ranking key so a cursor cannot continue a
+			// page produced under another fixture, question or switch state (WS-N34).
+			SemanticToken: workspaceops.SemanticRankingToken(dd, q.Get("mode")),
 		})
 	}
 	reply(w, result, err, respondError)
@@ -233,7 +236,7 @@ func explainPath(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	result, err := workspaceops.ExplainCtx(r.Context(), dataDir(), r.PathValue("workspace_id"), req)
+	result, err := workspaceops.ExplainCtx(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), req)
 	reply(w, result, err, explainFailure)
 }
 
@@ -258,7 +261,7 @@ func explainFailure(w http.ResponseWriter, err error) {
 // the previous call handed back and becomes the core's offset (WS-59e); the paged forms
 // report has_more and next_cursor when a tier was cut.
 func impactSinceIndex(w http.ResponseWriter, r *http.Request) {
-	dd, ws, q := dataDir(), r.PathValue("workspace_id"), r.URL.Query()
+	dd, ws, q := dataDirOf(r), r.PathValue("workspace_id"), r.URL.Query()
 	params := map[string]string{}
 	for name := range q {
 		params[name] = q.Get(name)
@@ -293,8 +296,14 @@ func impactSinceIndex(w http.ResponseWriter, r *http.Request) {
 				result = workspaceops.WithImpactPaging(ws, q, result)
 			}
 		default:
-			// op= is an occurrence read (WS-59d), not the tier walk
-			result, err = workspaceops.SymbolOccurrencesCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
+			// op= is an occurrence read (WS-59d) or a read-only plan (WS-59f), not
+			// the tier walk; the operation's own closed set picks which, and neither
+			// applies an edit.
+			if workspaceops.IsPlanOp(rest["op"]) {
+				result, err = workspaceops.SymbolPlanCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
+			} else {
+				result, err = workspaceops.SymbolOccurrencesCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
+			}
 		}
 	case workspaceops.ImpactFile:
 		result, err = workspaceops.FileImpactCtx(r.Context(), dd, ws, q.Get("path"), rest)
@@ -334,7 +343,7 @@ func recall(w http.ResponseWriter, r *http.Request) {
 func recallSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	result, err := workspaceops.SearchSessions(r.Context(), dataDir(), r.PathValue("workspace_id"), workspaceops.SessionSearch{
+	result, err := workspaceops.SearchSessions(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), workspaceops.SessionSearch{
 		Query: q.Get("query"), Since: q.Get("since"), Until: q.Get("until"), Agent: q.Get("agent"),
 		Conversation: q.Get("conversation"), Cursor: q.Get("cursor"), Limit: min(limit, maxRecallLimit)})
 	reply(w, result, err, respondError)
@@ -347,7 +356,7 @@ func recallAllActive(w http.ResponseWriter, r *http.Request) {
 	if !requireRole(w, r, "admin") {
 		return
 	}
-	result, err := workspaceops.GetActiveContext(dataDir(), r.PathValue("workspace_id"), callerOf(r).ID)
+	result, err := workspaceops.GetActiveContext(dataDirOf(r), r.PathValue("workspace_id"), callerOf(r).ID)
 	reply(w, result, err, respondError)
 }
 
@@ -363,7 +372,7 @@ func recallEntry(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	// the reader's own keys follow the principal, so a run, session or directory
 	// scoped memory is fetchable by id from inside that key and by nobody else
-	result, err := workspaceops.GetContextEntry(dataDir(), r.PathValue("workspace_id"), id, history, isReviewer(r),
+	result, err := workspaceops.GetContextEntry(dataDirOf(r), r.PathValue("workspace_id"), id, history, isReviewer(r),
 		append([]string{callerOf(r).ID}, q.Get("dir"), q.Get("run_id"), q.Get("session_id"))...)
 	reply(w, result, err, respondError)
 }
@@ -378,7 +387,7 @@ func recallRanked(w http.ResponseWriter, r *http.Request) {
 	if req.ReadsUnverified() && !requireReviewer(w, r) {
 		return
 	}
-	result, err := workspaceops.RecallWith(r.Context(), dataDir(), r.PathValue("workspace_id"), req)
+	result, err := workspaceops.RecallWith(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), req)
 	reply(w, result, err, respondError)
 }
 
@@ -388,13 +397,13 @@ func listContextEntries(w http.ResponseWriter, r *http.Request) {
 	if !requireRole(w, r, "admin") {
 		return
 	}
-	result, err := workspaceops.ListContextEntries(dataDir(), r.PathValue("workspace_id"),
+	result, err := workspaceops.ListContextEntries(dataDirOf(r), r.PathValue("workspace_id"),
 		r.URL.Query().Get("filter"), callerOf(r).ID)
 	reply(w, result, err, respondError)
 }
 
 func explainRunFailure(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ExplainRunFailureCtx(r.Context(), dataDir(), r.PathValue("workspace_id"), r.PathValue("run_id"))
+	result, err := workspaceops.ExplainRunFailureCtx(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("run_id"))
 	reply(w, result, err, respondError)
 }
 
@@ -402,6 +411,6 @@ func explainRunFailure(w http.ResponseWriter, r *http.Request) {
 // and admin roles; the history records who.
 func rebaselineIndex(w http.ResponseWriter, r *http.Request) {
 	who := memoryCaller{principal: principalFromContext(r.Context())}.id()
-	result, err := workspaceops.RebaselineIndex(r.Context(), dataDir(), r.PathValue("workspace_id"), who)
+	result, err := workspaceops.RebaselineIndex(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), who)
 	reply(w, result, err, respondError)
 }
