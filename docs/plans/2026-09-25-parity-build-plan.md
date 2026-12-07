@@ -5651,6 +5651,179 @@ ruling. It adds no subcommand, no route and no gate row.
 **Collision risk.** `tool_search.go`, `knowledge.go` and `tool_routes.go` (WS-52a, WS-52b/52c
 also touch `tool_search.go`, and WS-52 is ordered after WS-38). The plan file (every lane
 appends its section here).
+### WS-59f — `impact op=rename|delete`, read-only refactor plans
+
+**Goal.** Close PAR-IMP-09. `impact` gains two operations on a symbol that answer a
+refactor plan rather than an occurrence list. `op=rename` takes `new_name` and returns
+`{path, range, old, new}` edits, one per place the old name occurs, each with its own
+provenance, confidence and ±1-line snippet; `op=delete` returns `{safe, blocking_refs}`:
+whether the symbol may be removed without breaking a live reference, and the references
+that block it. Both are read-only, xMustard never applies an edit, and a plan whose rows
+are not all bound edges is labelled `unsafe`. The two are values of the existing `op`
+enum beside `refs|definition|implementations` (WS-59d), so they add no form, no tool and
+no subcommand of their own; the read is `symbolgraph plan`, a new member of the existing
+family.
+
+**Requirements.** PAR-IMP-09 whole: `op=rename` returns `{path, range, old, new}` edits
+with provenance; `op=delete` returns `{safe, blocking_refs}`; a lexical-only plan is
+labelled unsafe; xMustard never applies edits. It refines the blast form and never
+replaces `impact path=` (G§5.3), and it touches neither `search` nor the occurrence
+operations.
+
+**Files.** `rust-core/src/index/plan.rs` (new: the plan projection, the two
+operations, and the safety label), `rust-core/src/index/occurrences.rs` (two items made
+crate-visible, `USE_KINDS` and `resolve_target`, so a plan reads the same use rows as an
+occurrence), `rust-core/src/index/mod.rs` (the module), `rust-core/src/bin/xmustard-core.rs`
+(the `symbolgraph plan` arm and the usage line), `rust-core/tests/plan.rs` (new),
+`api-go/internal/workspaceops/impact_flags.go` (the `PlanOps` and `ImpactOps` enums, the
+`new_name` argument and its `planName` bound, the `new_name`-belongs-to-rename check),
+`api-go/internal/workspaceops/impact_plan.go` (new: `IsPlanOp`, `SymbolPlanCtx`,
+`ReconcilePlanPaging`), `api-go/internal/workspaceops/impact_occurrences.go` (the
+reconciler generalised to a named list, so a plan page reuses it),
+`api-go/internal/workspaceops/navigation.go` (the ranking-key comment for `new_name`),
+`api-go/internal/workspaceops/impact_plan_test.go` (new),
+`api-go/internal/workspaceops/impact_cursor_test.go` (the ranking test names `new_name`
+as a non-ranking argument), `api-go/cmd/xmustard-api/tool_routes.go` (dispatch a plan
+operation to the plan read), `api-go/cmd/xmustard-api/tool_budget_routes.go` (reconcile a
+plan page), `api-go/cmd/xmustard-api/impact_request_test.go` (the route test),
+`api-go/internal/mcpserver/tool_impact.go` (the `new_name` Advanced argument, the `op`
+enum, the plan paragraph in the docs), `api-go/internal/mcpserver/limits_test.go` and
+`tool_impact_occurrences_test.go` (the enum pin moves to `ImpactOps`),
+`api-go/internal/toolbudget/ladders.go` (the plan ladder), `api-go/internal/toolbudget/apply_test.go`
+(the ladder test), the two `tools/list` goldens, `api-go/internal/mcpserver/testdata/tools_list_budget.json`,
+`integrations/pi/src/tools.ts` and `integrations/pi/test/unit.test.ts` (the mirror and
+its test), `rust-core/go-calls.txt`, and this plan file.
+
+**Tests required.** (1) `op=rename` returns one edit per use, each with `path`, `range`
+(line and columns), `old`, `new`, provenance and confidence, and the declaration is not an
+edit (the index records use rows only). (2) An edit's `range` names the name's own span:
+`end_col - col` is its length and it is on one line. (3) A rename's plan is `unsafe`
+whenever any edit is a name match or lexical row, and the epistemic envelope names the
+cause so the label is explained. (4) An edit carries the referencing line as a numbered,
+secret-masked snippet. (5) `op=delete` lists every use as a blocking ref, each with its
+containing symbol's name and kind, and `safe` is true only when nothing references the
+symbol. (6) A rename with no `new_name` is refused. (7) `new_name` beside any operation
+but `rename`, blank, over the length cap, or carrying a line break or NUL, is refused.
+(8) The plan's cursor is bound to the symbol and the operation: a rename cursor pages
+neither a delete nor a refs list. (9) A plan page the budget trimmed re-signs its cursor
+to the first row the caller did not receive, and the reconciler reads the plan's own list
+member (edits or blocking_refs), leaving an occurrence page untouched. (10) A plan takes
+the occurrence argument set, so a tier-walk argument is refused. (11) The route dispatches
+`op=rename` and `op=delete` to the plan read with their own flags, and refuses `new_name`
+on delete before any core runs. (12) The `tools/list` lean schema grows no property and
+the full profile grows only the one Advanced argument.
+
+**Acceptance.** (1) `BOXALL` is green with `clippy_warnings` at or below the merge base's
+6 and `rss_lines=ok`. (2) `CAPS` passes: the lean caps fall by the measured 15 (2025-06-18)
+and 23 (2024-11-05) bytes of the shortened `op` description, and the full caps rise by
+exactly the one Advanced argument's measured cost (90 and 92 bytes); no lean cap rises,
+and the full caps are set to their own re-measurement, not a sum. (3) No new tool, no new
+form and no new subcommand: the two operations are `op` enum members and the read rides
+`symbolgraph plan`, a family member beside `symbolgraph occurrences`. (4) A plan never
+claims a row is `resolved`: the reference table binds no reference to its declaration, so
+a rename is labelled unsafe and a delete is safe only when nothing references the symbol.
+(5) `go-calls.txt` gains `called symbolgraph plan`, and the core's manifest test passes.
+
+**Boundary.** 59f does not touch `search`, `impact path=` or the occurrence operations: it
+adds two enum members to `op` and one Advanced argument, `new_name`. It reuses the
+occurrence argument table and cursor codec rather than inventing a second page surface
+(59a's ruling), so a plan page and an occurrence page share the reconciler and differ only
+in the list member's name.
+
+**Verified facts this section rests on** (`rg` and the boxes at the start of this branch).
+
+- `op` was an enum over the three occurrence operations, `OccurrenceOps` at
+  `api-go/internal/workspaceops/impact_flags.go:42`, and the tool advertised it as
+  `Enum: workspaceops.OccurrenceOps` at `api-go/internal/mcpserver/tool_impact.go:25`, so a
+  plan operation is a new enum member and a new member of the one advertised enum, not a
+  new argument.
+- The occurrence read already labels every row `name_match` or `lexical` and never
+  `resolved` (`rust-core/src/index/occurrences.rs:22-25,333-347`; the grounding map's
+  finding), so PAR-IMP-09's "a lexical-only plan is labelled unsafe" is always the
+  answer this index can give for a rename with edits; `safe` is computed from the rows,
+  never assumed, so the label stays honest if a later index binds a reference to its
+  declaration.
+- The occurrence page's cursor is signed over `(workspace, symbol, op)`
+  (`impact_occurrences.go:99-104`), so a plan reuses it with its own op and needs no
+  second codec; a rename cursor cannot page a delete or a refs list for the same reason.
+- The `tools/list` lean caps are at their measured sizes, so the enum growth has to be
+  paid for inside the lean entry; `op`'s description was shortened and the lean caps
+  re-measured, which is why they fall rather than rise.
+
+**Implementation record (branch fix/w2-ws59, 2026-12-07).**
+
+- *What was built.* The plan half above: `rust-core/src/index/plan.rs` with the two
+  operations, the safety label and the plan's own reference kinds (uses, imports and
+  exports); the `symbolgraph plan`
+  arm; the Go `ImpactOps` / `PlanOps` enums, the `new_name` Advanced argument and its
+  bound, `SymbolPlanCtx` and `ReconcilePlanPaging`; the route and budget dispatch; the
+  plan budget ladder; the goldens, caps and Pi mirror. The search half (RET-09,
+  `search mode=exact|regex`) was already shipped (WS-59c, merge `8fb929c8`), so this row
+  closes only IMP-09.
+- *Safety.* A rename is labelled `unsafe` whenever any edit is a name match or lexical
+  row, and the epistemic envelope names the cause (`name_match_occurrences`,
+  `lexical_occurrences`). A delete is `safe` only when the plan is complete and nothing
+  references the symbol. `safe` is computed from the rows on every read, never assumed,
+  so a later index that binds a reference to its declaration would make a rename safe
+  without a second edit here.
+- *Measured.* The lean `tools/list` caps fell by 15 bytes (2025-06-18) and 23 (2024-11-05);
+  the full caps rose by 90 and 92, which is the measured cost of the `new_name` argument;
+  every cap is this merged tree's own measurement with `TestToolsListStaysWithinByteCaps`,
+  and the lean golden is unchanged. Log paths are in the checks below.
+- *Checks.* `cargo test --test plan` (5 tests); `go test ./internal/workspaceops/
+  ./internal/mcpserver/ ./internal/toolbudget/ ./cmd/xmustard-api/`; `BOXALL`; `CAPS`;
+  the Pi mirror and its test. Not run: `RET`, `BUD`, `SECDOC`, `GOLD` — this row changes
+  no search lane, no resident component, no route gate row and no projection.
+- *Follow-ups.* (1) The plan reads the same unbound reference rows as the occurrence read,
+  so a rename is a name match by construction until a reference row records the
+  declaration it binds to; that binding is WS-52's, the same one WS-59d's
+  `name_match_occurrences` cause waits on. (2) A plan does not attempt to keep a rename
+  from colliding with an existing name (`new_name` that a symbol already holds); the
+  caller judges from the rows, and a conflict check would need the same binding.
+
+**Review round 1 (2026-12-07).** Six findings, all fixed:
+
+- *Reconciler missed a plan's trim rung.* `occurrencePageOffset` recognised a trim only
+  when `degraded_stage` was `"trimmed"`, the occurrence ladder's rung; a plan's rungs are
+  `edits_trimmed` and `blocking_trimmed`, so on a plan's last page (or a single-page
+  plan) the core had no `next_cursor` and the reconciler re-signed nothing while the core
+  cursor was still deleted: the caller lost the rows past the cut. `trimmedStage` now
+  accepts the bare name and any `*_trimmed` suffix.
+  `TestPlanCursorIsBoundToItsOperationAndTheReconcilerReadsItsList` gained a last rename
+  page (`offset` set, no core cursor, `edits_trimmed`,
+  `kept < total`) and a matching `blocking_trimmed` delete page, each asserting the
+  re-signed cursor decodes to offset plus the rows delivered. Both fail if the suffix is
+  removed.
+- *Delete was fail-open on a name the index does not hold.* `safe` is now
+  `found && completeness == "exact" && blocking.is_empty()`: a misspelt name, or one
+  declared only outside the index, returns `found: false, safe: false, safety: "unsafe"`,
+  the same answer the no-index branch gives. A rename is gated the same way: an empty
+  edit page against a name the index does not declare is not evidence that nothing
+  mentions it, so its `safe` also requires `found`. The delete contract test asserts the
+  delete case, and it fails if `found &&` is removed.
+- *A plan omitted imports and exports.* A plan now reads `PLAN_KINDS` (the occurrence
+  `USE_KINDS` plus `ref_kind::IMPORT` and `ref_kind::EXPORT`), because `import { X }` and
+  `export { X }` are places the old name occurs and block a delete. The new TypeScript
+  contract test asserts an edit on the import line, the re-export line and the call line,
+  and a delete blocked by an imported-but-never-called symbol; it fails against the
+  occurrence kind set.
+- *Columns were bytes, documented as characters.* `range_of` converts the stored byte
+  column from the reference line's text (`char_col`), which `span_and_snippet` reads once
+  for the span and the snippet; a line that cannot be read keeps the byte column and says
+  so in `snippet_unavailable`. A multibyte unit test, a range unit test and a `café` line
+  in the integration suite pin it; the docs paragraph now names the byte-to-character
+  conversion.
+- *Wrong cause recorded for the lean cap drop.* The WS-59f note claimed `op`'s shortened
+  description paid for the enum; `op` is Advanced and absent from the lean schema, so
+  neither it nor its enum can move a lean measurement. Re-measuring with `tool_impact.go`
+  swapped between `f7d495dd` and this branch gives identical lean sizes, so the cause is
+  not this row: the 15 and 23 bytes are recorded as a re-measurement of the merged tree,
+  and the note says so.
+- *No Go-to-core argv test.* `TestPlanReadsTheRealCoreWithItsFlags` runs the release
+  core (skipped when it is not built, like the sibling core tests) against a small Go
+  repository and asserts `edits` and `blocking_refs` come back for a rename and a delete,
+  so a flag or positional drift between the two sides fails a test.
+
 ### WS-RT18 — Streamed `.git/index` reader: no index-loading Git child for identity, change tracking and listing
 
 **Goal.** Any Git command that reads the index holds all of it: 285-337 MiB at 1M paths whatever its pathspec, 6-21 MiB at 1.4k-50k entries (`runtime-2026-10-04-100mb/PLAN.md` §2, critique C3). Identity, change tracking and the index scan read `.git/index` in-process instead (goal §3.5k; critique C3, C7, C8 binding):

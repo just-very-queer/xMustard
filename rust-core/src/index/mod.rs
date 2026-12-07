@@ -62,6 +62,7 @@ pub mod names;
 pub mod occurrences;
 pub mod overview;
 pub mod paths_scope;
+pub mod plan;
 pub mod reader;
 pub mod refresh_queue;
 pub mod rerank;

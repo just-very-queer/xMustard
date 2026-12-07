@@ -834,6 +834,11 @@
             "minimum": 0,
             "type": "number"
           },
+          "new_name": {
+            "description": "op=rename: the name the plan writes",
+            "maxLength": 256,
+            "type": "string"
+          },
           "offset": {
             "description": "items skipped per tier",
             "maximum": 50000,
@@ -841,11 +846,13 @@
             "type": "integer"
           },
           "op": {
-            "description": "symbol-level occurrences instead of the depth tiers: refs (every use), definition (what declares it), implementations (types implementing it)",
+            "description": "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
             "enum": [
               "refs",
               "definition",
-              "implementations"
+              "implementations",
+              "rename",
+              "delete"
             ],
             "type": "string"
           },
