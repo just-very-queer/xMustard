@@ -340,10 +340,12 @@ refuse text are explicit and fail closed.
 - **The policy config** is a file under the workspace's data directory, changed only by
   `xmustard-ops policy set` under an admin's human token (the WS-57 checks, and the
   admin role on top), recorded as a `memory_policy` event with the old and new digests
-  and the approval label. An unreadable or invalid stored policy refuses every write
-  and every push until it is replaced (fail closed). Like the rest of the store, the
-  file is writable by the user's processes: it records a human's decision and the API
-  enforces it, but it is not tamper-proof.
+  and the approval label. The new file is staged beside the live one before the
+  transaction and renamed into place only after the event commits, so a failed commit
+  leaves the old policy in force and no new file on disk. An unreadable or invalid
+  stored policy refuses every write and every push until it is replaced (fail closed).
+  Like the rest of the store, the file is writable by the user's processes: it records a
+  human's decision and the API enforces it, but it is not tamper-proof.
 - **Tiers.** Served memory is core or deferred (an entry stored with no tier is
   deferred). Only a human approver moves an entry between tiers (`remember(op=tier)`
   over the API, or `xmustard-ops memory tier`), only served memory enters the core tier,
@@ -595,6 +597,11 @@ Absolute paths, `..` escapes, and paths that leave the root through a symlink
 symlink-refusing descriptor walk (`api-go/internal/workspaceops/safepath_unix.go`),
 so a path swapped for a symlink later is still refused. `explain` applies the same
 symlink check to its `path` before the core reads the file.
+
+`project-info` reads a workspace's compose files, its Vite config and a Go
+entrypoint through the same no-follow, bounded, same-fd opener, so a file swapped for
+a symlink between discovery and read is skipped like a missing one. Its paths come
+from the Go-owned discovery (`api-go/internal/workspaceops/project_info.go`).
 
 Fixed in v0.1.1, a known issue in v0.1.0: that walk compared its final descriptor
 with the root descriptor it had already closed, so when the OS handed the same number
