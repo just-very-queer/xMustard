@@ -240,7 +240,11 @@ first-parent merge commit on `feat/parity-v2`.
   `stale_observed` and `needs_reverify`, `ground` lists `at_risk_memories`, and a distinct
   verifier's approval clears one. `recall` gains `as_of`, `valid_only` and `seed`
   (graph-proximity ranking with bounded diversity), and `explain` and `impact` carry the
-  memories anchored to what they describe. No schema change.
+  memories anchored to what they describe. No schema change. A follow-up (2026-12-07)
+  built the three deferred pieces additively: `refs_stale` on a recall entry (a dangling
+  `references` relation or prose entry id, with the target's state and fuzzy candidate
+  suggestions), `remember(valid_from)` to backdate a memory's interval start, and seeding
+  a queryless recall from the working tree's changed symbols. No schema change.
 - **WS-40a** (`221f81e`): Codex hooks (`integrations/codex`). `xmustard-hook codex <Event>` posts
   eight Codex events to `/api/hooks/codex/<Event>`, and `xmustard-ops codex-hooks
   config|status|trust` writes `hooks.json` and records trust only after the user types

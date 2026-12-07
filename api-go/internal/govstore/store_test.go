@@ -2140,3 +2140,44 @@ func TestParseCodeAnchorValue(t *testing.T) {
 		}
 	}
 }
+
+// RelationsFor reads the edges touching any of many entries in one batched call, and
+// reports an edge whose endpoints are both in the set once.
+func TestRelationsForBatchesEdges(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	for _, id := range []string{"a", "b", "c", "d"} {
+		propose(t, s, id, "title "+id, "content of "+id, "docs/"+id+".md")
+	}
+	mustUpdate(t, s, func(tx Tx) error {
+		if err := tx.AddRelation(ctx, "a", "b", RelationReferences, carol); err != nil {
+			return err
+		}
+		if err := tx.AddRelation(ctx, "b", "c", RelationRefines, carol); err != nil {
+			return err
+		}
+		return tx.AddRelation(ctx, "a", "d", RelationContradicts, carol)
+	})
+	// an edge touches the set when either end is in it, and the a->b edge is listed once
+	// though both ends match
+	rels, err := s.RelationsFor(ctx, []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rels) != 3 {
+		t.Fatalf("RelationsFor = %+v, want a->b, b->c and a->d", rels)
+	}
+	ab := 0
+	for _, rel := range rels {
+		if rel.FromID == "a" && rel.ToID == "b" {
+			ab++
+		}
+	}
+	if ab != 1 {
+		t.Fatalf("the a->b edge listed %d times, want once", ab)
+	}
+	// an empty set reads nothing
+	if got, err := s.RelationsFor(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("RelationsFor(nil) = %+v, %v", got, err)
+	}
+}

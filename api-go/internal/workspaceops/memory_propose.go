@@ -171,6 +171,11 @@ type ContextEntry struct {
 	VotesNeeded      *int          `json:"votes_needed,omitempty"`
 	ScoreDetails     *ScoreDetails `json:"score_details,omitempty"`
 	ContentTruncated bool          `json:"content_truncated,omitempty"`
+	// RefsStale lists the memory's dangling references (PAR-RCL-09): the `references`
+	// relations and prose entry ids that name an entry which is retired, replaced or gone,
+	// each with a bounded set of candidates the caller may have meant. It is set only on
+	// recall results, and only when at least one reference dangles.
+	RefsStale []StaleRef `json:"refs_stale,omitempty"`
 	// Propose report (WS-27), set only on a proposal's result: whether it created an
 	// entry or corroborated a served one (DuplicateOf, with the count of principals that
 	// restated it), the active entries it may duplicate or conflict with, the anchors
@@ -238,6 +243,11 @@ type ProposeContextRequest struct {
 	Dir       string `json:"dir,omitempty"`
 	RunID     string `json:"run_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
+	// ValidFrom backdates the memory's world-time start (PAR-PROV-02): a fact that became
+	// true before it was proposed sets when its interval opens, instead of the promotion
+	// time. A UTC date or an RFC 3339 time; the store records it only when the entry is
+	// promoted and never moves a start already set. Empty keeps the promotion's time.
+	ValidFrom string `json:"valid_from,omitempty"`
 	// Caller carries the writer's owner, kind and provenance (Remember sets it); Source
 	// and OpenMode still decide the author.
 	Caller ContextActor `json:"-"`
@@ -353,6 +363,13 @@ func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*Co
 		return nil, err
 	}
 	expiresAt, expiresOK := parseExpiry(req.Expires)
+	// valid_from backdates the interval start (PAR-PROV-02). A malformed value fails the
+	// write by name rather than falling back to the promotion time, which would silently
+	// record a different world time than the caller asserted.
+	validFrom, err := parseValidFrom(req.ValidFrom)
+	if err != nil {
+		return nil, err
+	}
 	permission := strings.ToLower(strings.TrimSpace(req.Permission))
 	if permission != "readwrite" {
 		permission = "readonly" // default to the safest permission
@@ -466,7 +483,7 @@ func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*Co
 			WorkspaceID: workspaceID, Title: title, Content: req.Content, Permission: permission,
 			RequiredVerifications: required, RequireVerification: peersOnly,
 			Paths: declared, Anchors: extracted, SearchTokens: memoryTokenList(title + " " + req.Content),
-			ExpiresAt: expiresAt, Metadata: proposalMetadata(supersedes, caller.Quarantine),
+			ExpiresAt: expiresAt, Metadata: proposalMetadata(supersedes, caller.Quarantine, validFrom),
 			Kind: req.Kind, Topic: normalizeTopic(req.Topic), Tags: cleanPaths(req.Tags), Tier: tier, Description: description,
 			Scope: scoped.Scope, ScopeKey: scoped.Key,
 		}, actor)
@@ -636,12 +653,21 @@ func cleanSupersedes(ids []string) ([]string, error) {
 	return out, nil
 }
 
-// proposalMetadata is a proposal's entry metadata: its pending supersession and its
-// quarantine, when it has them.
-func proposalMetadata(supersedes []string, quarantine string) map[string]string {
+// validFromKey is the entry metadata key that carries a proposal's requested world-time
+// start until it is promoted (remember(valid_from), PAR-PROV-02): the store records the
+// start only on the promotion transition, which may be a later verify's, so the value
+// waits here rather than landing on a pending row.
+const validFromKey = "valid_from"
+
+// proposalMetadata is a proposal's entry metadata: its pending supersession, its
+// requested interval start and its quarantine, when it has them.
+func proposalMetadata(supersedes []string, quarantine, validFrom string) map[string]string {
 	meta := map[string]string{}
 	if len(supersedes) > 0 {
 		meta[supersedesKey] = strings.Join(supersedes, ",")
+	}
+	if validFrom != "" {
+		meta[validFromKey] = validFrom
 	}
 	if quarantine != "" {
 		meta[govstore.MetaQuarantine] = quarantine
@@ -730,6 +756,24 @@ func parseExpiry(s string) (expiresAt string, ok bool) {
 		return t.UTC().Format(time.RFC3339Nano), true
 	}
 	return "", false
+}
+
+// parseValidFrom reads the world-time start a proposal asks for (PAR-PROV-02): a UTC
+// date (opening that midnight UTC) or an RFC 3339 time. ok is false for a malformed
+// value, which fails the write by name (unlike a malformed expiry, which fails open):
+// a wrong interval start changes which as_of points find the memory.
+func parseValidFrom(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	if d, err := time.Parse(time.DateOnly, s); err == nil {
+		return d.UTC().Format(time.RFC3339Nano), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339Nano), nil
+	}
+	return "", fmt.Errorf("valid_from %q is not a date or RFC 3339 time: %w", s, ErrInvalidInput)
 }
 
 // RememberRequest is one remember write. Op selects it: propose (the default), supersede

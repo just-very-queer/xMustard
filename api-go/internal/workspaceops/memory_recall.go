@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -531,7 +532,7 @@ func RecallWith(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		}
 		res["consistency_withheld"] = mismatched
 	}
-	return finishRecall(workspaceID, req, res, page), nil
+	return finishRecall(ctx, dataDir, workspaceID, req, res, page), nil
 }
 
 // recallConsistencyAttempts bounds how often recall re-reads when content changed
@@ -597,9 +598,24 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		req.asOf = &point
 	}
 	var hood seedHood
-	if req.Seed != "" {
-		if hood, err = seedNeighbours(ctx, dataDir, workspaceID, req.Seed); err != nil {
-			return recallRanking{}, fmt.Errorf("seed %q: %w", req.Seed, err)
+	// seed source: an explicit seed symbol, else, when no query or paths are given, the
+	// symbols the working tree changed (PAR-RCL-03: with no query the seed comes from
+	// the changed symbols, so a dirty tree ranks memory near what it just touched).
+	seedName := req.Seed
+	if seedName == "" && !explicit {
+		seedName = recallChangedSeed(ctx, dataDir, workspaceID)
+	}
+	if seedName != "" {
+		hood, err = seedNeighbours(ctx, dataDir, workspaceID, seedName)
+		if err != nil {
+			if req.Seed != "" {
+				return recallRanking{}, fmt.Errorf("seed %q: %w", req.Seed, err)
+			}
+			// an implicit seed that cannot be walked leaves the ranking as if it named
+			// none: a dirty tree that cannot resolve its changed symbols still yields
+			// recency top-N, it does not fail the recall
+			hood = seedHood{Files: map[string]int{}, Symbols: map[string]int{}}
+			seedName = ""
 		}
 	}
 	var ranking []govstore.RankEntry
@@ -647,9 +663,12 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	sig := newRecallSignals(visible, bm25, focus)
 	sig.anchorBoost, sig.anchorWhy, sig.graph = boosts, boostWhy, distances
 	out := recallRanking{hasSignal: hasSignal, read: read, ranked: make([]scoredEntry, 0, len(visible))}
-	if req.Seed != "" {
-		out.seed = map[string]any{"symbol": req.Seed, "found": hood.Found, "neighbourhood_files": len(hood.Files),
+	if seedName != "" {
+		out.seed = map[string]any{"symbol": seedName, "found": hood.Found, "neighbourhood_files": len(hood.Files),
 			"memories_near": len(distances), "max_hops": seedHops}
+		if req.Seed == "" {
+			out.seed["implicit"] = true // seeded from the changed symbols, not a caller's seed=
+		}
 	}
 	for _, e := range visible {
 		d := sig.score(e)
@@ -661,7 +680,7 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		out.ranked = append(out.ranked, scoredEntry{entry: ContextEntry{ID: e.ID, UpdatedAt: e.UpdatedAt, ContentDigest: e.ContentDigest}, rank: e, details: d})
 	}
 	sortByScore(out.ranked)
-	if req.Seed != "" {
+	if seedName != "" {
 		diversify(out.ranked)
 	}
 	return out, nil
@@ -829,6 +848,37 @@ const defaultRecallLimit = 8
 // recallChangedFiles supplies the implicit focus paths (current working changes) for
 // a recall without query/paths; a variable so tests can fix the working-tree state.
 var recallChangedFiles = currentChangedFiles
+
+// recallChangedSeed supplies the implicit seed symbol (PAR-RCL-03) for a recall that
+// names no query, paths or seed: the first symbol the working tree changed, so a recall
+// with no question ranks memory near what the tree just touched. A variable so tests can
+// fix it without a core.
+var recallChangedSeed = currentChangedSeed
+
+// currentChangedSeed names the symbol a recall with no query seeds from: the first dirty
+// symbol the working-change pass reports, its name path as impact and the code index know
+// it. A tree with no changed symbol, or one whose list cannot be read, seeds nothing; the
+// caller then ranks as it did before.
+func currentChangedSeed(ctx context.Context, dataDir, workspaceID string) string {
+	raw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
+	if err != nil {
+		return ""
+	}
+	var cs struct {
+		DirtySymbols []struct {
+			Name string `json:"name"`
+		} `json:"dirty_symbols"`
+	}
+	if json.Unmarshal(raw, &cs) != nil {
+		return ""
+	}
+	for _, s := range cs.DirtySymbols {
+		if name := strings.TrimSpace(s.Name); name != "" {
+			return name
+		}
+	}
+	return ""
+}
 
 // recallBeforeContentLoad is a test seam that runs between recall's metadata ranking
 // and its content load, so a concurrent update can be interleaved deterministically.
