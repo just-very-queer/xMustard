@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"xmustard/api-go/internal/budget"
+	"xmustard/api-go/internal/compaction"
 	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/hooks"
 	"xmustard/api-go/internal/rustcore"
@@ -219,6 +220,11 @@ type serverConfig struct {
 	// never on the event path.
 	matchers    *hooks.MatcherSet
 	matchersErr error
+	// compactionErr is the WS-N15 per-adapter compaction declaration check: every
+	// adapter this build serves must declare a condenser or an explicit no-compaction
+	// reason. Nothing at run time compacts yet (the HAR-09 gateway is not built), so this
+	// is the registration-time refusal the row asks for, with no behaviour change.
+	compactionErr error
 }
 
 func loadServerConfig(dataDir string) serverConfig {
@@ -239,8 +245,21 @@ func loadServerConfig(dataDir string) serverConfig {
 		dataDir:           dataDir,
 	}
 	c.matchers, c.matchersErr = hooks.CompileMatcherSet(os.Getenv(hooks.MatcherEnv))
+	c.compactionErr = compaction.RequireAdapters(servedCompactionAdapters())
 	c.posture.Loopback = c.loopback()
 	return c
+}
+
+// servedCompactionAdapters is every adapter this build carries a client's conversation
+// for: the capture clients plus every hook client (WS-N15). The compaction package's
+// shipped table declares a policy for each of them, and a test holds the two lists
+// together, so this is a live registration check rather than a static one.
+func servedCompactionAdapters() []string {
+	names := evidence.ClientNames()
+	for _, c := range hooks.Clients {
+		names = append(names, c.Name, c.Format)
+	}
+	return names
 }
 
 func (c serverConfig) addr() string   { return net.JoinHostPort(c.host, c.port) }
@@ -267,13 +286,19 @@ func isLoopbackHost(host string) bool {
 //     security (TLS, or the explicit insecure-bind override for a TLS-terminating proxy);
 //   - XMUSTARD_HOOK_MATCHERS holds only patterns that compile (WS-N16), so an invalid
 //     matcher is a startup error rather than a route that has to match every call. The
-//     set loadServerConfig compiled is the one newAPIHandlerForWithMatchers serves.
+//     set loadServerConfig compiled is the one newAPIHandlerForWithMatchers serves;
+//   - every adapter this build serves declares a compaction policy (WS-N15): a condenser
+//     or an explicit no-compaction reason. Nothing compacts at run time yet, so the check
+//     changes no behaviour; it refuses a build that adds an adapter with no declaration.
 func validateStartup(c serverConfig) error {
 	if c.postureErr != nil {
 		return c.postureErr
 	}
 	if c.matchersErr != nil {
 		return c.matchersErr
+	}
+	if c.compactionErr != nil {
+		return c.compactionErr
 	}
 	switch c.authMode {
 	case "auto", "required", "off":

@@ -1,6 +1,9 @@
 // Package compaction is recoverable, deterministic history compaction over structured
 // message arrays (PAR-CTX-08): Anthropic Messages content blocks and Pi agent messages.
-// It is a library for the gateway (HAR-09) and the Pi/OpenCode context hooks.
+// It is a library for the gateway (HAR-09, not built in this tree) and the context
+// hooks; every adapter that carries a conversation declares a policy in policy.go, and
+// NewCondenser refuses an adapter with no condenser rather than passing its history
+// through unchanged.
 //
 // A pass keeps the most recent tool exchanges whole and replaces the content of each
 // older tool result with a one-line summary of its kind plus a handle to the retained
