@@ -18,10 +18,13 @@
 
 import type { Plugin as PluginV2 } from "@opencode/plugin";
 import { Capturer, scalarMetadata, textOf, type ToolOutcome } from "./capture.ts";
+import { createCompactor } from "./compaction.ts";
 import { loadConfig, SETUP_LOOKUP_MS } from "./config.ts";
 import { Masker } from "./mask.ts";
 import { mcpEntry } from "./mcp.ts";
 import { Reducer, type Replacement } from "./reduce.ts";
+import { GroundInjector } from "./system.ts";
+import { type ToolEditorView, trimmedDescription } from "./trim.ts";
 import { WorkspaceResolver } from "./workspace.ts";
 
 export const CODE_MODE_TOOL = "execute";
@@ -111,15 +114,21 @@ export async function setupV2(ctx: PluginV2.Context): Promise<PluginV2.Cleanup> 
 	const workspaces = new WorkspaceResolver(cfg);
 	const reducer = new Reducer(cfg, new Capturer(cfg), () => workspaces.resolve(dir), `opencode/${ctx.app.version}`);
 	const registrations: { dispose(): Promise<void> }[] = [];
-	if (cfg.registerMcp) {
-		const ws = await workspaces.resolve(dir, SETUP_LOOKUP_MS).catch(() => undefined);
-		const entry = mcpEntry(cfg, ws);
-		registrations.push(
-			await ctx.mcp.transform((editor) => {
-				if (!editor.get(cfg.serverName)) editor.set(cfg.serverName, entry);
-			}),
-		);
-	}
+	// The configured MCP server names, read from the mcp editor: the tool editor (2.4.5)
+	// does not expose them, and trimming must judge a tool against a real server name so
+	// another plugin's namespaced tool is never rewritten. The mcp transform is
+	// registered even with mcp:false for this reason; before it has run the list is
+	// empty, and trimming (which fails closed) then leaves every tool alone.
+	const configuredServers = new Set<string>();
+	const ws = cfg.registerMcp ? await workspaces.resolve(dir, SETUP_LOOKUP_MS).catch(() => undefined) : undefined;
+	const entry = cfg.registerMcp ? mcpEntry(cfg, ws) : undefined;
+	registrations.push(
+		await ctx.mcp.transform((editor) => {
+			if (entry && !editor.get(cfg.serverName)) editor.set(cfg.serverName, entry);
+			configuredServers.clear();
+			for (const [name] of editor.list()) configuredServers.add(name);
+		}),
+	);
 	const codeMode = new CodeModeCalls();
 	registrations.push(
 		await ctx.tool.hook("execute.before", (i) => {
@@ -127,9 +136,34 @@ export async function setupV2(ctx: PluginV2.Context): Promise<PluginV2.Cleanup> 
 		}),
 	);
 	registrations.push(await ctx.tool.hook("execute.after", (i) => afterV2(reducer, codeMode, i)));
-	if (cfg.mask.enabled) {
-		const masker = new Masker(cfg.mask, reducer);
-		registrations.push(await ctx.session.hook("context", (c) => masker.apply(c)));
+	if (cfg.trim.enabled) {
+		registrations.push(
+			await ctx.tool.transform((editor) => {
+				// list() names the effective tools; update() writes the ones we shorten. The
+				// names are those the mcp transform saw; with none known nothing is trimmed.
+				const view = editor as unknown as ToolEditorView;
+				const servers = [...configuredServers];
+				for (const t of view.list()) {
+					const desc = trimmedDescription(t, cfg.serverName, cfg.trim.maxBytes, servers);
+					if (desc !== undefined) view.update(t.id, (tool) => void (tool.description = desc));
+				}
+			}),
+		);
+	}
+	const masker = cfg.mask.enabled ? new Masker(cfg.mask, reducer) : undefined;
+	const injector = cfg.system.enabled ? new GroundInjector(cfg, () => workspaces.resolve(dir)) : undefined;
+	if (masker || injector) {
+		// one context hook: masking and the ground line both run on every request
+		registrations.push(
+			await ctx.session.hook("context", async (c) => {
+				if (injector) await injector.apply(c);
+				if (masker) await masker.apply(c);
+			}),
+		);
+	}
+	if (cfg.compaction.enabled) {
+		const compactor = createCompactor(cfg.compaction, reducer, () => workspaces.resolve(dir));
+		registrations.push(await ctx.session.hook("compaction", (c) => compactor(c)));
 	}
 	return async () => {
 		await Promise.allSettled(registrations.map((r) => r.dispose()));
