@@ -99,6 +99,69 @@ func TestAnsweringAJobProposesAndStillNeedsAVerifier(t *testing.T) {
 	}
 }
 
+// The route hands the request to AnswerJob as it read it, so the proposal still carries
+// Op "job". Remember runs its own op table, which has no "job", and used to refuse every
+// answer that carried a proposal (WS-32a follow-up). An answer is a proposal, so the op
+// is rewritten and the proposal lands.
+func TestAnsweringAJobAcceptsTheRouteShapeProposal(t *testing.T) {
+	dir := singleAgentDir(t)
+	ws := "wsAnswerRouteShape"
+	proposeOn(t, dir, ws, "a", "one", "one thing", "src/shared.go")
+	proposeOn(t, dir, ws, "b", "two", "two things", "src/shared.go")
+	job := runConsolidation(t, dir, ws, "worker-1").Jobs[0]
+
+	// What POST /api/workspaces/{ws}/memory/remember sends: the whole request, op=job and
+	// all, as the proposal.
+	out, err := AnswerJob(context.Background(), dir, ws, JobRequest{JobID: job.ID,
+		Actor:    ContextActor{ID: "agent-1"},
+		Decision: "these two restate each other; keeping the first",
+		Proposal: &RememberRequest{Op: RememberOpJob, JobID: job.ID,
+			Decision: "these two restate each other; keeping the first",
+			ProposeContextRequest: ProposeContextRequest{
+				Title: "the parser caches tokens", Content: "the parser caches tokenized results in src/parser.go",
+				Permission: "readwrite", Supersedes: job.CandidateIDs}}})
+	if err != nil {
+		t.Fatalf("answer the job as the route sends it: %v", err)
+	}
+	if out.Proposed == nil {
+		t.Fatal("answering with a proposal created nothing")
+	}
+	if out.Proposed.Promoted {
+		t.Fatalf("the agent's own proposal was promoted: %+v", out.Proposed)
+	}
+	if out.Proposed.Content != "the parser caches tokenized results in src/parser.go" {
+		t.Fatalf("the proposal did not store the answer's text: %+v", out.Proposed)
+	}
+	if out.State != govstore.JobDone {
+		t.Fatalf("the job is %s after an answer, want %s", out.State, govstore.JobDone)
+	}
+}
+
+// An answer that names a lifecycle op is refused before the job is claimed: a job answer
+// proposes memory, and op=edit or op=retire is a different write that the answer has no
+// target for.
+func TestAnsweringAJobRefusesANonProposalOp(t *testing.T) {
+	dir := singleAgentDir(t)
+	ws := "wsAnswerBadOp"
+	proposeOn(t, dir, ws, "a", "one", "one thing", "src/shared.go")
+	proposeOn(t, dir, ws, "b", "two", "two things", "src/shared.go")
+	job := runConsolidation(t, dir, ws, "worker-1").Jobs[0]
+
+	_, err := AnswerJob(context.Background(), dir, ws, JobRequest{JobID: job.ID,
+		Actor: ContextActor{ID: "agent-1"}, Decision: "x",
+		Proposal: &RememberRequest{Op: "retire", EntryID: "ctx_x",
+			ProposeContextRequest: ProposeContextRequest{Title: "t", Content: "c"}}})
+	if !IsInvalidInput(err) || !strings.Contains(err.Error(), "not a proposal") {
+		t.Fatalf("a non-proposal op on a job answer: %v", err)
+	}
+	// The job was never claimed, so the next agent can still answer it.
+	out, err := AnswerJob(context.Background(), dir, ws, JobRequest{JobID: job.ID,
+		Actor: ContextActor{ID: "agent-2"}, Decision: "nothing to merge", Skip: true})
+	if err != nil || out.State != govstore.JobDone {
+		t.Fatalf("the refused answer consumed the job: %v %+v", err, out)
+	}
+}
+
 // An agent that read the job and found the candidates already correct records the decision
 // and proposes nothing: answering is not obliged to write memory.
 func TestAnsweringAJobCanConcludeWithoutProposing(t *testing.T) {
