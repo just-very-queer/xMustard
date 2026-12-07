@@ -221,9 +221,12 @@ What these numbers do not show:
 
 ## In progress
 
-As of 2026-10-02. Workstream numbers refer to the
-[parity build plan](plans/2026-09-25-parity-build-plan.md). Each merge is named by its
-first-parent merge commit on `feat/parity-v2`.
+As of 2026-10-24. Workstream numbers refer to the
+[parity build plan](plans/2026-09-25-parity-build-plan.md). Each row names the commit
+that landed it: the merge that brought its branch onto the parity line, or the
+first-parent commit itself where the branch was fast-forwarded.
+`scripts/check-status-merges.py` compares this section against that history and is one
+step of `make check-backend`.
 
 **Merged into `feat/parity-v2` after the v0.1.1 cut**
 
@@ -284,9 +287,157 @@ first-parent merge commit on `feat/parity-v2`.
   same confidence tiers, provenance and drop counters as the Go and TS/JS resolvers.
   Measurements in [WS-39](benchmarks/2026-09-30-ws39-resolvers.md).
 
+**Memory and governance**
+
+- **WS-28B** (`5885c44e`): a quoted-code anchor follows its code when the lines move above
+  it. `memory_reanchor.go` re-finds each anchor's block by its own `symbol_uid` digest
+  instead of by line offset, so an insertion above a quoted block does not make the
+  memory stale.
+- **WS-28C** (`5de6a8f0`): a per-file outline-hash cache across ground calls. A file's
+  body hashes are reused while its `fileMark` is unchanged and trusted, so a ground call
+  hashes only the files that moved.
+- **WS-29a** (`78243675`): govstore migration 5, collection membership. `collection_members`
+  records which entries a collection holds; `AddToCollection`, `ListCollectionMembers` and
+  `RemoveFromCollection` answer for it, and a v4 store upgrades in place.
+- **WS-29b** (`2cfb2888`): principal-derived scopes (private, dir, run and global). The scope
+  comes from the writing principal and the request, never from a payload field or entry
+  metadata, and the list-side filter applies it to recall and ground.
+- **WS-32a** (`49b6cfa9`): consolidation work queue. Deterministic candidate preparation
+  across five job kinds, source watermarks and CAS leases over the queue.
+- **WS-FIX-22b** (`b94221fb`): one batched query for the owner-distinct guard on the whole
+  pending queue, instead of one read per revision, behind `awaiting_me` and `ground`.
+
+**Retrieval, search and impact**
+
+- **WS-59a** (`4dd9164b`): the sub-task plan for WS-59 and the folds of IMP-03, CTX-05 and
+  the PAR-RET-01 remainder, each assigned to exactly one sub-task. Plan text only.
+- **WS-59b** (`642106b5`): `search mode=text`, a lane over a chunk's own body text, and `lang`
+  as a filter for the hybrid and text lanes.
+- **WS-59d** (`497a95f3`): `impact op=refs|definition|implementations`, one occurrence list per
+  operation with each row's containing symbol, path, line and snippet.
+- **WS-59e** (`6ada448c`): `impact` paging with `has_more` and a `next_cursor` signed over the
+  wire's names, so a trimmed page's cursor resumes at the first undelivered item.
+- **WS-FIX-18** (`659388f3`): a hybrid search page's `omitted` member is recounted after the
+  ladder trims hits, and the `signal_flags` fixture carries a `coverage.source_identity`
+  member so the rung's promise is exercised.
+- **WS-FIX-19** (`ee1bea4f`): `impact` no longer answers `exact` over a truncated lookup
+  (`targets_truncated`), plus four resolver precision items closed test-first.
+- **WS-38a** (`ca266cc4`): the WS-38 spec deviation note — where the functional-area files and
+  the orientation text actually go. Plan text only.
+- **WS-38b** (`35c42d00`): functional areas. `index areas` builds seeded deterministic
+  communities over the resolved CALLS/EXTENDS/IMPLEMENTS projection, with a large-graph
+  mode above 10k symbols and sampled cohesion and keywords.
+
+**Runtime and index**
+
+- **WS-RT1** (`f8bf2d5d`): scale fixtures and pass counters. Six counters with a thread-local
+  `Call` scope, attached to object results as `pass_counters`, and reported by `$/stats`.
+- **WS-RT2** (`e9bc789a`): nested repositories handled explicitly. A status entry that is a
+  directory is classified before any read; a resolvable Git dir becomes a `NestedRepo`,
+  keyed by HEAD and its ref, rather than being read as a file.
+- **WS-RT3** (`76e9891b`): identity without whole-tree buffers. `git status` and
+  `git ls-files -v` stream through the index scan's record streamer into an incremental
+  porcelain parser, so identity costs bounded memory at any tree size.
+- **WS-RT6** (`854ad51e`): paths-only update. A refresh batch is decided from the named paths
+  against the last listing's keys, with no full listing, through one decision table.
+- **WS-FIX-11** (`932106d2`): refuse a group- or world-writable index directory instead of
+  warning. `classify_dir` makes the one trust decision; the mask is `0o022` (write bits).
+- **WS-FIX-25** (`79b0642a`): the watcher's `detail` strings are injection-scanned. The reason
+  stays xMustard's own text and only the path is scrubbed, and the ARCHITECTURE index
+  claim is corrected.
+- **WS-FIX-27** (`815071a2`): the `index_query.rs` fixtures create their index directories
+  `0700` through `tempfile::Builder`, instead of inheriting the process umask.
+- **WS-FIX-30** (`660833c2`): `xmustard-ops shims [--reap]` classifies stdio shims as live,
+  orphaned or runaway and reaps only the last two, revalidating identity before every
+  kill; `/api/health` carries the same summary.
+  (Shims are the older Go stdio helper processes; a stopped agent can leave one running.)
+- **WS-HYG-01** (`15595d44`): the `tools/list` byte caps are the sizes the test reports at the
+  tip, and the "provisional" wording is gone from `tools_list_budget.json`.
+- **WS-HYG-02** (`8a7608fe`): formatting enforcement. The existing drift is formatted away, and
+  `make check-backend` now runs `gofmt -l api-go` and `cargo fmt --check` as their own
+  steps, so the same command CI runs fails on new drift.
+
+**Adapters and configuration**
+
+- **WS-40c-a** (`71997130`): the Cursor hook client specification — the event surface, what is
+  verified, and the fail-open or fail-closed answer per event. Plan text only; the client
+  and its server half are the WS-40c row below.
+- **WS-44e** (`d71c7430`): Pi `tool_call` input mutation for command wrapping. With
+  `XMUSTARD_PI_WRAP_BASH=1`, a `bash` call's command is rewritten in place to
+  `xmustard-core run --workspace <id> -- bash -c <quoted command>` before Pi executes it;
+  the knob is off by default and only `bash` is wrapped.
+- **WS-CFG** (`94936f47`): the configuration spec (`docs/CONFIG.md`): one `xmustard.toml` with
+  `[engine]` and `[memory]` sections, every key overridable by an environment variable,
+  and `xmustard-ops config check`. Spec only; no code reads `xmustard.toml` yet.
+- **WS-FIX-26** (`fa6ad052`): the Pi mirror carries the Advanced arguments the MCP server
+  accepts. The extension's tool table holds `advanced` beside `args` for all nine tools and
+  renders the `full` profile as well as the `lean` one.
+
+**Fixes and flakes**
+
+- **WS-FIX-08** (`6cda51cf`): resource reads pass the same gates a tool call passes.
+  `XMUSTARD_DISABLED_TOOLS` reaches the `xmustard://memory/index` resource, `GET
+  /memory/core` and the hook routes, so a disabled `recall` is refused there too.
+- **WS-FIX-09** (`3483dba1`): read-only mode can no longer rotate a token into a non-expiring
+  secret; `POST /api/auth/tokens/{id}/rotate` becomes a plain admin gate.
+- **WS-FIX-10** (`3597a9fa`): the secret-path directory rule beats a template file name, so
+  `.ssh/.env.example` is still a secret path. No production change: the guard already held;
+  the row adds the assertion that pins which rule matched.
+- **WS-FIX-12** (`94937cef`): issue and view ids are validated when they are created, not when
+  they are read, so a create can no longer store an id no route can address.
+- **WS-FIX-13** (`6fff1ce1`): path confinement and root lookup read the registry cache instead
+  of parsing `workspaces.json` a second time, and a refused workspace's error propagates.
+- **WS-FIX-14** (`00b7074f`): a corrupt `workspaces.json` names the file and the parse offset.
+  `readJSON` wraps only the decode, so the `os.ErrNotExist` branches keep working.
+- **WS-FIX-15** (`a88b75d2`): a non-deadline `roots/list` failure gets a back-off instead of
+  re-asking on every call.
+- **WS-FIX-15b** (`cab4c34f`): `RegisterCwdWhenRootsUnknown` registers the working directory
+  while the client's roots are unknown, behind an opt-in, on the stdio shim only.
+- **WS-FIX-16** (`35d9b5df`): `/api/health` reports the real `request_body_cap_bytes` for both
+  the ordinary and the streaming capture paths, not one pool-capped number for both.
+- **WS-FIX-17** (`53b25cbe`): `git status` runs with `-z` and porcelain v2 records are parsed at
+  fixed field offsets per record kind, so a rename reports the new path and a path with a
+  space is not split.
+- **WS-FIX-20** (`2cbff960`): the run wrapper forwards a termination signal to the child, so a
+  wrapped command sees the signal it would have seen unwrapped.
+- **WS-FIX-21** (`a6d8d67c`): a cancelled `POST /index` stops waiting on the baseline lock;
+  the per-store lock becomes a one-slot channel a wait can leave.
+- **WS-FIX-24** (`b8df1e04`): `BuildArgs` visits arguments in sorted key order, so which bad
+  argument a rejection names is a function of the arguments alone.
+- **WS-FLK-01** (`f543ae17`): the 100k-symbol RSS guard settles before it reads, so the
+  measurement is of the code and not of a still-rising peak.
+- **WS-FLK-02** (`799d8c87`): the 5,000-file build guard's distribution is recorded; no cause
+  was found, so nothing about the bound changed.
+- **WS-FLK-03** (`f9a204cc`): `TestCancellationServiceableUnderPoolSaturation` waits on a
+  served-body signal instead of a fixed sleep.
+- **WS-FLK-04** (`acb5c619`): `TestHealthFullViewIsForOperatorsOnly` takes the heavy slot only
+  around the full-view polls and releases it before the restricted ones.
+- **WS-FLK-05** (`1ec5aa8a`): `TestCodexEventWithAWorkspacePin` drains the request body before
+  answering, which is the flake's cause.
+- **WS-FLK-06** (`e3a6d00c`): the directory-paging explain and symbol-navigation tests each run
+  in a fresh process of the same test binary, so load cannot starve them.
+- **WS-FLK-07** (`12f1c144`): allocation-bound tests skip their absolute bound under `-race`,
+  where the detector's own allocations dominate the counter.
+- **WS-FLK-08** (`246e0b59`): `memprobe` now asserts it actually sampled, so a memory guard that
+  never sampled fails instead of passing.
+- **WS-FLK-09** (`dd6bf303`): `TestApplyDoesNotCopyTheResult` measures the difference of two
+  `Apply` calls rather than a process-wide counter.
+- **WS-FLK-09b** (`87298d89`): the groundbudget first-call allocation line is made
+  differential, the same shape WS-FLK-09 removed elsewhere.
+- **WS-FLK-10** (`56f0ed86`): the areas determinism test strips only the time-derived
+  `identity_age_ms`; every content byte is still compared.
+
+**Landed after the `feat/parity-v2` merge window**
+
+These workstreams reached `main` by a `Merge branch 'parity/…'` onto `main` or by
+a fast-forward, so their rows cite that commit rather than an `into feat/parity-v2`
+merge. The check reads them the same way; it matters to a reader because the merge
+subjects differ.
+
 - **WS-38c-b** (`c9c5a498`): execution flows. `index flows` lists a repository's entry
   points, scores them by callers over callees, and walks the retained reachability set
-  from each seed, with every bound published in the answer.
+  from each seed, with every bound published in the answer. The workstream was
+  fast-forwarded onto the line, so its row cites the branch tip rather than a merge.
 - **WS-59c** (`8fb929c8`): `search mode=exact|regex`. The two modes read the working
   tree's bytes through the existing pread primitive and match them against the query,
   under three independent caps (reported lines, scanned bytes, elapsed time). The answer
@@ -294,8 +445,21 @@ first-parent merge commit on `feat/parity-v2`.
 - **WS-RT18** (`582bb797`): the Git index reader. The source identity, change tracking
   and the index scan read `.git/index` in-process and start no Git child that loads it;
   their answers equal the Git path's. A repository whose `core.ignorecase` is true is
-  refused, which is what a case-insensitive volume (macOS) reports: **WS-RT18b** is the
-  follow-up, and the gitindex tests cannot pass on a Mac until it lands.
+  refused, which is what a case-insensitive volume (macOS) reports. **WS-RT18b** below
+  removes that refusal by comparing paths the way Git does there.
+- **WS-RT18b** (`a3ba7d2d`, then `2b76a8b1`): the Git index reader on a case-insensitive
+  volume. With `core.ignorecase=true` the reader compares paths the way Git's
+  `cache_name_compare` does, so the gitindex tests run and pass on macOS; an index whose
+  order does not match the repository's comparator is a named refusal. Its scoped
+  listings and its changes against HEAD fold directory case, equal to `git ls-files` and
+  `git diff HEAD` asked with `:(icase)<dir>/`; plain `git ls-files` and
+  `git diff --raw --relative HEAD`, the forms the `git` source runs, answer empty from a
+  case-differing directory and so differ from it.
+- **WS-44a** (`88a1894f`): the Cursor hook client's install step. `xmustard-ops
+  cursor-hooks config` prints a `hooks.json` that runs `xmustard-cursor` for each routed
+  Cursor event, `install` writes it to `.cursor/hooks.json` (or `~/.cursor/hooks.json`)
+  and refuses a file holding hooks xMustard did not write, and `status` and `uninstall`
+  check and remove it.
 - **WS-FIX-20c** (`fe1d74db`): the run wrapper's signal relay. SIGHUP and SIGTERM are
   relayed whatever their origin. SIGINT and SIGQUIT are relayed when a process sent them
   or when the child is outside the wrapper's process group, so a terminal Ctrl-C, which
@@ -316,8 +480,6 @@ first-parent merge commit on `feat/parity-v2`.
 **Planned**
 
 - WS-21B: hardening for `why_failed` command mode.
-- WS-RT18b: the Git index reader on a case-insensitive volume (`core.ignorecase=true`),
-  which is what keeps the gitindex tests red on macOS.
 - A large-result fixture for the Pi adapter e2e (WS-24 follow-up; WS-41 removed the
   `run --` dependency, the fixture itself is still missing).
 - Wave 3, including WS-50 (the parity evaluation suite and final parity-scale gate).

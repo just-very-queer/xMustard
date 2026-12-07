@@ -189,6 +189,9 @@ func ListRunsPostgres(workspaceID, status string, limit int) (map[string]any, er
 		if err := rows.Scan(&r.RunID, &r.IssueID, &r.Runtime, &r.Model, &r.Status, &r.Title, &r.CreatedAt); err != nil {
 			return nil, err
 		}
+		// A mirrored legacy success reads as the canonical terminal status, so a PG
+		// read agrees with the JSON record it mirrors.
+		r.Status = normalizeRunStatus(r.Status)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
