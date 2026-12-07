@@ -306,6 +306,13 @@ fn run_managed_command_with_program(
 ) -> Result<RustManagedCommandResult, std::io::Error> {
     let mut managed_command = Command::new(program);
     managed_command.args(args);
+    // One environment policy for every run-* child (WS-21B): the daemon's environment
+    // minus its own configuration (every XMUSTARD_* variable) and every variable that is
+    // or holds a credential. The child is started with an explicitly built environment,
+    // never an inherited one, so the policy holds whichever Go caller started it
+    // (why_failed, the platform planner, the runtime probe). See childenv.rs.
+    managed_command.env_clear();
+    managed_command.envs(crate::childenv::inherited());
     // Put the child in its OWN process group (pgid = child pid) so a timeout can signal
     // the whole tree — the child AND any grandchildren that inherited the pipes — rather
     // than orphaning a grandchild that keeps the pipes open and hangs the readers.
