@@ -1020,6 +1020,11 @@ shows their text: the index lists a secret doc with the `secret_path` loss and n
 reads it, and a snippet read refuses a secret path before it opens the file. Snippet
 lines also mask credential-shaped words. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
+Edit-location prediction (`symbolgraph edit-location`, WS-N18) discovers candidates from
+`index.db` only and reads no working-tree text: the index already lists a secret doc with
+the `secret_path` loss and holds no facts for it, and a candidate's path is the path the
+index recorded. Its freshness pass stats the paths it lists (size and mtime, no content)
+so an edited candidate is disclosed as a `lower_bound`, never silently presented as current.
 
 ### The opt-in semantic intent lane (WS-N34)
 

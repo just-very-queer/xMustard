@@ -27,7 +27,7 @@ var issueRoutes = []routeSpec{
 	{"GET /api/workspaces/{workspace_id}/issues/{issue_id}/fix-draft", suggestFixDraft},
 
 	// the context an issue carries
-	{"GET /api/workspaces/{workspace_id}/issues/{issue_id}/context", itemCall("issue_id", workspaceops.BuildIssueContextPacket, notFoundResource)},
+	{"GET /api/workspaces/{workspace_id}/issues/{issue_id}/context", issueContext},
 	{"GET /api/workspaces/{workspace_id}/issues/{issue_id}/work", readIssueWork},
 	{"GET /api/workspaces/{workspace_id}/issues/{issue_id}/ticket-context", itemCall("issue_id", workspaceops.ListTicketContexts, notFoundResource)},
 	{"POST /api/workspaces/{workspace_id}/issues/{issue_id}/ticket-context", itemBodyCall("issue_id", workspaceops.SaveTicketContext, notFoundResource)},
@@ -59,6 +59,24 @@ var issueRoutes = []routeSpec{
 	// one versioned handoff merging review (verification and risk), security and the
 	// latest run insight (acceptance and policy), for PR, Linear and Jira sync
 	{"GET /api/workspaces/{workspace_id}/issues/{issue_id}/handoff", itemCall("issue_id", workspaceops.BuildVersionedHandoff, respondError)},
+}
+
+// issueContext answers the issue context packet. The edit-location prediction (WS-N18)
+// is opt-in: `?edit_locations=true` asks for it, and its absence leaves the packet
+// byte-identical to the pre-N18 shape. `?edit_limit=` bounds the candidate page.
+func issueContext(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	edit := workspaceops.EditLocationOptions{Enabled: q.Get("edit_locations") == "true"}
+	if raw := q.Get("edit_limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > workspaceops.EditLocationCandidates {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "edit_limit must be an integer between 1 and " + strconv.Itoa(workspaceops.EditLocationCandidates)})
+			return
+		}
+		edit.Limit = limit
+	}
+	result, err := workspaceops.BuildIssueContextPacketWith(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), edit)
+	reply(w, result, err, notFoundResource)
 }
 
 func listIssues(w http.ResponseWriter, r *http.Request) {

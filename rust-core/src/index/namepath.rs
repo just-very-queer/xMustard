@@ -517,11 +517,27 @@ pub fn envelope<'a>(
     workspace_id: &str,
     paths: impl IntoIterator<Item = &'a str>,
 ) {
-    let (freshness, coverage) = src.annotate(paths);
+    let freshness = src.freshness(paths);
+    envelope_with(out, src, workspace_id, freshness);
+}
+
+/// [`envelope`] for a caller that already computed its result paths' freshness. The
+/// freshness pass stats every path, so a caller that also reads the dirty-path list (to
+/// decide its own completeness marker) must compute it once and hand it here rather than
+/// stat twice.
+pub fn envelope_with(
+    out: &mut Value,
+    src: &QuerySource,
+    workspace_id: &str,
+    freshness: crate::index::envelope::Freshness,
+) {
     if let Some(o) = out.as_object_mut() {
         o.insert("workspace_id".into(), workspace_id.into());
         o.insert("freshness".into(), json!(freshness));
-        o.insert("coverage".into(), json!(coverage));
+        o.insert(
+            "coverage".into(),
+            json!(crate::symbolgraph::CoverageSummary::from(&src.coverage)),
+        );
         o.insert("generated_at".into(), generated_at().into());
     }
 }

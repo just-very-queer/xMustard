@@ -16,7 +16,7 @@ CURSOR_RUSTC_FLAGS := $(if $(filter Linux,$(shell uname -s)),-C target-feature=+
 .PHONY: build install relay backend backend-platform go-api frontend go-api-build rust-core-check \
 	rust-core-scan migration-check dev build-ui scan check check-backend check-frontend \
 	check-rss-lines
-.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval
+.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval bench-editloc
 .PHONY: release release-sums
 
 build:
@@ -190,3 +190,8 @@ bench-parity:
 bench-retrieval:
 	mkdir -p $(BENCH_OUT)
 	scripts/bench/retrieval-gate.sh --report $(BENCH_OUT)/retrieval-gate.json
+
+# Edit-location coverage/precision over the checked-in gold (WS-N18); internal only.
+bench-editloc:
+	mkdir -p $(BENCH_OUT)
+	python3 scripts/bench/editloc_gold.py --report $(BENCH_OUT)/editloc-gold.json
