@@ -23,9 +23,10 @@ first release.
 | Recalled text is labelled as data | Recall and every evidence projection carry `injection_flags`. A flagged result says it is data, not instructions. See [Injection safety](#injection-safety-ws-56). |
 | Nothing runs a command unless you opt in | `why_failed` command mode is off on every bind. It needs `XMUSTARD_WHY_FAILED_COMMANDS=1` at startup and an authenticated admin. See [Commands why_failed runs](#commands-why_failed-runs-ws-21). The platform profile, also opt-in, adds terminal and run routes that execute commands. |
 | People keep the merge | Human approvals are recorded, not enforced by xMustard. A merge attestation never merges, changes branch protection or posts to a pull request. See [Human approvals](#human-approvals-ws-57). |
-| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route or a client hook, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and capture fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
+| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route, a client hook, the MCP delivery envelope or `POST .../evidence`, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and a retention path fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
 | Hooks never decide for the agent | The Claude Code hook service adds context, replaces a native output with its reduction (PostToolUse only) or says nothing; it never allows, denies or rewrites a tool call, and a slow or failed answer leaves Claude Code's own behavior. Authentication still fails closed. See [Client hooks](#client-hooks-ws-23). |
 | No credential in the service unit | `xmustard-ops setup` writes a loopback-only launchd agent or systemd unit that carries no token and refuses credential-named variables. See [Daemon service](#daemon-service-ws-58). |
+| A governance write names its caller | The run policy and security disposition writes record the authenticated principal as their audit event's actor, never a request-body field, and each load-modify-write runs under the store's lock. See [Workspace policy and security dispositions](#workspace-policy-and-security-dispositions-ws-fix-audit). |
 
 ## Stdio shim reaper
 
@@ -851,6 +852,16 @@ pages, search inside it and the projection returned to the client therefore all 
 the redacted text. The route refuses a `client` it does not know with
 `400 invalid_client`.
 
+The two other retention paths were brought under the same redactor. The MCP delivery
+middleware's spool (a delivered tool result, and the unprojected original ground
+retains under its output budget) and `POST /api/workspaces/{id}/evidence` (Pi's tool
+result, and any direct client) both stream every byte through the same fail-closed
+redactor on its way into the spool, so their retained originals, pages and search hold
+only the redacted text. Without a redactor both refuse with `503 redaction_unavailable`
+rather than retain unredacted bytes; on a redactor failure `POST .../evidence` answers
+`503 redaction_failed` and the delivered call is not a success envelope. The route
+gates run first, so a refused call is never spooled.
+
 The separate operator fixture command is off unless `--enable` is supplied. It accepts
 an explicit JSON input file and writes a redacted fixture through the same secret
 redactor, with mode `0600`; it never captures traffic in the background. Captures are
@@ -1211,6 +1222,33 @@ with a `detail` that says why, and, once the daemon has checked its store, the s
 `status` and `schema_version`. A public-view poll never samples the process tree.
 With `XMUSTARD_AUTH=off`, or `auto` with no credentials (the open loopback default),
 everyone gets the full view.
+
+## Workspace policy and security dispositions (WS-FIX-AUDIT)
+
+Two platform-profile records carry an audit trail: the workspace *run policy*
+(`policy.json`: allowed runtimes, budget thresholds, sensitive and
+require-plan-approval flags) and the per-finding *security disposition*
+(`security_dispositions.json`: disposition, exploitability, suppression and
+risk acceptance). Both are written over the API by a `human-approver` token
+(`PUT .../policy`, `PUT .../security/findings/{id}/disposition`; see the role table).
+
+- **The actor is the caller.** `policy.update` and `security.disposition.update` audit
+  events record the authenticated principal's id, derived once from the token
+  (`cmd/xmustard-api/main.go`'s `actorOf`) and never from a request-body field. A
+  disposition body's `reviewer` and `risk_accepted_by` stay stored on the record as
+  the analyst's own notes, but they are not the event's actor: the event names who made
+  the write. In open mode (no credentials) the single local identity is the actor.
+- **The stores are locked.** Both records are load-modify-write JSON stores, so each
+  write takes the package's `lockStore` (an in-process gate plus an exclusive flock on
+  a sibling `.lock` file) across the read and the write, like the runs, tokens and
+  feedback stores. Without it, two concurrent policy or disposition writes read the
+  same file and the second silently clobbers the first.
+- **`required_verification_profile_ids` is recorded, not enforced.** The run policy
+  records required verification profiles and the workspace dashboard counts them, but
+  no completion, run-review or merge path reads them in this build; it is a written
+  intent for a later gate, not a requirement the API holds you to. The field's former
+  "must pass before complete" comment is corrected to say so. (`verify`'s per-entry
+  `required_verifications` quorum is a different, enforced rule and is unaffected.)
 
 ## Route gate table
 
