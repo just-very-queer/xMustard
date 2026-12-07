@@ -249,7 +249,7 @@ fn fold_ascii(path: &[u8]) -> Vec<u8> {
     path.iter().map(u8::to_ascii_lowercase).collect()
 }
 
-fn starts_with_ascii_folded(path: &[u8], prefix: &[u8]) -> bool {
+pub(super) fn starts_with_ascii_folded(path: &[u8], prefix: &[u8]) -> bool {
     path.len() >= prefix.len()
         && path[..prefix.len()]
             .iter()

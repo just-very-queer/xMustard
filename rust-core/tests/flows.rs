@@ -2243,7 +2243,139 @@ fn freshness_checks_ranked_seed_paths_before_alphabetical_dependencies() {
     );
 }
 
-/// The retained step set is bounded by ONE global cap, not by seeds x per-walk.
+/// A dependency that sits past the named-list bound is still COMPARED, so editing it
+/// marks the answer stale. The old prefix bound stopped looking at the 50th distinct
+/// result path; a path sorted after it could shape the answer and never be named.
+///
+/// The fixture is 60 entries, one per package and each its own file, so the seed order
+/// fills more than 50 paths. `zz/leaf.go` holds `ZLeaf`, called by `c59`'s entry: it is a
+/// dependency, not a scored candidate, so `rank_seeds` appends it AFTER every candidate
+/// path — it is the 61st and last result path. Editing its body (which changes no symbol,
+/// no edge and no score) is the exact "shape the answer, sit past the prefix" case.
+#[test]
+fn a_dependency_past_the_fiftieth_path_still_marks_the_answer_stale() {
+    // c59's entry calls into zz, so zz/leaf.go is a callee file and enters the envelope as
+    // a dependency; every other entry only calls its own package-local Leaf.
+    let mut files: Vec<(&str, &str)> = vec![GO_MOD];
+    for i in 0..59 {
+        let src = format!("package c{i:02}\n\nfunc Entry() {{ Leaf() }}\nfunc Leaf() {{}}\n");
+        files.push((
+            Box::leak(format!("c{i:02}/entry.go").into_boxed_str()),
+            Box::leak(src.into_boxed_str()),
+        ));
+    }
+    files.push((
+        "c59/entry.go",
+        "package c59\n\nimport \"example/zz\"\n\nfunc Entry() { Leaf(); zz.ZLeaf() }\nfunc Leaf() {}\n",
+    ));
+    files.push(("zz/leaf.go", "package zz\n\nfunc ZLeaf() {}\n"));
+    let d = repo(&files);
+    build(d.path());
+    let before = flows(d.path(), &[]);
+    let checked = before["freshness"]["dirty_paths_checked"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("freshness has no dirty_paths_checked: {before:#}"));
+    assert!(
+        checked > 50,
+        "the fixture puts more than 50 distinct paths in the answer: {before:#}"
+    );
+    assert!(
+        read_seeds(&before).len() > 50,
+        "more than 50 entries name paths : {before:#}"
+    );
+    assert_eq!(
+        before["freshness"]["dirty_paths_complete"].as_bool(),
+        Some(true),
+        "a clean build compares every path and says so: {before:#}"
+    );
+
+    // Edit ONLY zz/leaf.go, and only inside a body: the symbol graph, the scores and the
+    // seed order are unchanged, so the path's position (last among the dependencies) is
+    // unchanged too. The old prefix bound compared the first 50 paths and never this one.
+    write(
+        d.path(),
+        "zz/leaf.go",
+        "package zz\n\nfunc ZLeaf() { _ = 1 }\n",
+    );
+    let after = flows(d.path(), &[]);
+    let dirty: Vec<&str> = after["freshness"]["dirty_paths_touching_result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{after:#}"))
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        dirty.contains(&"zz/leaf.go"),
+        "the path past the 50th is compared and named, not dropped by a prefix bound: {dirty:?}"
+    );
+    assert_eq!(
+        after["freshness"]["dirty_paths_omitted"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "one dirty path is named with nothing omitted: {after:#}"
+    );
+    assert_eq!(
+        after["freshness"]["dirty_paths_complete"].as_bool(),
+        Some(true),
+        "the whole dirty set was named: {after:#}"
+    );
+}
+
+/// More dirty paths than the named-list bound are counted, and the envelope stops
+/// claiming completeness: a short list of dirty paths is never read as the whole set.
+#[test]
+fn more_dirty_paths_than_the_named_bound_are_counted_and_mark_the_answer_incomplete() {
+    // 60 packages, each one file whose `Entry` scores (one callee). Editing ALL 60 makes
+    // every candidate path dirty: more than the 50 the list names.
+    let mut files: Vec<(&str, &str)> = vec![GO_MOD];
+    for i in 0..60 {
+        let src = format!("package c{i:02}\n\nfunc Entry() {{ Leaf() }}\nfunc Leaf() {{}}\n");
+        files.push((
+            Box::leak(format!("c{i:02}/entry.go").into_boxed_str()),
+            Box::leak(src.into_boxed_str()),
+        ));
+    }
+    let d = repo(&files);
+    build(d.path());
+    for i in 0..60 {
+        write(
+            d.path(),
+            &format!("c{i:02}/entry.go"),
+            &format!(
+                "package c{i:02}\n\nfunc Entry() {{ Leaf(); Extra() }}\nfunc Extra() {{}}\nfunc Leaf() {{}}\n"
+            ),
+        );
+    }
+    let after = flows(d.path(), &[]);
+    let dirty = after["freshness"]["dirty_paths_touching_result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{after:#}"));
+    assert_eq!(dirty.len(), 50, "the named list is bounded: {after:#}");
+    let omitted = after["freshness"]["dirty_paths_omitted"].as_u64().unwrap();
+    assert!(
+        omitted >= 10,
+        "the rest are counted, not dropped: {after:#}"
+    );
+    assert_eq!(
+        after["freshness"]["dirty_paths_complete"].as_bool(),
+        Some(false),
+        "a capped list says it is not the whole dirty set: {after:#}"
+    );
+    assert_eq!(
+        after["freshness"]["dirty_paths_truncated"].as_bool(),
+        Some(true),
+        "the older flag agrees: {after:#}"
+    );
+    let checked = after["freshness"]["dirty_paths_checked"].as_u64().unwrap();
+    assert!(
+        checked >= dirty.len() as u64 + omitted && checked > 50,
+        "every path was compared, not just the named ones: {checked} checked, \
+         {} named, {omitted} omitted in {after:#}",
+        dirty.len()
+    );
+}
+
 ///
 /// `MAX_FLOWS` and `MAX_STEPS_LISTED` both bound what the answer LISTS and are applied
 /// after every walk has finished, so before this row nothing bounded what stayed RESIDENT:

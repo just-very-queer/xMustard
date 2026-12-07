@@ -1,11 +1,16 @@
 //! Typed yes/no decisions for the opt-in Jev intent lane.
 //!
-//! Providers receive bounded, indexed excerpts only. This slice deliberately ships a
-//! fixture provider; network transport is not part of the implementation.
+//! Providers receive bounded, indexed excerpts only. This slice deliberately ships two
+//! providers: a recorded `FixtureProvider`, and a `DeadlineProvider` wrapper that
+//! enforces the row's wall-clock bound around any provider (WS-N34). Network transport
+//! is still not part of the implementation: the lane is off by default, and an operator
+//! opt-in without a recorded fixture degrades as `semantic_unavailable` with zero
+//! network calls.
 
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const MAX_CANDIDATE_FILES: usize = 32;
 pub const MAX_DECLARATIONS: usize = 64;
@@ -57,6 +62,9 @@ pub enum ProviderError {
     CandidateMismatch,
     InvalidProbability,
     BudgetLimited,
+    /// The provider did not answer inside the query's wall-clock bound. The caller keeps
+    /// its deterministic hits and reports `semantic_unavailable`.
+    Timeout,
     Fixture(String),
 }
 
@@ -67,6 +75,50 @@ pub trait DecisionProvider: std::fmt::Debug {
         question: &Question,
         candidates: &[Candidate],
     ) -> Result<Decision, ProviderError>;
+}
+
+/// The row's wall-clock bound on one intent query, enforced around any provider.
+///
+/// The bound is checked before a batch is sent and again when it returns, so a provider
+/// that already exhausted the budget is never called again, and a slow answer past the
+/// deadline is discarded rather than ranked. It cannot interrupt a provider blocked
+/// inside its own call — this crate adds no thread for a recorded fixture that never
+/// blocks; a transport, when one is added, owns its own read timeout under this same
+/// bound. A discarded answer is a degraded intent lane, never a deterministic miss.
+#[derive(Debug)]
+pub struct DeadlineProvider<'a> {
+    inner: &'a dyn DecisionProvider,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineProvider<'a> {
+    pub fn new(inner: &'a dyn DecisionProvider, budget: Duration) -> Self {
+        Self {
+            inner,
+            deadline: Instant::now() + budget,
+        }
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline.checked_duration_since(Instant::now())
+    }
+}
+
+impl DecisionProvider for DeadlineProvider<'_> {
+    fn decide(
+        &self,
+        question: &Question,
+        candidates: &[Candidate],
+    ) -> Result<Decision, ProviderError> {
+        if self.remaining().is_none() {
+            return Err(ProviderError::Timeout);
+        }
+        let decision = self.inner.decide(question, candidates)?;
+        if self.remaining().is_none() {
+            return Err(ProviderError::Timeout);
+        }
+        Ok(decision)
+    }
 }
 
 /// Reads recorded decisions from JSON shaped as `{question-id: {candidate-id: probability}}`.
@@ -652,5 +704,67 @@ mod tests {
             provider.decide(&question(), &oversized_json),
             Err(ProviderError::InvalidCandidates)
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct SlowProvider(std::sync::Mutex<usize>);
+
+    impl DecisionProvider for SlowProvider {
+        fn decide(
+            &self,
+            question: &Question,
+            candidates: &[Candidate],
+        ) -> Result<Decision, ProviderError> {
+            *self.0.lock().unwrap() += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(Decision {
+                question_id: question.id.clone(),
+                probabilities: candidates
+                    .iter()
+                    .map(|candidate| (candidate.id.clone(), 0.9))
+                    .collect(),
+            })
+        }
+    }
+
+    #[test]
+    fn deadline_provider_answers_inside_the_bound() {
+        let inner = SlowProvider::default();
+        let provider = DeadlineProvider::new(&inner, std::time::Duration::from_secs(5));
+        let decision = provider.decide(&question(), &[candidate("a")]).unwrap();
+        assert_eq!(decision.probabilities["a"], 0.9);
+        assert_eq!(*inner.0.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn deadline_provider_refuses_an_exhausted_bound_without_a_call() {
+        let inner = SlowProvider::default();
+        // an already-expired budget: the provider must not be called at all
+        let provider = DeadlineProvider::new(&inner, std::time::Duration::ZERO);
+        assert_eq!(
+            provider.decide(&question(), &[candidate("a")]),
+            Err(ProviderError::Timeout)
+        );
+        assert_eq!(*inner.0.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn deadline_provider_discards_a_slow_answer() {
+        let inner = SlowProvider::default();
+        let provider = DeadlineProvider::new(&inner, std::time::Duration::from_millis(1));
+        assert_eq!(
+            provider.decide(&question(), &[candidate("a")]),
+            Err(ProviderError::Timeout)
+        );
+        // the call happened (the wrapper cannot interrupt it), but its answer was dropped
+        assert_eq!(*inner.0.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn timeout_is_not_a_budget_or_validation_failure() {
+        // the intent lane maps a non-budget provider error to `semantic_unavailable`, so a
+        // timeout must not be confused with BudgetLimited (which adds `semantic_budget`).
+        assert_ne!(ProviderError::Timeout, ProviderError::BudgetLimited);
+        assert_ne!(ProviderError::Timeout, ProviderError::QuestionTooLarge);
     }
 }

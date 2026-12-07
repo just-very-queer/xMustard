@@ -61,6 +61,9 @@ func registerEvalRoutes(mux routeRegistrar, dataDir string) {
 		if !decodeJSONBody(w, r, &request) {
 			return
 		}
+		// the fresh runs are started for the caller, so each prompt carries only
+		// shared context this principal could recall
+		request.Caller = callerOf(r).ID
 		result, err := workspaceops.ReplayEvalScenarios(dataDir, workspaceID, issueID, request)
 		if writeMissingResourceOrError(w, err, "Missing resource") {
 			return

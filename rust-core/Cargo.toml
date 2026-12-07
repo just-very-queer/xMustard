@@ -4,6 +4,13 @@ version = "0.1.1"
 edition = "2024"
 publish = false
 
+[lints]
+workspace = true
+
+[workspace]
+# Single-crate workspace: the root package is its only member. Declared so the
+# lint policy lives in one table (WS-N28) and a second crate added later inherits it.
+
 [lib]
 name = "xmustard_core"
 path = "src/lib.rs"
@@ -147,3 +154,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.tree-sitter-bash]
 opt-level = 3
+
+[workspace.lints.clippy]
+exhaustive_enums = "warn"
+exhaustive_structs = "warn"

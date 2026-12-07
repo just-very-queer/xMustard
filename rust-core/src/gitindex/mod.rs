@@ -32,8 +32,34 @@ pub use reader::Oid;
 pub use status::HeadChange;
 
 /// Compares two index paths in Git's byte-sorted index order.
+///
+/// The index is byte-sorted whatever `core.ignorecase` says (Git writes and reads it
+/// with `cache_name_stage_compare`, a byte comparison); case folding is only for
+/// matching a path against the worktree or a scope, which `path_starts_with` does.
 pub(crate) fn cmp_paths(a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
+}
+
+/// Whether `path` is `prefix` itself or lies under it (`prefix` is `""` or `dir/`).
+///
+/// A repository with `core.ignorecase` compares paths the way Git does on a
+/// case-insensitive volume: the worktree's spelling of a directory and the index's may
+/// differ in ASCII case while naming one directory, so the scope comparison folds it.
+pub(crate) fn path_starts_with(path: &[u8], prefix: &[u8], ignore_case: bool) -> bool {
+    match ignore_case {
+        true => walk::starts_with_ascii_folded(path, prefix),
+        false => path.starts_with(prefix),
+    }
+}
+
+/// `path` relative to `prefix` when `path_starts_with` holds (the path keeps its own
+/// spelling, so a listing gives the index's or the walk's, as `strip_prefix` did).
+pub(crate) fn strip_scope<'a>(
+    path: &'a [u8],
+    prefix: &[u8],
+    ignore_case: bool,
+) -> Option<&'a [u8]> {
+    path_starts_with(path, prefix, ignore_case).then(|| &path[prefix.len()..])
 }
 
 /// Why the reader gave no answer.
@@ -138,7 +164,12 @@ pub fn falls_back(setting: Setting, git_dir: &Path) -> bool {
         && loaded_entries(git_dir).is_some_and(|n| predicted_git_bytes(n) <= GIT_LINE_BYTES)
 }
 
-/// A listing of the opened directory, as `git ls-files` run there gives it.
+/// A listing of the opened directory.
+///
+/// With `core.ignorecase` set, a scoped listing matches the directory case-insensitively,
+/// as `git ls-files` asked with `:(icase)<dir>/` lists it. Plain `git ls-files` run from
+/// a directory whose spelling differs from the index's compares that prefix byte-wise
+/// and lists nothing, so the `git` source differs from the reader for that shape.
 #[derive(Debug, Clone, Copy)]
 pub enum Listing<'a> {
     /// `ls-files -s`: every index entry (an unmerged path once per stage) with its mode.
@@ -232,7 +263,7 @@ fn list_reader(
         } => {
             let mut entries = ix.entries()?;
             while let Some(e) = entries.read_next()? {
-                if let Some(rel) = e.path.strip_prefix(prefix)
+                if let Some(rel) = strip_scope(&e.path, prefix, repo.ignore_case)
                     && wanted(rel)
                 {
                     crate::passcount::note(crate::passcount::Pass::FilesListed, 1);
@@ -246,7 +277,7 @@ fn list_reader(
             untracked: true, ..
         } => {
             let mut emit = |s: StatusEntry| {
-                if let Some(rel) = s.path.strip_prefix(prefix)
+                if let Some(rel) = strip_scope(&s.path, prefix, repo.ignore_case)
                     && wanted(rel)
                 {
                     each(rel, 0);
@@ -289,6 +320,11 @@ fn list_git(
 /// `git diff --raw --no-renames --relative HEAD` for the directory `root` from
 /// `setting`'s source: every tracked path whose worktree differs from HEAD, with
 /// HEAD's mode and id. None when HEAD is unborn.
+///
+/// With `core.ignorecase` set, the directory scope is matched case-insensitively, as
+/// the same query asked with `:(icase)<dir>/` reports it. The plain form run from a
+/// directory whose spelling differs from the index's answers empty, so the `git` source
+/// differs from the reader there.
 pub fn head_changes_using(
     root: &Path,
     setting: Setting,
@@ -361,4 +397,29 @@ fn head_changes_git(root: &Path) -> Result<Option<Vec<HeadChange>>, Refusal> {
         return Err(malformed());
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_starts_with, strip_scope};
+
+    #[test]
+    fn scope_comparison_folds_ascii_case_only_when_ignore_case_is_set() {
+        assert!(path_starts_with(b"app/lib.rs", b"App/", true));
+        assert!(path_starts_with(b"App/lib.rs", b"app/", true));
+        assert!(!path_starts_with(b"app/lib.rs", b"App/", false));
+        assert_eq!(
+            strip_scope(b"App/lib.rs", b"app/", true),
+            Some(&b"lib.rs"[..])
+        );
+        assert_eq!(strip_scope(b"App/lib.rs", b"app/", false), None);
+    }
+
+    #[test]
+    fn scope_comparison_requires_the_whole_prefix() {
+        assert!(!path_starts_with(b"application/x", b"app/", true));
+        assert!(!path_starts_with(b"ap/", b"app/", true));
+        assert!(path_starts_with(b"app/x", b"", true));
+        assert_eq!(strip_scope(b"app/x", b"", true), Some(&b"app/x"[..]));
+    }
 }
