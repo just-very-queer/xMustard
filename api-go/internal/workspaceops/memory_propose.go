@@ -266,6 +266,10 @@ type ContextActor struct {
 	CallID    string
 	RunID     string
 	Evidence  []string
+	// DelegatedBy names the parent principal that delegated this actor's token (WS-N13);
+	// a delegated principal is a distinct identity, so a delegate's proposal and its
+	// parent's proposal of the same content are two proposals, not one approval.
+	DelegatedBy string
 	// Approval labels a human approver's write with where it was made and whether an
 	// agent process could have read the token (HumanApprovalLabel); "" otherwise.
 	Approval string

@@ -510,6 +510,11 @@ type callerView struct {
 	Role       string   `json:"role"`
 	Roles      []string `json:"roles"`
 	Workspaces []string `json:"workspaces,omitempty"`
+	// DelegatedBy names the principal whose token delegated this one (WS-N13); empty
+	// for an ordinary token. A delegate is a separate principal with the capability
+	// scope its parent granted, never the parent's approval.
+	DelegatedBy  string   `json:"delegated_by,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 	// OpenMode: no credentials exist, every caller is the one local identity and
 	// passes every role gate; memory it writes is self-asserted, never peer-verified.
 	OpenMode bool `json:"open_mode"`
@@ -517,7 +522,8 @@ type callerView struct {
 
 func callerOf(r *http.Request) callerView {
 	if p := principalFromContext(r.Context()); p != nil {
-		return callerView{ID: p.ID, Role: p.Role, Roles: p.RoleSet(), Workspaces: p.Workspaces}
+		return callerView{ID: p.ID, Role: p.Role, Roles: p.RoleSet(), Workspaces: p.Workspaces,
+			DelegatedBy: p.DelegatedBy, Capabilities: p.Capabilities}
 	}
 	if !workspaceops.HasAuthConfigured(dataDir()) {
 		return callerView{ID: workspaceops.OpenModeIdentity, Role: "open-mode", Roles: workspaceops.Roles(), OpenMode: true}
@@ -571,11 +577,17 @@ func usableTools(p *exposurePosture, c callerView) []string {
 func whoamiResponse(r *http.Request) map[string]any {
 	c := callerOf(r)
 	p := postureFrom(r)
-	return map[string]any{
+	out := map[string]any{
 		"id": c.ID, "role": c.Role, "roles": c.Roles, "workspaces": c.Workspaces, "open_mode": c.OpenMode,
 		"profile": p.profile(), "read_only": p.readOnly(), "disabled_tools": p.disabledTools(),
 		"tools": usableTools(p, c),
 	}
+	// a delegate's identity is explicit on the wire, never inferred (WS-N13)
+	if c.DelegatedBy != "" {
+		out["delegated_by"] = c.DelegatedBy
+		out["capabilities"] = c.Capabilities
+	}
+	return out
 }
 
 // groundResponse adds the caller's principal and roles to a ground result.

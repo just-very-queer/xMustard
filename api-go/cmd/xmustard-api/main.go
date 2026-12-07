@@ -437,6 +437,15 @@ func (c memoryCaller) actor() workspaceops.ContextActor {
 	}
 	if c.principal != nil {
 		a.Owner, a.Kind = c.principal.Owner, c.principal.Kind
+		a.DelegatedBy = c.principal.DelegatedBy
+		// Approval and operator capability are never inherited (WS-N13, OQ-N13
+		// default): a delegate is never an approver or an admin, whatever its stored
+		// record says, so a hand-edited role cannot sign through this path either. The
+		// middleware already refuses a wider record; this keeps the actor honest on the
+		// surfaces that build one directly.
+		if a.DelegatedBy != "" {
+			a.Approver, a.Admin = false, false
+		}
 	}
 	return a
 }
@@ -714,6 +723,20 @@ func authMiddleware(dataDir, mode string, next http.Handler) http.Handler {
 		}
 		if principal == nil {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// A delegated principal is a separate identity holding only the capability scope
+		// its parent granted (WS-N13). A stored record wider than the grant resolves
+		// capped and marked, and is refused here rather than served with widened access;
+		// approval is never inherited from the parent either way.
+		if principal.DelegationExceeded {
+			workspaceops.RecordAuthAudit(dataDir, workspaceops.AuthAuditEvent{
+				Action: workspaceops.ActionDelegationRefused, Actor: principal.ID,
+				Detail: "delegated by " + principal.DelegatedBy + ": stored role exceeds the granted capability scope",
+				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
+			})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "delegated token is wider than the capability scope its parent granted",
+				"reason": "delegation_refused"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey, principal)))
