@@ -8,9 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"xmustard/api-go/internal/redact"
 )
 
 type TerminalOpenRequest struct {
@@ -193,6 +196,7 @@ func OpenTerminal(dataDir string, request TerminalOpenRequest) (*TerminalSession
 	}
 	cmd := exec.Command(shell, "-l")
 	cmd.Dir = workspace.RootPath
+	cmd.Env = terminalEnv(os.Environ())
 	configureTerminalCommand(cmd, replicaHandle)
 	if err := cmd.Start(); err != nil {
 		_ = replicaHandle.Close()
@@ -251,6 +255,65 @@ func OpenTerminal(dataDir string, request TerminalOpenRequest) (*TerminalSession
 		TerminalID: terminalID,
 		PID:        cmd.Process.Pid,
 	}, nil
+}
+
+// terminalEnv is the environment a terminal's shell runs with: the daemon's, without
+// the secrets of the API process. A shell is an interactive process the user (or an
+// agent holding an admin token) can type into, so it must not be able to read the
+// daemon's credentials — XMUSTARD_AUTH_TOKENS, XMUSTARD_PG_DSN, TLS keys — from its
+// environment. Every XMUSTARD_* variable whose name marks it a credential is dropped
+// whether or not its value looks like one (the token list and the DSN are secrets
+// because of what they feed, not their shape), and both the name and value checks
+// the redactor applies to an environment ("SecretEnv") remove the rest. The
+// non-secret configuration (the data dir, the profile, the port) and the ordinary
+// environment (PATH, HOME, TERM, LANG) stay, since a login shell needs them.
+func terminalEnv(environ []string) []string {
+	secret := map[string]bool{}
+	for _, s := range redact.SecretEnv(environ) {
+		secret[s.Name] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if isTerminalSecretEnv(name) || secret[name] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// terminalSecretEnvNames are the XMUSTARD_* variables that carry a credential or a
+// connection string, whatever their value looks like.
+var terminalSecretEnvNames = []string{
+	"XMUSTARD_AUTH_TOKENS",
+	"XMUSTARD_API_TOKEN",
+	"XMUSTARD_APPROVER_TOKEN",
+	"XMUSTARD_TOKEN",
+	"XMUSTARD_READER_TOKEN",
+	"XMUSTARD_WRAP_TOKEN",
+	"XMUSTARD_PG_DSN",
+	"XMUSTARD_API_TLS_KEY",
+}
+
+// terminalSecretKeyParts name the fragments that mark any remaining XMUSTARD_*
+// variable as a credential: a token, a secret, a password, a key or a DSN. It is the
+// same shape test the daemon's setup applies to a unit's environment, so a
+// credential added to one path is caught by the other.
+var terminalSecretKeyParts = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY", "API_KEY", "PRIVATE_KEY", "DSN"}
+
+// isTerminalSecretEnv reports whether a name is one of the daemon's credential-shaped
+// variables. It looks only at XMUSTARD_* names: the redactor's SecretEnv covers the
+// rest of the environment (GITHUB_TOKEN, ANTHROPIC_API_KEY, ...), by name and value.
+func isTerminalSecretEnv(name string) bool {
+	if !strings.HasPrefix(name, "XMUSTARD_") {
+		return false
+	}
+	if slices.Contains(terminalSecretEnvNames, name) {
+		return true
+	}
+	up := strings.ToUpper(name)
+	return slices.ContainsFunc(terminalSecretKeyParts, func(p string) bool { return strings.Contains(up, p) })
 }
 
 func WriteTerminal(workspaceID, terminalID string, data string) error {

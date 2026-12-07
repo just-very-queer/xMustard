@@ -152,6 +152,11 @@ type Options struct {
 	QuickCheckOnOpen bool
 	// Now overrides the clock, for tests.
 	Now func() time.Time
+	// StatementCounter, when set, is incremented once for every statement the store
+	// runs (reads through View and the store's own reader, and writes inside Update).
+	// It is a test seam: a listing that must cost a bounded number of queries asserts
+	// on the delta rather than trusting a bench figure. Nil counts nothing.
+	StatementCounter *atomic.Int64
 }
 
 func (o Options) withDefaults() Options {
@@ -387,7 +392,7 @@ func Open(ctx context.Context, path string, opts Options) (*SQLStore, error) {
 	readers.SetMaxIdleConns(1)
 	readers.SetConnMaxIdleTime(opts.ReaderIdleTimeout)
 	s.readers = readers
-	s.reader = reader{q: readers, borrow: s.borrowForRead, now: opts.Now}
+	s.reader = reader{q: readers, borrow: s.borrowForRead, now: opts.Now, statements: opts.StatementCounter}
 	openStores.Add(1)
 	return s, nil
 }
@@ -579,7 +584,7 @@ func (s *SQLStore) Update(ctx context.Context, fn func(Tx) error) (err error) {
 		return mapErr(err)
 	}
 	t := &txn{
-		reader:  reader{q: sqlTx, stmts: newStmtCache(sqlTx), now: s.opts.Now},
+		reader:  reader{q: sqlTx, stmts: newStmtCache(sqlTx), now: s.opts.Now, statements: s.opts.StatementCounter},
 		tx:      sqlTx,
 		touched: map[string]struct{}{},
 	}
@@ -616,7 +621,7 @@ func (s *SQLStore) View(ctx context.Context, fn func(Reader) error) error {
 		return mapErr(err)
 	}
 	defer func() { _ = sqlTx.Rollback() }()
-	return fn(&reader{q: sqlTx, now: s.opts.Now})
+	return fn(&reader{q: sqlTx, now: s.opts.Now, statements: s.opts.StatementCounter})
 }
 
 // Backup writes a consistent, compacted copy of the database to dest. dest must not
@@ -800,9 +805,21 @@ type reader struct {
 	// borrow, set on the store's own reader, picks the connection for one statement.
 	borrow func(context.Context) (queryer, func())
 	now    func() time.Time
+	// statements, when non-nil, counts every statement the reader runs. The store sets
+	// it from Options.StatementCounter; a View built from the store's reader shares it,
+	// so a test can assert a listing's cost without a query log.
+	statements *atomic.Int64
+}
+
+// countStatement records one statement, if counting is on.
+func (r *reader) countStatement() {
+	if r.statements != nil {
+		r.statements.Add(1)
+	}
 }
 
 func (r *reader) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	r.countStatement()
 	if r.stmts != nil {
 		st, err := r.stmts.get(ctx, query)
 		if err != nil {
@@ -816,6 +833,7 @@ func (r *reader) exec(ctx context.Context, query string, args ...any) (sql.Resul
 }
 
 func (r *reader) query(ctx context.Context, query string, args ...any) (*resultRows, error) {
+	r.countStatement()
 	if r.stmts != nil {
 		st, err := r.stmts.get(ctx, query)
 		if err != nil {
@@ -837,6 +855,7 @@ func (r *reader) query(ctx context.Context, query string, args ...any) (*resultR
 }
 
 func (r *reader) queryRow(ctx context.Context, query string, args ...any) rowScanner {
+	r.countStatement()
 	if r.stmts != nil {
 		st, err := r.stmts.get(ctx, query)
 		if err != nil {

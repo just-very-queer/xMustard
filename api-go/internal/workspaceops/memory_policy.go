@@ -457,7 +457,9 @@ var ErrAdminRequired = errors.New("only an admin who is a human approver may cha
 // closed: the approver (already authenticated by AuthorizeHumanApprover: kind human,
 // the human-approver role, scoped, a presence-only token only typed) is also an admin;
 // the new policy is valid. The change is recorded as a memory_policy event with the
-// old and new digests and the approval label, then the file is replaced atomically.
+// old and new digests and the approval label in one transaction, and only once that
+// transaction has committed is the staged file renamed over the old one: a failed
+// commit leaves neither the event nor the new file.
 func SetMemoryPolicy(dataDir, workspaceID string, p MemoryPolicy, h HumanApprover) (*MemoryPolicyChange, error) {
 	if err := validateSafeID("workspace", workspaceID); err != nil {
 		return nil, err
@@ -491,7 +493,18 @@ func SetMemoryPolicy(dataDir, workspaceID string, p MemoryPolicy, h HumanApprove
 	}
 	ctx := context.Background()
 	actor := h.actor().storeActor(contextRoot(dataDir, workspaceID))
-	// the file is replaced inside the transaction, so a failed write records no change
+	// The new policy is staged beside the live file BEFORE the transaction and put in
+	// place only after it commits: a transaction that fails (a full store, a refused
+	// invariant, a crash) leaves the old policy in force and no staged file behind, so
+	// the file can never carry a change the history does not record. A rename that
+	// fails after the commit is reported with the event it recorded rather than
+	// silently: the file still holds the old policy, and re-running the same
+	// `policy set` writes it (and records a second event for the same change, since
+	// the file's digest is still the old one).
+	staged, err := stageJSON(path, p)
+	if err != nil {
+		return nil, err
+	}
 	err = memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		ev, err := tx.AppendEvent(ctx, govstore.EventInput{WorkspaceID: workspaceID, Type: govstore.EventMemoryPolicy,
 			Data: map[string]any{"from_digest": from, "digest": out.Digest, "policy": p}}, actor)
@@ -499,10 +512,17 @@ func SetMemoryPolicy(dataDir, workspaceID string, p MemoryPolicy, h HumanApprove
 			return err
 		}
 		out.Seq = ev.Seq
-		return writeJSON(path, p)
+		if memoryPolicyWriteHook != nil {
+			return memoryPolicyWriteHook()
+		}
+		return nil
 	})
 	if err != nil {
+		_ = os.Remove(staged)
 		return nil, err
+	}
+	if err := commitStagedJSON(path, staged); err != nil {
+		return nil, fmt.Errorf("memory policy change recorded as event %d but the file was not put in place: %w", out.Seq, err)
 	}
 	return out, nil
 }

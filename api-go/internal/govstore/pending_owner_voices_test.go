@@ -3,6 +3,9 @@ package govstore
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -231,5 +234,180 @@ func TestRevisionOwnersReadsTheHeaderWithoutTheBody(t *testing.T) {
 		t.Fatalf("revision 3's recorded owner = %q, want empty: a later edit event answered for a "+
 			"revision whose first event could not be decoded, which is how the batched read "+
 			"disagreed with the per-row one", third.Owner)
+	}
+}
+
+// openCountingTestStore is openTestStore with the statement counter on, so a test can
+// assert how many statements a read path runs instead of trusting a bench figure.
+func openCountingTestStore(t *testing.T, counter *atomic.Int64) *SQLStore {
+	t.Helper()
+	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "gov.db"), Options{StatementCounter: counter})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// TestPendingVotesAgreesWithListVotesRowForRow pins the queue's batched vote read to
+// ListVotes: the same verdicts, in the same order, from the same epoch.
+func TestPendingVotesAgreesWithListVotesRowForRow(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	for _, id := range []string{"ctx_a", "ctx_b", "ctx_quiet"} {
+		propose(t, s, id, id, id+" content")
+	}
+	vote(t, s, "ctx_a", alice, VerdictApprove)
+	vote(t, s, "ctx_a", carol, VerdictReject)
+	vote(t, s, "ctx_a", alice, VerdictReject) // replaces alice's approve
+	// a verdict in a superseded epoch does not count
+	vote(t, s, "ctx_b", alice, VerdictApprove)
+
+	var keys []PendingKey
+	for _, id := range []string{"ctx_a", "ctx_b", "ctx_quiet"} {
+		keys = append(keys, PendingKey{EntryID: id, Revision: 1})
+	}
+	// revision 0 is the served revision, as ListVotes resolves it
+	keys = append(keys, PendingKey{EntryID: "ctx_a", Revision: 0})
+	err := s.View(ctx, func(r Reader) error {
+		batched, err := r.PendingVotes(ctx, keys)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			want, err := r.ListVotes(ctx, k.EntryID, k.Revision)
+			if err != nil {
+				return err
+			}
+			// the result is filed under the revision ListVotes resolved (0 -> served)
+			if len(want) > 0 {
+				k.Revision = want[0].Revision
+			}
+			got, ok := batched[k]
+			if !ok {
+				t.Fatalf("%s: no result for a requested key", k.EntryID)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("%s: batched %d votes, ListVotes %d: %+v vs %+v", k.EntryID, len(got), len(want), got, want)
+			}
+			for i := range want {
+				if got[i].Principal != want[i].Principal || got[i].Verdict != want[i].Verdict ||
+					got[i].Revision != want[i].Revision || got[i].Ordinal != want[i].Ordinal {
+					t.Fatalf("%s vote %d: batched %+v, ListVotes %+v", k.EntryID, i, got[i], want[i])
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPendingTalliesAgreeWithTallyRowForRow pins the queue's batched tally to Tally on
+// the arms that make a tally differ: the authors' approvals are not peers', the open
+// mode identity's approval is not a peer's, and a verdict in a superseded epoch or on
+// another revision does not count.
+func TestPendingTalliesAgreeWithTallyRowForRow(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	propose(t, s, "ctx_a", "a", "a's content")
+	propose(t, s, "ctx_b", "b", "b's content")
+	propose(t, s, "ctx_c", "c", "c's content")
+	propose(t, s, "ctx_quiet", "q", "no verdicts here")
+	// alice is ctx_a's author: her approval is not a peer's
+	vote(t, s, "ctx_a", alice, VerdictApprove)
+	vote(t, s, "ctx_a", carol, VerdictApprove)
+	// the open-mode identity's approval is not a peer's either
+	vote(t, s, "ctx_b", anon, VerdictApprove)
+	vote(t, s, "ctx_b", bob, VerdictReject)
+	// a second revision's verdict does not count on the first
+	vote(t, s, "ctx_c", carol, VerdictApprove)
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.AppendRevision(ctx, RevisionInput{EntryID: "ctx_c", BaseRevision: 1, Op: "edit",
+			Content: "c's content, edited", Reason: "edit"}, carol)
+		return err
+	})
+	vote(t, s, "ctx_c", bob, VerdictApprove)
+
+	keys := []PendingKey{
+		{EntryID: "ctx_a", Revision: 1},
+		// revision 0 is the served revision, resolved the way Tally and ListVotes
+		// resolve it: ctx_b serves revision 1, so this key must answer like {ctx_b, 1}
+		{EntryID: "ctx_b", Revision: 0},
+		{EntryID: "ctx_c", Revision: 1},
+		{EntryID: "ctx_quiet", Revision: 1},
+	}
+	err := s.View(ctx, func(r Reader) error {
+		batched, err := r.PendingTallies(ctx, keys)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			want, err := r.Tally(ctx, k.EntryID, k.Revision)
+			if err != nil {
+				return err
+			}
+			// Tally resolves revision 0 to the served revision, and so must the batch:
+			// the served revision is then the key the result is filed under
+			got, ok := batched[PendingKey{EntryID: want.EntryID, Revision: want.Revision}]
+			if !ok {
+				t.Fatalf("%s@%d (served %d): no result for a requested key", k.EntryID, k.Revision, want.Revision)
+			}
+			if got != want {
+				t.Fatalf("%s@%d (served %d): batched %+v, Tally %+v", k.EntryID, k.Revision, want.Revision, got, want)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRevisionHeadersReadTheHeaderWithoutTheBody pins the queue's batched revision read:
+// it returns the fields an item shows and never the body.
+func TestRevisionHeadersReadTheHeaderWithoutTheBody(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	propose(t, s, "ctx_a", "a", "the build uses make")
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.AppendRevision(ctx, RevisionInput{EntryID: "ctx_a", BaseRevision: 1, Op: "edit",
+			Content: "the build uses make and go", Reason: "add go", Activate: true}, carol)
+		return err
+	})
+
+	var got map[PendingKey]RevisionHeader
+	err := s.View(ctx, func(r Reader) error {
+		var err error
+		got, err = r.RevisionHeaders(ctx, []PendingKey{
+			{EntryID: "ctx_a", Revision: 1},
+			{EntryID: "ctx_a", Revision: 2},
+			{EntryID: "ctx_missing", Revision: 1},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok := got[PendingKey{EntryID: "ctx_a", Revision: 1}]
+	if !ok || first.Author != "alice" || first.Title != "a" {
+		t.Fatalf("revision 1 = %+v (present %v), want the proposal by alice", first, ok)
+	}
+	second, ok := got[PendingKey{EntryID: "ctx_a", Revision: 2}]
+	if !ok || second.Author != "carol" || second.Reason != "add go" || second.ContentDigest == "" {
+		t.Fatalf("revision 2 = %+v (present %v), want carol's edit with its reason and digest", second, ok)
+	}
+	if second.CreatedAt == "" {
+		t.Fatalf("revision 2 has no created_at, so the queue could not sort by it")
+	}
+	// a missing revision is absent, so the caller fails closed on that row
+	if _, ok := got[PendingKey{EntryID: "ctx_missing", Revision: 1}]; ok {
+		t.Fatalf("a missing revision came back present")
+	}
+	// no field of RevisionHeader can carry a body: the type has none. That is the
+	// compile-time half of the pin; the query half is that its columns omit content.
+	if strings.Contains(revisionHeaderCols, "content,") {
+		t.Fatalf("revisionHeaderCols reads the body: %q", revisionHeaderCols)
 	}
 }

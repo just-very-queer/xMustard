@@ -260,15 +260,93 @@ const (
 	skipNotVisible = "not_visible"
 )
 
-// queueCandidate is one pending revision of an entry; rv and votes are filled once it
-// is found eligible.
+// queueCandidate is one pending revision of an entry; header and votes are filled once
+// it is found eligible (WS-FIX-22b).
 type queueCandidate struct {
 	entry    govstore.Entry
 	revision int64
 	kind     string
-	rv       govstore.Revision
+	header   govstore.RevisionHeader
 	votes    []govstore.Vote
-	at       time.Time // rv.CreatedAt, the age the queue sorts by
+	at       time.Time // header.CreatedAt, the age the queue sorts by
+}
+
+// queuePage reads a page's candidates in a bounded number of queries (WS-FIX-22b): one
+// ListEntries, at most one owner-distinct batch (RevisionOwners and PendingOwnerVoices),
+// and one each of RevisionHeaders, PendingVotes and PendingTallies over the page's
+// candidates. The listing batches cover every scope-admitted candidate, so an entry's
+// scope is checked before any revision, vote or event of it is read; the skip rules
+// then run on already-read rows instead of re-reading each one.
+func (q *ApprovalQueue) queuePage(ctx context.Context, r govstore.Reader, dataDir string,
+	h HumanApprover, page []govstore.Entry) ([]queueCandidate, error) {
+	candidates := q.visibleCandidates(page)
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	keys := make([]govstore.PendingKey, len(candidates))
+	for i, c := range candidates {
+		keys[i] = govstore.PendingKey{EntryID: c.entry.ID, Revision: c.revision}
+	}
+	// The owner-distinct guard answers one verdict per candidate, in order.
+	distinct, err := batchOwnerVoices(ctx, r, dataDir, candidates, h, "")
+	if err != nil {
+		return nil, err
+	}
+	headers, err := r.RevisionHeaders(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	votes, err := r.PendingVotes(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]queueCandidate, 0, len(candidates))
+	for i := range candidates {
+		c := &candidates[i]
+		key := keys[i]
+		header, ok := headers[key]
+		if !ok {
+			return nil, fmt.Errorf("revision %s@%d: %w", key.EntryID, key.Revision, govstore.ErrNotFound)
+		}
+		vs := votes[key]
+		// The skip rules run in the order checkOwnerDistinct's callers applied them
+		// before batching: the approver's own write first, then their earlier verdict,
+		// then the owner-distinct verdict. A same-owner row is therefore counted as
+		// skipOwn where it used to be, not reattributed to skipSameOwner.
+		switch {
+		case sameOwner(c.entry.Source, h.Principal.ID) || sameOwner(header.Author, h.Principal.ID):
+			q.Skipped[skipOwn]++
+			continue
+		case votedBy(vs, h.Principal.ID):
+			q.Skipped[skipVoted]++
+			continue
+		case errors.Is(distinct[i], ErrSameOwner):
+			q.Skipped[skipSameOwner]++
+			continue
+		case distinct[i] != nil:
+			return nil, distinct[i]
+		}
+		if h.Principal.DelegatedBy != "" {
+			// A delegate of an approver token cannot sign (AuthorizeHumanApprover refuses it),
+			// but a direct caller can build such an approver: offer no vote the per-vote guard
+			// would refuse (WS-N13). delegationBlock is the guard's read-only half, so the
+			// listing filters without writing an audit for a vote that never happens; an error
+			// from the read fails the listing closed rather than quietly skipping the row.
+			why, _, err := delegationBlock(ctx, r, dataDir, c.entry, c.revision, h.Principal.ID, h.Principal.DelegatedBy)
+			if err != nil {
+				return nil, err
+			}
+			if why != "" {
+				q.Skipped[skipDelegation]++
+				continue
+			}
+		}
+		// an unparseable time sorts first: the oldest is shown rather than hidden
+		c.at, _ = time.Parse(time.RFC3339Nano, header.CreatedAt)
+		c.header, c.votes = header, vs
+		out = append(out, *c)
+	}
+	return out, nil
 }
 
 // HumanApprovalQueue lists what awaits h in workspaceID (see ApprovalQueue). limit
@@ -290,23 +368,14 @@ func HumanApprovalQueue(dataDir, workspaceID string, h HumanApprover, limit, bas
 			if err != nil {
 				return err
 			}
-			// One batched owner-distinct read over the page (WS-FIX-22b), instead of
-			// three queries per pending row, over the candidates the scope check admits.
-			candidates := q.visibleCandidates(page)
-			distinct, err := batchOwnerVoices(ctx, r, dataDir, candidates, h, "")
+			// One batched pass over the page (WS-FIX-22b): the owner-distinct guard,
+			// the revision headers, the votes and the verdict tallies each cost a
+			// bounded number of queries instead of one or two per pending row.
+			kept, err := q.queuePage(ctx, r, dataDir, h, page)
 			if err != nil {
 				return err
 			}
-			for i := range candidates {
-				c := candidates[i]
-				ok, err := q.consider(ctx, r, dataDir, h, &c, distinct[i])
-				if err != nil {
-					return err
-				}
-				if ok {
-					eligible = append(eligible, c)
-				}
-			}
+			eligible = append(eligible, kept...)
 			if len(page) < storeListPage {
 				break
 			}
@@ -316,14 +385,26 @@ func HumanApprovalQueue(dataDir, workspaceID string, h HumanApprover, limit, bas
 			return cmp.Or(a.at.Compare(b.at), cmp.Compare(a.entry.ID, b.entry.ID), cmp.Compare(a.revision, b.revision))
 		})
 		q.Total = len(eligible)
-		for _, c := range eligible[:min(limit, len(eligible))] {
-			item, err := queueItem(ctx, r, c)
+		shown := eligible[:min(limit, len(eligible))]
+		keys := make([]govstore.PendingKey, len(shown))
+		for i, c := range shown {
+			keys[i] = govstore.PendingKey{EntryID: c.entry.ID, Revision: c.revision}
+		}
+		tallies, err := r.PendingTallies(ctx, keys)
+		if err != nil {
+			return err
+		}
+		for _, c := range shown {
+			t, ok := tallies[govstore.PendingKey{EntryID: c.entry.ID, Revision: c.revision}]
+			if !ok {
+				return fmt.Errorf("tally %s@%d: %w", c.entry.ID, c.revision, govstore.ErrNotFound)
+			}
+			item, err := queueItem(ctx, r, c, t)
 			if err != nil {
 				return err
 			}
 			q.Items = append(q.Items, item)
 		}
-		var err error
 		q.IndexBaselines, err = recentIndexBaselines(ctx, r, workspaceID, baselines)
 		return err
 	})
@@ -366,63 +447,6 @@ func pendingRevisions(e govstore.Entry) []queueCandidate {
 	return out
 }
 
-// consider reports whether h may vote on c, filling its revision and votes, or counts
-// why not. distinct is the candidate's already-batched owner-distinct verdict
-// (WS-FIX-22b), so this reads nothing for it.
-func (q *ApprovalQueue) consider(ctx context.Context, r govstore.Reader, dataDir string, h HumanApprover,
-	c *queueCandidate, distinct error) (bool, error) {
-	e, me := c.entry, h.Principal.ID
-	// An approver is deliberately a principal OTHER than the author, so the scope rule
-	// is the only thing that keeps a private proposal's content out of its queue: an id
-	// in the listing is a disclosure, and so is the rendered body (round 4, r4-6). The
-	// page is filtered by this check before the batched owner-distinct read, so a
-	// candidate reaching here is already visible; the check stands again so a caller
-	// that skips the filter still reads nothing about an entry the approver may not see.
-	if !ScopesVisible(e.Scope, e.ScopeKey, e.Source, me, ScopeRequest{}) {
-		q.Skipped[skipNotVisible]++
-		return false, nil
-	}
-	rv, err := r.GetRevision(ctx, e.ID, c.revision)
-	if err != nil {
-		return false, err
-	}
-	votes, err := r.ListVotes(ctx, e.ID, c.revision)
-	if err != nil {
-		return false, err
-	}
-	skip := ""
-	switch {
-	case sameOwner(e.Source, me) || sameOwner(rv.Author, me):
-		skip = skipOwn
-	case votedBy(votes, me):
-		skip = skipVoted
-	case errors.Is(distinct, ErrSameOwner):
-		skip = skipSameOwner
-	case distinct != nil:
-		return false, distinct
-	}
-	if skip == "" && h.Principal.DelegatedBy != "" {
-		// A delegate of an approver token cannot sign (AuthorizeHumanApprover refuses it),
-		// but a direct caller can build such an approver: offer no vote the per-vote guard
-		// would refuse (WS-N13). delegationBlock is the guard's read-only half, so the
-		// listing filters without writing an audit for a vote that never happens; an error
-		// from the read fails the listing closed rather than quietly skipping the row.
-		if why, _, err := delegationBlock(ctx, r, dataDir, e, c.revision, me, h.Principal.DelegatedBy); err != nil {
-			return false, err
-		} else if why != "" {
-			skip = skipDelegation
-		}
-	}
-	if skip != "" {
-		q.Skipped[skip]++
-		return false, nil
-	}
-	// an unparseable time sorts first: the oldest is shown rather than hidden
-	c.at, _ = time.Parse(time.RFC3339Nano, rv.CreatedAt)
-	c.rv, c.votes = rv, votes
-	return true, nil
-}
-
 // votedBy reports whether principal has a counting verdict among votes.
 func votedBy(votes []govstore.Vote, principal string) bool {
 	for _, v := range votes {
@@ -434,29 +458,42 @@ func votedBy(votes []govstore.Vote, principal string) bool {
 }
 
 // queueItem renders one candidate: a proposal with its text (bound to its digest), an
-// edit with its reason and diff, and the verdicts cast so far.
-func queueItem(ctx context.Context, r govstore.Reader, c queueCandidate) (ApprovalItem, error) {
-	e, rv, votes := c.entry, c.rv, c.votes
-	tally, err := r.Tally(ctx, e.ID, c.revision)
-	if err != nil {
-		return ApprovalItem{}, err
-	}
+// edit with its reason and diff, and the verdicts cast so far. tally is the candidate's
+// already-batched Tally (WS-FIX-22b), so this reads nothing to count verdicts. Only the
+// served revision of a proposal is read from the store here: it is the row's displayed
+// body, which no listing batch may carry, and only the page's rows reach this function.
+func queueItem(ctx context.Context, r govstore.Reader, c queueCandidate, tally govstore.Tally) (ApprovalItem, error) {
+	e, header, votes := c.entry, c.header, c.votes
 	need := max(e.RequiredVerifications, 1)
 	have := tally.Approvals
 	if need > 1 {
 		have = tally.PeerApprovals
 	}
-	item := ApprovalItem{EntryID: e.ID, Revision: c.revision, Kind: c.kind, Title: fallbackString(rv.Title, e.Title),
-		Author: rv.Author, Reason: rv.Reason, Approvals: tally.Approvals, Rejections: tally.Rejections,
-		VotesNeeded: max(need-have, 0), HumanApprovals: []string{}, CreatedAt: rv.CreatedAt}
+	item := ApprovalItem{EntryID: e.ID, Revision: c.revision, Kind: c.kind, Title: fallbackString(header.Title, e.Title),
+		Author: header.Author, Reason: header.Reason, Approvals: tally.Approvals, Rejections: tally.Rejections,
+		VotesNeeded: max(need-have, 0), HumanApprovals: []string{}, CreatedAt: header.CreatedAt}
 	for _, v := range votes {
 		if v.Verdict == govstore.VerdictApprove && v.PrincipalKind == PrincipalHuman {
 			item.HumanApprovals = append(item.HumanApprovals, v.Principal)
 		}
 	}
 	if c.kind == "edit" {
-		item.Diff, err = revisionDiff(ctx, r, e.ID, e.Revision, c.revision)
-		return item, err
+		var err error
+		if item.Diff, err = revisionDiff(ctx, r, e.ID, e.Revision, c.revision); err != nil {
+			return ApprovalItem{}, err
+		}
+		return item, nil
+	}
+	// a proposal's body is its served revision's; only here is it read, and only for a
+	// row the page shows. A purged body stays withheld, as the header says it was.
+	var rv govstore.Revision
+	if header.ContentDropped {
+		rv = govstore.Revision{ContentDropped: true, ContentDigest: header.ContentDigest}
+	} else {
+		var err error
+		if rv, err = r.GetRevision(ctx, e.ID, c.revision); err != nil {
+			return ApprovalItem{}, err
+		}
 	}
 	switch {
 	case rv.ContentDropped:
