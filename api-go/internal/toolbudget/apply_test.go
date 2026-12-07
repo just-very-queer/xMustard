@@ -1033,3 +1033,63 @@ func TestSettleCarriesThePriorStagesAndRecoveryForward(t *testing.T) {
 		t.Errorf("the recovery handle did not survive settling: %+v", after.Report)
 	}
 }
+
+// WS-59f: an impact plan is a paged list over `edits` (rename) or `blocking_refs`
+// (delete). It is detected by its own `safety` discriminator, its rows trim in order,
+// the safety label and the epistemic envelope survive every rung, and a rung never
+// invents a cursor the plan's own limit/cursor does not issue.
+func TestPlanLadderTrimsEditsAndKeepsTheSafetyLabel(t *testing.T) {
+	edits := make([]map[string]any, 200)
+	for i := range edits {
+		edits[i] = map[string]any{
+			"path": fmt.Sprintf("pkg/f%03d.go", i%20), "old": "Store", "new": "Open",
+			"range":      map[string]any{"line": i + 1, "col": 1, "end_line": i + 1, "end_col": 6},
+			"provenance": "name_match", "confidence": 0.5,
+			"snippet": strings.Repeat("x", 60),
+		}
+	}
+	res := map[string]any{"target": "Store", "op": "rename", "new_name": "Open", "found": true,
+		"graph": "lexical", "safe": false, "safety": "unsafe", "total": 200, "offset": 0, "edits": edits,
+		"epistemic": map[string]any{"completeness": "lower_bound", "causes": map[string]any{"name_match_occurrences": 200}}}
+	a := run(t, "impact", res, Request{MaxChars: 6000}, Page{}, nil)
+	if a.out["safety"] != "unsafe" || a.out["safe"] != false {
+		t.Fatalf("the safety label did not survive the budget: %s", a.raw)
+	}
+	if a.out["epistemic"] == nil {
+		t.Fatalf("the epistemic envelope was dropped: %s", a.raw)
+	}
+	got, _ := a.out["edits"].([]any)
+	if len(got) >= 200 {
+		t.Fatalf("edits not trimmed: %d", len(got))
+	}
+	if a.rep.Lists["edits"].Total != 200 {
+		t.Fatalf("the list report lost the total: %+v", a.rep.Lists["edits"])
+	}
+
+	// a delete's blocking_refs trim the same way, and its label survives
+	refs := make([]map[string]any, 120)
+	for i := range refs {
+		refs[i] = map[string]any{"path": fmt.Sprintf("pkg/g%03d.go", i%12), "name": "run", "kind": "Function",
+			"range":      map[string]any{"line": i + 1, "col": 3, "end_line": i + 1, "end_col": 9},
+			"provenance": "lexical", "confidence": 0.5, "snippet": strings.Repeat("y", 60)}
+	}
+	del := map[string]any{"target": "Store", "op": "delete", "found": true, "graph": "lexical",
+		"safe": false, "safety": "unsafe", "total": 120, "offset": 0, "blocking_refs": refs,
+		"epistemic": map[string]any{"completeness": "lower_bound", "causes": map[string]any{"lexical_occurrences": 120}}}
+	b := run(t, "impact", del, Request{MaxChars: 4000}, Page{}, nil)
+	if b.out["safety"] != "unsafe" {
+		t.Fatalf("the delete's label did not survive: %s", b.raw)
+	}
+	if got, _ := b.out["blocking_refs"].([]any); len(got) >= 120 {
+		t.Fatalf("blocking_refs not trimmed: %d", len(got))
+	}
+
+	// the plan ladder is chosen by `safety`, not by the occurrences ladder that would
+	// require `occurrences`; a plan must not fall through to the tier or occurrence one
+	spec, _ := For("impact")
+	for _, l := range spec.Ladders {
+		if l.Shape == "plan (op)" && l.Match != "safety" {
+			t.Fatalf("the plan ladder's discriminator moved: %+v", l)
+		}
+	}
+}

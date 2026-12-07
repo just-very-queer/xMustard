@@ -50,7 +50,7 @@ func goalCreateCall() http.HandlerFunc {
 		}
 		body.CreatedBy = goalCallerID(r)
 		body.CreatedByOwner = goalCallerOwner(r)
-		result, err := workspaceops.CreateGoal(dataDir(), r.PathValue("workspace_id"), body)
+		result, err := workspaceops.CreateGoal(dataDirOf(r), r.PathValue("workspace_id"), body)
 		reply(w, result, err, notFoundOrInvalid("Workspace not found"))
 	}
 }
@@ -65,7 +65,7 @@ func goalIterationCall() http.HandlerFunc {
 		}
 		body.Author = goalCallerID(r)
 		body.AuthorOwner = goalCallerOwner(r)
-		result, err := workspaceops.AppendGoalIteration(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"), body)
+		result, err := workspaceops.AppendGoalIteration(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("goal_id"), body)
 		reply(w, result, err, notFoundOrInvalid("Missing resource"))
 	}
 }
@@ -102,7 +102,7 @@ func goalStatusCall() http.HandlerFunc {
 				if p != nil {
 					actor = p.ID
 				}
-				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+				workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 					Action:     workspaceops.AuthAuditApprovalDenied,
 					Actor:      actor,
 					Path:       r.URL.Path,
@@ -121,11 +121,11 @@ func goalStatusCall() http.HandlerFunc {
 			// credential arrived only in the context (an in-process test) still needs
 			// a token for the core to check; without one the approval is refused.
 			token := bearerTokenFromContext(r.Context())
-			goal, err := workspaceops.ApproveGoal(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"),
+			goal, err := workspaceops.ApproveGoal(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("goal_id"),
 				token, workspaceops.TokenBearer, strings.TrimSpace(body.ApprovalNote))
 			if err == nil {
 				// A recorded approval is itself an authorization event worth keeping.
-				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+				workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 					Action:     "approve",
 					Actor:      p.ID,
 					Role:       p.Role,
@@ -139,7 +139,7 @@ func goalStatusCall() http.HandlerFunc {
 				// self-approval, a red suite or an unknown goal (WS-N27). Its own action
 				// keeps it out of the throttled "denied" stream, so every refusal leaves
 				// an event even beside another denial in the same second.
-				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+				workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 					Action:     workspaceops.AuthAuditApprovalDenied,
 					Actor:      p.ID,
 					Role:       p.Role,
@@ -158,7 +158,7 @@ func goalStatusCall() http.HandlerFunc {
 		if !requireRole(w, r, workspaceops.RoleProposer) {
 			return
 		}
-		goal, err := workspaceops.UpdateGoalStatus(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"), body)
+		goal, err := workspaceops.UpdateGoalStatus(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("goal_id"), body)
 		// A refused `complete` is answered 200 with the goal still blocked and
 		// unverified; the body carries `withheld: true`, and a client that only checks
 		// the status code must not read it as complete (WS-N27). The core leaves the
@@ -170,7 +170,7 @@ func goalStatusCall() http.HandlerFunc {
 // goalText answers one of a goal's text documents with its content type.
 func goalText(op func(dataDir, workspaceID, goalID string) (string, error), contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		text, err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"))
+		text, err := op(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("goal_id"))
 		if err != nil {
 			notFoundResource(w, err)
 			return

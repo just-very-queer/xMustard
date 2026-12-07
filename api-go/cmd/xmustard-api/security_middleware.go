@@ -121,10 +121,16 @@ func (p *exposurePosture) disabledTools() []string {
 //
 // Conflicting profile settings and malformed values are startup errors.
 func loadExposurePosture() (exposurePosture, error) {
+	return loadExposurePostureFrom(os.Getenv)
+}
+
+// loadExposurePostureFrom is loadExposurePosture over an injected lookup, so the
+// config loader reads each posture variable exactly once (config.go's loadConfigFrom).
+func loadExposurePostureFrom(getenv func(string) string) (exposurePosture, error) {
 	p := exposurePosture{Profile: profileCore}
 	type vote struct{ name, profile string }
 	var votes []vote
-	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("XMUSTARD_PROFILE"))); v {
+	switch v := strings.ToLower(strings.TrimSpace(getenv("XMUSTARD_PROFILE"))); v {
 	case "":
 	case profileCore, profilePlatform:
 		votes = append(votes, vote{"XMUSTARD_PROFILE=" + v, v})
@@ -136,7 +142,7 @@ func loadExposurePosture() (exposurePosture, error) {
 		{"XMUSTARD_CORE_ONLY", profileCore, profilePlatform},
 	}
 	for _, f := range flags {
-		switch v := strings.TrimSpace(os.Getenv(f.name)); v {
+		switch v := strings.TrimSpace(getenv(f.name)); v {
 		case "":
 		case "1":
 			votes = append(votes, vote{f.name + "=1", f.on})
@@ -155,14 +161,14 @@ func loadExposurePosture() (exposurePosture, error) {
 		p.Profile = votes[0].profile
 	}
 	var err error
-	if p.ReadOnly, err = envSwitch("XMUSTARD_READ_ONLY"); err != nil {
+	if p.ReadOnly, err = envSwitch(getenv, "XMUSTARD_READ_ONLY"); err != nil {
 		return p, err
 	}
-	if p.Commands, err = envSwitch("XMUSTARD_WHY_FAILED_COMMANDS"); err != nil {
+	if p.Commands, err = envSwitch(getenv, "XMUSTARD_WHY_FAILED_COMMANDS"); err != nil {
 		return p, err
 	}
 	tools := toolGates()
-	for _, t := range splitCSV(os.Getenv("XMUSTARD_DISABLED_TOOLS")) {
+	for _, t := range splitCSV(getenv("XMUSTARD_DISABLED_TOOLS")) {
 		if _, ok := tools[t]; !ok {
 			return p, fmt.Errorf("XMUSTARD_DISABLED_TOOLS names unknown tool %q; tools are %s", t, strings.Join(mcpToolOrder, ", "))
 		}
@@ -171,7 +177,7 @@ func loadExposurePosture() (exposurePosture, error) {
 		}
 		p.DisabledTools[t] = true
 	}
-	for _, id := range splitCSV(os.Getenv("XMUSTARD_WORKSPACE_ALLOWLIST")) {
+	for _, id := range splitCSV(getenv("XMUSTARD_WORKSPACE_ALLOWLIST")) {
 		if !workspaceops.IsSafeID(id) {
 			return p, fmt.Errorf("XMUSTARD_WORKSPACE_ALLOWLIST: invalid workspace id %q", id)
 		}
@@ -180,7 +186,7 @@ func loadExposurePosture() (exposurePosture, error) {
 		}
 		p.Workspaces[id] = true
 	}
-	for _, h := range splitCSV(os.Getenv("XMUSTARD_ALLOWED_HOSTS")) {
+	for _, h := range splitCSV(getenv("XMUSTARD_ALLOWED_HOSTS")) {
 		h = strings.ToLower(h)
 		if strings.ContainsAny(h, "/:@ *") {
 			return p, fmt.Errorf("XMUSTARD_ALLOWED_HOSTS: %q must be a bare host name", h)
@@ -190,7 +196,7 @@ func loadExposurePosture() (exposurePosture, error) {
 		}
 		p.AllowedHosts[h] = true
 	}
-	for _, o := range splitCSV(os.Getenv("XMUSTARD_ALLOWED_ORIGINS")) {
+	for _, o := range splitCSV(getenv("XMUSTARD_ALLOWED_ORIGINS")) {
 		norm, ok := normalizeOrigin(o)
 		if !ok {
 			return p, fmt.Errorf("XMUSTARD_ALLOWED_ORIGINS: %q must be scheme://host[:port]", o)
@@ -200,20 +206,20 @@ func loadExposurePosture() (exposurePosture, error) {
 		}
 		p.AllowedOrigins[norm] = true
 	}
-	roots, err := workspaceops.ParseRegisterRoots(os.Getenv("XMUSTARD_REGISTER_ROOTS"))
+	roots, err := workspaceops.ParseRegisterRoots(getenv("XMUSTARD_REGISTER_ROOTS"))
 	if err != nil {
 		return p, err
 	}
 	p.RegisterRoots = roots
-	if p.RegisterLimit, err = workspaceops.ParseRegisterLimit(os.Getenv("XMUSTARD_REGISTER_LIMIT")); err != nil {
+	if p.RegisterLimit, err = workspaceops.ParseRegisterLimit(getenv("XMUSTARD_REGISTER_LIMIT")); err != nil {
 		return p, err
 	}
 	return p, nil
 }
 
 // envSwitch reads a 0|1 switch that is off when unset.
-func envSwitch(name string) (bool, error) {
-	switch v := strings.TrimSpace(os.Getenv(name)); v {
+func envSwitch(getenv func(string) string, name string) (bool, error) {
+	switch v := strings.TrimSpace(getenv(name)); v {
 	case "", "0":
 		return false, nil
 	case "1":
@@ -481,7 +487,7 @@ func gateAllows(g routeGate, p *workspaceops.Principal) bool {
 // denyMissingRole audits and answers a 403 that names the missing role.
 func denyMissingRole(w http.ResponseWriter, r *http.Request, p *workspaceops.Principal, role string) {
 	held := strings.Join(p.RoleSet(), ", ")
-	workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+	workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 		Action: "denied", Actor: p.ID, Role: p.Role,
 		Detail: role + " role required (has " + held + ")",
 		Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
@@ -524,6 +530,11 @@ type callerView struct {
 	Role       string   `json:"role"`
 	Roles      []string `json:"roles"`
 	Workspaces []string `json:"workspaces,omitempty"`
+	// DelegatedBy names the principal whose token delegated this one (WS-N13); empty
+	// for an ordinary token. A delegate is a separate principal with the capability
+	// scope its parent granted, never the parent's approval.
+	DelegatedBy  string   `json:"delegated_by,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 	// OpenMode: no credentials exist, every caller is the one local identity and
 	// passes every role gate; memory it writes is self-asserted, never peer-verified.
 	OpenMode bool `json:"open_mode"`
@@ -531,9 +542,10 @@ type callerView struct {
 
 func callerOf(r *http.Request) callerView {
 	if p := principalFromContext(r.Context()); p != nil {
-		return callerView{ID: p.ID, Role: p.Role, Roles: p.RoleSet(), Workspaces: p.Workspaces}
+		return callerView{ID: p.ID, Role: p.Role, Roles: p.RoleSet(), Workspaces: p.Workspaces,
+			DelegatedBy: p.DelegatedBy, Capabilities: p.Capabilities}
 	}
-	if !workspaceops.HasAuthConfigured(dataDir()) {
+	if !workspaceops.HasAuthConfigured(dataDirOf(r)) {
 		return callerView{ID: workspaceops.OpenModeIdentity, Role: "open-mode", Roles: workspaceops.Roles(), OpenMode: true}
 	}
 	// XMUSTARD_AUTH=off while tokens exist: route gates pass, but handlers that check
@@ -585,11 +597,17 @@ func usableTools(p *exposurePosture, c callerView) []string {
 func whoamiResponse(r *http.Request) map[string]any {
 	c := callerOf(r)
 	p := postureFrom(r)
-	return map[string]any{
+	out := map[string]any{
 		"id": c.ID, "role": c.Role, "roles": c.Roles, "workspaces": c.Workspaces, "open_mode": c.OpenMode,
 		"profile": p.profile(), "read_only": p.readOnly(), "disabled_tools": p.disabledTools(),
 		"tools": usableTools(p, c),
 	}
+	// a delegate's identity is explicit on the wire, never inferred (WS-N13)
+	if c.DelegatedBy != "" {
+		out["delegated_by"] = c.DelegatedBy
+		out["capabilities"] = c.Capabilities
+	}
+	return out
 }
 
 // groundResponse adds the caller's principal and roles to a ground result.

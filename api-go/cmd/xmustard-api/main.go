@@ -13,13 +13,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"xmustard/api-go/internal/budget"
-	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/rustcore"
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -74,7 +72,7 @@ func main() {
 		if len(os.Args) > 3 {
 			role = os.Args[3]
 		}
-		raw, err := workspaceops.MintToken(envDefault("XMUSTARD_DATA_DIR", "../backend/data"), os.Args[2], role)
+		raw, err := workspaceops.MintToken(loadConfig().dataDir, os.Args[2], role)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -86,7 +84,7 @@ func main() {
 	if err := prepareDaemon(); err != nil { // log file, env hygiene (daemon_lifecycle.go)
 		log.Fatal(err)
 	}
-	cfg := loadServerConfig(dataDir())
+	cfg := loadConfig()
 	activated, err := adoptActivatedSocket(&cfg)
 	if err != nil {
 		log.Fatal(err)
@@ -120,10 +118,10 @@ func main() {
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 	// the watcher's changed paths are looked up in memory's anchor index (WS-28)
-	workspaceops.ObserveIndexedPaths(workspaceops.InvalidateWatchedRoot(baseCtx, dataDir()))
+	workspaceops.ObserveIndexedPaths(workspaceops.InvalidateWatchedRoot(baseCtx, cfg.dataDir))
 	srv := &http.Server{
 		Addr:        cfg.addr(),
-		Handler:     buildHandler(cfg, newAPIHandlerFor(cfg.posture)),
+		Handler:     buildHandler(cfg, newAPIHandlerWithConfig(cfg)),
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 		// Bound slow/oversized clients so a few connections can't pin goroutines/FDs
 		// (XM-NEW-019). Read/Write are generous because agent runs can be long, but
@@ -148,7 +146,7 @@ func main() {
 		defer close(shutdownDone)
 		<-sigCh
 		log.Printf("shutdown: signal received; draining")
-		ctx, cancel := context.WithTimeout(context.Background(), shutdownDrain())
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownDrain)
 		defer cancel()
 		// 1. stop admissions + drain in-flight HTTP (bounded), then cancel every
 		//    request context and kill owned helper children still running: they are
@@ -162,7 +160,7 @@ func main() {
 		//    mirror — bounded so a stuck flush can't wedge exit.
 		done := make(chan struct{})
 		go func() {
-			workspaceops.ShutdownInFlight(dataDir())
+			workspaceops.ShutdownInFlight(cfg.dataDir)
 			close(done)
 		}()
 		select {
@@ -177,7 +175,7 @@ func main() {
 	}()
 	go serveHookSocket(srv.Handler) // the static hook client's Unix socket (WS-23)
 	log.Printf("xmustard api-go listening on %s (tls=%v)", cfg.addr(), cfg.hasTLS())
-	go checkStoreAtStart(baseCtx)
+	go checkStoreAtStart(baseCtx, cfg.dataDir)
 	var serveErr error
 	if cfg.hasTLS() {
 		serveErr = srv.ServeTLS(ln, cfg.tlsCert, cfg.tlsKey)
@@ -193,99 +191,13 @@ func main() {
 	log.Printf("shutdown: complete")
 }
 
-// shutdownDrain bounds how long shutdown waits for in-flight requests before
-// cancelling them (XMUSTARD_SHUTDOWN_DRAIN_SECONDS, default 15).
-func shutdownDrain() time.Duration {
-	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("XMUSTARD_SHUTDOWN_DRAIN_SECONDS"))); err == nil && v > 0 {
-		return time.Duration(v) * time.Second
-	}
-	return 15 * time.Second
-}
-
-// serverConfig is the startup configuration read from the environment.
-type serverConfig struct {
-	host              string
-	port              string
-	authMode          string // auto | required | off
-	authConfigured    bool   // at least one bearer credential exists
-	tlsCert, tlsKey   string
-	allowInsecureBind bool
-	posture           exposurePosture // profile, read-only, tool/workspace/host/origin allowlists
-	postureErr        error
-	dataDir           string
-}
-
-func loadServerConfig(dataDir string) serverConfig {
-	posture, postureErr := loadExposurePosture()
-	c := serverConfig{
-		// Bind to loopback by default. The API makes server-side requests (providers),
-		// so it should not be exposed on all interfaces unless the operator opts in.
-		host: envDefault("XMUSTARD_API_HOST", "127.0.0.1"),
-		// Default to 8042 to match the MCP bridge's API target (XM-NEW-001).
-		port:              envDefault("XMUSTARD_API_PORT", "8042"),
-		authMode:          strings.ToLower(strings.TrimSpace(envDefault("XMUSTARD_AUTH", "auto"))),
-		authConfigured:    workspaceops.HasAuthConfigured(dataDir),
-		tlsCert:           os.Getenv("XMUSTARD_API_TLS_CERT"),
-		tlsKey:            os.Getenv("XMUSTARD_API_TLS_KEY"),
-		allowInsecureBind: os.Getenv("XMUSTARD_ALLOW_INSECURE_BIND") == "1",
-		posture:           posture,
-		postureErr:        postureErr,
-		dataDir:           dataDir,
-	}
-	c.posture.Loopback = c.loopback()
-	return c
-}
-
-func (c serverConfig) addr() string   { return net.JoinHostPort(c.host, c.port) }
-func (c serverConfig) hasTLS() bool   { return c.tlsCert != "" && c.tlsKey != "" }
-func (c serverConfig) loopback() bool { return isLoopbackHost(c.host) }
-
-// isLoopbackHost reports whether host names only the loopback interface. Anything
-// else — including the unspecified 0.0.0.0/:: and unresolvable names — is treated as
-// an exposed bind.
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.IsLoopback()
-}
-
-// validateStartup is the fail-closed startup interlock:
-//   - XMUSTARD_AUTH must be auto, required or off;
-//   - required without configured credentials is refused on every bind (it would
-//     reject every caller, or tempt an operator to weaken it);
-//   - a non-loopback bind requires XMUSTARD_AUTH=required AND configured credentials
-//     (off is always fatal there, whatever tokens or overrides exist) AND transport
-//     security (TLS, or the explicit insecure-bind override for a TLS-terminating proxy).
-func validateStartup(c serverConfig) error {
-	if c.postureErr != nil {
-		return c.postureErr
-	}
-	switch c.authMode {
-	case "auto", "required", "off":
-	default:
-		return fmt.Errorf("invalid XMUSTARD_AUTH=%q; use auto, required or off", c.authMode)
-	}
-	if c.authMode == "required" && !c.authConfigured {
-		return fmt.Errorf("XMUSTARD_AUTH=required but no credentials are configured; run `xmustard-api mint-token <id> admin` first")
-	}
-	if c.loopback() {
-		return nil
-	}
-	if c.authMode != "required" {
-		return fmt.Errorf("refusing non-loopback bind %s with XMUSTARD_AUTH=%s; set XMUSTARD_AUTH=required and mint credentials", c.host, c.authMode)
-	}
-	if !c.hasTLS() && !c.allowInsecureBind {
-		return fmt.Errorf("refusing non-loopback bind without TLS; set XMUSTARD_API_TLS_CERT/KEY, or XMUSTARD_ALLOW_INSECURE_BIND=1 if TLS is terminated by a front proxy")
-	}
-	return nil
-}
-
 // buildHandler wraps the route table in the configured middleware stack:
 // exposure (host/origin/query credentials) → body limit → auth → route gates
-// (newAPIHandlerFor) → evidence delivery → handlers.
+// (newAPIHandlerFor) → evidence delivery → handlers. The loaded config is installed on
+// every request (withConfig, innermost, just outside the route table), so a handler
+// reads the one snapshot rather than the environment.
 func buildHandler(c serverConfig, api http.Handler) http.Handler {
+	c = c.normalized()
 	handler := api
 	if c.posture.platform() {
 		log.Printf("surface: profile=platform — core and platform routes served (the UI needs this profile)")
@@ -297,7 +209,7 @@ func buildHandler(c serverConfig, api http.Handler) http.Handler {
 	}
 	logRegisterRoots(c.posture)
 	if c.authMode != "off" {
-		handler = authMiddleware(c.dataDir, c.authMode, handler)
+		handler = authMiddleware(c, handler)
 		if c.authMode == "required" || c.authConfigured {
 			log.Printf("auth: ENFORCED (mode=%s, bearer token required)", c.authMode)
 		} else {
@@ -313,7 +225,7 @@ func buildHandler(c serverConfig, api http.Handler) http.Handler {
 	// Cap every request body so a hostile/buggy client can't drive unbounded memory
 	// by POSTing a huge payload — the HTTP analogue of the MCP stdio framing cap
 	// (readBoundedLine). It applies before any handler reads the body.
-	handler = bodyLimitMiddleware(handler)
+	handler = bodyLimitMiddlewareFor(c, handler)
 	// Outermost: refuse rebinding Hosts, cross-origin browsers and query-string keys
 	// before any other work.
 	return withLoopback(exposureMiddleware(c.posture, c.dataDir, handler))
@@ -347,7 +259,7 @@ func principalFromContext(ctx context.Context) *workspaceops.Principal {
 func requireRole(w http.ResponseWriter, r *http.Request, role string) bool {
 	p := principalFromContext(r.Context())
 	if p == nil {
-		if !workspaceops.HasAuthConfigured(dataDir()) {
+		if !workspaceops.HasAuthConfigured(dataDirOf(r)) {
 			return true
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
@@ -380,6 +292,21 @@ func (c memoryCaller) id() string {
 	return workspaceops.OpenModeIdentity
 }
 
+// actorOf is the caller's identity for a governance record (an audit event's actor).
+// It is derived from the authenticated principal, never from a request body: open
+// mode's single local identity, else the principal's id, and "" for the anonymous
+// state XMUSTARD_AUTH=off leaves with tokens configured (whose role gates already
+// refused every governance write).
+func actorOf(r *http.Request) string {
+	if p := principalFromContext(r.Context()); p != nil {
+		return p.ID
+	}
+	if !workspaceops.HasAuthConfigured(dataDirOf(r)) {
+		return workspaceops.OpenModeIdentity
+	}
+	return ""
+}
+
 // actor binds a memory write to the caller and marks whether it happened in open mode.
 // For content edits an admin edits any entry, anyone else only entries they authored;
 // the open-mode caller already passes every requireRole gate (it is the local
@@ -394,6 +321,15 @@ func (c memoryCaller) actor() workspaceops.ContextActor {
 	}
 	if c.principal != nil {
 		a.Owner, a.Kind = c.principal.Owner, c.principal.Kind
+		a.DelegatedBy = c.principal.DelegatedBy
+		// Approval and operator capability are never inherited (WS-N13, OQ-N13
+		// default): a delegate is never an approver or an admin, whatever its stored
+		// record says, so a hand-edited role cannot sign through this path either. The
+		// middleware already refuses a wider record; this keeps the actor honest on the
+		// surfaces that build one directly.
+		if a.DelegatedBy != "" {
+			a.Approver, a.Admin = false, false
+		}
 	}
 	return a
 }
@@ -410,8 +346,7 @@ func requireMemoryCaller(w http.ResponseWriter, r *http.Request, role string) (m
 	}
 	p := principalFromContext(r.Context())
 	if p != nil && workspaceops.IsOpenModeIdentity(p.ID) {
-		dd := envDefault("XMUSTARD_DATA_DIR", "../backend/data")
-		workspaceops.RecordAuthAudit(dd, workspaceops.AuthAuditEvent{
+		workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 			Action: "denied", Actor: p.ID, Detail: "principal id is reserved for open mode",
 			Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 		})
@@ -472,59 +407,7 @@ func writeJSONBodyError(w http.ResponseWriter, err error) bool {
 // class the MCP framing path explicitly caps. Generous enough for real diagnostics/
 // eval payloads; a body past the cap is cut off and the handler's decode surfaces a
 // clean error (the malformed-body -> 400 path) instead of the server allocating.
-const maxRequestBodyBytes = 32 << 20 // 32 MiB
-
-// maxRequestBodyBytesConfigured returns the per-request body cap, operator-tunable
-// via XMUSTARD_MAX_BODY_BYTES (so a tight-RSS deployment can lower it without a
-// rebuild). Defaults to maxRequestBodyBytes.
-func maxRequestBodyBytesConfigured() int64 {
-	if v := strings.TrimSpace(os.Getenv("XMUSTARD_MAX_BODY_BYTES")); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	return maxRequestBodyBytes
-}
-
-// ordinaryBodyCap is the cap for an ordinary request body, the one a body held in the
-// transient pool is admitted against: budget.CapToPool of the configured cap, because a
-// reserved body can never exceed the pool. /api/health reports it as
-// request_body_cap_bytes.
-//
-// newAPIHandlerFor sets it beside bodyLimitMiddleware's own streamLimit, for the same
-// reason as captureBodyCap: the middleware fixes its limit when the handler is built.
-var ordinaryBodyCap = budget.CapToPool(maxRequestBodyBytesConfigured())
-
-// captureBodyCap is the lower of the two byte limits a capture request meets:
-// bodyLimitMiddleware's streaming admission cap (the configured
-// XMUSTARD_MAX_BODY_BYTES), which counts bytes received, and the evidence store's
-// per-original limit (XMUSTARD_EVIDENCE_MAX_ORIGINAL_BYTES), which counts bytes written
-// to the spool. /api/health reports it as capture_body_cap_bytes, so the advertised
-// number is a limit the server actually enforces on capture rather than one it never
-// reaches. It is not an exact maximum accepted body: the store counts what redaction
-// writes, so a body at or under this value can still spool past the store's limit when a
-// secret expands to a longer marker.
-//
-// newAPIHandlerFor sets it, beside the store it describes, because the middleware and
-// the store each fix their own limits when the handler is built and health must report
-// those values rather than re-reading the environment on every request.
-var captureBodyCap = min(maxRequestBodyBytesConfigured(), evidence.DefaultMaxOriginal)
-
-// bodyInFlight bounds the number of body-bearing requests decoded concurrently, so
-// the aggregate in-flight body memory is at most cap × maxInFlight rather than
-// cap × (unbounded concurrent agents) — a single 32 MiB cap alone cannot hold the
-// 50–100 MB RSS target under fan-in (XM-PRO-008). Tunable via XMUSTARD_MAX_INFLIGHT_BODIES.
-// (Per-endpoint limits + decoded-object amplification remain follow-on work.)
-var bodyInFlight = make(chan struct{}, inFlightBodyLimit())
-
-func inFlightBodyLimit() int {
-	if v := strings.TrimSpace(os.Getenv("XMUSTARD_MAX_INFLIGHT_BODIES")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 12
-}
+// Loaded as config.maxBodyBytes (XMUSTARD_MAX_BODY_BYTES, default maxRequestBodyBytes).
 
 // bodyBudgetThreshold: only requests declaring (or hiding, via chunked encoding) a
 // body larger than this acquire an in-flight slot. Normal small requests — tool
@@ -533,12 +416,44 @@ func inFlightBodyLimit() int {
 // (large concurrent uploads) without affecting throughput.
 const bodyBudgetThreshold = 1 << 20 // 1 MiB
 
-func bodyLimitMiddleware(next http.Handler) http.Handler {
-	// A body reserved in the transient pool can never exceed the pool, so its cap is
-	// the pool size (a permanent 413, not a retried 503). A body its handler streams to
-	// disk (streamsRequestBody) is never reserved, so it keeps the configured cap.
-	streamLimit := maxRequestBodyBytesConfigured()
-	reservedLimit := budget.CapToPool(streamLimit)
+// bodyLimitFor fixes the middleware's limits from one loaded config: the streaming
+// admission cap is the configured XMUSTARD_MAX_BODY_BYTES, the reserved-body cap is
+// budget.CapToPool of it, and the in-flight slot count is the configured
+// XMUSTARD_MAX_INFLIGHT_BODIES. /api/health reports these same values, because they are
+// fixed here when the handler is built and not re-read per request.
+type bodyLimit struct {
+	stream   int64         // admission cap for every body, streamed or reserved
+	reserved int64         // cap for a body held in the transient pool
+	slots    chan struct{} // in-flight slot semaphore
+	ordinary int64         // reserved-limited ordinary body cap (health: request_body_cap_bytes)
+	capture  int64         // min(stream, evidence store's per-original limit) (health: capture_body_cap_bytes)
+}
+
+// newBodyLimit fixes bodyLimit from c. The evidence store's per-original cap arrives
+// separately because the store fixes it, not the middleware; health must report the
+// lower of the two for a capture.
+func newBodyLimit(c config, storeMaxOriginal int64) bodyLimit {
+	return bodyLimit{
+		stream:   c.maxBodyBytes,
+		reserved: budget.CapToPool(c.maxBodyBytes),
+		slots:    make(chan struct{}, c.maxInFlightBodies),
+		ordinary: budget.CapToPool(c.maxBodyBytes),
+		capture:  min(c.maxBodyBytes, storeMaxOriginal),
+	}
+}
+
+// bodyLimitMiddlewareFor builds the body-limit middleware from the limits fixed when
+// the config was loaded (see newBodyLimit), so health reports the same values.
+func bodyLimitMiddlewareFor(c config, next http.Handler) http.Handler {
+	return c.limits.middleware(next)
+}
+
+// middleware is the admission wrapper the API mounts. A body reserved in the transient
+// pool can never exceed the pool, so its cap is the pool size (a permanent 413, not a
+// retried 503). A body its handler streams to disk (streamsRequestBody) is never
+// reserved, so it keeps the configured cap.
+func (l bodyLimit) middleware(next http.Handler) http.Handler {
+	streamLimit, reservedLimit, bodyInFlight := l.stream, l.reserved, l.slots
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Every request gets a transient-byte ledger held until the handler returns
 		// (deferred, so success, error, cancellation and panic all release it). Rust
@@ -600,6 +515,12 @@ func bodyLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// bodyLimitMiddleware is the direct-mount seam: a fixture that mounts only the body
+// limit (no buildHandler) gets the limits from the process environment, loaded once.
+func bodyLimitMiddleware(next http.Handler) http.Handler {
+	return loadConfig().limits.middleware(next)
+}
+
 // writeOverloaded is the protocol-correct admission refusal: 503 + Retry-After.
 func writeOverloaded(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
@@ -609,7 +530,8 @@ func writeOverloaded(w http.ResponseWriter) {
 const mcpAuthFailureMessage = "xMustard grounding is unavailable: this client could not authenticate. For a file-backed principal, rotate it with `xmustard-api rotate-token <id> --data-dir <absolute-running-api-data-dir>`, update XMUSTARD_API_TOKEN for this client, and restart it. For an XMUSTARD_AUTH_TOKENS principal, run `xmustard-api generate-token` (it does not modify the token store), replace that principal's `id:role:token` entry in the environment value supplied to the API service with the new secret, then restart the API. Removing the environment entry revokes that credential; an existing same-ID file record remains unchanged. Role and workspace-scope refusals require a suitably authorized principal; rotation cannot fix them."
 const mcpPresenceOnlyMessage = "xMustard grounding is unavailable: this token is presence-only and is accepted only when typed at the xmustard-ops prompt. Do not rotate or export it as XMUSTARD_API_TOKEN; use a separate agent-readable bearer principal."
 
-func authMiddleware(dataDir, mode string, next http.Handler) http.Handler {
+func authMiddleware(c serverConfig, next http.Handler) http.Handler {
+	dataDir, mode := c.dataDir, c.authMode
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/health" { // health stays public for liveness probes
 			next.ServeHTTP(w, r)
@@ -671,6 +593,20 @@ func authMiddleware(dataDir, mode string, next http.Handler) http.Handler {
 		}
 		if principal == nil {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// A delegated principal is a separate identity holding only the capability scope
+		// its parent granted (WS-N13). A stored record wider than the grant resolves
+		// capped and marked, and is refused here rather than served with widened access;
+		// approval is never inherited from the parent either way.
+		if principal.DelegationExceeded {
+			workspaceops.RecordAuthAudit(dataDir, workspaceops.AuthAuditEvent{
+				Action: workspaceops.ActionDelegationRefused, Actor: principal.ID,
+				Detail: "delegated by " + principal.DelegatedBy + ": stored role exceeds the granted capability scope",
+				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
+			})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "delegated token is wider than the capability scope its parent granted",
+				"reason": "delegation_refused"})
 			return
 		}
 		ctx := context.WithValue(r.Context(), principalCtxKey, principal)
@@ -780,14 +716,6 @@ func workspaceIDFromPath(p string) string {
 	return rest
 }
 
-func envDefault(name string, fallback string) string {
-	value := os.Getenv(name)
-	if value == "" {
-		return fallback
-	}
-	return value
-}
-
 func splitCSV(value string) []string {
 	if strings.TrimSpace(value) == "" {
 		return nil
@@ -823,6 +751,3 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 // maxRecallLimit caps a caller-supplied recall limit so the bounded path stays bounded.
 const maxRecallLimit = 50
-
-// dataDir resolves the runtime data root (XMUSTARD_DATA_DIR, default ../backend/data).
-func dataDir() string { return envDefault("XMUSTARD_DATA_DIR", "../backend/data") }

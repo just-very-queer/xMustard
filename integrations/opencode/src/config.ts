@@ -31,6 +31,35 @@ export interface MaskConfig {
 
 export const DEFAULT_MASK: MaskConfig = { enabled: true, afterTurns: 10, everyTurns: 5, minBytes: 2 << 10 };
 
+// CompactionConfig is the snapshot OpenCode's session "compaction" hook supplies in
+// place of a model-written summary (PAR-HAR-04). snapshotBytes bounds it; the plan's
+// target is 2 KiB.
+export interface CompactionConfig {
+	enabled: boolean; // XMUSTARD_OPENCODE_COMPACTION=off or options.compaction=false turns it off
+	snapshotBytes: number;
+}
+
+export const DEFAULT_COMPACTION_BYTES = 2 << 10;
+export const DEFAULT_COMPACTION: CompactionConfig = { enabled: true, snapshotBytes: DEFAULT_COMPACTION_BYTES };
+
+// SystemConfig is the ground line the plugin adds to each request's system parts as a
+// SessionStart substitute. It is pushed once per session; the projection stays the
+// server's.
+export interface SystemConfig {
+	enabled: boolean; // XMUSTARD_OPENCODE_SYSTEM=off or options.system=false turns it off
+}
+
+export const DEFAULT_SYSTEM: SystemConfig = { enabled: true };
+
+// TrimConfig is O13: shortening another MCP server's tool descriptions. xMustard's own
+// nine are never shortened (the server budgets them).
+export interface TrimConfig {
+	enabled: boolean; // XMUSTARD_OPENCODE_TRIM=off or options.trim=false turns it off
+	maxBytes: number;
+}
+
+export const DEFAULT_TRIM: TrimConfig = { enabled: true, maxBytes: 1024 };
+
 export interface PluginConfig {
 	apiBase: string;
 	token?: string;
@@ -42,6 +71,9 @@ export interface PluginConfig {
 	projectionTarget: number; // results at or below this many bytes pass through
 	captureTimeoutMs: number;
 	mask: MaskConfig;
+	compaction: CompactionConfig;
+	system: SystemConfig;
+	trim: TrimConfig;
 }
 
 type Source = Readonly<Record<string, unknown>>;
@@ -85,6 +117,12 @@ export function loadConfig(options: Source = {}, env: NodeJS.ProcessEnv = proces
 	const pick = (option: string, variable: string): unknown => options[option] ?? env[variable];
 	const maskOption = options.mask;
 	const mask: Source = maskOption && typeof maskOption === "object" ? (maskOption as Source) : {};
+	const compactionOption = options.compaction;
+	const compaction: Source = compactionOption && typeof compactionOption === "object" ? (compactionOption as Source) : {};
+	const systemOption = options.system;
+	const system: Source = systemOption && typeof systemOption === "object" ? (systemOption as Source) : {};
+	const trimOption = options.trim;
+	const trim: Source = trimOption && typeof trimOption === "object" ? (trimOption as Source) : {};
 	return {
 		apiBase: (text(env.XMUSTARD_API_BASE) ?? DEFAULT_API_BASE).replace(/\/+$/, ""),
 		token: text(env.XMUSTARD_API_TOKEN) ?? text(env.XMUSTARD_TOKEN),
@@ -103,6 +141,17 @@ export function loadConfig(options: Source = {}, env: NodeJS.ProcessEnv = proces
 			// a masked result is retained behind a handle, which needs more than the
 			// smallest capture target
 			minBytes: bounded(mask.minBytes ?? env.XMUSTARD_OPENCODE_MASK_MIN_BYTES, DEFAULT_MASK.minBytes, MIN_CAPTURE_TARGET + 1, 1 << 20),
+		},
+		compaction: {
+			enabled: !(compactionOption === false || compaction.enabled === false || isOff(env.XMUSTARD_OPENCODE_COMPACTION)),
+			snapshotBytes: bounded(compaction.snapshotBytes ?? env.XMUSTARD_OPENCODE_SNAPSHOT_BYTES, DEFAULT_COMPACTION.snapshotBytes, 512, 1 << 20),
+		},
+		system: {
+			enabled: !(systemOption === false || system.enabled === false || isOff(env.XMUSTARD_OPENCODE_SYSTEM)),
+		},
+		trim: {
+			enabled: !(trimOption === false || trim.enabled === false || isOff(env.XMUSTARD_OPENCODE_TRIM)),
+			maxBytes: bounded(trim.maxBytes ?? env.XMUSTARD_OPENCODE_TRIM_BYTES, DEFAULT_TRIM.maxBytes, 256, 64 << 10),
 		},
 	};
 }

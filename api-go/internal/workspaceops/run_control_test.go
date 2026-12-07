@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -322,16 +324,13 @@ exit 1
 	}
 }
 
-func TestCallAgentForPlanFallsBackToLocalExecutionWhenRustCoreBridgeFails(t *testing.T) {
+// A core failure is reported as the planning failure; the planner never execs the child
+// itself. Before WS-21B it re-ran the command through a direct exec that inherited the
+// daemon's environment, which is exactly the path around the one scrub this item ships.
+func TestCallAgentForPlanReportsARustCoreFailureWithoutRerunningTheChild(t *testing.T) {
 	dataDir, _, _, repoRoot := writeIssueContextFixture(t, false)
-	opencodeBin := writeExecutableScript(t, "opencode", `#!/bin/sh
-if [ "$1" = "run" ]; then
-  echo "planning failed on stderr" >&2
-  exit 9
-fi
-echo "unknown command" >&2
-exit 1
-`)
+	marker := filepath.Join(t.TempDir(), "the-child-ran")
+	opencodeBin := writeExecutableScript(t, "opencode", "#!/bin/sh\ntouch "+marker+"\nexit 9\n")
 	if err := writeJSON(filepath.Join(dataDir, "settings.json"), appSettings{
 		LocalAgentType: "opencode",
 		OpencodeBin:    &opencodeBin,
@@ -349,10 +348,41 @@ exit 1
 
 	plan, err := callAgentForPlan(dataDir, "opencode", "fake/test-model", repoRoot, "Generate a structured plan")
 	if err != nil {
-		t.Fatalf("call agent for plan with fallback: %v", err)
+		t.Fatalf("call agent for plan: %v", err)
 	}
-	if plan.Summary != "planning failed on stderr" {
-		t.Fatalf("unexpected fallback summary after rustcore failure: %#v", plan)
+	if !strings.Contains(plan.Summary, "the command did not run") {
+		t.Fatalf("the core failure must be the plan's summary: %#v", plan.Summary)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("a core failure re-ran the child directly (%v); it must not", statErr)
+	}
+}
+
+// The platform planner and the runtime probe run their child through
+// runManagedCommandWithFallback. Since WS-21B the Rust core scrubs that child's
+// environment itself (rust-core/src/childenv.rs), so a planner or probe child sees no
+// XMUSTARD_* variable and no credential-shaped one, exactly as a why_failed command
+// does, without either caller passing an environment.
+func TestRunManagedCommandWithFallbackChildHasNoDaemonSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture is a POSIX shell script")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is not installed")
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", rustCoreBin(t))
+	t.Setenv("XMUSTARD_AUTH_TOKENS", "root:admin:"+strings.Repeat("s3cr3tT0k3n", 3))
+	t.Setenv("DEPLOY_API_TOKEN", strings.Repeat("Zq9", 12))
+	t.Setenv("XM_TEST_VISIBLE", "visible")
+	dir := t.TempDir()
+
+	res := runManagedCommandWithFallback(dir, 20*time.Second, []string{"sh", "-c",
+		`printf 'tokens=[%s] deploy=[%s] visible=[%s]\n' "${XMUSTARD_AUTH_TOKENS}" "${DEPLOY_API_TOKEN}" "${XM_TEST_VISIBLE}"`})
+	if res.Err != nil {
+		t.Fatalf("the fallback runner failed: %v: %s", res.Err, res.Output)
+	}
+	if !strings.Contains(res.Output, "tokens=[] deploy=[] visible=[visible]") {
+		t.Fatalf("the platform path's child saw %q", res.Output)
 	}
 }
 
@@ -377,6 +407,12 @@ if [ "$1" = "run" ]; then
       echo '{"type":"message","text":"Starting long run"}'
       sleep 5
       echo '{"type":"message","text":"Done long run"}'
+      exit 0
+      ;;
+    *"slow retry"*)
+      echo '{"type":"message","text":"Starting slow run"}'
+      sleep 2
+      echo '{"type":"message","text":"Done slow run"}'
       exit 0
       ;;
     *)

@@ -51,20 +51,38 @@ The output directory must be new. It receives:
 
 | File | Content |
 | --- | --- |
-| `eval.json` | Manifest: corpus sha256, the sha256 of every oracle source and reference patch as loaded, the repository paths hidden alongside them, run config (peer env removed), client version, codex MCP servers, stack binary sha256s, host, the executor's own peak RSS, and `aborted` when the run stopped early |
+| `eval.json` | Manifest: corpus sha256, the sha256 of every oracle source and reference patch as loaded, the repository paths hidden alongside them, run config (peer env removed), client version, codex MCP servers, stack binary sha256s, host, the executor's own peak RSS, and `aborted` when the run stopped early. It also carries the WS-N31 dataset block (`dataset`: name, version, commit, freshness, decontamination window and contamination-check status) and `benchmark_code_version` |
 | `runs.jsonl` | One `xmustard.eval.run/v1` record per (task, arm, repetition), appended and fsynced as each run ends. Each record carries `verdict_v2` (WS-N26): the canonical `clean|incomplete|failed` verdict beside the legacy `status`, plus an optional post-hoc `infra_failure{reason,tier}` (`environment` or `ambiguous`) read from the logs of a run that is not clean. The verdict never changes `status`, `exit_code` or the denominator. A run whose corpus input could not be read (a fixture that cannot be copied, a pinned repository that cannot be fetched) is `incomplete` and names the input in `unreadable_inputs`; a run whose oracle could not execute (exit 126 or 127, killed at its timeout, or an error) is `failed`, never a clean unresolved run |
 | `runs/<task>/<arm>/r<n>/` | `prompt.txt`, `transcript.jsonl` (client stdout), `client.stderr.log`, `diff.patch`, `setup-*.log`, `verify.log`, `oracle.log`, `rss.jsonl`, and for xMustard arms `stack/` (API logs and the run's data directory) |
-| `report.json`, `report.md` | The paired report. It is a pure function of `eval.json` and `runs.jsonl` |
+| `report.json`, `report.md` | The paired report (`xmustard.eval.report/v2`). It is a pure function of `eval.json` and `runs.jsonl` |
 
-## Corpus schema (`xmustard.eval/v1`)
+## Corpus schema (`xmustard.eval/v2`)
 
 YAML, decoded strictly: an unknown key is an error. Relative paths resolve against the
-corpus file's directory.
+corpus file's directory. Version 1 is still read, but its tasks keep the
+`legacy_file_path`/`file` method label and the report warns that their numbers are not
+comparable with v2 gold.
 
 ```yaml
-schema: xmustard.eval/v1        # required, exact
+schema: xmustard.eval/v2        # required, exact
 name: seed                      # required
 description: free text
+dataset:                        # required in v2: WS-N31 benchmark provenance
+  name: parity-v1               # the dataset's name
+  version: parity-v1.0          # its version: a new result without one is refused
+  # commit: <full sha>          # usually omitted: the loader records the checkout's HEAD
+                                # (with -dirty when the corpus bytes differ from it) and
+                                # refuses an export outside git that declares none
+  freshness: current            # current | stale; a claim needs freshness_basis
+  freshness_basis: "..."        # how that was determined
+  # stale_since: 2024-08-13     # required with freshness: stale (the date it was last
+                                # current); refused with any other freshness
+  decontamination:              # optional, but its absence is flagged and blocks comparison
+    window_start: 2026-12-07    # YYYY-MM-DD; a result before it (or after window_end) is outside
+    window_end: 2027-06-01      # optional
+    contamination_check: passed # passed | failed | not_run
+    checked_at: 2026-12-07      # optional
+    method: "..."               # optional
 defaults:
   timeout_sec: 900              # agent wall-clock limit per run (default 900)
   repeats: 1                    # default repetitions when the run config sets none
@@ -88,7 +106,17 @@ tasks:
       cmd: [go, test, -count=1, -run, Hidden, ./calc/]
       timeout_sec: 600
     reference: {patch: references/calc-mean.patch}   # known-good fix (validate, fake driver)
-    gold_files: [calc/calc.go]  # edit-localization ground truth
+    ground_truth_mode: own      # required (WS-N30): own | reference
+    granularity: span           # required (WS-N30): file | symbol | span | EditLoc
+    gold_reference: "..."       # required when ground_truth_mode is reference (a citation, not proof)
+    gold_files: [calc/calc.go]          # granularity file
+    gold_symbols:                       # granularity symbol: path#name and its declaration lines
+      - {path: calc/calc.go, name: Mean, start: 13, end: 17}
+    gold_spans:                         # granularity span: 1-based inclusive lines
+      - {path: calc/calc.go, start: 14, end: 16}
+    gold_edit_locs:                     # granularity EditLoc: lines the reference patch writes
+      - {path: calc/calc.go, start: 15, end: 15}
+    redactions: [sk-...]        # fixture-planted secrets that must never reach the model verbatim
     arms: [baseline, xmustard_mcp]                   # optional restriction
     timeout_sec: 900            # overrides defaults.timeout_sec
     memory: ...                 # coding-memory fixture, below
@@ -104,6 +132,59 @@ run fails as `corpus_changed`, no further run starts, and the report is marked
 Commands are argv lists and run without a shell. Use `[sh, -c, "..."]` when you need
 one. They run in the worktree with the harness environment minus every `XMUSTARD_*`
 variable.
+
+### Benchmark provenance and decontamination (WS-N31)
+
+A stored benchmark result names the data it measured and the harness that measured it.
+Every `run` writes that provenance into `eval.json` and `report.json`:
+
+- **dataset** name, **version** and **commit**;
+- **benchmark_code_version**, the executor's own revision from the build's VCS stamp:
+  the module version plus a 12-character short revision for a tagged build
+  (`v1.2.3+abc123def456`), the short revision alone for a local one
+  (`abc123def456`), with `-dirty` when the tree was modified at build time, or
+  `unknown` when the build carried no VCS stamp;
+- the **decontamination window** (when a result on this dataset can be trusted) and the
+  **contamination-check status** (`passed`, `failed` or `not_run`).
+
+The rules are fail-closed (OQ-N31: unknown or flagged unless documented, never
+silently compared):
+
+- **A new result without a dataset version is refused.** A v2 corpus must state
+  `dataset.name`, `dataset.version` and `dataset.commit`; the loader records the commit
+  from the checkout when the corpus omits it, so only a non-git export without a
+  declared commit is refused for it. `run` (in config validation and again in the
+  executor, before any output directory or temp work root exists) refuses before any
+  run starts, so an unversioned result cannot be produced. A v1 corpus may omit the
+  block; it then produces an unversioned result that `run` still refuses, because
+  refusal is about the new result, not the old corpus.
+- **An old result stays readable.** `report --out DIR` on an `eval.json` from before
+  this block existed succeeds; its numbers are preserved, and the report labels the
+  result `unversioned` (freshness `unversioned`) and excludes it from direct
+  comparison.
+- **A stale dataset is labelled stale by date.** `freshness: stale` with a basis and a
+  `stale_since` date (required, `YYYY-MM-DD`) is reported as labelled stale (for
+  example a reference implementation that last moved on a dated commit) with that date,
+  and its numbers are not compared directly. A dataset that documents no freshness is
+  `unknown`, which is flagged.
+- **An outside-window result is flagged.** A result that started before
+  `window_start`, or after a documented `window_end`, has `outside_window: true` and a
+  warning; it is excluded from direct comparison rather than silently compared. A
+  missing or failed contamination check is flagged the same way.
+
+`report.json` carries the verdict as `dataset_provenance`
+(`direct_comparison_allowed` and `not_comparable_reasons`), and the Markdown report puts
+the dataset, version, commit, freshness, window, check and verdict in its header table.
+A result is comparable only when it is versioned, its freshness is `current`, its check
+passed, and it is inside the window. The byte-level integrity pin remains
+`corpus_sha256`; a declared dataset commit is provenance, not the guard.
+
+The change is additive under the unchanged version strings. From this revision an
+`xmustard.eval.report/v2` carries an always-present `dataset_provenance` key and an
+`xmustard.eval.manifest/v1` carries `dataset` and `benchmark_code_version`; a reader
+that ignores unknown keys is unaffected. No code in this repository reads those two
+files (the `report.json` readers under `scripts/bench` read a different file), so no
+dual-read is needed; a strict reader of an older shape would reject the added keys.
 
 ### Memory fixtures (PAR-EVAL-02)
 
@@ -456,7 +537,81 @@ names every run that did not complete, with its reason. It also warns about:
 - processes killed after escaping their group;
 - unpaired stale-memory harm;
 - kept worktrees;
-- an aborted run.
+- an aborted run;
+- an unversioned result, a stale or unknown freshness, a missing or failed
+  contamination check, and a result outside the decontamination window (WS-N31);
+- fixture-planted secrets delivered verbatim (`REDACTION`);
+- a v1 corpus, whose gold is legacy file/path gold and not comparable.
+
+### Retrieval lane (WS-N30)
+
+`report.json` also carries `gold_headlines`, one line per **lane** (engine or memory)
+per engine (arm) per granularity. The two lanes are never summed into a single score.
+Each line gives:
+
+- **Coverage**: the fraction of the lane's gold the arm's runs covered;
+- **Redundancy**: of the gold items the runs covered, the share a ranked result
+  delivered more than once (the coding-memory table's `delivery_redundancy` is the same
+  figure for seeded memories);
+- **AUC-Coverage** (engine lane): the mean, over the run's ranked **search results**,
+  of the fraction of gold covered by that result. Covering every gold item on the first
+  results is 1.0, an item found only on the last of n results is small, and several
+  items found by one result (a gold file named by several queries) count at once. It is
+  a retrieval metric: an item only an edit covered does not raise it;
+- **AUC-Coverage/tool result** (memory lane): the same curve with every xMustard **tool
+  result** as a step, because the memory lane ranks a memory by the tool result that
+  first delivered it. It is a separate column and a separate JSON field
+  (`auc_coverage_per_tool_result`); the two AUC figures are on different x axes and must
+  not be compared with each other;
+- **Coverage per call**, **per wall second** and **per 1,000 xMustard output tokens**,
+  **Reduced results** and **Redaction leaks**, from the harness's own counts.
+
+The **engine lane** scores the task's code gold (files, symbols, spans, edit locs)
+whatever the task class. The **memory lane** scores the task's seeded memories, one
+item each: covered when a tool result delivered it, redundant when more than one result
+did, ranked by the index of the tool result that first delivered it (so a memory the
+first call served scores above one the fifth did). A `memory_lifecycle` task
+therefore has an engine row for its code gold and a separate memory row for its
+memories; the memory row is only produced on the arm that seeds memory (`xmustard_memory`),
+and a host whose recall results carry no ranked `entries` list records no rank, so that
+lane's AUC-Coverage/tool result is n/a there.
+
+A search result the product **compacted into an evidence pointer** (`reduced: true`, with
+a recovery handle) carries the envelope's expansion note instead of its ranked hits, so
+its hits are not in the transcript. Such a run scores zero ranked coverage for those
+results and its coverage is a **lower bound**, not a failure of retrieval: the hits may
+have been retrievable through `resources/read` of the stored evidence document. The
+per-run `reduced_results` count and the headline's Reduced-results column record it, and
+the report raises a REDUCED RESULTS warning, so an arm that compacts more is not silently
+scored as retrieving less. A leak is attributed to one lane (the first xMustard result
+that carried a planted secret verbatim), so one leaked secret is one count on one headline
+rather than one per lane.
+
+`diff.patch` scoring reads only added lines (`+`): a hunk header's `+c,d` also spans
+unchanged context, so an edit three lines above gold must not count as covering it. An
+EditLoc also records the reference patch's own added lines at load, and scoring matches
+them as well as the line range, so an edit the agent's earlier insertions shifted still
+counts. `spans` and `symbols` are matched by line range. `gold_edit_locs`,
+`gold_symbols` and `gold_files` are checked against the starting tree at load (a
+fixture's missing file or out-of-range lines are refused); a `repo.path` corpus is read
+at its pinned `ref` with `git show`, never from whatever checkout is on disk. A v2 task
+that states `gold_edit_locs` without a `reference.patch` is refused: an edit loc is
+checked against the reference's written lines, and gold the reference cannot satisfy is
+not gold. A pure-deletion hunk (`@@ -5,3 +4,0 @@`) is held in its body for all its
+removed lines, so a removed line whose text begins `-- ` is never read as the next
+file's `--- ` header.
+
+`ground_truth_mode` (`own` or `reference`) differs from the golden set the row is built
+from: an `own` row is this repository's gold, and a `reference` row cites an external
+set (`gold_reference`) as a reference, not as proof. The two are never pooled. A run's
+`GoldResult` (one per `runs.jsonl` line) and `memory_gold` are derived from the
+harness's own evidence: ranked search hits and recall deliveries from the transcript,
+added lines from `diff.patch`, the diff's changed paths, and the client's wall time.
+Nothing reads a client's self-report.
+
+The eval gold's methodology is inspired by ContextBench (`arxiv:2602.05892`); xMustard
+maintains and versions its own gold rather than adopting a vendor's, so ContextBench is
+a cited reference, not proof (OQ-N30).
 
 Paired comparisons of each arm against `reference_arm` use `memory_harness.go` as is.
 Repetitions of one task are not independent, so runs pair on the **task**. A task

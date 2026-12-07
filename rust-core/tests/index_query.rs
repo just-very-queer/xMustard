@@ -931,6 +931,41 @@ fn freshness_envelope_on_search_explain_and_impact_reports_the_commit_relation()
     }
 }
 
+// WS-N2: a reset back to an ancestor of the indexed commit is the index moving ahead of
+// the branch, not another line of history. The legacy `status` field keeps `diverged`
+// for it (OQ-N2 preserves the old field), and the versioned `status_v2` names it
+// `regressed`; a true divergence stays `diverged` in both.
+#[test]
+fn freshness_reports_a_reset_to_an_ancestor_as_regressed() {
+    let r = fixture();
+    let root = r.path().to_str().unwrap();
+    run_json(&["index", "build", root]);
+    let indexed = git(r.path(), &["rev-parse", "HEAD"]);
+    // a commit past the index, indexed, then the branch moves back below it
+    write(r.path(), "web/src/later.ts", "export const later = 1;\n");
+    commit(r.path(), "later");
+    run_json(&["index", "update", root]);
+    for (tool, f) in statuses(root) {
+        assert_eq!(f["status"], "current", "{tool}: {f}");
+        assert_eq!(f["status_v2"], "current", "{tool}: {f}");
+    }
+    git(r.path(), &["reset", "-q", "--hard", &indexed]);
+    for (tool, f) in statuses(root) {
+        assert_eq!(f["head"], indexed.as_str(), "{tool}: {f}");
+        assert!(f.get("behind_by").is_none(), "{tool}: {f}");
+        assert_eq!(f["status"], "diverged", "legacy field {tool}: {f}");
+        assert_eq!(f["status_v2"], "regressed", "{tool}: {f}");
+    }
+    // a commit of another line of history (neither ancestor) is diverged, not regressed
+    git(r.path(), &["checkout", "-q", "-b", "side"]);
+    write(r.path(), "web/src/side.ts", "export const side = 1;\n");
+    commit(r.path(), "side");
+    for (tool, f) in statuses(root) {
+        assert_eq!(f["status"], "diverged", "{tool}: {f}");
+        assert_eq!(f["status_v2"], "diverged", "{tool}: {f}");
+    }
+}
+
 // impact(path=) walks the file-level reference graph from the file itself (the walk
 // impact(symbol=) made from a symbol's defining files before impact v2, WS-35): the same
 // answer from the legacy graph and the index, bounded by max_depth, and found=false
@@ -1284,6 +1319,8 @@ impl Serve {
             // as the Go supervisor starts the resident worker (rustcore.coreChildEnv):
             // one glibc arena on Linux, no effect elsewhere
             .env("MALLOC_ARENA_MAX", "1")
+            // and the fixed mmap threshold (rustcore.serveMmapThreshold), as production does
+            .env("MALLOC_MMAP_THRESHOLD_", "131072")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

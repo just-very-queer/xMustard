@@ -191,6 +191,24 @@ func ExtractPathSymbols(ctx context.Context, workspaceID string, repoRoot string
 	return &result, nil
 }
 
+// RevisionExplain is the answer a `rev=` explain returns: a file's role, line count and
+// declaration names read from Git's object database, never the working tree.
+type RevisionExplain struct {
+	WorkspaceID     string   `json:"workspace_id"`
+	Path            string   `json:"path"`
+	Rev             string   `json:"rev"`
+	Commit          string   `json:"commit"`
+	Role            string   `json:"role"`
+	LineCount       int      `json:"line_count"`
+	ImportCount     int      `json:"import_count"`
+	DetectedSymbols []string `json:"detected_symbols"`
+	SymbolSource    string   `json:"symbol_source"`
+	EvidenceSource  string   `json:"evidence_source"`
+	SelectionReason string   `json:"selection_reason"`
+	Summary         string   `json:"summary"`
+	GeneratedAt     string   `json:"generated_at"`
+}
+
 func ExplainPath(ctx context.Context, workspaceID string, repoRoot string, relativePath string) (*CodeExplainerResult, error) {
 	stdout, err := runCoreCtx(ctx, "explain-path", workspaceID, repoRoot, relativePath)
 	if err != nil {
@@ -199,6 +217,19 @@ func ExplainPath(ctx context.Context, workspaceID string, repoRoot string, relat
 	var result CodeExplainerResult
 	if err := json.Unmarshal(stdout, &result); err != nil {
 		return nil, fmt.Errorf("decode rust-core path explainer: %w", err)
+	}
+	return &result, nil
+}
+
+// ExplainPathRevision runs `explain-path --rev=` for the file at a revision.
+func ExplainPathRevision(ctx context.Context, workspaceID string, repoRoot string, relativePath string, rev string) (*RevisionExplain, error) {
+	stdout, err := runCoreCtx(ctx, "explain-path", "--rev="+rev, workspaceID, repoRoot, relativePath)
+	if err != nil {
+		return nil, err
+	}
+	var result RevisionExplain
+	if err := json.Unmarshal(stdout, &result); err != nil {
+		return nil, fmt.Errorf("decode rust-core revision explainer: %w", err)
 	}
 	return &result, nil
 }

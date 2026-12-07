@@ -50,7 +50,7 @@ func verifyEscapeCorpus(t *testing.T) (corpusPath, oracleSrc, refPatch string) {
 	corpusPath = filepath.Join(dir, "corpus.yaml")
 	mustWrite(t, corpusPath, `schema: xmustard.eval/v1
 name: escape
-tasks:
+`+testDataset+`tasks:
   - id: escape
     class: bugfix
     repo: {fixture: fixtures/app}
@@ -144,7 +144,7 @@ func TestCorpusTamperAbortsTheRun(t *testing.T) {
 	corpusPath := filepath.Join(dir, "corpus.yaml")
 	mustWrite(t, corpusPath, `schema: xmustard.eval/v1
 name: tamper
-tasks:
+`+testDataset+`tasks:
   - id: tamper
     class: bugfix
     repo: {fixture: fixtures/app}
@@ -462,7 +462,7 @@ func survivorCorpus(t *testing.T, lingerMS int, logDir string, runIDs []string) 
 	path := filepath.Join(dir, "corpus.yaml")
 	mustWrite(t, path, `schema: xmustard.eval/v1
 name: survivor
-tasks:
+`+testDataset+`tasks:
   - id: survive
     class: bugfix
     repo: {fixture: fixtures/app}

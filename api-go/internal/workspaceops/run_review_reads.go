@@ -112,7 +112,7 @@ func ReadRunLog(dataDir string, workspaceID string, runID string, offset int64) 
 	if offset < 0 {
 		offset = 0
 	}
-	eof := run.Status == "completed" || run.Status == "failed" || run.Status == "cancelled"
+	eof := run.Status == runStatusCompleted || run.Status == "failed" || run.Status == "cancelled"
 	if strings.TrimSpace(run.LogPath) == "" {
 		return &RunLogChunk{Offset: offset, Content: "", EOF: eof}, nil
 	}
@@ -348,7 +348,7 @@ func SuggestFixDraft(dataDir string, workspaceID string, issueID string, runID s
 		changedFiles = append([]string{}, worktree.DirtyPaths[:min(len(worktree.DirtyPaths), 8)]...)
 	}
 	suggestedIssueStatus := "in_progress"
-	if run.Status == "completed" {
+	if run.Status == runStatusCompleted {
 		suggestedIssueStatus = "verification"
 	}
 	return &FixDraftSuggestion{
@@ -372,7 +372,7 @@ func ReviewRun(dataDir string, workspaceID string, runID string, request RunRevi
 	if run.IssueID == "workspace-query" {
 		return nil, fmt.Errorf("workspace query runs cannot be reviewed as issue work")
 	}
-	if run.Status != "completed" {
+	if run.Status != runStatusCompleted {
 		return nil, fmt.Errorf("only completed issue runs can be reviewed")
 	}
 
@@ -423,6 +423,13 @@ func AcceptRunReview(dataDir string, workspaceID string, runID string, request R
 	}
 	if run.IssueID == "workspace-query" {
 		return nil, fmt.Errorf("workspace query runs cannot be accepted as fixes")
+	}
+	// Only a finished run has a result to accept. A queued, planning or running run
+	// has produced nothing durable yet, and a failed or cancelled one is not a fix; a
+	// record accepted out of one would enter the fix history and the issue status
+	// before the work exists (the same rule ReviewRun applies).
+	if run.Status != "completed" {
+		return nil, fmt.Errorf("only completed issue runs can be accepted as fixes")
 	}
 	existingFixes, err := loadFixRecords(dataDir, workspaceID, "")
 	if err != nil {
@@ -617,7 +624,7 @@ func syncReviewReadySnapshot(dataDir string, workspaceID string) error {
 	}
 	pendingByIssue := map[string][]string{}
 	for _, run := range runs {
-		if run.IssueID == "workspace-query" || run.Status != "completed" {
+		if run.IssueID == "workspace-query" || run.Status != runStatusCompleted {
 			continue
 		}
 		if _, exists := fixedRunIDs[run.RunID]; exists {

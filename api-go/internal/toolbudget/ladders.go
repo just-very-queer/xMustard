@@ -179,7 +179,61 @@ var searchLadders = []*Ladder{
 		},
 		More: "next_cursor continues; a narrower path_glob or a smaller max_bytes scans less",
 	},
+	historyLadder(),
+	taskLadder(),
 	fallback,
+}
+
+// historyLadder reduces a search mode=commits|diff page (WS-52): each commit keeps its
+// sha and subject first, then its file list and patch lines go, then the page keeps fewer
+// commits, then the count. A CLIPPED page is a signal, not a list, so it survives every
+// rung as `truncated`.
+func historyLadder() *Ladder {
+	return &Ladder{
+		Shape:   "commits|diff (commits)",
+		Match:   "commits",
+		Lists:   []List{{Member: "commits", GroupBy: "mode"}},
+		Signals: []string{"truncated", "degradations"},
+		Rungs: []Rung{
+			{Name: "no_diff", List: "commits", Drop: []string{"diff"},
+				Doc: "each commit keeps its files; the patch lines go (mode=diff)"},
+			signalCounts,
+			signalFlags,
+			{Name: "brief", List: "commits", Drop: []string{"paths"},
+				Doc: "commits lose their file list; sha, subject, author and date stay"},
+			{Name: "trimmed", Op: opFit, List: "commits",
+				Doc: "fewer commits, newest first; a smaller limit asks for fewer"},
+			{Name: "counts", Op: opCount, List: "commits", Doc: "commits become commits_by_mode"},
+			{Name: "total", Op: opTotal, List: "commits", Doc: "only total remains"},
+		},
+		More: "a smaller limit or a narrower path_glob asks for fewer commits; max_chars up to 65536",
+	}
+}
+
+// taskLadder reduces a task-shaped page (WS-52): each range keeps its path, lines and
+// why first, then its attached memories and lanes go, then the page keeps fewer ranges,
+// then the count. `decomposition` is a signal, so the task's own words survive every
+// rung as counts.
+func taskLadder() *Ladder {
+	return &Ladder{
+		Shape:   "task (ranges)",
+		Match:   "ranges",
+		Lists:   []List{{Member: "ranges", GroupBy: "kind"}},
+		Signals: []string{"decomposition", "degradations"},
+		Rungs: []Rung{
+			{Name: "no_memories", List: "ranges", Drop: []string{"memories"},
+				Doc: "each range keeps its why; the attached memories (and their invalidating commits) go"},
+			signalCounts,
+			signalFlags,
+			{Name: "brief", List: "ranges", Drop: []string{"lanes"},
+				Doc: "ranges lose their lane list; the why still names it"},
+			{Name: "trimmed", Op: opFit, List: "ranges",
+				Doc: "fewer ranges, identifier lane first; a smaller limit asks for fewer"},
+			{Name: "counts", Op: opCount, List: "ranges", Doc: "ranges become ranges_by_kind"},
+			{Name: "total", Op: opTotal, List: "ranges", Doc: "only total and omitted remain"},
+		},
+		More: "a smaller limit asks for fewer ranges; max_chars up to 65536",
+	}
 }
 
 var explainLadders = []*Ladder{
@@ -239,6 +293,35 @@ var explainLadders = []*Ladder{
 }
 
 var impactLadders = []*Ladder{
+	{
+		// impact op=rename|delete (WS-59f, PAR-IMP-09): a read-only refactor plan. A
+		// rename's edits and a delete's blocking refs are the same paged shape over a
+		// different member; the list is detected by whichever member the plan carries,
+		// and the ladder keeps the safety label and the provenance envelope while it
+		// reduces rows. Like the occurrences it is not a Paged list: impact's own
+		// limit/cursor page it, so the budget layer must not claim to continue it.
+		Shape: "plan (op)", Match: "safety",
+		Lists:   []List{{Member: "edits", GroupBy: "path"}, {Member: "blocking_refs", GroupBy: "path"}},
+		Signals: append([]string{"epistemic"}, envelope...),
+		Keep:    envelopeKeep,
+		Rungs: []Rung{
+			signalCounts,
+			signalFlags,
+			{Name: "edits_no_snippets", List: "edits", Drop: []string{"snippet"},
+				Doc: "rename edits lose their snippet; line says where to read"},
+			{Name: "blocking_no_snippets", List: "blocking_refs", Drop: []string{"snippet"},
+				Doc: "blocking refs lose their snippet; line says where to read"},
+			{Name: "edits_trimmed", Op: opFit, List: "edits",
+				Doc: "fewer rename edits, in index order; next_cursor continues at the first edit not returned"},
+			{Name: "blocking_trimmed", Op: opFit, List: "blocking_refs",
+				Doc: "fewer blocking refs; next_cursor continues at the first ref not returned"},
+			{Name: "edits_counts", Op: opCount, List: "edits", Doc: "rename edits become edits_by_path"},
+			{Name: "blocking_counts", Op: opCount, List: "blocking_refs", Doc: "blocking refs become blocking_refs_by_path"},
+			{Name: "edits_total", Op: opTotal, List: "edits", Doc: "only total remains"},
+			{Name: "blocking_total", Op: opTotal, List: "blocking_refs", Doc: "only total remains"},
+		},
+		More: "next_cursor continues the list; a smaller max_chars keeps fewer rows, each in full; max_chars up to 65536",
+	},
 	{
 		// impact op= (WS-59d, PAR-IMP-03): the symbol-level occurrences. Staged as the
 		// requirement names it: snippets go, then the lines, then fewer rows, then

@@ -332,9 +332,13 @@ func snapshotAcrossPrincipals(s *SessionSnapshot) *SessionSnapshot {
 
 // pendingForPrincipal keeps the pending entries a principal may see in its own handoff.
 // awaitingVerifier then narrows that to what still needs a distinct verifier, so the
-// scope filter runs on the list rather than on the ids that survive it.
+// scope filter runs on the list rather than on the ids that survive it. It copies: the
+// caller passes the ranking slice straight into continuity and handoff under another
+// key, and filtering in place (out := pending[:0]) overwrote the caller's input, so
+// continuity could read one principal's visible entries where the ranking listed
+// another's.
 func pendingForPrincipal(pending []govstore.RankEntry, principal string, req ScopeRequest) []govstore.RankEntry {
-	out := pending[:0]
+	out := make([]govstore.RankEntry, 0, len(pending))
 	for _, e := range pending {
 		if ScopesVisible(e.Scope, e.ScopeKey, e.Author, principal, req) {
 			out = append(out, e)

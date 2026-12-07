@@ -5,11 +5,14 @@ import "xmustard/api-go/internal/workspaceops"
 // maxSearchLimit bounds the hits one search returns.
 const maxSearchLimit = 50
 
+// maxRevArg bounds a revision argument (gitdiff.MaxRefLen).
+const maxRevArg = 256
+
 // searchQueryArgs are the search arguments that travel as query parameters under
 // their own names.
 var searchQueryArgs = []string{"q", "mode", "lang", "seed", "limit", "cursor", "path_glob",
 	"kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes",
-	"timeout_ms"}
+	"timeout_ms", "rev", "pickaxe", "author", "since", "until"}
 
 var searchTool = &Tool{
 	Name: "search",
@@ -26,11 +29,13 @@ var searchTool = &Tool{
 	// "exact/regex (spans)", "symbol: name path", "snippets"), which the `mode` enum's own
 	// values and `xmustard://docs/tools` already carry; `Doc` is not rendered in
 	// tools/list, so moving text there costs nothing there.
-	Description: "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
+	Description: "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
 	Args: []Arg{
 		workspaceArg,
 		{Name: "q", Type: typeString, Required: true, Desc: "the query"},
-		{Name: "mode", Type: typeString, Enum: []string{"hybrid", "text", "exact", "regex", "pattern", "symbol", "intent"}, Desc: "see DocsURI"},
+		// The history modes (commits, diff) and task decomposition (WS-52) are part of
+		// the closed set, so the lean enum names them; their arguments are Advanced.
+		{Name: "mode", Type: typeString, Enum: []string{"hybrid", "text", "exact", "regex", "pattern", "symbol", "intent", "commits", "diff", "task"}, Desc: "see DocsURI"},
 		{Name: "lang", Type: typeString, MaxLen: 256, Desc: "pattern: ast-grep hint; else a filter"},
 		{Name: "seed", Type: typeString, Desc: "proximity seed"},
 		{Name: "limit", Type: typeInteger, Min: 1, Max: maxSearchLimit, Desc: "max hits"},
@@ -49,8 +54,16 @@ var searchTool = &Tool{
 		{Name: "max_lines", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanMaxLines, Desc: "exact/regex: spans to report"},
 		{Name: "max_bytes", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanMaxBytes, Desc: "exact/regex: bytes to scan"},
 		{Name: "timeout_ms", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanTimeoutMS, Desc: "exact/regex: time budget"},
+		// History search (WS-52): mode=commits|diff answers one bounded git log, and
+		// rev= reads a committed tree. Both are Advanced (documented at DocsURI), so the
+		// lean schema's byte cap does not move.
+		{Name: "pickaxe", Type: typeString, Enum: []string{"message", "string", "regex"}},
+		{Name: "author", Type: typeString, MaxLen: workspaceops.HistoryMaxAuthorLen},
+		{Name: "since", Type: typeString, MaxLen: workspaceops.HistoryMaxDateLen},
+		{Name: "until", Type: typeString, MaxLen: workspaceops.HistoryMaxDateLen},
+		{Name: "rev", Type: typeString, MaxLen: maxRevArg},
 	}, budgetArgs("search")...),
-	Doc: modesDoc + "\n" + symbolSearchDoc + "\n" + scanSearchDoc + "\n" + budgetSpec("search").Markdown(),
+	Doc: modesDoc + "\n" + symbolSearchDoc + "\n" + scanSearchDoc + "\n" + historySearchDoc + "\n" + taskSearchDoc + "\n" + budgetSpec("search").Markdown(),
 	// Claude Code drops a tool argument named exactly "query" (see recall).
 	Aliases:     map[string]string{"query": "q"},
 	Annotations: Annotations{Title: "Search code", ReadOnly: true},
@@ -102,15 +115,49 @@ const scanSearchDoc = "### mode=exact|regex\n\n`q` is matched against the workin
 	"span is still the whole file's own, and `degradations` names that file and the byte from which its " +
 	"occurrences are not listed."
 
+// historySearchDoc documents search mode=commits|diff (WS-52, PAR-RET-08).
+const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over the workspace: `commits` lists commits whose message " +
+	"matches (`pickaxe=message`, the default, or `pickaxe` omitted: `--grep`) or whose change matches (`pickaxe=string` for `-S`, " +
+	"`regex` for `-G`); `diff` lists commits' patches. `path_glob` (comma-separated paths) scopes the log, `author`, `since`, `until` and " +
+	"`rev` narrow it, and `limit` is the most commits (at most 50; more is a 400, not a clamp). Each commit carries its `sha`, `subject`, `author` and `date`, " +
+	"its `paths`, and for `diff` up to 400 patch lines. A commit's files or patch is a second bounded Git child, and the page is capped " +
+	"at 4 MiB in total (records, paths and patches together): a page that reaches the cap sets `truncated`, names `cut=bytes` and says " +
+	"which commits carry no patch. A secret path (`.env`, a key file, `.netrc`) is never returned: its patch is withheld and named in " +
+	"`degradations`, its path is never listed, and a `path_glob` naming one is a 400. A `-S`/`-G` pickaxe always excludes every secret " +
+	"path (the templates `.env.example`, `.env.sample` and `.env.template` stay readable), whether or not a `path_glob` was sent, and " +
+	"the page says so in `degradations`: the pickaxe answers whether a string or regex occurs in a changed line, so without the " +
+	"exclusion its commit-or-not answer would read a secret file's content one character at a time. A path filter carrying Git " +
+	"pathspec magic (`:(top)`, `:/`, `:(glob)`, `:(icase)`, `:(exclude)`, `:!`) is a 400: magic decouples a path from the " +
+	"repository root the filter was checked against, and a caller's own `:(exclude)` is applied after every include and can narrow " +
+	"the secret exclusions' reach. A `mode=diff` patch line is masked for credential-shaped words (a `ghp_` or `AKIA` committed into " +
+	"an ordinary file) as the hybrid lane's snippets are, and the page names the count in `degradations`. A merge commit shows its first " +
+	"parent's diff. The children run under the hardened diff policy (no hooks, no fsmonitor, no repository configuration, `GIT_*` and " +
+	"`XMUSTARD_*` scrubbed), each one admitted through the helper-child limit and run in its own process group. A stale memory attaches " +
+	"the commits that touched its own paths the same way.\n"
+
+// taskSearchDoc documents search mode=task (WS-52, PAR-RET-07).
+const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes deterministically (no model) into `identifiers` " +
+	"(declaration-shaped names), `paths` (path-shaped tokens a file answers) and `concepts` (the rest, stop words dropped), " +
+	"under `decomposition`. At most `limit` (default 5, at most 10; more is a 400, not a clamp) `ranges` answer, each with `kind` (symbol or file), " +
+	"`path`, `lines`, and a `why` naming its lane (`identifier`, `path`, `concept`) and the matched words, plus the served " +
+	"`memories` that name its path. `kind` is `symbol` or `file`; a memory rides beside the range it is anchored to, not as a range of its own. " +
+	"`path_glob` scopes every lane (PAR-RET-07's directory scoping). An identifier's own symbol " +
+	"outranks a concept's rank, so a task naming three functions yields three ranges even when a common word ranks higher. " +
+	"mode=task takes no `rev=`: the index describes the working tree.\n"
+
 // modesDoc carries what search's lean schema no longer has room for (WS-59c): the
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean
 // tools/list has zero byte headroom, and `Doc` is printed at xmustard://docs/tools instead,
 // which is where §5.1 rule 9 says an Advanced argument's documentation lives.
-const modesDoc = "### modes\n\n`hybrid` (default) fuses six lanes. `text` is the body lane alone: a chunk's own text, " +
+const modesDoc = "### modes\n\n`hybrid` (default) fuses seven lanes. `text` is the body lane alone: a chunk's own text, " +
 	"not its path or its declared names. `exact` and `regex` do not rank at all — they match " +
 	"`q` against the working tree's bytes and report one `spans` entry per occurrence " +
 	"(`path`, `line`, `column`, `byte`, `len`); two occurrences on one line are two spans. " +
-	"`pattern` is an ast-grep structural query and `symbol` is a name path. `intent` requests the opt-in intent lane; this fixture-only build reports `semantic_unavailable`.\n\n" +
+	"`pattern` is an ast-grep structural query and `symbol` is a name path. `intent` requests the opt-in intent lane; unless an operator enabled it, acknowledged the egress notice and recorded a fixture, it answers the deterministic hits with `semantic_unavailable`.\n\n" +
+	"The hybrid's rerank lane adds `identifier match`: a declaration naming the query's words ranks ahead of a " +
+	"body that merely mentions them (WS-18's reranker, `rust-core/src/index/rerank.rs`). It is the default lane " +
+	"and has no mode of its own; the lean description's byte cap omits the phrase, and this paragraph is where it " +
+	"stays documented.\n\n" +
 	"`lang` is ast-grep's own language under `mode=pattern` and a file-language filter under " +
 	"`hybrid`, `text`, `exact` and `regex`; it is not a filter under `mode=symbol`. Trigram " +
 	"tolerance in `hybrid` is typo tolerance, not meaning: it matches spellings, not intent."

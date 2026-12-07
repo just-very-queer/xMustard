@@ -41,6 +41,17 @@ var RelationTypes = []string{"CALLS", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES"
 // the blast form and never selects a form of its own.
 var OccurrenceOps = []string{"refs", "definition", "implementations"}
 
+// PlanOps are the operations impact op= names on a symbol that answer a read-only
+// refactor plan instead of an occurrence list (WS-59f, PAR-IMP-09): a rename's planned
+// edits or a delete's blocking references. xMustard never applies an edit. Like the
+// occurrence operations they refine the blast form and never select a form of their own.
+var PlanOps = []string{"rename", "delete"}
+
+// ImpactOps is every value impact op= accepts: the occurrence reads (WS-59d) followed by
+// the plan reads (WS-59f). It is the enum the tool advertises and the API validates
+// against, so the two can never disagree about which operations exist.
+var ImpactOps = append(append([]string{}, OccurrenceOps...), PlanOps...)
+
 // ChangeScopes are the scope names (gitdiff's vocabulary; workspace is all).
 var ChangeScopes = func() []string {
 	names := make([]string, len(gitdiff.Scopes))
@@ -98,6 +109,22 @@ func unitInterval(v string) error {
 
 func boolean(v string) error { return oneOf("true", "false")(v) }
 
+// planName bounds a proposed name (WS-59f): a caller names an identifier, so a blank
+// name, a newline or a value past the length cap is refused rather than written into a
+// plan. A NUL byte would also corrupt a path or a file a caller later edits with it.
+func planName(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return fmt.Errorf("must name something to rename to")
+	}
+	if len(v) > 256 {
+		return fmt.Errorf("must be at most 256 bytes")
+	}
+	if strings.ContainsAny(v, "\n\r\x00") {
+		return fmt.Errorf("must be a single name, without a line break or NUL")
+	}
+	return nil
+}
+
 // notBlank refuses a blank value; a cursor's own shape is checked by the codec that
 // signs it, which names the cursor rather than this argument.
 func notBlank(v string) error {
@@ -152,8 +179,13 @@ var (
 	// the occurrence list it returns. Neither reaches the tier walk, and both come
 	// first so the core reads them before the walk's own arguments.
 	occurrenceParams = []impactParam{
-		{"op", "op", oneOf(OccurrenceOps...)},
+		{"op", "op", oneOf(ImpactOps...)},
 		{"cursor", "cursor", notBlank},
+		// new_name is rename's own argument (WS-59f): a proposed name the plan writes,
+		// never sent to the core as a flag (the plan read is this process's), so it is
+		// validated here and carried beside op=. It is not a plan target: it shapes an
+		// edit, not a form.
+		{"new_name", "new-name", planName},
 	}
 	impactParams = map[ImpactForm][]impactParam{
 		ImpactBlast: concat(occurrenceParams, walkParams, pageParams, []impactParam{
@@ -326,8 +358,18 @@ func ImpactFlags(form ImpactForm, params map[string]string) ([]string, error) {
 // occurrences), and each is signed with its own key over its own ranking, so a cursor and
 // an offset on one request name two different lists and one of them would be ignored. A
 // refused pair is never silently resolved (§5.1 rule 7).
+//
+// It also keeps new_name on the operation that reads it (WS-59f): only op=rename writes
+// a new name, so a new_name beside any other operation, or beside no operation, is
+// refused rather than carried into a result that has no `new` member to hold it.
 func checkOccurrenceArgs(form ImpactForm, params map[string]string) error {
-	if form != ImpactBlast || params["cursor"] == "" || params["offset"] == "" {
+	if form != ImpactBlast {
+		return nil
+	}
+	if newName := params["new_name"]; newName != "" && params["op"] != "rename" {
+		return fmt.Errorf("new_name applies only to op=rename, not op=%q: %w", params["op"], ErrInvalidInput)
+	}
+	if params["cursor"] == "" || params["offset"] == "" {
 		return nil
 	}
 	return fmt.Errorf("cursor and offset page different lists; pass one: %w", ErrInvalidInput)

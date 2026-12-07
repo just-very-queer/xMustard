@@ -90,9 +90,12 @@ async function setUpDiagnostics(fixture: PgFixture): Promise<void> {
 	assert.equal(set.status, 200, set.text);
 	const boot = await api.json("POST", "/api/postgres/bootstrap", { dsn: fixture.dsn, schema_name: "xmustard" });
 	assert.equal(boot.status, 200, boot.text);
-	const input = join(T, "diagnostics-lsp.json");
+	// The HTTP run route confines input_path to the workspace root, so the fixture
+	// lives inside the checkout (under .git, where it never enters the working tree
+	// git status reads) and is named by a workspace-relative path.
+	const inputRel = ".git/xm-e2e-diagnostics.json";
 	writeFileSync(
-		input,
+		join(repo, inputRel),
 		JSON.stringify({
 			uri: `file://${join(repo, "pkg", "handler_0007.go")}`,
 			diagnostics: [
@@ -100,7 +103,7 @@ async function setUpDiagnostics(fixture: PgFixture): Promise<void> {
 			],
 		}),
 	);
-	const run = await api.json("POST", `/api/workspaces/${ws}/diagnostics/run`, { input_path: input, source_kind: "lsp", source_name: "gopls-e2e-fixture" });
+	const run = await api.json("POST", `/api/workspaces/${ws}/diagnostics/run`, { input_path: inputRel, source_kind: "lsp", source_name: "gopls-e2e-fixture" });
 	assert.equal(run.status, 200, run.text.slice(0, 500));
 	record("postgres_fixture", { status: "native", port: fixture.port, bootstrap: boot.status, diagnostics_run: run.status });
 }

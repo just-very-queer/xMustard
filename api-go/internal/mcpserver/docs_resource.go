@@ -58,6 +58,7 @@ func renderToolsDoc(tools []*Tool) string {
 			b.WriteString("\n" + strings.TrimSuffix(t.Doc, "\n") + "\n")
 		}
 	}
+	b.WriteString("\n## The freshness envelope\n\n" + freshnessDoc + "\n")
 	b.WriteString("\n## Human approvers\n\nA remember or verify call made with a human approver's token (kind human, " +
 		"human-approver role) is held until the human confirms it. When the client declared the elicitation capability " +
 		"(protocol 2025-06-18) the server shows the write with elicitation/create (its op or outcome, ids, revision and " +
@@ -108,7 +109,7 @@ const MemoryIndexURI = "xmustard://memory/index"
 func docsList() []map[string]any {
 	return []map[string]any{{
 		"uri": DocsURI, "name": "xMustard tool arguments not in tools/list", "mimeType": "text/markdown",
-		"description": "Arguments tools/call accepts beyond the listed schema, the output-budget contracts of ground, search, explain and impact, search mode=symbol, explain's outline and symbol context, and hidden aliases.",
+		"description": "Arguments tools/call accepts beyond the listed schema, the output-budget contracts of ground, search, explain and impact, the freshness envelope's versioned status vocabulary, search mode=symbol, the history and task modes, explain's outline and symbol context, and hidden aliases.",
 	}, {
 		"uri": MemoryCoreURI, "name": "xMustard standing memory", "mimeType": "application/json",
 		"description": "The standing-memory projection of the session's workspace: the human-approved core tier, each entry " +
@@ -198,3 +199,19 @@ func (s *Session) readResource(ctx context.Context, params json.RawMessage) (any
 	return nil, &RPCError{Code: CodeResourceNotFound, Message: "resource not found: " + p.URI,
 		Data: map[string]any{"uri": p.URI, "reason": "unknown_scheme"}}
 }
+
+// freshnessDoc is the docs resource's paragraph on the freshness envelope that search,
+// explain, impact and ground carry (PAR-FRESH-05). The status vocabulary is versioned
+// (WS-N2, OQ-N2): `status` keeps the four words it has always had, and `status_v2` adds
+// the rollback case, so a client that writes out every `status` value sees no new one.
+const freshnessDoc = "search, explain, impact and ground attach `freshness` to a graph answer: " +
+	"`source` (`resident_index`, `index` or `legacy_graph`), `indexed_commit`, `head`, the commits between " +
+	"them, `dirty_paths_touching_result`, `index_version`, `identity_age_ms`, `watcher_state` (`ok`, " +
+	"`overflow`, `degraded` or `absent`) and, for an index answer, `refresh` (the last run's " +
+	"`reparsed`/`reresolved`/`escalated` counters). `status` and `status_v2` name the commit relation. " +
+	"`status` is the original vocabulary — `current` (HEAD is the indexed commit), `behind` (`behind_by` " +
+	"commits back), `diverged` and `unknown` — and never takes a fifth value. `status_v2` repeats those four and " +
+	"adds `regressed`: the indexed commit is ahead of HEAD and HEAD is one of its ancestors, i.e. the branch " +
+	"moved back past the index (a reset or a rollback). A `regressed` answer still reads `diverged` in the legacy " +
+	"`status` field, so read `status_v2` to tell a rollback from another line of history. Both labels on the " +
+	"same result always agree about `current`, `behind` and `unknown`."

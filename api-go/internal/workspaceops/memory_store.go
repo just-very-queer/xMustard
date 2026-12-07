@@ -50,6 +50,11 @@ var memoryStores = struct {
 	faults map[string]error
 }{open: map[string]*memoryStoreHandle{}, faults: map[string]error{}}
 
+// memoryStoreOptions lets a test observe the store it opens (the statement counter a
+// bounded-query test asserts on). Production leaves it nil, so the store opens with its
+// defaults; a test that sets it must restore nil when it is done.
+var memoryStoreOptions func(path string) govstore.Options
+
 // acquireMemoryStore returns the data dir's store and the function that hands it back.
 func acquireMemoryStore(ctx context.Context, dataDir string) (*govstore.SQLStore, func(), error) {
 	return acquireGovStore(ctx, dataDir, false)
@@ -70,7 +75,12 @@ func acquireGovStore(ctx context.Context, dataDir string, check bool) (*govstore
 	}
 	h := memoryStores.open[path]
 	if h == nil {
-		s, err := govstore.Open(ctx, path, govstore.Options{QuickCheckOnOpen: check})
+		opts := govstore.Options{QuickCheckOnOpen: check}
+		if memoryStoreOptions != nil {
+			opts = memoryStoreOptions(path)
+			opts.QuickCheckOnOpen = check
+		}
+		s, err := govstore.Open(ctx, path, opts)
 		if err != nil {
 			return nil, nil, noteStoreFault(path, fmt.Errorf("open memory store: %w", err))
 		}

@@ -62,6 +62,22 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+/// `git` with its trimmed stdout, for a command whose answer the test reads (a commit).
+fn git_out(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -540,6 +556,63 @@ fn queries_spawn_no_git_until_head_moves() {
     let before = indexcache::git_spawns();
     reader::open(&root).unwrap();
     assert_eq!(indexcache::git_spawns(), before);
+}
+
+// WS-N2: the commit relation is bound to the indexed commit and to the watcher's Git
+// state epoch. While the relation is younger than the TTL a read reuses it; past the TTL
+// it is reused only while no Git state event moved the epoch. A reset back to an ancestor
+// is such an event, so the first read past the TTL relates again (one Git spawn) and
+// reports the index ahead of the branch: `regressed` in the versioned vocabulary,
+// `diverged` in the legacy field.
+#[test]
+fn a_git_state_change_invalidates_the_cached_relation() {
+    let _g = serial();
+    let r = repo(&ts_files(3));
+    index::build(r.path(), &cfg()).unwrap();
+    let base = git_out(r.path(), &["rev-parse", "HEAD"]);
+    write(r.path(), "pkg/m003.ts", "export const later = 3;\n");
+    git(r.path(), &["add", "-A"]);
+    git(r.path(), &["commit", "-qm", "later"]);
+    index::update(r.path(), &cfg(), None).unwrap();
+    let _u = Unwatch(r.path());
+    watched(r.path());
+    let root = canon(r.path());
+    let indexed = reader::open(&root).unwrap();
+    assert_eq!(indexed.relation.status, index::envelope::Status::Current);
+    let indexed_commit = indexed.relation.indexed_commit.clone();
+    assert_ne!(indexed_commit, base, "the index is at the later commit");
+
+    // the branch moves back below the indexed commit: a Git state change. Drain what the
+    // commit above queued, so the notification waited for is this reset's.
+    drain_notes();
+    git(r.path(), &["reset", "-q", "--hard", &base]);
+    wait_due(r.path(), Duration::from_secs(5));
+    // past the TTL the relation would be reused without Git only while the epoch stood
+    std::thread::sleep(index::envelope::TTL + Duration::from_millis(200));
+    let before = indexcache::git_spawns();
+    let o = reader::open(&root).unwrap();
+    assert!(
+        indexcache::git_spawns() > before,
+        "the reset did not invalidate the cached relation"
+    );
+    assert_eq!(o.relation.head, base);
+    assert_eq!(
+        o.relation.status,
+        index::envelope::Status::Regressed,
+        "a reset is not a divergence"
+    );
+    let f = serde_json::to_value(o.freshness(std::iter::empty())).unwrap();
+    assert_eq!(f["status_v2"], "regressed", "{f}");
+    assert_eq!(
+        f["status"], "diverged",
+        "the legacy field is unchanged: {f}"
+    );
+
+    // the refresh brings the index back to HEAD: the relation is Current again
+    let (_, _) = refresh(r.path(), false);
+    let o = reader::open(&root).unwrap();
+    assert_eq!(o.relation.indexed_commit, base);
+    assert_eq!(o.relation.status, index::envelope::Status::Current);
 }
 
 // ground on an unchanged tree hashes no file: the identity's stat cache vouches for

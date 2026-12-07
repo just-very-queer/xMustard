@@ -28,10 +28,23 @@ func syntheticRecords() []RunRecord {
 				Churn:        &DiffChurn{Insertions: i, Deletions: 1},
 				Localization: &Localization{Gold: 1, Hits: map[bool]int{true: 1}[solved], Recall: map[bool]float64{true: 1}[solved]},
 			}
+			// WS-N30 gold: every run is scored on the engine lane at span granularity;
+			// the memory arm also has the memory lane. Task t11 is the reference-mode row.
+			mode := GoldOwn
+			if i == 11 {
+				mode = GoldReference
+			}
+			r.Gold = &GoldResult{Mode: mode, Granularity: GranularitySpan, Lane: LaneEngine, Items: 2,
+				Covered: map[bool]int{true: 2, false: 1}[solved], Coverage: map[bool]float64{true: 1, false: 0.5}[solved],
+				Ranks: []int{0, 1}, RankedGold: 2}
 			if arm == ArmXmustardMemory {
 				zero := 0
 				r.Memory = &MemoryMetrics{Seeded: map[string]int{LabelCurrent: 1}, Served: map[string]int{LabelCurrent: 1},
-					CurrentFactRecall: ratio(1, 1), PromotionErrors: &zero, HarmfulServed: i == 11}
+					CurrentFactRecall: ratio(1, 1), PromotionErrors: &zero, HarmfulServed: i == 11,
+					DistinctServed: 1, ServedMoreThanOnce: 0, DeliveryRedundancy: ratio(0, 1)}
+				r.MemoryGold = &GoldResult{Mode: mode, Granularity: GranularityMemory, Lane: LaneMemory, Items: 1,
+					Covered: map[bool]int{true: 1, false: 0}[solved], Coverage: map[bool]float64{true: 1, false: 0}[solved],
+					Ranks: []int{0}, RankedGold: 1}
 			}
 			recs = append(recs, r)
 		}
@@ -41,10 +54,24 @@ func syntheticRecords() []RunRecord {
 }
 
 func syntheticManifest() *Manifest {
-	return &Manifest{Schema: manifestSchema, CorpusName: "c", CorpusSHA256: "abc", Containment: ContainSandbox, ClientVersion: "1.0",
+	return &Manifest{Schema: manifestSchema, CorpusName: "c", CorpusSHA256: "abc", CorpusSchema: CorpusSchemaV2, Containment: ContainSandbox, ClientVersion: "1.0",
+		BenchmarkCodeVersion: "test-abc", StartedAt: "2026-12-01T00:00:00Z",
+		Dataset: DatasetProvenance{Name: "c", Version: "v1", Commit: "1111111111111111111111111111111111111111", Freshness: FreshnessCurrent,
+			FreshnessBasis: "unit fixture", Decontamination: &DecontaminationWindow{WindowStart: "2026-01-01", Check: ContaminationPassed}},
 		Config: RunConfig{Driver: "claude", Model: "m", Seed: 7, Repeats: 1, ReferenceArm: ArmBaseline,
 			Arms: []string{ArmBaseline, ArmXmustardMCP, ArmXmustardMCPHooks, ArmXmustardMemory}, Stack: StackConfig{Kind: StackReal},
 			Thresholds: ThresholdConfig{MaxP: 0.05, BootstrapIters: 2000, Alpha: 0.05}}}
+}
+
+// legacySyntheticManifest is a manifest written before the WS-N31 dataset block: it has
+// no dataset and no code version, so its result is readable as unversioned/unknown.
+func legacySyntheticManifest() *Manifest {
+	m := syntheticManifest()
+	m.Dataset = DatasetProvenance{}
+	m.BenchmarkCodeVersion = ""
+	m.StartedAt = ""
+	m.LegacyManifest = true
+	return m
 }
 
 func TestReportDeterministic(t *testing.T) {
@@ -409,4 +436,110 @@ func sumRSS(ps []psProc) int64 {
 		n += p.rssKiB
 	}
 	return n
+}
+
+// TestGoldHeadlinesAreSeparatePerLaneAndMode: the engine and memory lanes, and own and
+// reference gold, get their own headline lines; nothing sums them into one score.
+func TestGoldHeadlinesAreSeparatePerLaneAndMode(t *testing.T) {
+	rep := buildReport(syntheticManifest(), syntheticRecords())
+	// engine lane: 12 tasks x 3 arms, own gold except t11 (reference)
+	// memory lane: 12 tasks x 1 memory arm (separate MemoryGold on each record)
+	var engineOwn, engineRef, memoryOwn int
+	for _, h := range rep.GoldHeadlines {
+		if h.Mode == GoldReference {
+			engineRef++
+		}
+		switch h.Lane {
+		case LaneEngine:
+			engineOwn++
+		case LaneMemory:
+			memoryOwn++
+		}
+	}
+	if engineOwn == 0 || memoryOwn == 0 || engineRef == 0 {
+		t.Fatalf("lanes/modes: engine %d memory %d reference %d", engineOwn, memoryOwn, engineRef)
+	}
+	// t11 is the reference-mode row: one headline per lane per arm, each scoring the one
+	// run of t11 there; all three arms score it on the engine lane and the memory arm
+	// also carries the memory lane, so four reference rows of one run each.
+	refRuns := 0
+	for _, h := range rep.GoldHeadlines {
+		if h.Mode == GoldReference {
+			if h.Runs != 1 {
+				t.Fatalf("reference headline %+v, want one run per lane and arm", h)
+			}
+			refRuns += h.Runs
+		}
+	}
+	if refRuns != 4 {
+		t.Fatalf("reference mode runs %d, want 4 (3 engine arms + 1 memory)", refRuns)
+	}
+	// the memory lane only ever appears with its own granularity
+	for _, h := range rep.GoldHeadlines {
+		if h.Lane == LaneMemory && h.Granularity != GranularityMemory {
+			t.Fatalf("memory headline at %q: %+v", h.Granularity, h)
+		}
+		if h.Lane == LaneEngine && h.Granularity == GranularityMemory {
+			t.Fatalf("engine headline at the memory granularity: %+v", h)
+		}
+	}
+	if rep.Schema != "xmustard.eval.report/v2" || rep.CorpusSchema != CorpusSchemaV2 || rep.MethodLabel == "" {
+		t.Fatalf("schema/method: %q %q %q", rep.Schema, rep.CorpusSchema, rep.MethodLabel)
+	}
+	// The two lanes' AUC-Coverage are on different x axes and stay in different fields
+	// and columns: the engine lane reports auc_coverage, the memory lane
+	// auc_coverage_per_tool_result, and never both on one headline.
+	for _, h := range rep.GoldHeadlines {
+		switch h.Lane {
+		case LaneEngine:
+			if h.AUCPerToolResult != nil {
+				t.Fatalf("engine headline carries the memory lane's AUC: %+v", h)
+			}
+		case LaneMemory:
+			if h.AUCCoverage != nil {
+				t.Fatalf("memory headline carries the engine lane's AUC: %+v", h)
+			}
+		}
+	}
+	md := renderMarkdown(rep)
+	if !strings.Contains(md, "| AUC-Coverage | AUC-Coverage/tool result |") {
+		t.Fatal("markdown does not keep the two AUC-Coverage columns apart")
+	}
+	if !strings.Contains(renderMarkdown(rep), "## Retrieval lane (WS-N30)") {
+		t.Fatal("markdown has no retrieval-lane table")
+	}
+}
+
+// TestGoldWarningsCountOneLeakPerLane: a redaction leak is charged to one lane, so the
+// warnings and the headline sums count it once rather than once per lane.
+func TestGoldWarningsCountOneLeakPerLane(t *testing.T) {
+	leak := 2
+	rep := buildReport(syntheticManifest(), []RunRecord{{
+		Schema: RunSchema, TaskID: "t0", TaskClass: "bugfix", Arm: ArmXmustardMemory, Status: StatusCompleted,
+		Gold:       &GoldResult{Mode: GoldOwn, Granularity: GranularitySpan, Lane: LaneEngine, Items: 1, Covered: 0, RedactionLeaks: 0, ReducedResults: 3},
+		MemoryGold: &GoldResult{Mode: GoldOwn, Granularity: GranularityMemory, Lane: LaneMemory, Items: 2, Covered: 2, RedactionLeaks: leak},
+	}})
+	var leaks, reduced int
+	for _, h := range rep.GoldHeadlines {
+		leaks += h.RedactionLeaks
+		reduced += h.ReducedResults
+	}
+	if leaks != leak {
+		t.Fatalf("headline leaks sum to %d, want %d (one count, one lane)", leaks, leak)
+	}
+	if reduced != 3 {
+		t.Fatalf("headline reduced results sum to %d, want 3", reduced)
+	}
+	var redaction, reducedWarning bool
+	for _, w := range rep.Warnings {
+		if strings.HasPrefix(w, "REDACTION: ") {
+			redaction = true
+		}
+		if strings.HasPrefix(w, "REDUCED RESULTS: ") {
+			reducedWarning = true
+		}
+	}
+	if !redaction || !reducedWarning {
+		t.Fatalf("warnings %v, want both a REDACTION and a REDUCED RESULTS note", rep.Warnings)
+	}
 }

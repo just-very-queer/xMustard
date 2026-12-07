@@ -6,6 +6,7 @@
 
 pub mod approvers;
 pub mod changetrack;
+pub mod childenv;
 pub mod cursorhook;
 pub mod diagnostics;
 pub mod dispatch;

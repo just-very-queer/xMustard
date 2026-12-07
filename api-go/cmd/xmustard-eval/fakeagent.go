@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// The fake agent stands in for claude, codex or pi in dry runs. The harness builds
+// The fake agent stands in for claude, codex, pi or opencode in dry runs. The harness builds
 // the exact invocation it would give the real client and runs this executable
 // instead (`xmustard-eval fake-agent --emulate <client> -- <client args>`), so arm
 // wiring, containment, process-group handling, transcript parsing and accounting
@@ -71,7 +71,7 @@ type fakeState struct {
 
 func runFakeAgent(argv []string, stdin io.Reader, stdout io.Writer) int {
 	if len(argv) < 3 || argv[0] != "--emulate" || argv[2] != "--" {
-		fmt.Fprintln(os.Stderr, "usage: xmustard-eval fake-agent --emulate claude|codex|pi -- <client args>")
+		fmt.Fprintln(os.Stderr, "usage: xmustard-eval fake-agent --emulate claude|codex|pi|opencode -- <client args>")
 		return 2
 	}
 	st := &fakeState{kind: argv[1], args: argv[3:]}
@@ -106,6 +106,16 @@ func runFakeAgent(argv []string, stdin io.Reader, stdout io.Writer) int {
 	case "pi":
 		st.piTools = flagValue(st.args, "-e") != "" && os.Getenv("XMUSTARD_API_BASE") != ""
 		err = st.piRPC(stdin, emit)
+	case "opencode":
+		// the driver's private config file names the arm's servers under mcp.servers
+		st.servers, err = parseOpenCodeMCP(os.Getenv("OPENCODE_CONFIG"))
+		if err == nil {
+			st.prompt, err = readAll(stdin)
+		}
+		if err == nil {
+			st.work()
+			st.emitOpenCode(emit)
+		}
 	default:
 		err = fmt.Errorf("unknown client %q", st.kind)
 	}
@@ -306,6 +316,38 @@ func (st *fakeState) emitCodex(emit func(any)) {
 	u := st.usage
 	emit(map[string]any{"type": "turn.completed", "usage": map[string]any{"input_tokens": u.Input + u.CacheRead, "cached_input_tokens": u.CacheRead,
 		"output_tokens": u.Output, "reasoning_output_tokens": 40}})
+}
+
+// emitOpenCode speaks the `opencode run --format json` stream: step_start, tool_use,
+// text and step_finish, the shape 2.4.5 emits (the driver parses each step_finish's
+// tokens and cost).
+func (st *fakeState) emitOpenCode(emit func(any)) {
+	u := st.usage
+	// one step carries the whole usage and cost; the trailing step is the accounting shape
+	// a real run emits but adds nothing the sum would double
+	emit(map[string]any{"type": "step_start", "timestamp": 1, "sessionID": "fake", "part": map[string]any{"type": "step-start"}})
+	for i, c := range st.calls {
+		state := map[string]any{"status": "completed", "input": c.args, "output": c.text,
+			"metadata": map[string]any{"content": []any{map[string]any{"type": "text", "text": c.text}}}}
+		if c.isErr {
+			state = map[string]any{"status": "error", "input": c.args, "error": c.text}
+		}
+		name := c.tool
+		if c.server != "" && c.server != "xmustard" {
+			name = c.server + "_" + c.tool
+		} else if c.server == "xmustard" {
+			name = "xmustard_" + c.tool
+		}
+		emit(map[string]any{"type": "tool_use", "timestamp": 1, "sessionID": "fake", "part": map[string]any{
+			"type": "tool", "id": "call_" + strconv.Itoa(i), "tool": name, "state": state}})
+	}
+	emit(map[string]any{"type": "step_finish", "timestamp": 1, "sessionID": "fake", "part": map[string]any{
+		"type": "step-finish", "reason": "tool-calls", "cost": st.cost,
+		"tokens": map[string]any{"input": u.Input, "output": u.Output, "reasoning": 40, "cache": map[string]any{"read": u.CacheRead, "write": u.CacheWrite}}}})
+	emit(map[string]any{"type": "text", "timestamp": 1, "sessionID": "fake", "part": map[string]any{"type": "text", "text": st.summary()}})
+	emit(map[string]any{"type": "step_finish", "timestamp": 2, "sessionID": "fake", "part": map[string]any{
+		"type": "step-finish", "reason": "stop", "cost": 0,
+		"tokens": map[string]any{"input": 0, "output": 0, "reasoning": 0, "cache": map[string]any{"read": 0, "write": 0}}}})
 }
 
 // piRPC answers Pi's RPC protocol: one prompt, then get_session_stats, until EOF.
@@ -509,6 +551,39 @@ func parseClaudeMCP(raw string) ([]MCPServer, error) {
 
 // parseCodexMCP reads the `-c mcp_servers.<name>.<field>=<toml>` overrides the codex
 // driver emits; env_vars values come from this process's environment, as in codex.
+// parseOpenCodeMCP reads the driver's private OPENCODE_CONFIG: OpenCode 2.x's native
+// "mcp": {"servers": {name: {type: "local", command: [...], environment: {...}}}}.
+func parseOpenCodeMCP(path string) ([]MCPServer, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("OPENCODE_CONFIG: %w", err)
+	}
+	var cfg struct {
+		Mcp struct {
+			Servers map[string]struct {
+				Type        string            `json:"type"`
+				Command     []string          `json:"command"`
+				Environment map[string]string `json:"environment"`
+			} `json:"servers"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("OPENCODE_CONFIG: %w", err)
+	}
+	var out []MCPServer
+	for _, name := range sortedKeys(cfg.Mcp.Servers) {
+		s := cfg.Mcp.Servers[name]
+		if s.Type != "local" || len(s.Command) == 0 {
+			continue
+		}
+		out = append(out, MCPServer{Name: name, Command: s.Command[0], Args: s.Command[1:], Env: s.Environment})
+	}
+	return out, nil
+}
+
 func parseCodexMCP(args []string) ([]MCPServer, error) {
 	byName := map[string]*MCPServer{}
 	disabled := map[string]bool{}

@@ -76,7 +76,15 @@ type VoteReader interface {
 	// PendingOwnerVoices returns the verification-deciding verdicts on many named entry
 	// revisions at once, keyed by entry id and revision.
 	PendingOwnerVoices(ctx context.Context, keys []PendingKey) (map[PendingKey][]Vote, error)
+	// PendingVotes returns every vote on many named entry revisions at once, from the
+	// entries' current epoch: the rows ListVotes returns for one revision at a time.
+	// The approval queue reads it for the verdicts it lists and to tell whether the
+	// approver has already voted.
+	PendingVotes(ctx context.Context, keys []PendingKey) (map[PendingKey][]Vote, error)
 	Tally(ctx context.Context, entryID string, revision int64) (Tally, error)
+	// PendingTallies counts the verdicts on many named entry revisions at once, in
+	// bounded batches. It answers exactly what Tally answers one revision at a time.
+	PendingTallies(ctx context.Context, keys []PendingKey) (map[PendingKey]Tally, error)
 }
 
 // VoteWriter casts votes.
@@ -219,6 +227,58 @@ func (r *reader) PendingOwnerVoices(ctx context.Context, keys []PendingKey) (map
 	return out, nil
 }
 
+// PendingVotes reads, for many entry revisions at once, every verdict in each entry's
+// current vote epoch: the rows ListVotes returns one revision at a time, in the same
+// order (ordinal, then pk). The approval queue uses it to decide whether the approver
+// has already voted and to list the human approvals of a proposal (WS-FIX-22b).
+//
+// keys are entry ids and revisions (revision 0 means the served revision). Every key
+// gets an entry in the result; one with no verdict maps to an empty list.
+func (r *reader) PendingVotes(ctx context.Context, keys []PendingKey) (map[PendingKey][]Vote, error) {
+	out := make(map[PendingKey][]Vote, len(keys))
+	for start := 0; start < len(keys); start += maxInArgs / 2 {
+		chunk := keys[start:min(start+maxInArgs/2, len(keys))]
+		args := make([]any, 0, 2*len(chunk))
+		clauses := make([]string, len(chunk))
+		for i, k := range chunk {
+			// revision 0 means the served revision, as ListVotes resolves it
+			clauses[i] = "(v.entry_id = ? AND v.revision = coalesce(nullif(?, 0), e.revision))"
+			args = append(args, k.EntryID, k.Revision)
+		}
+		rows, err := r.query(ctx, `SELECT v.entry_id, v.revision, v.principal, v.principal_owner, v.principal_kind,
+			v.verdict, v.target, v.note, v.evidence_handle, v.content_digest, v.session_id, v.ordinal, v.epoch, v.at
+			FROM votes v JOIN entries e ON e.id = v.entry_id AND e.vote_epoch = v.epoch
+			WHERE `+strings.Join(clauses, " OR ")+`
+			ORDER BY v.entry_id, v.revision, v.ordinal, v.pk`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var v Vote
+			if err := rows.Scan(&v.EntryID, &v.Revision, &v.Principal, &v.PrincipalOwner, &v.PrincipalKind, &v.Verdict,
+				&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.SessionID, &v.Ordinal, &v.Epoch, &v.At); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			k := PendingKey{EntryID: v.EntryID, Revision: v.Revision}
+			out[k] = append(out[k], v)
+		}
+		err = rows.Err()
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, k := range keys {
+		if _, ok := out[k]; !ok {
+			out[k] = []Vote{}
+		}
+	}
+	return out, nil
+}
+
 // VerificationMode labels how a promoted entry's served revision earned promotion, from
 // its tally. It is the one trust-label rule: the importer and the governance kernel
 // both call it, and the peer_verified invariant (peerShortfall) enforces its first case.
@@ -271,6 +331,65 @@ func (r *reader) Tally(ctx context.Context, entryID string, revision int64) (Tal
 	}
 	tl.AuthorApproved, tl.OpenModeApproved = authorApproved == 1, openApproved == 1
 	return tl, nil
+}
+
+// PendingTallies counts the verdicts on many named entry revisions at once, one query
+// per maxInArgs/2 = 200 keys, instead of one Tally per row (WS-FIX-22b). Each row is
+// grouped the way Tally's aggregate groups one revision: the same verdict conditions,
+// the same current-epoch join and the same open-mode exclusion, so the two cannot
+// answer differently for the same revision.
+//
+// A named revision that does not exist is absent from the result, so a caller fails
+// closed on that row rather than reporting the zero tally Tally would return for it.
+func (r *reader) PendingTallies(ctx context.Context, keys []PendingKey) (map[PendingKey]Tally, error) {
+	out := make(map[PendingKey]Tally, len(keys))
+	for start := 0; start < len(keys); start += maxInArgs / 2 {
+		chunk := keys[start:min(start+maxInArgs/2, len(keys))]
+		args := make([]any, 0, 2*len(chunk)+1)
+		args = append(args, OpenModeIdentity)
+		clauses := make([]string, len(chunk))
+		for i, k := range chunk {
+			// revision 0 means the served revision, as Tally resolves it
+			clauses[i] = "(e.id = ? AND rv.revision = coalesce(nullif(?, 0), e.revision))"
+			args = append(args, k.EntryID, k.Revision)
+		}
+		rows, err := r.query(ctx, `SELECT e.id, rv.revision,
+			coalesce(sum(v.verdict = 'approve'), 0),
+			coalesce(sum(v.verdict = 'reject'), 0),
+			coalesce(sum(v.verdict = 'approve' AND v.principal_key NOT IN (e.source_key, coalesce(rv.author_key, e.source_key), ?1)), 0),
+			coalesce(sum(v.verdict = 'reject' AND v.principal_key NOT IN (e.source_key, coalesce(rv.author_key, e.source_key), ?1)), 0),
+			coalesce(max(v.verdict = 'approve' AND v.principal_key IN (e.source_key, coalesce(rv.author_key, e.source_key))), 0),
+			coalesce(max(v.verdict = 'approve' AND v.principal_key = ?1), 0),
+			coalesce(sum(v.verdict = 'retract'), 0),
+			coalesce(sum(v.verdict = 'duplicate_of'), 0)
+			FROM entries e
+			JOIN revisions rv ON rv.entry_id = e.id
+			LEFT JOIN votes v ON v.entry_id = e.id AND v.revision = rv.revision AND v.epoch = e.vote_epoch
+			WHERE `+strings.Join(clauses, " OR ")+`
+			GROUP BY e.id, rv.revision ORDER BY e.id, rv.revision`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var tl Tally
+			var authorApproved, openApproved int
+			if err := rows.Scan(&tl.EntryID, &tl.Revision, &tl.Approvals, &tl.Rejections, &tl.PeerApprovals,
+				&tl.PeerRejections, &authorApproved, &openApproved, &tl.Retractions, &tl.Duplicates); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			tl.AuthorApproved, tl.OpenModeApproved = authorApproved == 1, openApproved == 1
+			out[PendingKey{EntryID: tl.EntryID, Revision: tl.Revision}] = tl
+		}
+		err = rows.Err()
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // RecordVote stores actor's verdict on a live revision and appends a vote event.

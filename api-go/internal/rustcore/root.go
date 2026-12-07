@@ -28,6 +28,9 @@ const (
 	// flag it does not take, or input that names nothing (a revision that names no
 	// commit, a worktree that is not a checkout of the repository).
 	refusedExit = 2
+	// notFoundExit is the core's exit code for a path that is not in the tree at a
+	// revision (explain-path --rev=). It is a 404, not a failure.
+	notFoundExit = 4
 	// maxRefusalText bounds a refusal's Reason.
 	maxRefusalText = 512
 )
@@ -41,6 +44,15 @@ type Refusal struct {
 }
 
 func (r *Refusal) Error() string { return "rust-core " + r.Sub + " refused the request" }
+
+// RevisionNotFound is a one-shot core's exit 4: the path is not in the tree at the
+// revision the caller named. It is the caller's input (a 404), not a failure, and
+// Reason is the first line of the core's stderr.
+type RevisionNotFound struct {
+	Sub, Reason string
+}
+
+func (r *RevisionNotFound) Error() string { return "rust-core " + r.Sub + " found no such path" }
 
 // runCoreCtx is the single hardened bridge runner: binary-first resolution,
 // context timeout, bounded stdout/stderr, full server-side logging on failure, and a
@@ -135,6 +147,11 @@ func runCoreUncounted(parent context.Context, sub string, args ...string) ([]byt
 		var exit *exec.ExitError
 		if errors.As(runErr, &exit) && exit.ExitCode() == refusedExit {
 			return nil, &Refusal{Sub: sub, Reason: refusalText(errb.String())}
+		}
+		if errors.As(runErr, &exit) && exit.ExitCode() == notFoundExit {
+			// a path that is not in the tree at a revision: the caller's own input, so
+			// a 404 rather than a 500, and the reason names the path and the revision
+			return nil, &RevisionNotFound{Sub: sub, Reason: refusalText(errb.String())}
 		}
 		return nil, fmt.Errorf("rust-core %s failed", sub)
 	}
@@ -247,7 +264,7 @@ func coreCommandContext(ctx context.Context, sub string, args ...string) *exec.C
 	name, full, dir := coreInvocation(sub, args...)
 	cmd := exec.CommandContext(ctx, name, full...)
 	cmd.Dir = dir
-	cmd.Env = coreChildEnv(sub) // nil (inherit) except for the Linux glibc arena cap
+	cmd.Env = coreChildEnv(sub) // nil (inherit) except for the Linux glibc allocator settings
 	IsolateProcessTree(cmd)
 	return cmd
 }

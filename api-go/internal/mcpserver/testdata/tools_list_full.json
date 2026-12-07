@@ -385,6 +385,11 @@
             "description": "a/b/c",
             "type": "string"
           },
+          "valid_from": {
+            "description": "when the fact became true (date or RFC 3339 time)",
+            "maxLength": 64,
+            "type": "string"
+          },
           "workspace_id": {
             "description": "workspace id; auto-resolved if omitted",
             "type": "string"
@@ -519,10 +524,14 @@
         "readOnlyHint": true,
         "title": "Search code"
       },
-      "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
+      "description": "Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A \u0026\u0026 $A()`); exact/regex: spans.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "author": {
+            "maxLength": 256,
+            "type": "string"
+          },
           "cursor": {
             "description": "next_cursor of the previous page",
             "maxLength": 64,
@@ -585,7 +594,10 @@
               "regex",
               "pattern",
               "symbol",
-              "intent"
+              "intent",
+              "commits",
+              "diff",
+              "task"
             ],
             "type": "string"
           },
@@ -594,12 +606,28 @@
             "maxLength": 256,
             "type": "string"
           },
+          "pickaxe": {
+            "enum": [
+              "message",
+              "string",
+              "regex"
+            ],
+            "type": "string"
+          },
           "q": {
             "description": "the query",
             "type": "string"
           },
+          "rev": {
+            "maxLength": 256,
+            "type": "string"
+          },
           "seed": {
             "description": "proximity seed",
+            "type": "string"
+          },
+          "since": {
+            "maxLength": 64,
             "type": "string"
           },
           "substring": {
@@ -611,6 +639,10 @@
             "maximum": 2000,
             "minimum": 1,
             "type": "integer"
+          },
+          "until": {
+            "maxLength": 64,
+            "type": "string"
           },
           "workspace_id": {
             "description": "workspace id; auto-resolved if omitted",
@@ -714,6 +746,10 @@
           "path": {
             "description": "a repo-relative file or directory path",
             "maxLength": 4096,
+            "type": "string"
+          },
+          "rev": {
+            "maxLength": 256,
             "type": "string"
           },
           "symbol": {
@@ -829,6 +865,11 @@
             "minimum": 0,
             "type": "number"
           },
+          "new_name": {
+            "description": "op=rename: the name the plan writes",
+            "maxLength": 256,
+            "type": "string"
+          },
           "offset": {
             "description": "items skipped per tier",
             "maximum": 50000,
@@ -836,11 +877,13 @@
             "type": "integer"
           },
           "op": {
-            "description": "symbol-level occurrences instead of the depth tiers: refs (every use), definition (what declares it), implementations (types implementing it)",
+            "description": "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
             "enum": [
               "refs",
               "definition",
-              "implementations"
+              "implementations",
+              "rename",
+              "delete"
             ],
             "type": "string"
           },

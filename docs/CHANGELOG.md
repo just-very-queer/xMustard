@@ -38,6 +38,35 @@ review are listed in [Status](STATUS.md#in-progress).
   headline and a verdict per incomplete run. A recorded exit code is evidence the
   runner executed, so a passing command that prints nothing is clean, and an oracle
   that never ran (126, 127, or its timeout) is a failed run, not a clean non-resolve.
+- Operator-configurable hook matchers (WS-N16). `XMUSTARD_HOOK_MATCHERS` takes a JSON
+  array of `{"client","event","matcher"}` objects, compiled at startup into an
+  immutable set (`api-go/internal/hooks/matcher.go`); the syntax is Codex's own
+  (empty or `*` matches every call, a `|`-joined list of tool names is exact, anything
+  else is a Go RE2 regexp). An invalid pattern refuses startup instead of matching
+  every call; a call the matcher declines answers empty, so the client keeps its native
+  output. Unset means every event acts on every call as before, and the built-in
+  client matchers are unchanged.
+- The Rust workspace lint and dependency policy (WS-N28, OQ-N28). `rust-core/Cargo.toml`
+  sets `[workspace.lints.clippy]` `exhaustive_enums` and `exhaustive_structs` to `warn`,
+  so a public enum or struct that is exhaustive warns when a variant or field is added,
+  and `#[non_exhaustive]` is the opt-out for types expected to grow. The pair stays at
+  `warn`, not `deny`: the existing tree reports 64 enum and 238 struct warnings, and
+  `cargo clippy` must keep passing. `rust-core/DEPENDENCY_POLICY.md` states the
+  necessity, transitive footprint, optionality/feature-gating, maintenance and
+  security criteria a new dependency is reviewed against — a written rationale on the
+  dependency's manifest line, not an automatic compile rejection — with the measured
+  RSS and 50–100 MB process-tree lines as the budget a heavy dependency is held to.
+  No runtime or wire change; `rust-core/tests/lint_policy.rs` proves both warnings
+  fire on a fixture and stay quiet on `#[non_exhaustive]` types.
+- The freshness envelope's versioned commit vocabulary (WS-N2, OQ-N2). `search`,
+  `explain`, `impact` and `ground` carry `status_v2` beside `status` in every
+  `freshness` block. `status` keeps its four words (`current`, `behind`, `diverged`,
+  `unknown`) and folds the rollback case into `diverged`; `status_v2` adds `regressed`,
+  which means the indexed commit is ahead of HEAD and HEAD is one of its ancestors (the
+  branch moved back past the index). One `git rev-list --left-right --count` classifies
+  every relation, and the relation is still cached per indexed commit and invalidated
+  by a Git state change (a reset included). `xmustard://docs/tools` documents both
+  fields. Additive: an exhaustive client of `status` sees no new value.
 - The Cursor adapter (WS-40c, PAR-ADP-10, PAR-HAR-12). The daemon answers Cursor's
   four events — `sessionStart`, `preToolUse`, `postToolUse` and `preCompact` — in
   Cursor's own schema on `/api/hooks/cursor/<event>`, one gate row each. The command
@@ -131,6 +160,24 @@ review are listed in [Status](STATUS.md#in-progress).
   printed the generic `mcpServers` entry.
 
 ### Changed
+- The stdio relay (`xmustard-relay`) bounds every read from the daemon with
+  `XMUSTARD_RELAY_READ_TIMEOUT_MS` (default 300 s) and every answer body with
+  `XMUSTARD_RELAY_MAX_RESPONSE_BYTES` (default 16 MiB, the Go shim's response cap); an
+  answer past either bound is a JSON-RPC error naming it rather than a hung client or a
+  silently truncated reply. It validates the bearer token, the workspace pin and any
+  session id the endpoint returns as header values before they can reach a request, so
+  a value with a line break refuses startup instead of being pasted in. The Pi extension
+  now reads `XMUSTARD_API_TOKEN`, the name every client reads, and keeps
+  `XMUSTARD_TOKEN` as a fallback.
+- The read freshness envelope compares every result path, not just the first 50
+  (grounding-map follow-up, 2026-12-07). `dirty_paths_touching_result` used to be
+  built from a 50-path prefix, so a dependency or scored candidate past it could shape
+  `index flows` (and any envelope-carrying read) and never be reported as changed; an
+  edit to it left the answer claiming `current`. The list is still bounded at 50
+  names, and the envelope now reports `dirty_paths_checked`, `dirty_paths_omitted` and
+  `dirty_paths_complete` so a shortened list is never read as the whole dirty set.
+  `dirty_paths_truncated` keeps its meaning and agrees with `complete`. Callers that
+  only read `dirty_paths_touching_result` are unchanged.
 - Budget gate v2 gates summed PSS of the xMustard-owned tree, owner decision G5.10
   (2026-10-23). It used to gate summed ps-RSS, which counts a page that N processes
   share N times. On a THP-always `ubuntu-latest` runner, one v1-workload run read
@@ -155,7 +202,8 @@ review are listed in [Status](STATUS.md#in-progress).
   configuration and environment ignored and every diff option pinned. An attestation
   made in a repository that set one of the newly pinned options reads stale.
 - The governance store moves to schema version 4 (`dedupe_keys`, `corroborations`),
-  which v0.1.1 cannot open; back it up before upgrading. The code index's graph segment
+  which v0.1.1 cannot open; back it up before upgrading. On this tree migration 5
+  (`collection_members`, WS-29a) follows, so the store ends at version 5. The code index's graph segment
   moves to CSR format 2; a v0.1.1 segment is read through the legacy graph until the
   next `index update` rewrites it.
 - `api-go/internal/anchor` (Apache-2.0) is now linked into every build for memory
@@ -167,6 +215,98 @@ review are listed in [Status](STATUS.md#in-progress).
   and execute bits are still left as the operator chose them; only the group- and
   other-write bits (WS-FIX-11).
 
+### Fixed
+- The HTTP diagnostics run route confined nothing: `POST .../diagnostics/run` accepted
+  any absolute host path for `input_path` with only an `os.Stat`, so it could read any
+  file the API could. The input path is now confined to the workspace root (an absolute
+  path, `..`, or a symlink that leaves the root is refused with `path escapes
+  workspace`); the authority is a Go-side option the CLI sets to local operator, never
+  a request field, so the route can never be promoted. Under workspace authority the
+  confined input is then staged through the symlink-refusing fd walk and the normalizer
+  reads that private copy, so a swap between the check and the read cannot redirect it;
+  a symlink input is refused. The operator's `xmustard-ops diagnostics run
+  --input-path` still reads a host path directly.
+- `impact` no longer fails the whole read when the second core call that fills
+  `unmapped_files` errors: the changed files and symbols still answer and the two
+  unmapped fields are withheld with a warning naming the cause.
+- Path-symbol materialization and the diagnostics baseline are written in one Postgres
+  transaction each, so a failure partway cannot leave a path with its symbols deleted,
+  a summary pointing past missing symbols, or a `diagnostic_runs` row whose findings
+  never landed.
+- Rendering a run plan or retrying a run is serialized through the per-run lock that
+  every other run state change uses, so two concurrent retries cannot start two
+  workers against one worktree (a retry is one new record tagged `retry_of` for
+  lineage; the origin is refused only while that retry is still in flight) and a plan
+  generated across a cancel is not written back over it. A run whose earlier retry
+  finished, failed or was cancelled can be retried again, as before.
+  Accepting a run that has not finished is refused (only a `completed` run has a
+  result to accept), where it used to record a fix for a queued, running or failed run.
+
+### Fixed
+- Governance writes record the caller. `PUT .../policy` wrote no audit actor and
+  `PUT .../security/findings/{id}/disposition` took the actor from the request body's
+  `reviewer`, so a disposition event could name anyone. Both now record the
+  authenticated principal (`actorOf`), and the disposition's `reviewer` and
+  `risk_accepted_by` stay on the record as the analyst's notes, never as the event's
+  actor. The policy and disposition stores also take the package's `lockStore` now, so
+  two concurrent writes can no longer lose one another.
+- The run policy's `required_verification_profile_ids` is documented as recorded, not
+  enforced. Its comment claimed "must pass before complete" while no completion, review
+  or merge path read it. It is now described accurately (recorded and reported by the
+  workspace dashboard, not enforced) in the code, `docs/SECURITY.md` and
+  `docs/PLANNED_FEATURES.md`. Enforcement would need a written rule no plan or docs
+  section carries; the per-entry `verify` quorum is a separate, enforced rule.
+
+### Fixed
+- `ground` degrades a failed index section instead of failing the whole call. A core or
+  git error on the drift or the working changes used to answer HTTP 500, so an agent
+  got no runs, memory or session because one section could not be read. Those members
+  are now null and listed in `unknown` with the reason, and the other sections answer;
+  `blocked_by_dirty_state` is null when the change counts are. An unregistered
+  workspace still fails (404), and a change is still the call's own error when the
+  memory governor refuses it (503) or the caller went away.
+- A failed policy commit no longer leaves the new memory policy on disk. `SetMemoryPolicy`
+  renamed the new `memory_policy.json` inside the transaction callback, so a commit that
+  failed (a full store, a refused invariant) still replaced the file while recording no
+  `memory_policy` event. The file is staged before the transaction and renamed only
+  after it commits; `xmustard-ops policy set` reports a rename that fails after the
+  commit (the old policy stays in force) and re-running it writes the file.
+- `ground`'s pending filter no longer overwrites its input. `pendingForPrincipal`
+  filtered in place (`pending[:0]`), so the ranking slice the session section hands to
+  `continuity` under another key lost entries the ranking listed.
+- `project-info` reads compose files and the Vite config through the no-follow, bounded,
+  same-fd workspace opener instead of `os.ReadFile`, so a file swapped for a symlink is
+  skipped like a missing one and never read through. The Go entrypoint's `envDefault`
+  hints use it too, and a symlinked compose file is no longer listed as a declared
+  manifest.
+- The Git index reader on a case-insensitive volume (WS-RT18b). A repository whose
+  `core.ignorecase` is true — every macOS checkout, and every Linux one on a
+  case-insensitive filesystem — is read now, with the same path comparison Git uses
+  there, instead of being refused. `cmp_paths` was never that comparator: the index
+  is byte-sorted whatever the setting says. The comparison lives in `path_starts_with`
+  and the walk's cursor. It also scopes a listing and the changes against HEAD when
+  the reader is opened from a directory whose spelling differs in case from the
+  index's (the index records `App/`, the worktree has `app/`): with `core.ignorecase`
+  set, its tracked and untracked listings and its changes against HEAD are filtered
+  case-insensitively, equal to `git ls-files` and `git diff HEAD` asked with
+  `:(icase)app/`. Plain `git ls-files` and `git diff --raw --relative HEAD`, the forms
+  the `git` source runs, compare their own prefix byte-wise and answer empty from that
+  directory, so the `git` source (and `auto` when it falls back to Git) differs from
+  the reader for this repository shape. An index whose order does not match the
+  repository's comparison is refused by name rather than read wrong. The refusal also
+  reaches the operator on macOS now: it was filed under the canonical path on one side
+  of a slot and the given path on the other, and a temporary directory is a symlink
+  there.
+- Confined memory no longer reaches the wrong agent's run prompt. `applyActiveContextToPrompt`
+  now lists promoted context through the starting principal's reader view
+  (`ListContextEntries(..., reader)`), the same WS-29b scope rule recall applies, so a
+  run's prompt carries that principal's own private memory and workspace memory but
+  never another principal's `private`, `dir`, `run` or `session` memory. The starter is
+  bound from the authenticated token by the run routes (`request.Caller`), never from
+  the request body; a path with no principal (open mode) carries workspace-visible
+  memory only. `StartIssueRun`, `StartAgentQuery` (its CLI and provider paths) and an
+  eval-scenario replay all thread the caller.
+
 ## [0.1.1] - 2026-09-28
 
 Fixes v0.1.0's two release-affecting bugs and adds the Claude Code plugin, the index
@@ -176,14 +316,6 @@ measurements, upgrade steps and known limits:
 [releases/v0.1.1.md](releases/v0.1.1.md). This is not a parity claim.
 
 ### Fixed
-- The Git index reader on a case-insensitive volume (WS-RT18b). A repository whose
-  `core.ignorecase` is true — every macOS checkout, and every Linux one on a
-  case-insensitive filesystem — is read now, with the same path comparison Git uses
-  there, instead of being refused. An index whose order does not match the
-  repository's comparison is refused by name rather than read wrong. The refusal
-  also reaches the operator on macOS now: it was filed under the canonical path on
-  one side of a slot and the given path on the other, and a temporary directory is a
-  symlink there.
 - Evidence capture works in release builds, and every capture is redacted (WS-FIX-03).
   v0.1.0 wired no redactor, so `POST .../evidence/capture` answered
   `503 redaction_unavailable` and Pi's built-in reduction, masking and compaction fell
@@ -252,6 +384,11 @@ measurements, upgrade steps and known limits:
   v0.1.0 after d771ea0 shipped `xmustard-hook` in the release archive and in
   `make build`/`make install`, and after 853e21f moved the formula to v0.1.1.
   Corrected the facts; no behavior changed.
+- The Pi adapter e2e claim ("9 of its 18 tests") was true at the v0.1.1 cut and is
+  stale since `9ea53650` (2026-10-24), which replaced the fixture; the suite passes
+  21 of 21. STATUS, FEATURES, `README.md`, `integrations/pi/README.md` and the parity
+  plan now say so (2026-12-06). The plan's WS-24 record also now carries the owner's
+  2026-12-06 ratification of the capture `target` contract.
 
 ## [0.1.0] - 2026-09-28
 

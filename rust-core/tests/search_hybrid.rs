@@ -663,6 +663,8 @@ impl Serve {
             .env("XMUSTARD_SEARCH_TEXT_LANES", text_lanes)
             // as the Go supervisor starts the resident worker: one glibc arena
             .env("MALLOC_ARENA_MAX", "1")
+            // and the fixed mmap threshold (rustcore.serveMmapThreshold), as production does
+            .env("MALLOC_MMAP_THRESHOLD_", "131072")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

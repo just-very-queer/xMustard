@@ -1828,6 +1828,8 @@ REGRESSION_RULES = (  # first match decides (blocking, why) for a scenario the b
     (lambda c: c.b_med > c.limit, lambda c: (False, f"the base median {c.b_med} MiB was already over the gate")),
     (lambda c: c.h_med <= c.limit,
      lambda c: (False, f"head median {c.h_med} MiB is within the gate (base median {c.b_med} MiB)")),
+    (lambda c: c.delta[0] is None,
+     lambda c: (True, f"the head has no owned ps-RSS peak ({c.valid_h} of {c.runs_h} repeats valid): re-run the check")),
     (lambda c: c.delta[0] <= c.noise,
      lambda c: (False, f"head median {c.h_med} MiB is over the gate, {c.grew}: within the {c.noise} MiB noise "
                        "allowance in the median or the max")),
@@ -1876,10 +1878,14 @@ def gate_blocking(ledger, workstream, report, base_report):
         scenario) blocks only on a regression beyond noise (REGRESSION_RULES): the base
         median over its valid repeats was within the gate, the head median is over the
         gate, and both the median and the max rose by more than tolerance.tree_peak_mib
-        (peak_delta). One noisy repeat does not decide, and neither does a median that
-        flipped between the two clusters of a bimodal peak. An overrun the base already
-        had is reported and does not block; ledger_check still bounds its growth. A side
-        without a measurement (most repeats invalid) blocks: re-run the check.
+        (peak_delta). The gate median is the gated metric (PSS since G5.10); the delta
+        is taken on the owned ps-RSS peak instead (tree_peak_key, the same basis
+        ledger_check's tree check uses), because tolerance.tree_peak_mib was calibrated
+        on ps-RSS tree peaks and cannot be read as a PSS median allowance. One noisy
+        repeat does not decide, and neither does a median that flipped between the two
+        clusters of a bimodal peak. An overrun the base already had is reported and does
+        not block; ledger_check still bounds its growth. A side without a measurement
+        (most repeats invalid) blocks: re-run the check.
       * coverage: a scenario the base ran and the head skipped, because its feature went
         away, blocks whether it is in the CI suite or not: the pull request removed a
         measurement. Skipped on both sides is reported.
@@ -1901,8 +1907,14 @@ def gate_blocking(ledger, workstream, report, base_report):
             verdict=(r.get("gate") or {}).get("verdict") if r.get("status") == "ran" else r.get("status") or "skipped",
             h_med=(hv.get(sc) or {}).get("gate_peak_mib"), b_med=(bv.get(sc) or {}).get("gate_peak_mib"),
             valid_h=rep.get("valid_runs", int(bool((r.get("gate") or {}).get("valid")))), runs_h=rep.get("runs", 1))
-        c.delta = peak_delta(hv[sc], bv[sc], "gate_peak_mib") if sc in hv and sc in bv else (None, None, None)
-        c.grew = f"{c.delta[1]} MiB above the base median {c.b_med} MiB, max delta {c.delta[2]} MiB"
+        # The gate median is the gated metric (PSS since G5.10); the regression delta is
+        # the owned ps-RSS peak, the basis tolerance.tree_peak_mib was calibrated on.
+        c.tree_key = tree_peak_key(hv.get(sc) or {}, bv.get(sc) or {})
+        c.delta = peak_delta(hv[sc], bv[sc], c.tree_key) if sc in hv and sc in bv else (None, None, None)
+        c.b_tree = ((bv.get(sc) or {}).get(c.tree_key) if sc in hv and sc in bv else None)
+        c.h_tree = ((hv.get(sc) or {}).get(c.tree_key) if sc in hv and sc in bv else None)
+        c.grew = (f"the {c.tree_key} rose from {c.b_tree} to {c.h_tree} MiB (median delta {c.delta[1]}, max delta {c.delta[2]})"
+                  if c.delta[1] is not None else "no owned ps-RSS peak on both sides")
         rule = first_match(GATE_RULE_ORDER, c)
         blocking, why_ = GATE_RULES[rule](c)
         rows.append({"scenario": sc, "base_verdict": (br.get("gate") or {}).get("verdict", br.get("status", "not run")),

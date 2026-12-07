@@ -93,6 +93,10 @@ type ClaimReader interface {
 	ClaimsFor(ctx context.Context, ids []string) (map[string][]Claim, error)
 	ConflictingClaims(ctx context.Context, workspaceID, subject, predicate string) ([]ClaimConflict, error)
 	ListRelations(ctx context.Context, entryID string) ([]Relation, error)
+	// RelationsFor returns the edges touching any of many entries, in bounded batches.
+	// refs_stale reads every served memory's edges in one recall pass, and a per-entry
+	// query would make that pass O(n) round trips (PAR-RCL-09).
+	RelationsFor(ctx context.Context, ids []string) ([]Relation, error)
 }
 
 // ClaimWriter writes claims and relations. Both are idempotent.
@@ -227,6 +231,41 @@ func (r *reader) ListRelations(ctx context.Context, entryID string) ([]Relation,
 		out = append(out, rel)
 	}
 	return out, rows.Err()
+}
+
+// RelationsFor reads the edges touching any of ids, in bounded batches: at most
+// maxListLimit edges in all, whatever the batch count, so one call never reads a whole
+// table (a band of ids can share many edges).
+func (r *reader) RelationsFor(ctx context.Context, ids []string) ([]Relation, error) {
+	var out []Relation
+	for start := 0; start < len(ids) && len(out) < maxListLimit; start += maxInArgs {
+		chunk := ids[start:min(start+maxInArgs, len(ids))]
+		in := placeholders(len(chunk))
+		args := make([]any, 0, 2*len(chunk)+1)
+		for range 2 {
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+		}
+		args = append(args, maxListLimit-len(out))
+		rows, err := r.query(ctx, `SELECT from_id, to_id, kind, principal, created_at FROM relations
+			WHERE from_id IN (`+in+`) OR to_id IN (`+in+`) ORDER BY pk LIMIT ?`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var rel Relation
+			if err := rows.Scan(&rel.FromID, &rel.ToID, &rel.Kind, &rel.Principal, &rel.CreatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, rel)
+		}
+		if err := closeRows(rows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // AddClaim attaches a claim to the entry's served revision.

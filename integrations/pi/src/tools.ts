@@ -104,16 +104,17 @@ const recallQueryArgs: readonly string[] = RECALL_QUERY_ARGS;
 // query parameters under their own names, in Go's order.
 const searchQueryArgs: readonly string[] = [
 	"q", "mode", "lang", "seed", "limit", "cursor", "path_glob", "kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes", "timeout_ms",
+	"rev", "pickaxe", "author", "since", "until",
 ];
 // explainQueryArgs is explainQueryArgs in tool_explain.go.
-const explainQueryArgs: readonly string[] = ["path", "symbol", "uid", "depth", "chain_depth", "include_content"];
+const explainQueryArgs: readonly string[] = ["path", "symbol", "uid", "depth", "chain_depth", "include_content", "rev"];
 // impactQuery is impactQuery in tool_impact.go: every impact argument in the order the
 // API receives it. cursor= (WS-59e) is in the table so every declared argument is
 // forwarded by it; the budget layer does not page impact's tiers.
 const impactQuery: readonly string[] = [
 	"path", "symbol", "from", "to", "direction", "scope", "base", "head", "worktree",
-	"op", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset", "summary_only",
-	"timeout_ms", "cursor",
+	"op", "new_name", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset",
+	"summary_only", "timeout_ms", "cursor",
 ];
 
 // How one member of a JSON request body travels: as the string the argument carries, as a
@@ -186,6 +187,7 @@ const rememberBody: readonly BodyMember[] = [
 	["new_string", "string"], ["old_string", "string"], ["op", "string"], ["paths", "list"],
 	["reason", "string"], ["relations", "relations"], ["run_id", "string"], ["session_id", "string"],
 	["supersedes", "list"], ["tags", "list"], ["tier", "string"], ["title", "string"], ["topic", "string"],
+	["valid_from", "string"],
 ];
 // verifyBody is verifyTool.Build's payload in sorted order (tool_verify.go).
 const verifyBody: readonly BodyMember[] = [
@@ -352,6 +354,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "description", type: "string", desc: "one-line description (deferred index)" },
 			{ name: "supersedes", type: "string", maxLength: 1024, desc: "entries this replaces" },
 			{ name: "expires", type: "string", desc: "last UTC date served (YYYY-MM-DD)" },
+			{ name: "valid_from", type: "string", maxLength: 64, desc: "when the fact became true (date or RFC 3339 time)" },
 			{ name: "evidence", type: "string", maxLength: 1024, desc: "evidence handles it rests on" },
 			{ name: "job_id", type: "string", desc: "op=job: the job answered" },
 			{ name: "decision", type: "string", maxLength: 1000, desc: "op=job: what you concluded" },
@@ -407,11 +410,11 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 	{
 		name: "search",
 		description:
-			"Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths and doc sections; identifier match; trigram typo tolerance (not meaning); reference degree; proximity to seed; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
+			"Code search: path:line, reasons. RRF (K=60) of BM25 over function bodies, names, paths, doc sections; trigram typo tolerance (not meaning); reference degree; seed proximity; pattern: ast-grep (`$A && $A()`); exact/regex: spans.",
 		args: [
 			workspaceArg,
 			{ name: "q", type: "string", required: true, desc: "the query" },
-			{ name: "mode", type: "string", enum: ["hybrid", "text", "exact", "regex", "pattern", "symbol", "intent"], desc: "see DocsURI" },
+			{ name: "mode", type: "string", enum: ["hybrid", "text", "exact", "regex", "pattern", "symbol", "intent", "commits", "diff", "task"], desc: "see DocsURI" },
 			{ name: "lang", type: "string", maxLength: 256, desc: "pattern: ast-grep hint; else a filter" },
 			{ name: "seed", type: "string", desc: "proximity seed" },
 			{ name: "limit", type: "integer", minimum: 1, maximum: 50, desc: "max hits" },
@@ -430,6 +433,12 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "max_lines", type: "integer", minimum: 1, maximum: 200, desc: "exact/regex: spans to report" },
 			{ name: "max_bytes", type: "integer", minimum: 1, maximum: 4194304, desc: "exact/regex: bytes to scan" },
 			{ name: "timeout_ms", type: "integer", minimum: 1, maximum: 2000, desc: "exact/regex: time budget" },
+			// WS-52: the history search's filters and a revision read
+			{ name: "pickaxe", type: "string", enum: ["message", "string", "regex"] },
+			{ name: "author", type: "string", maxLength: 256 },
+			{ name: "since", type: "string", maxLength: 64 },
+			{ name: "until", type: "string", maxLength: 64 },
+			{ name: "rev", type: "string", maxLength: 256 },
 		],
 		build: (a) => ({
 			method: "GET",
@@ -453,6 +462,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "depth", type: "integer", minimum: 0, maximum: 3, desc: "outline child levels" },
 			{ name: "chain_depth", type: "integer", minimum: 0, maximum: 3, desc: "symbol=: extra edge layers" },
 			{ name: "include_content", type: "boolean", desc: "symbol=: add its body" },
+			{ name: "rev", type: "string", maxLength: 256 },
 			maxCharsArg(EXPLAIN_DEFAULT_MAX_CHARS),
 			...pagingArgs,
 		],
@@ -490,9 +500,12 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{
 				name: "op",
 				type: "string",
-				enum: ["refs", "definition", "implementations"],
-				desc: "symbol-level occurrences instead of the depth tiers: refs (every use), definition (what declares it), implementations (types implementing it)",
+				enum: ["refs", "definition", "implementations", "rename", "delete"],
+				desc: "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
 			},
+			// WS-59f: rename's own argument, the name a plan writes. Advanced like the
+			// rest, documented at xmustard://docs/tools.
+			{ name: "new_name", type: "string", maxLength: 256, desc: "op=rename: the name the plan writes" },
 			{ name: "direction", type: "string", enum: ["upstream", "downstream"], desc: "dependents (default) or dependencies" },
 			{
 				name: "scope",

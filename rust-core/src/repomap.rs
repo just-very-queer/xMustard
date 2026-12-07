@@ -21,6 +21,12 @@ const REPO_MAP_KEY_FILE_PATTERNS: &[(&str, &str)] = &[
     ("frontend/src/App.tsx", "entry"),
 ];
 
+/// `repo_map_file_role`, exported for the revision read (WS-52): an explain at a
+/// revision names the same role a working-tree explain does, without reading disk.
+pub fn public_file_role(relative_path: &str) -> Option<&'static str> {
+    repo_map_file_role(relative_path)
+}
+
 fn repo_map_file_role(relative_path: &str) -> Option<&'static str> {
     if let Some((_, role)) = REPO_MAP_KEY_FILE_PATTERNS
         .iter()

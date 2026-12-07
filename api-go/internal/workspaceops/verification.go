@@ -468,35 +468,56 @@ func jsonDecodeSite(path string, err error) string {
 }
 
 func writeJSON(path string, payload any) error {
-	content, err := json.MarshalIndent(payload, "", "  ")
+	tempPath, err := stageJSON(path, payload)
 	if err != nil {
 		return err
 	}
+	return commitStagedJSON(path, tempPath)
+}
+
+// stageJSON writes payload to a temporary file beside path and returns its name,
+// WITHOUT replacing path. It is writeJSON's first half, for a caller that must let an
+// operation it is recording commit before the file appears: the caller renames the
+// staged file into place with commitStagedJSON once that operation has committed, and
+// removes it when it has not, so a failed commit never leaves the new content on disk.
+func stageJSON(path string, payload any) (string, error) {
+	content, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+		return "", err
 	}
 	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tempPath := temp.Name()
 	if _, err := temp.Write(content); err != nil {
 		_ = temp.Close()
 		_ = os.Remove(tempPath)
-		return err
+		return "", err
 	}
 	// fsync before the rename: otherwise a crash can leave the new name pointing at
 	// an empty or partial file.
 	if err := syncFile(temp); err != nil {
 		_ = temp.Close()
 		_ = os.Remove(tempPath)
-		return err
+		return "", err
 	}
 	if err := temp.Close(); err != nil {
 		_ = os.Remove(tempPath)
-		return err
+		return "", err
 	}
+	return tempPath, nil
+}
+
+// commitStagedJSON renames a file stageJSON wrote into place and flushes the directory
+// entry. A rename that fails removes the staged file, so a caller that reports the
+// failure leaves nothing behind.
+func commitStagedJSON(path, tempPath string) error {
 	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
 		return err
 	}
 	return syncDir(filepath.Dir(path))
@@ -504,6 +525,10 @@ func writeJSON(path string, payload any) error {
 
 // syncFile flushes a written store file to stable storage; tests count its calls.
 var syncFile = (*os.File).Sync
+
+// memoryPolicyWriteHook runs inside SetMemoryPolicy's transaction after the event is
+// appended, before the commit; tests set it to fail that transaction.
+var memoryPolicyWriteHook func() error
 
 func saveCoverageResult(dataDir string, result *rustcore.CoverageResult) error {
 	path := filepath.Join(dataDir, "coverage", result.ResultID+".json")

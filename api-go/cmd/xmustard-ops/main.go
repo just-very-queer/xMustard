@@ -26,7 +26,7 @@ func (s *stringSliceFlag) Set(value string) error {
 func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
-		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored|goal> ...")
+		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|semantic|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored|goal> ...")
 	}
 	if run, ok := approvalCommands[args[0]]; ok { // the human-approval surface (approval.go)
 		os.Exit(run(defaultOpsEnv(), args[1:]))
@@ -39,6 +39,9 @@ func main() {
 	}
 	if args[0] == "goal" { // goal human approval (goal.go, WS-N27)
 		os.Exit(runGoalCommands(defaultOpsEnv(), args[1:]))
+	}
+	if run, ok := semanticCommands[args[0]]; ok { // the opt-in intent lane's switch and notice (semantic.go)
+		os.Exit(run(defaultOpsEnv(), args[1:]))
 	}
 	switch args[0] {
 	case "diagnostics":
@@ -66,7 +69,7 @@ func main() {
 	case "status", "is-ignored":
 		os.Exit(runRepositoryPathCommand(args[1:]))
 	default:
-		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored|goal> ...")
+		fatalUsage("usage: xmustard-ops <diagnostics|semantic-index|semantic|postgres|runtime|workspace|mcp-config|codex-hooks|cursor-hooks|shims|capture-fixture|trust|status|is-ignored|goal> ...")
 	}
 }
 
@@ -117,15 +120,20 @@ func runDiagnostics(args []string) {
 		request.SchemaName = &value
 	}
 
+	// The CLI is the local operator's own tool: it reads input-path under local
+	// filesystem authority, which the HTTP route never grants (see
+	// workspaceops.DiagnosticsOptions).
+	localOperator := workspaceops.DiagnosticsOptions{InputAuthority: workspaceops.DiagnosticsInputLocalOperator}
+
 	var (
 		payload any
 		err     error
 	)
 	switch action {
 	case "plan":
-		payload, err = workspaceops.PlanDiagnostics(*dataDir, workspaceID, request)
+		payload, err = workspaceops.PlanDiagnosticsWithOptions(*dataDir, workspaceID, request, localOperator)
 	case "run":
-		payload, err = workspaceops.RunDiagnostics(*dataDir, workspaceID, request)
+		payload, err = workspaceops.RunDiagnosticsWithOptions(*dataDir, workspaceID, request, localOperator)
 	case "status":
 		payload, err = workspaceops.ReadDiagnosticsStatus(*dataDir, workspaceID)
 	case "read":

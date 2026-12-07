@@ -51,8 +51,9 @@ const maxReviewRecords = 32
 var ErrReviewerNotDistinct = errors.New("a merge approval cannot rest on a review record written by the approver, " +
 	"in open mode, or, under the owner-distinct policy, under the approver's owner")
 
-// reviewDiffTimeout bounds each git run of a review diff.
-const reviewDiffTimeout = 2 * time.Minute
+// reviewDiffTimeout bounds each git run of a review diff. A variable so tests can lower
+// it to force a timed-out seal.
+var reviewDiffTimeout = 2 * time.Minute
 
 // ReviewedChange is the change an attestation binds to. Repository is the workspace's
 // canonical root; MergeBase is the merge base of BaseRef and Head; DiffSHA256 digests

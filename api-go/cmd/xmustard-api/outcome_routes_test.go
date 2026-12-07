@@ -37,7 +37,7 @@ func newOutcomeFixture(t *testing.T, env map[string]string) *outcomeFixture {
 	var core string
 	core, f.runs = countingCore(t)
 	t.Setenv("XMUSTARD_CORE_BIN", core)
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: f.dir}, newAPIHandler())))
 	t.Cleanup(f.srv.Close)
 	return f
 }

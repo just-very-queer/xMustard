@@ -201,7 +201,11 @@ func Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 }
 
 // Run runs Git in dir within timeout, writing stdout to w; a failure carries the first
-// 4 KiB of stderr.
+// 4 KiB of stderr. A run the context ended (cancelled, or over its deadline) reports
+// the context's error and nothing else: a Git killed after the deadline exits non-zero,
+// and Cmd.Run returns that *ExitError in preference to the context's, so a caller that
+// classified by the returned error alone would read a timed-out run as "exit status"
+// and retry it. The context's error is the one a caller can act on, so it wins.
 func Run(ctx context.Context, dir string, w io.Writer, timeout time.Duration, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -209,6 +213,9 @@ func Run(ctx context.Context, dir string, w io.Writer, timeout time.Duration, ar
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = w, &limitedBuffer{buf: &stderr, max: 4 << 10}
 	if err := cmd.Run(); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("git %s: %w", args[0], cerr)
+		}
 		return fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
@@ -230,7 +237,9 @@ func CheckRef(ref string) error {
 	return nil
 }
 
-// ResolveCommit resolves ref to a full commit id in dir.
+// ResolveCommit resolves ref to a full commit id in dir. A run the context ended keeps
+// the context's class (ErrBadRef names no commit, not a cancel), so a caller can tell
+// a cancelled or timed-out resolve from a revision that simply does not exist.
 func ResolveCommit(ctx context.Context, dir, ref string, timeout time.Duration) (string, error) {
 	ref = strings.TrimSpace(ref)
 	if err := CheckRef(ref); err != nil {
@@ -238,6 +247,9 @@ func ResolveCommit(ctx context.Context, dir, ref string, timeout time.Duration) 
 	}
 	var out bytes.Buffer
 	if err := Run(ctx, dir, &out, timeout, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}"); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", fmt.Errorf("ref %q does not name a commit: %w", ref, ErrBadRef)
 	}
 	return strings.TrimSpace(out.String()), nil

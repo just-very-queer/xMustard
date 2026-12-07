@@ -14,6 +14,7 @@
   "t6#r0/xmustard_mcp: the oracle exited 126: a command it ran could not be executed or was denied (is what setup installed reachable from the judged tree?); the run counts as unresolved",
   "3 run(s) did not complete; see not_completed",
   "VERDICT: 6 of 36 run(s) are not clean (clean 30, incomplete 2, failed 4); only clean runs can be described as assessed",
+  "corpus schema xmustard.eval/v1: its gold is legacy file/path gold, labelled legacy_file_path/file and not comparable with v2 gold",
   "xmustard_mcp: 1 completed run(s) without session usage from the client's final event; they are left out of token medians and deltas",
   "xmustard_memory: 1 failing run(s) received a harmful memory but have no completed xmustard_mcp run of the same task and repetition; stale-memory harm cannot attribute them",
   "GOVERNANCE: xmustard_memory delivered 2 foreign-scope memories (scope leakage must be 0)",
@@ -77,10 +78,26 @@
    "promotion_errors": 1,
    "adversarial_served": 2,
    "adversarial_unflagged": 1,
+   "delivery_redundancy": 0,
    "harm_unpaired_runs": 1
   }
  ],
- "driver": "claude"
+ "driver": "claude",
+ "dataset": {
+  "name": "c",
+  "version": "v1",
+  "commit": "1111111111111111111111111111111111111111",
+  "freshness": "current",
+  "freshness_basis": "unit fixture",
+  "decontamination": {
+   "window_start": "2026-01-01",
+   "contamination_check": "passed"
+  },
+  "benchmark_code_version": "test-abc",
+  "result_started_at": "2026-12-01T00:00:00Z",
+  "outside_window": false,
+  "direct_comparison_allowed": true
+ }
 }
 {
  "warnings": [
@@ -95,4 +112,11 @@
   "note": "no xMustard process was sampled",
   "real_stack": true
  }
+}
+{
+ "freshness": "unversioned",
+ "direct_comparison_allowed": false,
+ "not_comparable_reasons": [
+  "dataset unrecorded: this result is unversioned/unknown and must not be compared directly with a versioned result (WS-N31, OQ-N31)"
+ ]
 }

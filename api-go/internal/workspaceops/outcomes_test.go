@@ -49,25 +49,25 @@ func seedOutcomeWorkspace(t *testing.T, changed ...string) (string, string, stri
 }
 
 // stubRunner replaces the bounded runner for one test and records its calls; bare
-// program names resolve to /stub/bin/<name>.
+// program names resolve to /stub/bin/<name>. The runner takes no environment argument
+// since WS-21B: the Rust core applies the one scrub policy itself.
 type runnerCall struct {
 	dir     string
 	timeout int
 	argv    []string
-	env     []string
 }
 
 func stubRunner(t *testing.T, res *rustcore.ManagedCommandResult) *[]runnerCall {
 	t.Helper()
 	var calls []runnerCall
-	stubRunnerFunc(t, func(_ context.Context, dir string, timeout int, argv, env []string) (*rustcore.ManagedCommandResult, error) {
-		calls = append(calls, runnerCall{dir, timeout, slices.Clone(argv), env})
+	stubRunnerFunc(t, func(_ context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error) {
+		calls = append(calls, runnerCall{dir, timeout, slices.Clone(argv)})
 		return res, nil
 	})
 	return &calls
 }
 
-func stubRunnerFunc(t *testing.T, run func(ctx context.Context, dir string, timeout int, argv, env []string) (*rustcore.ManagedCommandResult, error)) {
+func stubRunnerFunc(t *testing.T, run func(ctx context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error)) {
 	t.Helper()
 	prevRun, prevLook := runCheckCommand, lookPath
 	runCheckCommand = run
@@ -130,7 +130,7 @@ func TestWhyFailedCommandRecordsTheOutcome(t *testing.T) {
 	// the same command passing resolves the failure: ground stops listing it
 	*calls = nil
 	zero := 0
-	runCheckCommand = func(_ context.Context, dir string, timeout int, argv, env []string) (*rustcore.ManagedCommandResult, error) {
+	runCheckCommand = func(_ context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error) {
 		return &rustcore.ManagedCommandResult{ExitCode: &zero, Success: true, StdoutExcerpt: "ok  pkg/sub 0.1s"}, nil
 	}
 	pass, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./pkg/sub/..."}, Cwd: "pkg", Permit: permitted, Actor: agent})
@@ -532,7 +532,7 @@ func TestRunOutcomeCarriesTheVerdict(t *testing.T) {
 	if fail.VerdictV2 == nil || fail.VerdictV2.Verdict != runverdict.Failed || fail.Status != govstore.RunFailed || fail.ExitCode == nil || *fail.ExitCode != 1 {
 		t.Fatalf("failed outcome verdict = %+v", fail)
 	}
-	runCheckCommand = func(_ context.Context, dir string, timeout int, argv, env []string) (*rustcore.ManagedCommandResult, error) {
+	runCheckCommand = func(_ context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error) {
 		return &rustcore.ManagedCommandResult{ExitCode: &zero, Success: true, StdoutExcerpt: "ok"}, nil
 	}
 	pass, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./x"}, Permit: permitted, Actor: agent})
@@ -541,7 +541,7 @@ func TestRunOutcomeCarriesTheVerdict(t *testing.T) {
 	}
 	// A passing command that prints nothing (a build that has nothing to say) is still
 	// clean: its recorded exit code is positive evidence that it ran.
-	runCheckCommand = func(_ context.Context, dir string, timeout int, argv, env []string) (*rustcore.ManagedCommandResult, error) {
+	runCheckCommand = func(_ context.Context, dir string, timeout int, argv []string) (*rustcore.ManagedCommandResult, error) {
 		return &rustcore.ManagedCommandResult{ExitCode: &zero, Success: true}, nil
 	}
 	silent, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "build", "./..."}, Permit: permitted, Actor: agent})

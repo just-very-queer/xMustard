@@ -368,8 +368,7 @@ func TestUndeclaredMembersAreReportedByName(t *testing.T) {
 	}
 }
 
-// Every flag of a signal object survives the counts and omitted stages, including
-// flags its Keep list does not name, and its nested lists stay counted. The drift
+// Every flag of a signal object survives the counts and omitted stages, including// flags its Keep list does not name, and its nested lists stay counted. The drift
 // object is shaped like Rust's DriftReport (rust-core/src/changetrack.rs), plus a
 // flag a later change might add.
 func TestSignalObjectsKeepEveryFlag(t *testing.T) {
@@ -435,6 +434,47 @@ func TestPrincipalOpenModeIsASignal(t *testing.T) {
 		if rep.Signals["principal.open_mode"] != true || rep.Signals["principal.role"] != "open-mode" || rep.Signals["principal.roles"] != 2.0 {
 			t.Fatalf("%+v: principal left out without its open_mode signal: %v", req, rep.Signals)
 		}
+	}
+}
+
+// index_status is a signal object with no Keep list: at the counts rung it keeps
+// every scalar it has, so eligible_files, references and edges are never dropped
+// without a trace while the section is returned, and when the section is omitted every
+// count is in output_budget.signals.
+func TestIndexStatusKeepsEveryCountAtTheCountsRung(t *testing.T) {
+	counts := map[string]any{
+		"provenance": "snapshot", "generation": 12.0, "observed_at": "2026-12-07T00:00:00Z",
+		"files": 9.0, "eligible_files": 10.0, "chunks": 40.0, "symbols": 90.0,
+		"references": 180.0, "edges": 270.0, "complete": true,
+	}
+	g := groundResult(100, 40, 200, 0)
+	g["index_status"] = counts
+	sawCounts, sawOmitted := false, false
+	for max := MaxMaxChars; max >= MinMaxChars; max -= 10 {
+		got, rep, _ := apply(t, g, Request{MaxChars: max})
+		switch rep.Sections["index"].State {
+		case "counts":
+			sawCounts = true
+			is, ok := got["index_status"].(map[string]any)
+			if !ok {
+				t.Fatalf("max_chars=%d: index_status dropped at the counts rung", max)
+			}
+			for k, want := range counts {
+				if got := is[k]; want != got {
+					t.Fatalf("max_chars=%d: index_status lost %s at counts: %v", max, k, is)
+				}
+			}
+		case "omitted":
+			sawOmitted = true
+			for k, want := range counts {
+				if got := rep.Signals["index_status."+k]; want != got {
+					t.Fatalf("max_chars=%d: omitted index_status lost %s from signals: %v", max, k, rep.Signals)
+				}
+			}
+		}
+	}
+	if !sawCounts || !sawOmitted {
+		t.Fatalf("the budgets tried did not reach both stages (counts %v, omitted %v)", sawCounts, sawOmitted)
 	}
 }
 

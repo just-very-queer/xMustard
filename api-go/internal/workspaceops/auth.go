@@ -58,6 +58,18 @@ type Principal struct {
 	// ops CLI refuses it from a file or the environment, so no configuration an agent
 	// process reads has to hold it.
 	PresenceOnly bool `json:"presence_only,omitempty"`
+	// DelegatedBy names the principal that delegated this token (WS-N13, OQ-N13
+	// default): the delegate is a SEPARATE principal with its own identity, roles and
+	// votes, and approval is never inherited from the parent. Capabilities is the scope
+	// the parent granted (the roles the delegate may exercise); Roles never exceeds it.
+	// A delegated token is never a human approver and never an admin: approval and
+	// operator capabilities are not delegable.
+	DelegatedBy  string   `json:"delegated_by,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	// DelegationExceeded marks a stored record whose role is wider than the capabilities
+	// its parent granted. Resolution caps the roles anyway; the middleware refuses the
+	// token so a hand-edited store cannot widen a delegation.
+	DelegationExceeded bool `json:"delegation_exceeded,omitempty"`
 }
 
 // AllowsWorkspace reports whether the principal may act on workspaceID. An empty
@@ -88,11 +100,17 @@ type tokenRecord struct {
 }
 
 // TokenIdentity is who operates a token (see Principal.Owner, Principal.Kind and
-// Principal.PresenceOnly).
+// Principal.PresenceOnly), and — after WS-N13 — which principal delegated it and the
+// capability scope that parent granted.
 type TokenIdentity struct {
 	Owner        string `json:"owner,omitempty"`
 	Kind         string `json:"kind,omitempty"`
 	PresenceOnly bool   `json:"presence_only,omitempty"`
+	// DelegatedBy names the parent principal that delegated this token; Capabilities
+	// is the role scope it granted (see Principal.DelegatedBy). Both empty for an
+	// ordinary token, so direct calls are unchanged.
+	DelegatedBy  string   `json:"delegated_by,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // Principal kinds.
@@ -114,17 +132,132 @@ func (ti TokenIdentity) normalize(id string) (TokenIdentity, error) {
 	if ti.PresenceOnly && ti.Kind != PrincipalHuman {
 		return TokenIdentity{}, fmt.Errorf("a presence-only token is typed by a human, so its kind is human: %w", ErrInvalidInput)
 	}
+	ti.DelegatedBy = strings.TrimSpace(ti.DelegatedBy)
+	if err := validCapabilities(ti.Capabilities); err != nil {
+		return TokenIdentity{}, err
+	}
+	ti.Capabilities = cleanCapabilities(ti.Capabilities)
+	if ti.DelegatedBy != "" {
+		for _, c := range ti.Capabilities {
+			if nonDelegableRoles[c] {
+				return TokenIdentity{}, fmt.Errorf("a delegation cannot grant %q: approval and operator capabilities are never inherited (WS-N13): %w",
+					c, ErrInvalidInput)
+			}
+		}
+	}
+	switch {
+	case len(ti.Capabilities) > 0 && ti.DelegatedBy == "":
+		return TokenIdentity{}, fmt.Errorf("capabilities need delegated_by (a delegation is explicit; there is no default identity inference): %w", ErrInvalidInput)
+	case ti.DelegatedBy != "" && sameOwner(ti.DelegatedBy, id):
+		// A principal cannot delegate to itself: the delegate must be a distinct
+		// principal, or "a delegated agent cannot self-verify" means nothing. (Its owner
+		// MAY be the parent: a delegate is operated by the principal that delegated it.)
+		// The comparison is case-insensitive, like the parent lookup, so re-minting an
+		// existing id in another case cannot smuggle a self-delegation through.
+		return TokenIdentity{}, fmt.Errorf("a principal cannot delegate to itself (%q): %w", ti.DelegatedBy, ErrInvalidInput)
+	case ti.DelegatedBy != "":
+		if err := validateSafeID("delegated_by", ti.DelegatedBy); err != nil {
+			return TokenIdentity{}, err
+		}
+	}
 	return ti, nil
 }
 
+// nonDelegableRoles are the roles a delegation may never grant (WS-N13, OQ-N13 default:
+// approval is never inherited). An approval needs the human's own token, and an operator
+// capability may configure the deployment itself, so neither is a capability a parent
+// can hand to a delegate. The route gates keep asking for these roles; a delegate simply
+// never holds them.
+var nonDelegableRoles = map[string]bool{RoleAdmin: true, RoleHumanApprover: true}
+
+// cleanCapabilities trims, validates and de-duplicates a granted capability scope in
+// canonical role order. An unknown capability is refused earlier, in validCapabilities,
+// so a typo cannot widen a delegation.
+func cleanCapabilities(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, part := range in {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		// validCapabilities has already refused an unknown name; a record loaded from
+		// disk skips that check, so one is dropped here rather than granted.
+		for _, granted := range roleGrants[p] {
+			seen[granted] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for _, r := range roleOrder {
+		if seen[r] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// validCapabilities refuses a capability scope naming anything that is not a role, so a
+// mint answers "capability %q is not a role" instead of recording a name that silently
+// grants nothing (a scope that would then fail the role-fit check for the wrong reason).
+func validCapabilities(in []string) error {
+	for _, part := range in {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		if _, ok := roleGrants[p]; !ok {
+			return fmt.Errorf("capability %q is not a role: %w", part, ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
 // principal is the identity a stored token resolves to. A record written before owners
-// existed is its own owner, of kind agent.
+// existed is its own owner, of kind agent. A delegated record's roles never exceed the
+// capability scope its parent granted (WS-N13): a hand-edited record wider than the
+// grant resolves capped and is marked DelegationExceeded, and the auth middleware
+// refuses such a token rather than serve it with widened access.
 func (r tokenRecord) principal() Principal {
 	p := newPrincipal(r.ID, fallbackString(r.Role, roleAgent), slices.Clone(r.Workspaces))
 	p.Owner = fallbackString(r.Owner, p.Owner)
 	p.Kind = fallbackString(r.Kind, p.Kind)
 	p.PresenceOnly = r.PresenceOnly
+	p.DelegatedBy = strings.TrimSpace(r.DelegatedBy)
+	p.Capabilities = slices.Clone(r.Capabilities)
+	if p.DelegatedBy != "" {
+		capped, exceeded := capRoles(p.Role, p.Capabilities)
+		p.Role, p.Roles = capped, ExpandRoles(capped)
+		p.DelegationExceeded = exceeded
+	}
 	return p
+}
+
+// capRoles narrows a role spec to the capabilities a parent granted and reports whether
+// anything was dropped. Capabilities name roles (a spec expands to the roles it holds),
+// so a delegate never holds more than its grant, and a non-delegable role (admin,
+// human-approver) is dropped even when a hand-edited record or capability scope names it.
+func capRoles(spec string, capabilities []string) (string, bool) {
+	granted := map[string]bool{}
+	for _, r := range capabilities {
+		if !nonDelegableRoles[r] {
+			granted[r] = true
+		}
+	}
+	kept := make([]string, 0, len(granted))
+	for _, r := range ExpandRoles(spec) {
+		if granted[r] {
+			kept = append(kept, r)
+		}
+	}
+	// Roles are hierarchical (proposer and verifier imply reader, human-approver does
+	// not). ExpandRoles already returns the full closed set, so an intersect is enough.
+	capped, err := ParseRoleSpec(strings.Join(kept, "+"))
+	if err != nil || len(kept) == 0 {
+		capped = roleReadonly // no capability left: least privilege, never zero access to a broken spec
+	}
+	return capped, len(kept) != len(ExpandRoles(spec))
 }
 
 // tokenExpired reports whether an RFC3339 ExpiresAt is set and in the past. A
@@ -416,7 +549,8 @@ func RotateTokenPreservingClaims(dataDir, id string) (string, error) {
 		if err := validateMintInputs(&id, &role, ttl); err != nil {
 			return "", fmt.Errorf("token %q cannot be safely rotated: %w", id, err)
 		}
-		identity, err := (TokenIdentity{Owner: rec.Owner, Kind: rec.Kind, PresenceOnly: rec.PresenceOnly}).normalize(id)
+		identity, err := (TokenIdentity{Owner: rec.Owner, Kind: rec.Kind, PresenceOnly: rec.PresenceOnly,
+			DelegatedBy: rec.DelegatedBy, Capabilities: slices.Clone(rec.Capabilities)}).normalize(id)
 		if err != nil {
 			return "", fmt.Errorf("token %q has invalid identity claims: %w", id, err)
 		}
@@ -482,7 +616,73 @@ func MintIdentityToken(dataDir, id, role string, ttlSeconds int, workspaces []st
 		return "", err
 	}
 	defer unlock()
+	// The delegation is validated under the same lock as the write, so the parent it
+	// names cannot be revoked or re-minted between the check and the mint.
+	if err := validateDelegation(dataDir, id, role, ident); err != nil {
+		return "", err
+	}
 	return mintTokenLocked(dataDir, id, role, ttlSeconds, workspaces, ident)
+}
+
+// validateDelegation enforces WS-N13 at mint time: a delegation names an existing, other,
+// undelegated principal as its parent (an explicit claim; there is no default identity
+// inference), the delegate's roles fit the capability scope the parent grants, and every
+// capability is one the parent itself holds. Approval and operator capabilities are not
+// delegable at all (normalize refuses them). An ordinary token is untouched.
+//
+// The caller MUST hold lockTokenStore, so the parent it reads is the store the mint then
+// writes.
+func validateDelegation(dataDir, id, role string, ident TokenIdentity) error {
+	if ident.DelegatedBy == "" {
+		return nil
+	}
+	parent, known := delegationParent(dataDir, ident.DelegatedBy)
+	if !known {
+		return fmt.Errorf("delegated_by %q names no principal; delegation is explicit and never inferred: %w",
+			ident.DelegatedBy, ErrInvalidInput)
+	}
+	if sameOwner(parent.ID, id) {
+		return fmt.Errorf("a principal cannot delegate to itself: %w", ErrInvalidInput)
+	}
+	if parent.DelegatedBy != "" {
+		// One level only: a parent that is itself a delegate would make the lineage
+		// transitive, and a grandchild could verify through the root. Refusing it here
+		// keeps every guard's one-parent comparison exact.
+		return fmt.Errorf("delegated_by %q is itself a delegate; delegation is one level and never chained: %w",
+			ident.DelegatedBy, ErrInvalidInput)
+	}
+	held := parent.RoleSet()
+	for _, c := range ident.Capabilities {
+		if !slices.Contains(held, c) {
+			return fmt.Errorf("capability %q is not one the parent %q holds (%s): a parent cannot grant what it does not have: %w",
+				c, parent.ID, strings.Join(held, ", "), ErrInvalidInput)
+		}
+	}
+	if _, exceeded := capRoles(role, ident.Capabilities); exceeded {
+		return fmt.Errorf("delegated roles %q exceed the capability scope %q: %w", role,
+			strings.Join(ident.Capabilities, "+"), ErrInvalidInput)
+	}
+	return nil
+}
+
+// delegationParent resolves a named parent principal from the token store as it is on
+// disk (not the cache), because the caller holds lockTokenStore; environment tokens are
+// static and answer after it, as ListPrincipals order gives. An unreadable store answers
+// not-found, so a mint fails closed rather than delegating from a record it could not read.
+func delegationParent(dataDir, id string) (Principal, bool) {
+	if recs, err := loadTokenRecords(dataDir); err == nil {
+		for _, r := range recs {
+			if sameOwner(r.ID, id) {
+				return r.principal(), true
+			}
+		}
+	}
+	for _, c := range envTokenCredentials() {
+		if sameOwner(c.principal.ID, id) {
+			return *clonePrincipal(c.principal), true
+		}
+	}
+	return Principal{}, false
 }
 
 // mintTokenLocked does the load-modify-write; the caller MUST hold lockTokenStore.
@@ -514,9 +714,10 @@ func mintTokenLocked(dataDir, id, role string, ttlSeconds int, workspaces []stri
 		ExpiresAt:   expiresAt,
 		Workspaces:  workspaces,
 		// Only an owner other than the id itself is written, so stored records stay
-		// as they were for tokens that never set one.
+		// as they were for tokens that never set one. A delegation is written as given
+		// (its normalized capabilities), so rotation can re-apply it.
 		TokenIdentity: TokenIdentity{Owner: stripDefault(ident.Owner, id), Kind: stripDefault(ident.Kind, PrincipalAgent),
-			PresenceOnly: ident.PresenceOnly},
+			PresenceOnly: ident.PresenceOnly, DelegatedBy: ident.DelegatedBy, Capabilities: ident.Capabilities},
 	})
 	if err := writeJSON(tokensPath(dataDir), next); err != nil {
 		return "", err
@@ -547,10 +748,11 @@ func RotateToken(dataDir, id string, ttlSeconds int) (string, error) {
 	}
 	for _, r := range recs {
 		if r.ID == id {
-			// preserve the role, workspace scope and identity across rotation
+			// preserve the role, workspace scope, identity and delegation across rotation
 			p := r.principal()
 			return mintTokenLocked(dataDir, id, p.Role, ttlSeconds, r.Workspaces,
-				TokenIdentity{Owner: p.Owner, Kind: p.Kind, PresenceOnly: p.PresenceOnly})
+				TokenIdentity{Owner: p.Owner, Kind: p.Kind, PresenceOnly: p.PresenceOnly,
+					DelegatedBy: p.DelegatedBy, Capabilities: slices.Clone(p.Capabilities)})
 		}
 	}
 	return "", os.ErrNotExist

@@ -317,8 +317,11 @@ func prefixed(p string, lines []string) []string {
 }
 
 // hasLifecycleAuthority reports whether actor may change lifecycle state directly: an
-// admin or a human approver (the local operator in open mode).
-func (a ContextActor) hasLifecycleAuthority() bool { return a.Admin || a.Approver }
+// admin or a human approver (the local operator in open mode). A delegated actor never
+// has it, whatever its Admin or Approver bits say (WS-N13: approval is never inherited).
+func (a ContextActor) hasLifecycleAuthority() bool {
+	return strings.TrimSpace(a.DelegatedBy) == "" && (a.Admin || a.Approver)
+}
 
 // RestoreContext brings an entry back into recall. An expired entry is restored by
 // clearing its expiry (authorizeExpiry: its author, unless peers verified it); an archived, retracted or superseded

@@ -108,7 +108,7 @@ var routeGateTable = map[string]routeGate{
 	"GET /api/workspaces/{workspace_id}/context":                     coreGate(roleAdmin, "", "full memory history"),
 
 	// --- core: run-independent outcomes (outcome_routes.go, WS-21) ---
-	"POST /api/workspaces/{workspace_id}/why-failed":              coreGate(roleProposer, "why_failed", "reads an evidence tail or a log and records the outcome; a command runs only with XMUSTARD_WHY_FAILED_COMMANDS=1 and an authenticated admin (host-code execution; the closed program table is not a sandbox)"),
+	"POST /api/workspaces/{workspace_id}/why-failed":              coreGate(roleProposer, "why_failed", "reads an evidence tail or a log and records the outcome; a command runs only with XMUSTARD_WHY_FAILED_COMMANDS=1 and an authenticated admin (host-code execution; the closed program table narrows a command but is not a sandbox, and the Rust core scrubs the child's environment)"),
 	"GET /api/workspaces/{workspace_id}/outcomes":                 coreGate(roleReader, "", "run-independent outcomes, newest first; reads only"),
 	"DELETE /api/workspaces/{workspace_id}/outcomes/{outcome_id}": coreGate(roleAdmin, "", "removes one outcome (a secret the redactor missed in its command or tail)"),
 
@@ -148,9 +148,11 @@ var routeGateTable = map[string]routeGate{
 	"POST /api/hooks/codex/UserPromptSubmit": hookGate("memories a prompt keyword triggers"),
 	"POST /api/hooks/codex/PreToolUse":       hookGate("index hits and memories for a Bash search or the files of an apply_patch"),
 	"POST /api/hooks/codex/PostToolUse":      hookGate("captures the caller's own tool output; decision=block with the projection as reason"),
+	"POST /api/hooks/codex/PreCompact":       hookGate("queued; answered at once; the ledger takes the compaction snapshot"),
 	"POST /api/hooks/codex/PostCompact":      hookGate("queued; answered at once"),
+	"POST /api/hooks/codex/Stop":             hookGate("queued; answered at once; the ledger mines pending candidates"),
 	"POST /api/hooks/codex/SubagentStop":     hookGate("queued; answered at once"),
-	"POST /api/hooks/codex/SessionEnd":       hookGate("queued; answered at once"),
+	"POST /api/hooks/codex/SessionEnd":       hookGate("queued; answered at once; the ledger closes the session"),
 
 	// --- core: Cursor hook service (hooks_routes.go, WS-40c-b; posted by xmustard-cursor) ---
 	"POST /api/hooks/cursor/sessionStart": hookGate("ground's spawn-free part and core-tier memories as context"),
