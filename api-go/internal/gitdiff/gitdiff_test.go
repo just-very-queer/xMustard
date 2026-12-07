@@ -94,10 +94,11 @@ func TestResolveCommitReadsOnlyCommits(t *testing.T) {
 	}
 }
 
-// A merge commit is diffed against its first parent, so second-parent content is not a
-// change of the head, and the bytes are the same whatever the repository's
-// diff.diffMerges says (WS-N10).
-func TestMergeIsDiffedAgainstItsFirstParent(t *testing.T) {
+// The review diff is a tree-to-tree diff, so a merge head among the commits is never
+// rendered as a merge: the listing is the whole change from the base, including the
+// second parent's content, and the bytes are the same whatever the repository's
+// diff.diffMerges says.
+func TestMergeHeadIsDiffedAsTheWholeChangeFromTheBase(t *testing.T) {
 	dir := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
@@ -158,19 +159,18 @@ func TestMergeIsDiffedAgainstItsFirstParent(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("changed files %v, want %v", got, want)
 	}
-	// Diffed against only its second parent, the merge would omit the first parent's
-	// main.txt; the first-parent listing keeps it and, from the first parent itself, never
-	// shows the second parent's feature.txt.
-	firstParent := git("rev-parse", "HEAD^1")
-	if got, want := changed(ChangedFilesArgs(firstParent, head)), []string{"a.txt", "main.txt"}; !slices.Equal(got, want) {
+	// What the review shows is the whole change from the merge base, so it includes the
+	// second parent's feature.txt; a diff against the merge's first parent would be the
+	// narrower change the merge itself resolved, which is a different question and is not
+	// what the review's two-point diff answers.
+	if got, want := changed(ChangedFilesArgs(git("rev-parse", "HEAD^1"), head)), []string{"a.txt", "main.txt"}; !slices.Equal(got, want) {
 		t.Fatalf("first-parent changed files %v, want %v", got, want)
 	}
 	if got, want := changed([]string{"diff", "--name-only", "-z", "--no-renames", base, head, "--"}), []string{"a.txt", "feature.txt", "main.txt"}; !slices.Equal(got, want) {
-		t.Fatalf("three-dot-less files %v, want %v", got, want)
+		t.Fatalf("unflagged files %v, want %v", got, want)
 	}
-	// A merge diffed against only its second parent omits the first parent's files; that a
-	// hostile diff.diffMerges cannot change the reviewed bytes is what FirstParentDiffArgs
-	// pins.
+	// The pinned options make diff.diffMerges inert: a tree-to-tree diff never renders a
+	// merge, with or without the configuration, so the two digest the same bytes.
 	git("config", "diff.diffMerges", "combined")
 	digest := func(args []string) string {
 		var buf bytes.Buffer
@@ -180,9 +180,9 @@ func TestMergeIsDiffedAgainstItsFirstParent(t *testing.T) {
 		sum := sha256.Sum256(buf.Bytes())
 		return hex.EncodeToString(sum[:])
 	}
-	withConfig := digest(FirstParentDiffArgs(base, head))
+	withConfig := digest(ReviewDiffArgs(base, head))
 	git("config", "--unset", "diff.diffMerges")
-	plain := digest(FirstParentDiffArgs(base, head))
+	plain := digest(ReviewDiffArgs(base, head))
 	if withConfig != plain {
 		t.Fatalf("the reviewed bytes changed with diff.diffMerges: %s vs %s", withConfig, plain)
 	}

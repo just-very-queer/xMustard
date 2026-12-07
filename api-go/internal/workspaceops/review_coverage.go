@@ -29,10 +29,12 @@ import (
 //   - a file that is not a file (a tree or commit where a blob should be) is unreadable;
 //   - a file larger than MaxReviewFileBytes is oversized.
 //
-// A deleted file is reviewable from its old side, which the diff shows, so it stays
-// changed. A file the review classified as unreadable, oversized or excluded is
-// not_reviewed with that reason whatever the reviewer reports, so it can never yield a
-// clean verdict; the reviewer's own note for it is kept as the record's declared text.
+// An ordinary deleted file is reviewable from its old side, which the diff shows, so it
+// stays changed; a secret path or a gitlink is excluded even when it was deleted (the
+// diff that removes a .env shows the secret). A file the review classified as unreadable,
+// oversized or excluded is not_reviewed with that reason whatever the reviewer reports, so
+// it can never yield a clean verdict; the reviewer's own note for it is kept as the
+// record's declared text.
 
 // MaxReviewFileBytes bounds the size of one changed file a review accepts at head. A larger
 // file is listed not_reviewed(oversized), never read: the review learns a blob's size from
@@ -87,7 +89,8 @@ func classifyChangedFiles(ctx context.Context, root, from, to string) ([]Changed
 }
 
 // changedEntries reads the raw changed-file entries between two commits, NUL separated,
-// with a merge head rendered against its first parent.
+// from the same tree-to-tree diff the review digests (a merge head is the whole change
+// from the merge base).
 func changedEntries(ctx context.Context, root, from, to string) ([]changedFileEntry, error) {
 	var out bytes.Buffer
 	if err := reviewGit(ctx, root, &out, gitdiff.ChangedEntriesArgs(from, to)...); err != nil {
@@ -148,16 +151,19 @@ func newObjectReader(ctx context.Context, root string) *objectReader {
 }
 
 // classify returns e's classification: changed, or a closed file reason with its cause.
+// A secret path and a gitlink are excluded whatever the change did to them, a deletion
+// included: a deleted .env or submodule pointer is exactly the case exclusion matters
+// most (its diff shows the secret). Only an ordinary deletion stays changed.
 func (o *objectReader) classify(e changedFileEntry) ChangedFile {
 	c := ChangedFile{Path: e.path, Kind: govstore.KindChanged}
 	switch {
-	case e.newMode == "" || e.newMode == "000000":
-		// A deletion: the change's only version is its old side, which the diff shows, so
-		// it is reviewable from the diff without reading anything at head.
-	case e.newMode == "160000":
-		c.Kind, c.Detail = govstore.ReasonExcluded, "submodule"
 	case redact.IsSecretPath(e.path):
 		c.Kind, c.Detail = govstore.ReasonExcluded, "secret path"
+	case e.newMode == "160000" || e.oldMode == "160000":
+		c.Kind, c.Detail = govstore.ReasonExcluded, "submodule"
+	case e.newMode == "" || e.newMode == "000000":
+		// An ordinary deletion: the change's only version is its old side, which the diff
+		// shows, so it is reviewable from the diff without reading anything at head.
 	default:
 		c.Kind, c.Detail = o.classifyBlob(e.newOID)
 	}

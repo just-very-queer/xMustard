@@ -19,9 +19,11 @@ review are listed in [Status](STATUS.md#in-progress).
   (`xmustard.review-verdict/v2`: `clean`, `incomplete` or `failed`, with `not_reviewed[]`)
   beside the unchanged legacy `terminal_state`; it is `clean` only when every changed file
   was reviewed, and an incomplete review is never called clean. The review diff and changed
-  file list are first-parent diffs from the merge base, so a merge head is diffed against
-  its first parent and the digest does not move with `diff.diffMerges`. Behind the review
-  build tag; the new field is additive and versioned, and no existing field changes meaning.
+  file list are tree-to-tree diffs from the merge base, so a merge head is diffed as the
+  whole change from that base and the digest does not move with `diff.diffMerges`. An
+  unreadable head blob fails the sealed diff, so no record is stored rather than a clean one.
+  Behind the review build tag; the new field is additive and versioned, and no existing field
+  changes meaning.
 - Canonical pipeline-run verdicts (WS-N26). Every recorded run outcome and every
   `xmustard-eval` run carries a versioned `verdict_v2` — `clean`, `incomplete` or
   `failed` — beside its legacy status, and an optional post-hoc

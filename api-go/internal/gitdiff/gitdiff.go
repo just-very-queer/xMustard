@@ -124,39 +124,33 @@ var ErrBadRef = errors.New("not a revision")
 // MaxRefLen bounds a revision expression.
 const MaxRefLen = 256
 
-// ReviewDiffArgs is the review diff from one commit to another.
+// ReviewDiffArgs is the review diff from one commit to another: a tree-to-tree diff
+// between the two commits. A merge commit among them is never rendered as a merge (that
+// is a commit-walk rendering, which `--diff-merges` controls), so the bytes depend on
+// neither the repository's diff.diffMerges nor whether a commit is a merge. What the
+// review shows of a merge head is the whole change from the merge base, which is what
+// merging that head would bring; its own resolution against its first parent is a
+// different, narrower diff.
 func ReviewDiffArgs(from, to string) []string {
 	args := append([]string{"diff"}, ReviewFlags...)
 	return append(args, "--end-of-options", from, to, "--")
 }
 
-// FirstParentDiffArgs is the review diff from a merge base to a head, with the head a
-// merge commit rendered against its first parent (WS-N10): `--diff-merges=first-parent`
-// makes Git a plain two-point diff, so a merge's second-parent content is never shown as
-// a change of the head. Without it, Git 2.31+ may render a merge as combined or
-// first-parent output depending on repository configuration (diff.diffMerges), which
-// would make the attestation's digest depend on the reviewer's config. Every other pin is
-// the review mode's, so the bytes stay byte-stable.
-func FirstParentDiffArgs(from, to string) []string {
-	args := append([]string{"diff"}, ReviewFlags...)
-	return append(args, "--diff-merges=first-parent", "--end-of-options", from, to, "--")
-}
-
 // ChangedFilesArgs lists the files one commit differs from another in, NUL-separated and
-// unrenamed (a rename counts both paths), with the head's merge commits rendered against
-// their first parent.
+// unrenamed (a rename counts both paths). It is the same tree-to-tree diff the review
+// digests, so a merge head's listing is the whole change from the merge base.
 func ChangedFilesArgs(from, to string) []string {
 	return []string{"diff", "--name-only", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-		"--no-relative", "--ignore-submodules=none", "--diff-merges=first-parent", "--end-of-options", from, to, "--"}
+		"--no-relative", "--ignore-submodules=none", "--end-of-options", from, to, "--"}
 }
 
 // ChangedEntriesArgs lists the files one commit differs from another in, with their old and
 // new modes: the raw format `:<oldmode> <newmode> <oldoid> <newoid> <status>` and the path,
-// NUL-separated, unrenamed, with the head's merge commits rendered against their first
-// parent. A mode of 000000 marks a file added (no old blob) or deleted (no new blob).
+// NUL-separated, unrenamed, from the same tree-to-tree diff. A mode of 000000 marks a file
+// added (no old blob) or deleted (no new blob).
 func ChangedEntriesArgs(from, to string) []string {
 	return []string{"diff", "--raw", "-z", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-		"--no-relative", "--ignore-submodules=none", "--diff-merges=first-parent", "--end-of-options", from, to, "--"}
+		"--no-relative", "--ignore-submodules=none", "--end-of-options", from, to, "--"}
 }
 
 // Object is what Git knows about one object id: its type and, for a blob, its size.

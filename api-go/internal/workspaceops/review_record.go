@@ -426,8 +426,8 @@ func reanchorAt(ctx context.Context, root, commit string, fs []govstore.ReviewFi
 
 // reviewChangedFiles lists the files that differ between two commits, with the options
 // the attested diff pins (no renames, so a rename counts both paths; no relative paths;
-// submodules included), NUL-separated so no path is quoted, and with a merge head
-// rendered against its first parent (WS-N10).
+// submodules included), NUL-separated so no path is quoted, from the same tree-to-tree
+// diff (a merge head is the whole change from the merge base).
 func reviewChangedFiles(ctx context.Context, root, from, to string) ([]string, error) {
 	var out bytes.Buffer
 	if err := reviewGit(ctx, root, &out, gitdiff.ChangedFilesArgs(from, to)...); err != nil {

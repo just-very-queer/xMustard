@@ -95,7 +95,9 @@ const dedupeIoU = 0.6
 // itself classified (WS-N10) as unreadable, oversized or excluded is not_reviewed with
 // that reason whatever the reviewer reports; the closed file reasons are ReasonUnreadable,
 // ReasonOversized and ReasonExcluded, and ReasonFailed is the record-wide execution verdict
-// that appears on no file.
+// that appears on no file. The closed set governs the reasons the review computes; a
+// reviewer's own free-text reason on a file the review left changed is kept as declared
+// text, not checked against it.
 const (
 	CoverageReviewed    = "reviewed"
 	CoverageNotReviewed = "not_reviewed"
@@ -110,7 +112,9 @@ const (
 // the file reasons.
 var reviewKinds = set(KindChanged, ReasonUnreadable, ReasonOversized, ReasonExcluded)
 
-// reviewReasons is the closed set of every coverage reason a record stores.
+// reviewReasons is the closed set of the coverage reasons the review itself computes. A
+// reviewer's own not_reviewed reason on a file the review left changed is not checked
+// against it (see the Coverage comment).
 var reviewReasons = set(ReasonNotReported, ReasonUnreadable, ReasonOversized, ReasonExcluded, ReasonFailed)
 
 // Terminal states, derived from coverage and never taken from the reviewer's claim. The
@@ -224,7 +228,9 @@ type ReviewChecks struct {
 // reviewer's report. For a file the review classified as unreadable, oversized or
 // excluded, Status and Reason are that classification, never the reviewer's; the reviewer's
 // own note for it is kept as DeclaredStatus/DeclaredReason. For a file the review left as
-// changed, Status and Reason are the reviewer's report, or not_reviewed(not_reported).
+// changed, Status and Reason are the reviewer's report, or not_reviewed(not_reported); a
+// reviewer's Reason there is open text (the closed enum is the review's own reasons), so a
+// not_reviewed(not_reported) the review computed is the only reason a record adds itself.
 type ReviewCoverage struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`

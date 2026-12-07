@@ -772,8 +772,10 @@ blob that is missing, corrupt or not a file is `not_reviewed(unreadable)`, and a
 8 MiB is `not_reviewed(oversized)`, whatever the reviewer claims, so a reviewer cannot
 shrink the denominator or launder such a file into a `reviewed` one. A record carries a
 versioned `verdict_v2` (`clean|incomplete|failed`) that is `clean` only when every changed
-file was reviewed, and a reviewed merge head is diffed against its first parent. A review
-record is evidence; it never approves a change.
+file was reviewed, and a merge head is reviewed as the whole tree-to-tree change from the
+merge base. A deleted secret path or submodule is excluded too, since the diff that removes
+it shows the secret, and an unreadable head blob fails the sealed diff, so no record is
+stored rather than a clean one. A review record is evidence; it never approves a change.
 
 **MCP elicitation.** A governed-memory write made under a human approver's token
 through the MCP bridge is held with `human_presence_required`, together with the text

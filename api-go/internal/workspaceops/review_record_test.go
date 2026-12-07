@@ -480,6 +480,54 @@ func TestReviewRecordClassifiesEveryChangedPathExactlyOnce(t *testing.T) {
 	}
 }
 
+// A deletion is excluded when it is a secret path or a gitlink (the diff that removes a
+// .env shows the secret), and only an ordinary deleted file stays changed, reviewable from
+// its old side (WS-N10).
+func TestClassificationExcludesDeletedSecretsAndGitlinks(t *testing.T) {
+	_, _, root, git := reviewRepo(t)
+	writeRepoFile(t, root, ".env", "TOKEN=hunter2\n")
+	writeRepoFile(t, root, "gone.go", "package a\n")
+	commitRepo(t, git, "files that will be deleted")
+	git("update-index", "--add", "--cacheinfo", "160000,"+git("rev-parse", "HEAD")+",sub")
+	git("commit", "-q", "-m", "a submodule")
+	from := git("rev-parse", "HEAD")
+	git("rm", "-q", ".env", "gone.go")
+	git("update-index", "--force-remove", "sub")
+	git("commit", "-q", "-m", "delete them")
+
+	changed, err := classifyChangedFiles(context.Background(), root, from, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{".env": govstore.ReasonExcluded, "sub": govstore.ReasonExcluded, "gone.go": govstore.KindChanged}
+	if len(changed) != len(want) {
+		t.Fatalf("classified %+v", changed)
+	}
+	for _, c := range changed {
+		if c.Kind != want[c.Path] {
+			t.Errorf("%s = %s (%s), want %s", c.Path, c.Kind, c.Detail, want[c.Path])
+		}
+	}
+}
+
+// An ordinary deleted file is reviewable from its old side: its classification is changed,
+// and it can be reviewed.
+func TestClassificationLeavesAnOrdinaryDeletionChanged(t *testing.T) {
+	_, _, root, git := reviewRepo(t)
+	writeRepoFile(t, root, "gone.go", "package a\n")
+	commitRepo(t, git, "a file that will be deleted")
+	from := git("rev-parse", "HEAD")
+	git("rm", "-q", "gone.go")
+	git("commit", "-q", "-m", "delete it")
+	changed, err := classifyChangedFiles(context.Background(), root, from, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changed) != 1 || changed[0].Path != "gone.go" || changed[0].Kind != govstore.KindChanged {
+		t.Fatalf("classified %+v", changed)
+	}
+}
+
 // An unreadable changed file (a corrupt loose object) can never yield a clean record: it is
 // classified unreadable, and the corrupt diff that also fails the anchoring surfaces as an
 // invalid-input error rather than a clean record (WS-N10's acceptance).
