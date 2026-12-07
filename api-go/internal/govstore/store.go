@@ -272,6 +272,11 @@ type Actor struct {
 	// Approval labels a human approver's write (WS-57): where it was made and whether an
 	// agent process could read the token, as "<surface>/<assurance>".
 	Approval string
+	// DelegatedBy names the principal whose token delegated the writer's (WS-N13). It is
+	// recorded with the write so the delegation a write was made under survives a
+	// revoked or re-minted delegate token: the guards read the write's own record, not
+	// the live store.
+	DelegatedBy string
 }
 
 // provenance is the event record of a's provenance, nil when it has none.
@@ -279,6 +284,7 @@ func (a Actor) provenance() map[string]any {
 	p := map[string]any{}
 	for _, f := range [...]struct{ key, v string }{
 		{"owner", a.Owner}, {"kind", a.Kind}, {"call_id", a.CallID}, {"run_id", a.RunID}, {"approval", a.Approval},
+		{"delegated_by", a.DelegatedBy},
 	} {
 		if f.v != "" {
 			p[f.key] = f.v

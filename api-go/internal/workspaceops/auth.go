@@ -62,11 +62,13 @@ type Principal struct {
 	// default): the delegate is a SEPARATE principal with its own identity, roles and
 	// votes, and approval is never inherited from the parent. Capabilities is the scope
 	// the parent granted (the roles the delegate may exercise); Roles never exceeds it.
+	// A delegated token is never a human approver and never an admin: approval and
+	// operator capabilities are not delegable.
 	DelegatedBy  string   `json:"delegated_by,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
-	// DelegationExceeded marks a stored record whose role or workspace scope is wider
-	// than the capabilities its parent granted. Resolution caps the roles anyway; the
-	// middleware refuses the token so a hand-edited store cannot widen a delegation.
+	// DelegationExceeded marks a stored record whose role is wider than the capabilities
+	// its parent granted. Resolution caps the roles anyway; the middleware refuses the
+	// token so a hand-edited store cannot widen a delegation.
 	DelegationExceeded bool `json:"delegation_exceeded,omitempty"`
 }
 
@@ -131,14 +133,27 @@ func (ti TokenIdentity) normalize(id string) (TokenIdentity, error) {
 		return TokenIdentity{}, fmt.Errorf("a presence-only token is typed by a human, so its kind is human: %w", ErrInvalidInput)
 	}
 	ti.DelegatedBy = strings.TrimSpace(ti.DelegatedBy)
+	if err := validCapabilities(ti.Capabilities); err != nil {
+		return TokenIdentity{}, err
+	}
 	ti.Capabilities = cleanCapabilities(ti.Capabilities)
+	if ti.DelegatedBy != "" {
+		for _, c := range ti.Capabilities {
+			if nonDelegableRoles[c] {
+				return TokenIdentity{}, fmt.Errorf("a delegation cannot grant %q: approval and operator capabilities are never inherited (WS-N13): %w",
+					c, ErrInvalidInput)
+			}
+		}
+	}
 	switch {
 	case len(ti.Capabilities) > 0 && ti.DelegatedBy == "":
 		return TokenIdentity{}, fmt.Errorf("capabilities need delegated_by (a delegation is explicit; there is no default identity inference): %w", ErrInvalidInput)
-	case ti.DelegatedBy != "" && ti.DelegatedBy == id:
+	case ti.DelegatedBy != "" && sameOwner(ti.DelegatedBy, id):
 		// A principal cannot delegate to itself: the delegate must be a distinct
 		// principal, or "a delegated agent cannot self-verify" means nothing. (Its owner
 		// MAY be the parent: a delegate is operated by the principal that delegated it.)
+		// The comparison is case-insensitive, like the parent lookup, so re-minting an
+		// existing id in another case cannot smuggle a self-delegation through.
 		return TokenIdentity{}, fmt.Errorf("a principal cannot delegate to itself (%q): %w", ti.DelegatedBy, ErrInvalidInput)
 	case ti.DelegatedBy != "":
 		if err := validateSafeID("delegated_by", ti.DelegatedBy); err != nil {
@@ -148,9 +163,16 @@ func (ti TokenIdentity) normalize(id string) (TokenIdentity, error) {
 	return ti, nil
 }
 
+// nonDelegableRoles are the roles a delegation may never grant (WS-N13, OQ-N13 default:
+// approval is never inherited). An approval needs the human's own token, and an operator
+// capability may configure the deployment itself, so neither is a capability a parent
+// can hand to a delegate. The route gates keep asking for these roles; a delegate simply
+// never holds them.
+var nonDelegableRoles = map[string]bool{RoleAdmin: true, RoleHumanApprover: true}
+
 // cleanCapabilities trims, validates and de-duplicates a granted capability scope in
-// canonical role order. An unknown capability is refused, so a typo cannot widen a
-// delegation.
+// canonical role order. An unknown capability is refused earlier, in validCapabilities,
+// so a typo cannot widen a delegation.
 func cleanCapabilities(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -161,11 +183,8 @@ func cleanCapabilities(in []string) []string {
 		if p == "" {
 			continue
 		}
-		if _, ok := roleGrants[p]; !ok {
-			// recorded, not refused, at resolve time; a mint is checked by the caller.
-			seen[p] = true
-			continue
-		}
+		// validCapabilities has already refused an unknown name; a record loaded from
+		// disk skips that check, so one is dropped here rather than granted.
 		for _, granted := range roleGrants[p] {
 			seen[granted] = true
 		}
@@ -179,8 +198,9 @@ func cleanCapabilities(in []string) []string {
 	return out
 }
 
-// validCapabilities reports whether every entry of a capability scope parses, so a mint
-// can refuse an unknown one instead of recording it.
+// validCapabilities refuses a capability scope naming anything that is not a role, so a
+// mint answers "capability %q is not a role" instead of recording a name that silently
+// grants nothing (a scope that would then fail the role-fit check for the wrong reason).
 func validCapabilities(in []string) error {
 	for _, part := range in {
 		p := strings.ToLower(strings.TrimSpace(part))
@@ -216,11 +236,14 @@ func (r tokenRecord) principal() Principal {
 
 // capRoles narrows a role spec to the capabilities a parent granted and reports whether
 // anything was dropped. Capabilities name roles (a spec expands to the roles it holds),
-// so a delegate never holds more than its grant.
+// so a delegate never holds more than its grant, and a non-delegable role (admin,
+// human-approver) is dropped even when a hand-edited record or capability scope names it.
 func capRoles(spec string, capabilities []string) (string, bool) {
 	granted := map[string]bool{}
 	for _, r := range capabilities {
-		granted[r] = true
+		if !nonDelegableRoles[r] {
+			granted[r] = true
+		}
 	}
 	kept := make([]string, 0, len(granted))
 	for _, r := range ExpandRoles(spec) {
@@ -588,47 +611,78 @@ func MintIdentityToken(dataDir, id, role string, ttlSeconds int, workspaces []st
 	if err != nil {
 		return "", err
 	}
-	if err := validateDelegation(dataDir, id, role, ident); err != nil {
-		return "", err
-	}
 	unlock, err := lockTokenStore(dataDir)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
+	// The delegation is validated under the same lock as the write, so the parent it
+	// names cannot be revoked or re-minted between the check and the mint.
+	if err := validateDelegation(dataDir, id, role, ident); err != nil {
+		return "", err
+	}
 	return mintTokenLocked(dataDir, id, role, ttlSeconds, workspaces, ident)
 }
 
-// validateDelegation enforces WS-N13 at mint time: a delegation names an existing, other
-// principal as its parent (an explicit claim; there is no default identity inference),
-// the delegate's roles fit the capability scope the parent grants, and every capability
-// is a real role. An ordinary token is untouched.
+// validateDelegation enforces WS-N13 at mint time: a delegation names an existing, other,
+// undelegated principal as its parent (an explicit claim; there is no default identity
+// inference), the delegate's roles fit the capability scope the parent grants, and every
+// capability is one the parent itself holds. Approval and operator capabilities are not
+// delegable at all (normalize refuses them). An ordinary token is untouched.
+//
+// The caller MUST hold lockTokenStore, so the parent it reads is the store the mint then
+// writes.
 func validateDelegation(dataDir, id, role string, ident TokenIdentity) error {
-	if err := validCapabilities(ident.Capabilities); err != nil {
-		return err
-	}
 	if ident.DelegatedBy == "" {
 		return nil
 	}
-	known := false
-	for _, p := range ListPrincipals(dataDir) {
-		if strings.EqualFold(strings.TrimSpace(p.ID), ident.DelegatedBy) {
-			known = true
-			break
-		}
-	}
+	parent, known := delegationParent(dataDir, ident.DelegatedBy)
 	if !known {
 		return fmt.Errorf("delegated_by %q names no principal; delegation is explicit and never inferred: %w",
 			ident.DelegatedBy, ErrInvalidInput)
 	}
-	if ident.DelegatedBy == id {
+	if sameOwner(parent.ID, id) {
 		return fmt.Errorf("a principal cannot delegate to itself: %w", ErrInvalidInput)
+	}
+	if parent.DelegatedBy != "" {
+		// One level only: a parent that is itself a delegate would make the lineage
+		// transitive, and a grandchild could verify through the root. Refusing it here
+		// keeps every guard's one-parent comparison exact.
+		return fmt.Errorf("delegated_by %q is itself a delegate; delegation is one level and never chained: %w",
+			ident.DelegatedBy, ErrInvalidInput)
+	}
+	held := parent.RoleSet()
+	for _, c := range ident.Capabilities {
+		if !slices.Contains(held, c) {
+			return fmt.Errorf("capability %q is not one the parent %q holds (%s): a parent cannot grant what it does not have: %w",
+				c, parent.ID, strings.Join(held, ", "), ErrInvalidInput)
+		}
 	}
 	if _, exceeded := capRoles(role, ident.Capabilities); exceeded {
 		return fmt.Errorf("delegated roles %q exceed the capability scope %q: %w", role,
 			strings.Join(ident.Capabilities, "+"), ErrInvalidInput)
 	}
 	return nil
+}
+
+// delegationParent resolves a named parent principal from the token store as it is on
+// disk (not the cache), because the caller holds lockTokenStore; environment tokens are
+// static and answer after it, as ListPrincipals order gives. An unreadable store answers
+// not-found, so a mint fails closed rather than delegating from a record it could not read.
+func delegationParent(dataDir, id string) (Principal, bool) {
+	if recs, err := loadTokenRecords(dataDir); err == nil {
+		for _, r := range recs {
+			if sameOwner(r.ID, id) {
+				return r.principal(), true
+			}
+		}
+	}
+	for _, c := range envTokenCredentials() {
+		if sameOwner(c.principal.ID, id) {
+			return *clonePrincipal(c.principal), true
+		}
+	}
+	return Principal{}, false
 }
 
 // mintTokenLocked does the load-modify-write; the caller MUST hold lockTokenStore.

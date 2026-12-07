@@ -385,6 +385,14 @@ func (c memoryCaller) actor() workspaceops.ContextActor {
 	if c.principal != nil {
 		a.Owner, a.Kind = c.principal.Owner, c.principal.Kind
 		a.DelegatedBy = c.principal.DelegatedBy
+		// Approval and operator capability are never inherited (WS-N13, OQ-N13
+		// default): a delegate is never an approver or an admin, whatever its stored
+		// record says, so a hand-edited role cannot sign through this path either. The
+		// middleware already refuses a wider record; this keeps the actor honest on the
+		// surfaces that build one directly.
+		if a.DelegatedBy != "" {
+			a.Approver, a.Admin = false, false
+		}
 	}
 	return a
 }

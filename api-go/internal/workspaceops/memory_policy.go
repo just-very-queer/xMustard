@@ -209,9 +209,11 @@ func topicDepth(topic string) int {
 
 // isHumanApproverActor reports whether actor may write protected memory: a principal of
 // kind human holding the human-approver role (admin holds it), never open mode, where
-// there is no human approver.
+// there is no human approver, and never a delegate (WS-N13: approval is never inherited,
+// so a delegated actor's Approver bit cannot let it write protected memory either).
 func isHumanApproverActor(a ContextActor) bool {
-	return !a.OpenMode && !IsOpenModeIdentity(a.ID) && a.Kind == PrincipalHuman && a.Approver
+	return !a.OpenMode && !IsOpenModeIdentity(a.ID) && a.Kind == PrincipalHuman && a.Approver &&
+		strings.TrimSpace(a.DelegatedBy) == ""
 }
 
 // check returns every rule w breaks for actor, in rule order. Protection applies only

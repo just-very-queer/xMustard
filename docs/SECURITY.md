@@ -162,24 +162,35 @@ curl -H "Authorization: Bearer $ADMIN" \
   http://127.0.0.1:8042/api/auth/tokens
 ```
 
-- `delegated_by` must name an existing, different principal. A missing, unknown or
-  self-referential parent is refused (`400`), and `capabilities` without `delegated_by`
-  is refused too. Every capability must be a real role.
+- `delegated_by` must name an existing, different, undelegated principal. A missing,
+  unknown, self-referential or already-delegated parent is refused (`400`), and
+  `capabilities` without `delegated_by` is refused too. Every capability must be a real
+  role the parent holds itself: a parent can grant only a scope it has, and an admin
+  minting a token on another principal's behalf cannot grant that principal more than it
+  holds. Delegation is one level — a delegate may not delegate again.
+- Approval and operator capability are never delegable (`400`). A capability scope naming
+  `human-approver` or `admin` is refused at mint time, and no delegate is ever a human
+  approver: the same predicate (`workspaceops.IsHumanApprover`) rejects a delegated
+  principal on every surface — the HTTP approver routes, MCP elicitation, the
+  human-approval count behind `needs_human_approved`, and the ops CLI — not only at
+  `AuthorizeHumanApprover`.
 - The delegate's roles never exceed the granted scope: a `role` wider than
   `capabilities` is refused at mint time. A hand-edited store record wider than its
-  grant resolves capped and is refused by the auth middleware (`403 delegation_refused`,
-  audited), so a store edit cannot widen a delegation either.
+  grant resolves capped (a non-delegable role is dropped even there) and is refused by
+  the auth middleware (`403 delegation_refused`, audited), so a store edit cannot widen
+  a delegation either.
 - `GET /api/auth/whoami` names `delegated_by` and `capabilities` for a delegate. The
   delegate has its own id, owner and kind; it is not the parent, and a human approver
-  cannot sign through it (an approval needs the human's own token, `AuthorizeHumanApprover`
-  refuses a delegated one).
+  cannot sign through it (an approval needs the human's own token).
 - Approval is never inherited. On a peer-gated entry, `verify` refuses a delegated
   self-verification (`403`, audited as `delegation_verify_refused`): a delegate cannot
   verify a write made under its parent, its parent cannot verify that write through the
   delegation, and two delegates of one parent are not two independent voices of each
-  other. A write under an ordinary token is unaffected — its author's own vote is still
-  recorded but never counts (author exclusion) — and an independent verifier promotes as
-  before, so parent direct approval rules are unchanged.
+  other. The lineage is recorded with the write itself, not read from the live token
+  store, so revoking a delegate's token does not turn its earlier write into an ordinary
+  one its parent may verify. A write under an ordinary token is unaffected — its author's
+  own vote is still recorded but never counts (author exclusion) — and an independent
+  verifier promotes as before, so parent direct approval rules are unchanged.
 
 The rotation command preserves the delegation, so rotating a delegate's secret neither
 widens its scope nor detaches it from its parent.
