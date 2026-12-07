@@ -79,6 +79,10 @@ const (
 
 var supportedVersions = []string{version20250618, version20241105}
 
+// ProtocolVersions lists every protocol version tools/list is published for, newest
+// first. The generated schema contract (internal/mcpschema) records each one.
+func ProtocolVersions() []string { return append([]string(nil), supportedVersions...) }
+
 // NegotiateVersion picks the protocol version answered to an initialize request. A
 // supported version is echoed. A newer one gets the latest we implement (the client
 // decides whether to continue). An older unsupported one (such as 2025-03-26) gets
