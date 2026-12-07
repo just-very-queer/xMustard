@@ -824,7 +824,9 @@ fn differs_from_head(t: &Tracked, kind: impl Fn() -> Option<u32>) -> Option<bool
 }
 
 /// `git diff --raw --no-renames --relative HEAD` from the index stream; None when HEAD
-/// is unborn.
+/// is unborn. With `core.ignorecase` set, the directory scope is matched
+/// case-insensitively, as the same query asked with `:(icase)<dir>/` reports it; the
+/// plain form run from a directory whose spelling differs from the index's answers empty.
 pub(crate) fn head_changes(repo: &Repo) -> Result<Option<Vec<HeadChange>>, Refusal> {
     let ix = repo.index()?;
     if repo.head_tree()?.is_none() {
@@ -877,7 +879,7 @@ pub(crate) fn head_changes(repo: &Repo) -> Result<Option<Vec<HeadChange>>, Refus
     let prefix = repo.prefix.as_slice();
     let mut changed: Vec<HeadChange> = changed
         .into_iter()
-        .filter(|c| c.path.starts_with(prefix))
+        .filter(|c| super::path_starts_with(&c.path, prefix, repo.ignore_case))
         .map(|mut c| {
             c.path.drain(..prefix.len());
             c

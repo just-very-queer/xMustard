@@ -56,7 +56,7 @@ func TestGroundReportsUndecodableChangesAsUnknown(t *testing.T) {
 func TestGroundReportsMissingChangeFieldsAsUnknown(t *testing.T) {
 	dataDir, ws := seedGroundBenchWorkspace(t)
 	core := filepath.Join(t.TempDir(), "xmustard-core")
-	script := "#!/bin/sh\ncase \"$1 $2\" in\n\"changetrack working-changes\") echo '{\"changed_files\":[]}' ;;\n\"symbolgraph coverage\") echo '{\"languages\":{}}' ;;\n*) echo '{}' ;;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1 $2\" in\n\"changetrack working-changes\") echo '{\"changed_files\":[]}' ;;\n\"symbolgraph coverage\") echo '{\"languages\":{},\"index_status\":{\"provenance\":\"live\",\"generation\":1,\"observed_at\":\"2026-09-25T00:00:00Z\",\"files\":0,\"eligible_files\":0,\"chunks\":0,\"symbols\":0,\"references\":0,\"edges\":0,\"complete\":true}}' ;;\n*) echo '{}' ;;\nesac\n"
 	if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestGroundTakesCoreUnknownsAndTotals(t *testing.T) {
 		script := "#!/bin/sh\ncase \"$1 $2\" in\n" +
 			"\"changetrack drift\") echo '{\"has_baseline\":true,\"stale\":false,\"head_changed\":false,\"dirty\":true,\"baseline_head\":\"abc\",\"baseline_indexed_at\":\"2026-09-25T00:00:00Z\",\"baseline_reason\":\"admin\"}' ;;\n" +
 			"\"changetrack working-changes\") echo '" + tc.changes + "' ;;\n" +
-			"\"symbolgraph coverage\") echo '{\"complete\":true,\"languages\":{}}' ;;\n*) echo '{}' ;;\nesac\n"
+			"\"symbolgraph coverage\") echo '{\"complete\":true,\"languages\":{},\"index_status\":{\"provenance\":\"live\",\"generation\":1,\"observed_at\":\"2026-09-25T00:00:00Z\",\"files\":0,\"eligible_files\":0,\"chunks\":0,\"symbols\":0,\"references\":0,\"edges\":0,\"complete\":true}}' ;;\n*) echo '{}' ;;\nesac\n"
 		if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -218,5 +218,85 @@ func TestGroundTakesCoreUnknownsAndTotals(t *testing.T) {
 		if b := g.Baseline; b == nil || b.Auto || b.Reason != BaselineAdmin {
 			t.Fatalf("%s: an admin baseline is not automatic: %+v", tc.name, b)
 		}
+	}
+}
+
+// A core or git failure in the index section used to abort the whole call (500). It is
+// now that section's unknown: the agent still gets the runs, memory and session, and
+// the change picture is null and named rather than a zero it never measured.
+func TestGroundDegradesAFailedIndexSectionToUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name, coreScript   string
+		unknown            []string
+		changedDirtyBreaks bool
+	}{
+		{
+			name: "drift fails",
+			coreScript: "#!/bin/sh\ncase \"$1 $2\" in\n\"changetrack drift\") echo 'git status: fatal: not a git repository' >&2; exit 1 ;;\n" +
+				"\"changetrack working-changes\") echo '{\"changed_files\":[],\"dirty_symbols\":[],\"contract_breaks\":0}' ;;\n" +
+				"\"symbolgraph coverage\") echo '{\"complete\":true,\"languages\":{}}' ;;\n*) echo '{}' ;;\nesac\n",
+			unknown:            []string{"drift", "baseline"},
+			changedDirtyBreaks: true,
+		},
+		{
+			name: "working changes fail",
+			coreScript: "#!/bin/sh\ncase \"$1 $2\" in\n\"changetrack drift\") echo '{\"has_baseline\":true,\"stale\":false,\"head_changed\":false,\"baseline_head\":\"abc\",\"baseline_indexed_at\":\"2026-09-25T00:00:00Z\",\"baseline_reason\":\"admin\"}' ;;\n" +
+				"\"changetrack working-changes\") echo 'git status: fatal: cannot list' >&2; exit 1 ;;\n" +
+				"\"symbolgraph coverage\") echo '{\"complete\":true,\"languages\":{}}' ;;\n*) echo '{}' ;;\nesac\n",
+			unknown: []string{"changed_files", "dirty_symbols", "contract_breaks"},
+		},
+	} {
+		dataDir, ws := seedGroundBenchWorkspace(t)
+		core := filepath.Join(t.TempDir(), "xmustard-core")
+		if err := os.WriteFile(core, []byte(tc.coreScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XMUSTARD_CORE_BIN", core)
+		g, err := BuildSessionGrounding(dataDir, ws)
+		if err != nil {
+			t.Fatalf("%s: the whole ground call failed instead of degrading: %v", tc.name, err)
+		}
+		for _, f := range tc.unknown {
+			if !slices.Contains(unknownFields(g), f) {
+				t.Fatalf("%s: %s not listed unknown: %+v", tc.name, f, g.Unknown)
+			}
+		}
+		// the sections after the index section still answered
+		if g.RecentFailedRuns == nil || g.BlockedByFailingVerification == nil || g.StaleMemory == nil || g.GeneratedAt == "" {
+			t.Fatalf("%s: later sections were lost with the index section: %+v", tc.name, g)
+		}
+		raw, _ := json.Marshal(g)
+		var wire map[string]any
+		_ = json.Unmarshal(raw, &wire)
+		if tc.changedDirtyBreaks {
+			// the drift failed, the changes still answered
+			if wire["drift"] != nil || wire["baseline"] != nil {
+				t.Fatalf("%s: a failed drift section must wire null: %s", tc.name, raw)
+			}
+			if g.ChangedFiles == nil || *g.ChangedFiles != 0 || g.DirtySymbols == nil || *g.DirtySymbols != 0 || g.ContractBreaks == nil ||
+				g.BlockedByDirtyState == nil || *g.BlockedByDirtyState {
+				t.Fatalf("%s: a failed drift must leave the change counts readable: %+v", tc.name, g.groundingIndex)
+			}
+		} else {
+			// the drift answered, the changes failed
+			if wire["drift"] == nil || wire["baseline"] == nil {
+				t.Fatalf("%s: a readable drift must stay on the wire: %s", tc.name, raw)
+			}
+			if wire["changed_files"] != nil || wire["dirty_symbols"] != nil || wire["contract_breaks"] != nil || g.BlockedByDirtyState != nil {
+				t.Fatalf("%s: failed changes must be null on the wire: %s", tc.name, raw)
+			}
+			if !strings.Contains(g.Summary, "? changed file(s)") {
+				t.Fatalf("%s: summary = %q", tc.name, g.Summary)
+			}
+		}
+	}
+}
+
+// An unreadable workspace is still the call's own error: ground cannot answer for a
+// workspace that does not resolve, and the route keeps answering 404 for it.
+func TestGroundStillFailsAnUnresolvableWorkspace(t *testing.T) {
+	dataDir, _ := seedGroundBenchWorkspace(t)
+	if _, err := BuildSessionGrounding(dataDir, "wsNotRegistered"); err == nil {
+		t.Fatal("an unregistered workspace must fail the call, not degrade to unknown")
 	}
 }

@@ -240,7 +240,9 @@ func TestDocsResourceDocumentsUnlistedArguments(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"| runs |", "| summary (always) |", "trimmed", "counts", "omitted", "output_budget", "signals",
-		"XMUSTARD_MCP_SCHEMA=full", "never clamped", "2000 to 65536"} {
+		"XMUSTARD_MCP_SCHEMA=full", "never clamped", "2000 to 65536",
+		// WS-N2: the freshness envelope's versioned status vocabulary
+		"`status_v2`", "`regressed`", "the indexed commit is ahead of HEAD"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("docs must state %q", want)
 		}
