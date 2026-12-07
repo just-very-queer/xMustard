@@ -1106,12 +1106,21 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                 Some(Err(e)) => serde_json::json!({ "error": e }),
                 None => serde_json::Value::Null,
             };
+            // one index-status payload (WS-N20): files/chunks/symbols for the generation
+            // that answered, with provenance and observed_at, unknown as null. Advisory
+            // when the legacy graph answered, whose symbol counts are its own build's,
+            // not an indexed generation's. Built before `cov` moves out of `src`.
+            let index_status = match src.index() {
+                Some(opened) => xmustard_core::index::status::for_opened(opened),
+                None => xmustard_core::index::status::advisory(),
+            };
             let cov = src.coverage;
             json(&serde_json::json!({
                 "complete": cov.complete,
                 "languages": cov.languages,
                 "import_cycles": cycles,
                 "freshness": freshness,
+                "index_status": index_status,
             }))
         }
         "clusters" => {

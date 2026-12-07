@@ -251,7 +251,8 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
 pub fn extract(lang: Lang, text_src: &str) -> Option<FileFacts> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()?).ok()?;
-    let tree = parser.parse(text_src, None)?;
+    // Retained-heap hooks (WS-N17), as in the walker path: the probe owns the tree.
+    let tree = super::super::retained::TrackedTree::new(parser.parse(text_src, None)?);
     drop(parser);
     let src = text_src.as_bytes();
     let root = tree.root_node();
