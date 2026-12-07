@@ -87,9 +87,11 @@ type VerificationProfileResult struct {
 // known outcome passes through, with a timeout demoted to unverified. A record with
 // no outcome derives it from its flags, because a preserved older record that
 // recorded a zero exit is positive evidence that step ran: success at no exit code or
-// with a zero exit is a pass, a success-false record with no exit code and no timeout
-// never started and is unverified, and any other recorded failure is a fail. A
-// timeout always reads unverified regardless. An unknown string is never a pass.
+// with a zero exit is a pass, and any recorded failure is a fail. A failure with no
+// exit code is a fail too: a child killed by a signal (a crash, the OOM killer) has no
+// exit code, so a missing code does not show the step never started. Only the runner
+// says that, by recording `unverified` itself, which passes through above. A timeout
+// always reads unverified regardless. An unknown string is never a pass.
 func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool, exitCode *int) string {
 	switch strings.ToLower(strings.TrimSpace(outcome)) {
 	case VerificationOutcomePass:
@@ -112,11 +114,6 @@ func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool, e
 	}
 	if success {
 		return VerificationOutcomePass
-	}
-	// A step that failed with no exit code never reported a decisive failure: the
-	// program could not start (WS-N27), so it is unverified, not a fail.
-	if exitCode == nil {
-		return VerificationOutcomeUnverified
 	}
 	return VerificationOutcomeFail
 }

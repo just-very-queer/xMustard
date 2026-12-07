@@ -726,6 +726,14 @@ Both refusals are audited. `xmustard-ops goal approve` hands the token to the co
 standard input, never through a temp file, so a same-user agent process cannot read it
 from the system temp dir and a crash cannot leave it there.
 
+A refused goal approval on `PATCH …/goals/{goal_id}/status` is written to the auth
+audit log as an `approval_denied` event. It has its own throttle bucket beside
+`denied`: each audit file keeps at most one event of each action a second, and the
+next event counts those suppressed. A flood of plain denials therefore cannot hide a
+refused approval. Because the refusal is reachable without a credential, a flood of
+refused approvals cannot rewrite the file per request or push the human's approvals
+out of the capped log either.
+
 **The CLI.** `xmustard-ops` reads the approver's token from `--token-file`, then from
 `XMUSTARD_APPROVER_TOKEN`, and otherwise prompts at the terminal with echo off.
 

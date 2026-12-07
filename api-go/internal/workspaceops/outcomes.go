@@ -261,9 +261,8 @@ func storedOutcome(rec govstore.RunOutcome) string {
 	case govstore.RunTimedOut:
 		return rustcore.VerificationOutcomeUnverified
 	}
-	if rec.Source == govstore.RunSourceCommand && rec.ExitCode == nil {
-		return rustcore.VerificationOutcomeUnverified
-	}
+	// A row with no recorded outcome predates WS-N27. Its missing exit code cannot show
+	// the command never started (a signal kill has none either), so it stays a fail.
 	return rustcore.VerificationOutcomeFail
 }
 
@@ -326,7 +325,7 @@ func commandOutput(ctx context.Context, cmd *preparedCommand, res *rustcore.Mana
 	out := analyzedOutput(raw, streamBytes(res.StdoutExcerpt)+streamBytes(res.StderrExcerpt))
 	out.analysis.TimedOut = res.TimedOut
 	out.analysis.Outcome = commandOutcome(res)
-	out.analysis.Signals = append(statusSignals(status, res.ExitCode, cmd.timeout), out.analysis.Signals...)
+	out.analysis.Signals = append(statusSignals(status, out.analysis.Outcome, res.ExitCode, cmd.timeout), out.analysis.Signals...)
 	out.in.Source, out.in.SourceKey = govstore.RunSourceCommand, "command:"+nonce
 	out.in.SubjectKey = commandSubject(cmd.rel, cmd.words)
 	out.in.Status, out.in.ExitCode = status, res.ExitCode
@@ -371,33 +370,34 @@ func commandOutcome(res *rustcore.ManagedCommandResult) string {
 	return rustcore.NormalizeVerificationOutcome(res.Outcome, res.Success, res.TimedOut, res.ExitCode)
 }
 
-// closedOutcome derives the pass|fail|unverified verdict of a recorded status. A
-// timed-out or never-started execution (status failed with no exit code) is
-// unverified: it produced no decisive result.
-func closedOutcome(status string, exitCode *int) string {
+// closedOutcome derives the pass|fail|unverified verdict of an evidence or capture row
+// from its status. A timeout is unverified. A failed row is a fail with or without an
+// exit code: a hook capture supplies none, and its failure (a tool error, failing tests
+// parsed from the output) is decisive. Command rows take the core's own verdict instead
+// (commandOutcome), which is the only source that can say a program never started.
+func closedOutcome(status string) string {
 	switch status {
 	case govstore.RunPassed:
 		return rustcore.VerificationOutcomePass
 	case govstore.RunTimedOut:
 		return rustcore.VerificationOutcomeUnverified
 	}
-	if exitCode == nil {
-		return rustcore.VerificationOutcomeUnverified
-	}
 	return rustcore.VerificationOutcomeFail
 }
 
-// statusSignals names what the status says about a command.
-func statusSignals(status string, exitCode *int, timeout int) []string {
+// statusSignals names what the status says about a command. outcome is the core's own
+// verdict (commandOutcome): only it can say a command with no exit code never started,
+// since a signal-killed child has no exit code either.
+func statusSignals(status, outcome string, exitCode *int, timeout int) []string {
 	switch {
 	case status == govstore.RunTimedOut:
 		return []string{fmt.Sprintf("timed out after %ds; the command's process group was terminated", timeout)}
 	case exitCode != nil && *exitCode != 0:
 		return []string{fmt.Sprintf("exited with code %d", *exitCode)}
-	case status == govstore.RunFailed && exitCode == nil:
-		return []string{"did not start or exited without an exit code; the command never produced a decisive result (unverified)"}
+	case status == govstore.RunFailed && exitCode == nil && outcome == rustcore.VerificationOutcomeUnverified:
+		return []string{"did not start; the command never produced a decisive result (unverified)"}
 	case status == govstore.RunFailed:
-		return []string{"exited abnormally (no exit code)"}
+		return []string{"exited abnormally (no exit code, as when killed by a signal)"}
 	}
 	return nil
 }
@@ -437,7 +437,7 @@ func evidenceOutput(tail *evidence.Tail) *collectedOutput {
 	out.analysis.FailingTests = boundedStrings(tail.FailingTests, maxOutcomeErrorLines)
 	out.in.SourceKey = "evidence:" + digestHex(tail.Handle)
 	out.in.Status, out.in.ExitCode, out.in.Tool = status, tail.ExitCode, tail.Tool
-	out.analysis.Outcome = closedOutcome(status, tail.ExitCode)
+	out.analysis.Outcome = closedOutcome(status)
 	out.in.EvidenceHandle, out.in.OutputSHA256 = tail.Handle, tail.RawSHA256
 	return out
 }
@@ -516,7 +516,7 @@ func RecordCapturedOutcome(ctx context.Context, dataDir, workspaceID string, c C
 	if c.Failed {
 		out.in.Status = govstore.RunFailed
 	}
-	out.analysis.Outcome = closedOutcome(out.in.Status, out.in.ExitCode)
+	out.analysis.Outcome = closedOutcome(out.in.Status)
 	_, _, err = storeRunOutcome(ctx, dataDir, workspaceID, out, c.Actor.storeActor(contextRoot(dataDir, workspaceID)))
 	return err
 }

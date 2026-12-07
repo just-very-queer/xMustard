@@ -307,11 +307,8 @@ func TestRotateToken(t *testing.T) {
 
 func TestAuthAuditLog(t *testing.T) {
 	dir := t.TempDir()
-	// reset the process-global denied-event throttle so this test is order-independent.
-	deniedThrottleMu.Lock()
-	lastDeniedWrite = time.Time{}
-	deniedSuppressed = 0
-	deniedThrottleMu.Unlock()
+	// reset the process-global refusal throttle so this test is order-independent.
+	resetAuditThrottle()
 
 	RecordAuthAudit(dir, AuthAuditEvent{Action: "mint", Actor: "admin", TokenID: "a"})
 	RecordAuthAudit(dir, AuthAuditEvent{Action: "denied", Actor: "anonymous", Detail: "no token"})
@@ -331,10 +328,7 @@ func TestAuthAuditLog(t *testing.T) {
 
 func TestAuthAuditDeniedThrottle(t *testing.T) {
 	dir := t.TempDir()
-	deniedThrottleMu.Lock()
-	lastDeniedWrite = time.Time{}
-	deniedSuppressed = 0
-	deniedThrottleMu.Unlock()
+	resetAuditThrottle()
 
 	// a burst of denied events within the interval persists only the first, but the
 	// suppressed count is preserved on a later write so the flood stays visible.
@@ -352,11 +346,46 @@ func TestAuthAuditDeniedThrottle(t *testing.T) {
 	}
 }
 
+// A refused goal approval has its own bucket: a plain denial in the same second does not
+// suppress it, and a burst of refused approvals (reachable without a credential) writes
+// once, with the rest counted on the next event. Buckets are per audit file.
+func TestAuthAuditApprovalDeniedThrottle(t *testing.T) {
+	resetAuditThrottle()
+	dir := t.TempDir()
+	RecordAuthAudit(dir, AuthAuditEvent{Action: "denied", Actor: "anonymous", Detail: "flood"})
+	for i := 0; i < 50; i++ {
+		RecordAuthAudit(dir, AuthAuditEvent{Action: AuthAuditApprovalDenied, Actor: "anonymous", Detail: "goal approval refused"})
+	}
+	var denied, approvals int
+	for _, ev := range ListAuthAudit(dir, 0) {
+		switch ev.Action {
+		case "denied":
+			denied++
+		case AuthAuditApprovalDenied:
+			approvals++
+		}
+	}
+	if denied != 1 || approvals != 1 {
+		t.Fatalf("one denied and one approval_denied event must persist, got %d and %d", denied, approvals)
+	}
+	other := t.TempDir()
+	RecordAuthAudit(other, AuthAuditEvent{Action: AuthAuditApprovalDenied, Actor: "anonymous"})
+	if got := len(ListAuthAudit(other, 0)); got != 1 {
+		t.Fatalf("another audit file has its own bucket, got %d events", got)
+	}
+	// the suppressed burst is counted on the next write after the interval
+	auditThrottleMu.Lock()
+	auditThrottle[auditThrottleKey{dataDir: dir, action: AuthAuditApprovalDenied}].last = time.Now().Add(-2 * minDeniedInterval)
+	auditThrottleMu.Unlock()
+	RecordAuthAudit(dir, AuthAuditEvent{Action: AuthAuditApprovalDenied, Actor: "anonymous", Detail: "goal approval refused"})
+	if ev := ListAuthAudit(dir, 0)[0]; !strings.Contains(ev.Detail, "+49 suppressed") {
+		t.Fatalf("the next approval_denied event must count the suppressed burst: %q", ev.Detail)
+	}
+}
+
 func TestAuthAuditFieldClip(t *testing.T) {
 	dir := t.TempDir()
-	deniedThrottleMu.Lock()
-	lastDeniedWrite = time.Time{}
-	deniedThrottleMu.Unlock()
+	resetAuditThrottle()
 	huge := strings.Repeat("A", 100000)
 	RecordAuthAudit(dir, AuthAuditEvent{Action: "denied", Path: huge, RemoteAddr: huge})
 	ev := ListAuthAudit(dir, 0)[0]

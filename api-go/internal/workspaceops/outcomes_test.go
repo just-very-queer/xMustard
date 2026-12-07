@@ -614,6 +614,32 @@ func TestUnstartedWhyFailedCommandIsUnverified(t *testing.T) {
 	}
 }
 
+// A command the core ran and reported failed with no exit code (a signal kill: a crash
+// or the OOM killer) is a fail, not unverified, and its signal says it exited
+// abnormally; only the core's own `unverified` means it never started (WS-N27, review
+// round 4).
+func TestSignalKilledWhyFailedCommandIsAFail(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	stubRunner(t, &rustcore.ManagedCommandResult{
+		Success: false, TimedOut: false, ExitCode: nil,
+		Outcome:       rustcore.VerificationOutcomeFail,
+		StderrExcerpt: "Segmentation fault",
+	})
+	exp, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./..."}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.Outcome != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a signal-killed step should be a fail, got %q", exp.Outcome)
+	}
+	if !slices.ContainsFunc(exp.Signals, func(s string) bool { return strings.Contains(s, "exited abnormally") }) {
+		t.Fatalf("the signal should say it exited abnormally: %v", exp.Signals)
+	}
+	if got := closedOutcome(govstore.RunFailed); got != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a failed capture or evidence row is a fail, got %q", got)
+	}
+}
+
 // A pasted log's text classifies an infrastructure fault post-hoc: environment for an
 // OOM kill, ambiguous for a missing module, and no fault for a genuine test failure.
 func TestPastedLogClassifiesInfrastructurePostHoc(t *testing.T) {

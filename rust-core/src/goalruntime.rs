@@ -1357,6 +1357,16 @@ pub fn approve_goal(
                 Err(GoalError::Validation(reason))
             }
         };
+    // An archived goal is terminal: an approval must not un-archive it. update_status
+    // keeps an archived goal archived on a refused `complete`, and the approval path,
+    // which `xmustard-ops goal approve` reaches without a status in the request, holds
+    // the same line (WS-N27).
+    if goals[index].status == GoalStatus::Archived {
+        let reason = format!(
+            "an archived goal takes no approval; reopen it before approving ({approver_id})"
+        );
+        return refuse(&mut goals, reason, false);
+    }
     // Self-approval is refused by principal AND by owner: one person can hold
     // several tokens of different ids but the same owner, and the owner-distinct
     // policy is what memory verdicts compare (WS-N27). An empty creator or author
@@ -1972,6 +1982,24 @@ mod tests {
         .unwrap();
         assert!(goal.withheld);
         assert_eq!(goal.status, GoalStatus::Archived);
+    }
+
+    // WS-N27: an approval never un-archives a goal; the refusal is recorded on it.
+    #[test]
+    fn an_approval_does_not_unarchive_a_goal() {
+        let dir = TempDir::new().unwrap();
+        create_goal(dir.path(), "ws1", &create_req("Goal", "do the thing well")).unwrap();
+        update_status(dir.path(), "ws1", "goal", GoalStatus::Archived, "").unwrap();
+        let token = mint_approver(dir.path(), "alice", "alice");
+        let err = approve_goal(dir.path(), "ws1", "goal", &token, "bearer", "ok").unwrap_err();
+        assert!(matches!(err, GoalError::Validation(_)), "got {err:?}");
+        let goal = get_goal(dir.path(), "ws1", "goal").unwrap();
+        assert_eq!(goal.status, GoalStatus::Archived);
+        assert!(goal.completed_at.is_none());
+        assert!(
+            !goal.evidence.iter().any(|e| e.kind == GOAL_APPROVAL_KIND),
+            "a refused approval records no approval evidence"
+        );
     }
 
     // WS-N27: a human approver's approval is the one path from a skipped goal

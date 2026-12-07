@@ -36,12 +36,31 @@ var authAuditMu sync.Mutex
 // length cap (which would otherwise pin the count suffix to a constant).
 var auditSeq atomic.Uint64
 
-// denied-event throttle state (guarded by deniedThrottleMu).
+// Throttle state for the refusal actions (guarded by auditThrottleMu), one bucket per
+// audit file and action: a flood in one file never suppresses another file's events, and
+// a flood of plain denials never masks a refused goal approval (or the reverse).
 var (
-	deniedThrottleMu sync.Mutex
-	lastDeniedWrite  time.Time
-	deniedSuppressed int
+	auditThrottleMu sync.Mutex
+	auditThrottle   = map[auditThrottleKey]*auditThrottleState{}
 )
+
+type auditThrottleKey struct{ dataDir, action string }
+
+type auditThrottleState struct {
+	last       time.Time
+	suppressed int
+}
+
+// throttledAuditActions are the refusal actions a caller can provoke without a credential,
+// so each is persisted at most once per minDeniedInterval per audit file.
+var throttledAuditActions = map[string]bool{"denied": true, AuthAuditApprovalDenied: true}
+
+// resetAuditThrottle forgets every bucket (tests).
+func resetAuditThrottle() {
+	auditThrottleMu.Lock()
+	clear(auditThrottle)
+	auditThrottleMu.Unlock()
+}
 
 func clipField(s string) string {
 	if len(s) > authFieldMax {
@@ -63,11 +82,13 @@ type AuthAuditEvent struct {
 	CreatedAt  string `json:"created_at"`
 }
 
-// AuthAuditApprovalDenied is the action for a refused goal approval. A goal approval
-// is a discrete human decision, not a request flood, so its refusal is recorded under
-// its own action rather than the throttled "denied": every refused approval leaves an
-// event even when another denied request was recorded in the same second, and a caller
-// cannot mask it with other denials (WS-N27).
+// AuthAuditApprovalDenied is the action for a refused goal approval (WS-N27). It has its
+// own throttle bucket, beside "denied": a refused approval is recorded even when another
+// denied request was recorded in the same second, so other denials cannot mask it. It is
+// still throttled to one event a second per audit file, because the refusal is reachable
+// without a credential (open mode, or any proposer token) and an unthrottled stream would
+// rewrite the file per request and evict the human's approve events from the capped log.
+// A suppressed burst is counted on the next event it writes.
 const AuthAuditApprovalDenied = "approval_denied"
 
 func authAuditPath(dataDir string) string {
@@ -83,26 +104,33 @@ func loadAuthAudit(dataDir string) []AuthAuditEvent {
 }
 
 // RecordAuthAudit appends an auth event (best-effort: auditing must never break the
-// request path). Attacker-influenced fields are length-clipped; "denied" events are
-// rate-throttled (carrying a suppressed count) so a flood can't rewrite the file per
-// request or evict the genuine mint/revoke/rotate history. Capped at authAuditMax.
+// request path). Attacker-influenced fields are length-clipped; the refusal actions
+// ("denied" and "approval_denied") are rate-throttled per audit file and action (carrying
+// a suppressed count) so a flood can't rewrite the file per request or evict the genuine
+// mint/revoke/rotate history. Capped at authAuditMax.
 func RecordAuthAudit(dataDir string, ev AuthAuditEvent) {
 	if strings.TrimSpace(ev.Action) == "" {
 		return
 	}
-	// Throttle denied-event floods: keep at most one persisted per interval.
-	if ev.Action == "denied" {
-		deniedThrottleMu.Lock()
+	// Throttle refusal floods: keep at most one persisted per interval, per file and action.
+	if throttledAuditActions[ev.Action] {
+		key := auditThrottleKey{dataDir: dataDir, action: ev.Action}
+		auditThrottleMu.Lock()
+		st := auditThrottle[key]
+		if st == nil {
+			st = &auditThrottleState{}
+			auditThrottle[key] = st
+		}
 		now := time.Now()
-		if !lastDeniedWrite.IsZero() && now.Sub(lastDeniedWrite) < minDeniedInterval {
-			deniedSuppressed++
-			deniedThrottleMu.Unlock()
+		if !st.last.IsZero() && now.Sub(st.last) < minDeniedInterval {
+			st.suppressed++
+			auditThrottleMu.Unlock()
 			return
 		}
-		suppressed := deniedSuppressed
-		deniedSuppressed = 0
-		lastDeniedWrite = now
-		deniedThrottleMu.Unlock()
+		suppressed := st.suppressed
+		st.suppressed = 0
+		st.last = now
+		auditThrottleMu.Unlock()
 		if suppressed > 0 {
 			ev.Detail = strings.TrimSpace(ev.Detail + " (+" + itoa(suppressed) + " suppressed since last)")
 		}

@@ -263,11 +263,14 @@ func TestVerificationOutcomeTimedOutIsUnverified(t *testing.T) {
 	if got := rustcore.NormalizeVerificationOutcome("pass", true, true, &zero); got != rustcore.VerificationOutcomeUnverified {
 		t.Fatalf("a timed-out pass must read unverified, got %q", got)
 	}
-	// A step that failed with no exit code never reported a decisive failure (its
-	// program could not start): it reads unverified, the core's own vocabulary, not
-	// failed (WS-N27).
-	if got := rustcore.NormalizeVerificationOutcome("", false, false, nil); got != rustcore.VerificationOutcomeUnverified {
-		t.Fatalf("a failed record with no exit code should read unverified, got %q", got)
+	// A failed record with no outcome and no exit code is a fail: a signal-killed step has
+	// no exit code either, so only the runner's own `unverified` says a step never started
+	// (WS-N27, review round 4).
+	if got := rustcore.NormalizeVerificationOutcome("", false, false, nil); got != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a failed record with no exit code and no outcome should read fail, got %q", got)
+	}
+	if got := rustcore.NormalizeVerificationOutcome("unverified", false, false, nil); got != rustcore.VerificationOutcomeUnverified {
+		t.Fatalf("the runner's own unverified (could not start) must pass through, got %q", got)
 	}
 	if got := rustcore.NormalizeVerificationOutcome("", false, false, intPtr(1)); got != rustcore.VerificationOutcomeFail {
 		t.Fatalf("a failed record with a nonzero exit should read fail, got %q", got)
