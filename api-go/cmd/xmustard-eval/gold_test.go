@@ -400,6 +400,19 @@ name: x
 	if err == nil || !strings.Contains(err.Error(), "outside every reference hunk") {
 		t.Fatalf("want an out-of-hunk refusal, got %v", err)
 	}
+	// being inside the header's range is not enough: line 1 is the hunk's unchanged
+	// context, which the reference never wrote, so a v2 loc naming only it is refused.
+	mustWrite(t, filepath.Join(dir, "c.yaml"), strings.ReplaceAll(mustRead(t, filepath.Join(dir, "c.yaml")), "{path: a.txt, start: 40, end: 41}", "{path: a.txt, start: 1, end: 1}"))
+	_, err = LoadCorpus(filepath.Join(dir, "c.yaml"))
+	if err == nil || !strings.Contains(err.Error(), "carries no reference line") {
+		t.Fatalf("want a context-only loc refusal, got %v", err)
+	}
+	// a v1 corpus predates the check, so its context-only loc still loads as it did.
+	v1 := strings.ReplaceAll(strings.ReplaceAll(mustRead(t, filepath.Join(dir, "c.yaml")), "schema: xmustard.eval/v2", "schema: xmustard.eval/v1"), testDataset, "")
+	mustWrite(t, filepath.Join(dir, "v1.yaml"), v1)
+	if _, err := LoadCorpus(filepath.Join(dir, "v1.yaml")); err != nil {
+		t.Fatalf("a v1 corpus's edit loc must keep loading: %v", err)
+	}
 }
 
 func mustRead(t *testing.T, path string) string {
@@ -611,5 +624,136 @@ func TestDiffEditSpansReadsHunkBodyNotHeaders(t *testing.T) {
 	// skipped without indexing a file that does not exist (which would panic).
 	if got := diffEditSpans("@@ -1,2 +1,2 @@\n-a\n+b\n"); len(got) != 0 {
 		t.Fatalf("a leading hunk header produced spans for no file: %+v", got)
+	}
+}
+
+// TestDiffEditSpansSkipsNoNewlineMarker: git's "\ No newline at end of file" marker
+// annotates the line before it and is a line of neither side. Counting it as context
+// consumed one line of each side, so a hunk on a file without a trailing newline lost
+// its last added line and numbered the rest one too high.
+func TestDiffEditSpansSkipsNoNewlineMarker(t *testing.T) {
+	const marker = `\ No newline at end of file`
+	// Appending one line to a one-line file with no trailing newline: the marker after
+	// the context line must not consume the hunk's remaining new-side line, so the added
+	// line is line 2 of the new file.
+	patch := "--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n last line\n" + marker + "\n+new line\n"
+	got := diffEditSpans(patch)
+	if len(got) != 1 || got[0].Path != "a.go" || got[0].Start != 2 || got[0].End != 2 || got[0].Lines[0] != "new line" {
+		t.Fatalf("append after a no-newline context line: spans %+v, want a.go 2-2 \"new line\"", got)
+	}
+	// Replacing the last line (which has no newline) and appending one more: "-b" then
+	// the marker, then "+b" and "+c". Both added lines must be kept, numbered 1 and 2.
+	patch = "--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n-b\n" + marker + "\n+b\n+c\n"
+	got = diffEditSpans(patch)
+	if len(got) != 1 || got[0].Path != "a.go" || got[0].Start != 1 || got[0].End != 2 ||
+		len(got[0].Lines) != 2 || got[0].Lines[0] != "b" || got[0].Lines[1] != "c" {
+		t.Fatalf("replacement around a no-newline marker: spans %+v, want a.go 1-2 with b then c", got)
+	}
+	// The same shape, but the second added line's own text starts "++ ": if the marker
+	// is mis-counted the hunk body ends early and that line is read as a "+++ " file
+	// header, losing both it and the file's later hunk.
+	patch = "--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n-b\n" + marker + "\n+b\n+++ c\n" +
+		"--- a/b.go\n+++ b/b.go\n@@ -3,1 +3,1 @@\n-x\n+y\n"
+	got = diffEditSpans(patch)
+	if len(got) != 2 || got[0].Path != "a.go" || got[0].Start != 1 || got[0].End != 2 ||
+		len(got[0].Lines) != 2 || got[0].Lines[1] != "++ c" || got[1].Path != "b.go" || got[1].Start != 3 || got[1].End != 3 {
+		t.Fatalf("a \"++ \" added line after a marker lost the file's later hunk: %+v", got)
+	}
+	// The marker is skipped by parsePatch itself: a "+" line after it is still recorded
+	// at its real new-file number, not one high.
+	files := parsePatch("+++ b/a.go\n@@ -7,2 +7,3 @@\n x\n" + marker + "\n+y\n+z\n")
+	if len(files) != 1 || len(files[0].Hunks) != 1 {
+		t.Fatalf("parsePatch files %+v", files)
+	}
+	added := files[0].Hunks[0].Added
+	if len(added) != 2 || added[0].Line != 8 || added[1].Line != 9 {
+		t.Fatalf("added lines after a marker %+v, want lines 8 and 9", added)
+	}
+}
+
+// TestExecutorScoreGoldCountsLeakOnNonSeedingArm: on an arm that does not seed memory
+// there is no memory-lane row, and before the fix a leak whose first carrier was a
+// ground result was charged to that absent row and counted nowhere. A planted secret
+// that reached the model must still land on the run's engine headline.
+func TestExecutorScoreGoldCountsLeakOnNonSeedingArm(t *testing.T) {
+	task := &Task{ID: "leak", GroundTruthMode: GoldOwn, Granularity: GranularitySpan,
+		GoldFiles:  []string{"calc/calc.go"},
+		GoldSpans:  []GoldSpan{{Path: "calc/calc.go", Start: 13, End: 17}},
+		Redactions: []string{plantedSecret},
+		Memory:     &MemorySpec{Seed: []SeedMemory{{Key: "k", Label: LabelCurrent, Content: "c"}}}}
+	for _, armName := range []string{ArmBaselineNoMCP, ArmXmustardMCP, ArmXmustardMCPHooks} {
+		arm, err := parseArm(armName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := &RunRecord{
+			TaskID: "leak", Arm: armName, Status: StatusCompleted,
+			Transcript: &Transcript{XmResults: []ToolResult{
+				{Tool: "ground", Text: "edited config line: api_key: " + plantedSecret},
+			}},
+		}
+		ex := &executor{}
+		e := &runEnv{t: task, arm: arm, rec: rec, art: t.TempDir()}
+		code, mem := ex.scoreGold(e, &DiffChurn{Files: []string{"calc/calc.go"}})
+		if mem != nil {
+			t.Fatalf("%s: a non-seeding arm must have no memory-lane row: %+v", armName, mem)
+		}
+		if code == nil || code.RedactionLeaks != 1 {
+			t.Fatalf("%s: engine leaks %+v, want 1 on the engine headline", armName, code)
+		}
+		rec.Gold = code
+		m := syntheticManifest()
+		m.Config.Arms = append(m.Config.Arms, ArmBaselineNoMCP)
+		rep := buildReport(m, []RunRecord{*rec})
+		var warned bool
+		for _, w := range rep.Warnings {
+			if strings.HasPrefix(w, "REDACTION: ") {
+				warned = true
+			}
+		}
+		if !warned {
+			t.Fatalf("%s: no REDACTION warning for a leak on the engine lane: %v", armName, rep.Warnings)
+		}
+	}
+	// The seeding arm still charges the ground leak to the memory row, not the engine
+	// one: one leak is one count, on exactly one lane.
+	arm, _ := parseArm(ArmXmustardMemory)
+	rec := &RunRecord{TaskID: "leak", Arm: ArmXmustardMemory, Status: StatusCompleted,
+		Transcript: &Transcript{XmResults: []ToolResult{{Tool: "ground", Text: plantedSecret}}},
+		Stack:      &StackInfo{}}
+	ex := &executor{}
+	e := &runEnv{t: task, arm: arm, rec: rec, art: t.TempDir()}
+	code, mem := ex.scoreGold(e, &DiffChurn{Files: []string{"calc/calc.go"}})
+	if mem == nil || mem.RedactionLeaks != 1 || code.RedactionLeaks != 0 {
+		t.Fatalf("seeding arm: engine %+v memory %+v, want the leak on the memory row only", code, mem)
+	}
+}
+
+// TestExecutorScoreGoldCountsReducedResult: a full search result and a compacted one
+// that carries no hits are two deliveries, and only the compacted one is a reduced
+// result. Driving it through scoreGold keeps the count, and its placement after
+// deliveries++ (which decides the AUC's x axis), covered by a test.
+func TestExecutorScoreGoldCountsReducedResult(t *testing.T) {
+	task := &Task{ID: "red", GroundTruthMode: GoldOwn, Granularity: GranularitySpan,
+		GoldFiles: []string{"calc/calc.go"},
+		GoldSpans: []GoldSpan{{Path: "calc/calc.go", Start: 13, End: 17}}}
+	full := `{"hits":[{"path":"calc/calc.go","line":14}],"total":1}`
+	reduced := "[xmustard evidence] search result reduced from 300000 to 11 bytes (2 omitted regions, identity abc). read it with resources/read uri=xmustard://evidence/xm1.H"
+	rec := &RunRecord{TaskID: "red", Arm: ArmXmustardMCP, Status: StatusCompleted,
+		Transcript: &Transcript{XmResults: []ToolResult{
+			{Tool: "search", Text: full},
+			{Tool: "search", Text: reduced},
+		}}}
+	arm, _ := parseArm(ArmXmustardMCP)
+	ex := &executor{}
+	e := &runEnv{t: task, arm: arm, rec: rec, art: t.TempDir()}
+	code, _ := ex.scoreGold(e, &DiffChurn{})
+	if code == nil || code.ReducedResults != 1 {
+		t.Fatalf("reduced results %+v, want 1", code)
+	}
+	// Two ranked search results: the hit arrived on the first, so coverage is 1.0 after
+	// delivery 1 and stays 1.0, giving AUC-Coverage 1.0; the gold item is covered once.
+	if code.Covered != 1 || code.AUCCoverage == nil || *code.AUCCoverage != 1 {
+		t.Fatalf("coverage %+v, want 1 covered at AUC 1.0 over both deliveries", code)
 	}
 }

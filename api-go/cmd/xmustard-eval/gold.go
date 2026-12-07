@@ -74,6 +74,8 @@ type GoldResult struct {
 	CoveragePerSec    *float64 `json:"coverage_per_wall_sec,omitempty"`
 	CoveragePerKToken *float64 `json:"coverage_per_1k_xm_tokens,omitempty"`
 	// RedactionLeaks counts fixture-planted secrets that reached the model verbatim.
+	// A leak is charged to one lane only: its first carrier's lane, or the engine lane
+	// when that would be the memory lane and the run seeded no memory to score.
 	RedactionLeaks int `json:"redaction_leaks"`
 	// ReducedResults counts the run's search results the product compacted into an
 	// evidence pointer: their projection was not read for hits, so a gold item it may

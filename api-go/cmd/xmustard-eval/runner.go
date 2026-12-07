@@ -898,6 +898,12 @@ func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) (*GoldResult, *GoldRe
 	}
 	if mem != nil {
 		mem.RedactionLeaks = memoryLeaks
+	} else if code != nil {
+		// The memory lane exists only on an arm that seeded memory. A leak whose first
+		// carrier is a recall or ground result has no memory row to land on there, so it
+		// is charged to the run's engine row rather than dropped: a planted secret that
+		// reached the model must always be counted on exactly one lane.
+		code.RedactionLeaks += memoryLeaks
 	}
 	return code, mem
 }

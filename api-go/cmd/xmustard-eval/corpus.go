@@ -366,6 +366,15 @@ func (c *Corpus) validateEditLocs() error {
 				errs = append(errs, fmt.Errorf("tasks[%d] (%s): gold_edit_locs[%d] %s:%d-%d is outside every reference hunk", i, t.ID, j, g.Path, g.Start, g.End))
 				continue
 			}
+			// Being inside a hunk header's range is not enough: the header's range
+			// includes the hunk's unchanged context, and a loc that names only context
+			// would score the agent against lines the reference never wrote. A v2 row
+			// must name at least one of the reference's added lines; a v1 row was never
+			// checked this way, so it keeps loading as it did.
+			if len(refLines) == 0 && c.Schema == CorpusSchemaV2 {
+				errs = append(errs, fmt.Errorf("tasks[%d] (%s): gold_edit_locs[%d] %s:%d-%d carries no reference line; a loc must name added lines", i, t.ID, j, g.Path, g.Start, g.End))
+				continue
+			}
 			t.GoldEditLocs[j].RefLines = refLines
 		}
 	}
@@ -404,7 +413,16 @@ func parsePatch(patch string) []patchFile {
 	for _, l := range strings.Split(patch, "\n") {
 		// Inside a hunk every line is body, however it starts: a removed line whose
 		// text begins "-- " renders as "--- ", and must not be read as a file header.
+		// The one exception is git's "\ No newline at end of file" marker, which
+		// annotates the line before it and belongs to neither side of the hunk.
 		if oldLeft > 0 || newLeft > 0 {
+			// git's "\ No newline at end of file" marker annotates the line before it
+			// and is not a line of either side: it moves neither counter and must not
+			// advance the new-file number, or the last added line of a no-newline file
+			// is lost and every line after it is numbered too high.
+			if strings.HasPrefix(l, "\\") {
+				continue
+			}
 			switch {
 			case strings.HasPrefix(l, "+"):
 				if cur >= 0 {
@@ -493,33 +511,6 @@ func hunkNewRange(header string) (start, count int, ok bool) {
 		return 0, 0, false
 	}
 	return n, count, true
-}
-
-// patchHunks maps a patch's file paths to the 1-based inclusive new-file line ranges its
-// hunks write. It is the one parser's view of the same patch (see parsePatch).
-func patchHunks(patch []byte) map[string][][2]int {
-	out := map[string][][2]int{}
-	for _, f := range parsePatch(string(patch)) {
-		if _, ok := out[f.Path]; !ok {
-			out[f.Path] = nil
-		}
-		for _, h := range f.Hunks {
-			out[f.Path] = append(out[f.Path], [2]int{h.Start, h.End})
-		}
-	}
-	return out
-}
-
-// patchAddedLines returns, for each path a patch writes, the added lines keyed to their
-// new-file line numbers, so EditLoc gold can carry the reference's own text.
-func patchAddedLines(patch []byte) map[string][]patchAddedLine {
-	out := map[string][]patchAddedLine{}
-	for _, f := range parsePatch(string(patch)) {
-		for _, h := range f.Hunks {
-			out[f.Path] = append(out[f.Path], h.Added...)
-		}
-	}
-	return out
 }
 
 // resolveDatasetCommit fills in the dataset commit the corpus did not declare: the
