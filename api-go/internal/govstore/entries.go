@@ -192,11 +192,30 @@ type EntryFilter struct {
 	Limit             int
 }
 
+// RetiredEntry is a retired entry in the lean form recall's reference pass reads: the id,
+// its lifecycle, and the entry it was superseded by or merged into (for the replacement
+// candidate). Nothing else, so a page costs a few columns per row rather than the full
+// entry.
+type RetiredEntry struct {
+	ID           string
+	Lifecycle    string
+	SupersededBy string
+	MergedInto   string
+}
+
 // Promotion is the result of the caller's vote reconciliation.
 type Promotion struct {
 	Status           string // pending | verified | rejected
 	Promoted         bool
 	VerificationMode string // required when Promoted, empty otherwise
+	// ValidFrom backdates the entry's world-time interval when it first becomes
+	// promoted: a proposal that knows when its fact became true sets the start instead
+	// of inheriting the promotion's time (PAR-PROV-02, remember(valid_from)). It is
+	// taken only on the transition to promoted, never on a later reconciliation, and
+	// never moves a start already recorded. A caller-supplied start carries no commit
+	// (the fact is dated in world time, not at a commit), so as_of decides it by time;
+	// the promotion's own start still records the promoting HEAD for ancestry.
+	ValidFrom string
 }
 
 // SupersedeInput retires OldIDs in favour of the promoted NewID (PAR-GOV-04).
@@ -234,6 +253,14 @@ type Classification struct {
 type EntryReader interface {
 	GetEntry(ctx context.Context, id string) (Entry, error)
 	ListEntries(ctx context.Context, f EntryFilter) ([]Entry, error)
+	// RetiredEntriesOf reads the retired entries among ids: for each id that names an entry
+	// whose lifecycle is not active, its lifecycle and the entry it was superseded by or
+	// merged into. It is the lean read recall's reference pass needs — only the entries a
+	// page actually references are looked up, and only four columns are read per row, so a
+	// workspace with a long retired history costs nothing until a reference resolves to
+	// one. ids are bounded by the caller to a page's worth; an id naming a served or
+	// pending entry, or no entry at all, is absent from the result.
+	RetiredEntriesOf(ctx context.Context, ids []string) (map[string]RetiredEntry, error)
 }
 
 // EntryWriter writes entries. Every method appends its event to the history.
@@ -413,6 +440,39 @@ func (r *reader) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, error
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// RetiredEntriesOf reads the retired entries among ids (those whose lifecycle is not
+// active), with only id, lifecycle, superseded_by and merged_into. A reference pass looks
+// up just the ids a page names, so it reads four columns per referenced id and nothing at
+// all for a workspace with no retired entries. ids are chunked to the store's IN-argument
+// bound; a served, pending or missing id is absent from the result.
+func (r *reader) RetiredEntriesOf(ctx context.Context, ids []string) (map[string]RetiredEntry, error) {
+	out := make(map[string]RetiredEntry, len(ids))
+	for start := 0; start < len(ids); start += maxInArgs {
+		chunk := ids[start:min(start+maxInArgs, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := r.query(ctx, `SELECT e.id, e.lifecycle, e.superseded_by, e.merged_into
+			FROM entries e WHERE e.id IN (`+placeholders(len(chunk))+`) AND e.lifecycle <> '`+LifecycleActive+`'`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var e RetiredEntry
+			if err := rows.Scan(&e.ID, &e.Lifecycle, &e.SupersededBy, &e.MergedInto); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[e.ID] = e
+		}
+		if err := closeRows(rows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // MaxTags bounds an entry's tags: recall and ground decode every ranked entry's tags,
@@ -613,6 +673,17 @@ func (t *txn) SetPromotion(ctx context.Context, id string, p Promotion, actor Ac
 	case !p.Promoted && (p.VerificationMode != "" || p.Status == StatusVerified):
 		return Entry{}, fmt.Errorf("%w: an unpromoted entry has no verification mode and is not verified", ErrInvalid)
 	}
+	// A backdated start is validated before anything is written, so a malformed value
+	// never lands on a row: a UTC date or an RFC 3339 time (the same shapes recall's
+	// as_of reads). An unpromoted reconciliation carries none, and the value is used
+	// only when the promotion below is the transition that opens the interval.
+	if p.ValidFrom != "" && !p.Promoted {
+		return Entry{}, fmt.Errorf("%w: valid_from is set only when promoting", ErrInvalid)
+	}
+	validFrom, err := inputTime("valid_from", p.ValidFrom)
+	if err != nil {
+		return Entry{}, err
+	}
 	cur, err := t.liveEntry(ctx, id)
 	if err != nil {
 		return Entry{}, err
@@ -626,12 +697,21 @@ func (t *txn) SetPromotion(ctx context.Context, id string, p Promotion, actor Ac
 	now := t.nowText()
 	t.touch(id)
 	if p.Promoted && !cur.Promoted {
+		// The interval opens now, or at the caller's backdated start when it names one:
+		// a start already recorded is never moved, so a later reconciliation with a new
+		// valid_from leaves it where the first promotion put it.
+		start, startCommit := now, actor.HeadSHA
+		if validFrom != "" {
+			// a caller-dated start is world time, not a commit: leave the commit empty
+			// so as_of decides this end by time
+			start, startCommit = validFrom, ""
+		}
 		_, err = t.exec(ctx, `UPDATE entries SET status = ?, promoted = 1, verification_mode = ?, updated_at = ?,
 			promoted_at = ?, promote_head = ?, promote_branch = ?, promote_dirty = ?,
 			valid_from = coalesce(valid_from, ?),
 			valid_from_commit = CASE WHEN valid_from IS NULL THEN ? ELSE valid_from_commit END
 			WHERE id = ?`,
-			p.Status, p.VerificationMode, now, now, actor.HeadSHA, actor.Branch, nullBool(actor.Dirty), now, actor.HeadSHA, id)
+			p.Status, p.VerificationMode, now, now, actor.HeadSHA, actor.Branch, nullBool(actor.Dirty), start, startCommit, id)
 	} else {
 		_, err = t.exec(ctx, `UPDATE entries SET status = ?, promoted = ?, verification_mode = ?, updated_at = ? WHERE id = ?`,
 			p.Status, boolInt(p.Promoted), p.VerificationMode, now, id)

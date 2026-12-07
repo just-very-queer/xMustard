@@ -186,6 +186,7 @@ const rememberBody: readonly BodyMember[] = [
 	["new_string", "string"], ["old_string", "string"], ["op", "string"], ["paths", "list"],
 	["reason", "string"], ["relations", "relations"], ["run_id", "string"], ["session_id", "string"],
 	["supersedes", "list"], ["tags", "list"], ["tier", "string"], ["title", "string"], ["topic", "string"],
+	["valid_from", "string"],
 ];
 // verifyBody is verifyTool.Build's payload in sorted order (tool_verify.go).
 const verifyBody: readonly BodyMember[] = [
@@ -352,6 +353,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "description", type: "string", desc: "one-line description (deferred index)" },
 			{ name: "supersedes", type: "string", maxLength: 1024, desc: "entries this replaces" },
 			{ name: "expires", type: "string", desc: "last UTC date served (YYYY-MM-DD)" },
+			{ name: "valid_from", type: "string", maxLength: 64, desc: "when the fact became true (date or RFC 3339 time)" },
 			{ name: "evidence", type: "string", maxLength: 1024, desc: "evidence handles it rests on" },
 			{ name: "job_id", type: "string", desc: "op=job: the job answered" },
 			{ name: "decision", type: "string", maxLength: 1000, desc: "op=job: what you concluded" },
