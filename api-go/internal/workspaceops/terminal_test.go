@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +175,66 @@ func TestOpenTerminalRequiresWorkspace(t *testing.T) {
 	_, err := OpenTerminal(t.TempDir(), TerminalOpenRequest{WorkspaceID: "missing"})
 	if err == nil || !os.IsNotExist(err) {
 		t.Fatalf("expected missing workspace error, got %v", err)
+	}
+}
+
+// The shell's environment is the daemon's without its credentials: the API token
+// list, the Postgres DSN, TLS keys and anything the redactor classifies as a secret.
+// The rest of the environment (PATH, HOME, TERM, LANG) stays, since a login shell
+// needs it.
+func TestTerminalEnvDropsDaemonSecrets(t *testing.T) {
+	env := terminalEnv([]string{
+		"PATH=/usr/bin:/bin", "HOME=/home/dev", "TERM=xterm-256color", "LANG=en_US.UTF-8",
+		"XMUSTARD_AUTH_TOKENS=root:admin:" + strings.Repeat("s3cr3tT0k3n", 3),
+		"XMUSTARD_PG_DSN=postgres://x", "XMUSTARD_API_TLS_KEY=/run/tls.key",
+		"XMUSTARD_WRAP_TOKEN=" + strings.Repeat("Wr4p", 8),
+		"XMUSTARD_SECRET_INTERNAL=" + strings.Repeat("Zq9", 12),
+		"XMUSTARD_DATA_DIR=/srv/xm", "XMUSTARD_PROFILE=platform",
+		"ANTHROPIC_API_KEY=" + strings.Repeat("Zq9", 12),
+		"UNLABELLED=ghp_" + strings.Repeat("A1b2C3d4", 5),
+	})
+	want := []string{
+		"PATH=/usr/bin:/bin", "HOME=/home/dev", "TERM=xterm-256color", "LANG=en_US.UTF-8",
+		"XMUSTARD_DATA_DIR=/srv/xm", "XMUSTARD_PROFILE=platform",
+	}
+	if !slices.Equal(env, want) {
+		t.Fatalf("terminal env = %q, want %q", env, want)
+	}
+	if env := terminalEnv(nil); env == nil {
+		t.Fatal("an empty environment must stay explicit (nil would inherit the daemon's)")
+	}
+}
+
+// A terminal opened while the API process holds XMUSTARD_AUTH_TOKENS and
+// XMUSTARD_PG_DSN must not pass them to the shell it starts.
+func TestTerminalShellDoesNotInheritDaemonSecrets(t *testing.T) {
+	const authTokens = "root:admin:" + "terminal-secret-token-0123456789"
+	const dsn = "postgres://terminal:dsn-password@127.0.0.1:5432/xm"
+	t.Setenv("XMUSTARD_AUTH_TOKENS", authTokens)
+	t.Setenv("XMUSTARD_PG_DSN", dsn)
+
+	dataDir, workspaceID, session := newTerminalTestSession(t, 100, 28)
+	if err := WriteTerminal(workspaceID, session.TerminalID, "env; printf '__ENV_DONE__\\n'\n"); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	var offset int64
+	output, _ := waitForTerminal(t, dataDir, workspaceID, session.TerminalID, &offset, func(read *TerminalReadResult, content string) bool {
+		// the shell echoes the typed command, so the marker appears twice: once in
+		// the echo and once in env's own output that follows it
+		return strings.Count(content, "__ENV_DONE__") >= 2
+	})
+	for _, name := range []string{"XMUSTARD_AUTH_TOKENS", "XMUSTARD_PG_DSN"} {
+		if strings.Contains(output, name) {
+			t.Fatalf("the shell inherited %s: %q", name, output)
+		}
+	}
+	for _, leaked := range []string{authTokens, dsn} {
+		if strings.Contains(output, leaked) {
+			t.Fatalf("the shell's environment leaked a secret value %q: %q", leaked, output)
+		}
+	}
+	if !strings.Contains(output, "PATH=") {
+		t.Fatalf("expected PATH to survive the scrub, got %q", output)
 	}
 }
 
