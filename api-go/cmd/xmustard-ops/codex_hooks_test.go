@@ -153,7 +153,7 @@ func TestCodexHooksTrustWritesOnlyXmustardHooksAfterConsent(t *testing.T) {
 	if !reflect.DeepEqual(fake.writes[0], want) {
 		t.Fatalf("wrote %v, want %v", fake.writes[0], want)
 	}
-	if !strings.Contains(out.String(), "Codex will not run these 7 xMustard hooks") || strings.Contains(out.String(), "evil") ||
+	if !strings.Contains(out.String(), "Codex will not run these 9 xMustard hooks") || strings.Contains(out.String(), "evil") ||
 		strings.ContainsRune(out.String(), '\x1b') || !strings.Contains(out.String(), `not offered: 1 hooks run another client ("/src/app/bin/xmustard-hook")`) {
 		t.Fatalf("listing:\n%s", out)
 	}

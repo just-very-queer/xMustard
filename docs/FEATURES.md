@@ -20,7 +20,7 @@ Agents learn nine tools, not dozens. Modes and arguments do the rest.
 | `verify` | A way to approve or reject a peer's proposal | Identity is the caller's token, never an argument; needs the `verifier` role |
 | `search` | `path:line` hits with snippets and reasons | Up to six lanes fused with RRF (K=60); `mode=pattern` runs an ast-grep query (needs `ast-grep` or `sg` on `PATH`) |
 | `explain` | A file or directory's purpose, role, key symbols, and how to run or verify it | One repo-relative `path` |
-| `impact` | Blast radius of the current changes, a symbol, a file (`path=`), or the path between two symbols | A lexical reference graph, up to 4 hops; edges at distance 1 or more are leads, not proof |
+| `impact` | Blast radius of the current changes, a symbol, a file (`path=`), the path between two symbols, a symbol's occurrences (`op=refs|definition|implementations`) or a read-only refactor plan (`op=rename|delete`) | A lexical reference graph, up to 4 hops; edges at distance 1 or more are leads, not proof. A rename returns the edits it would make, one per place the name occurs including an import or re-export, and is labelled unsafe when they are not all bound edges; a delete returns whether it is safe (only when the index declares the symbol and nothing references it) and the references that block it. xMustard never applies an edit |
 | `diagnostics` | Normalized errors and warnings from the latest stored run | Reads its baseline from Postgres; needs `postgres_dsn` in `settings.json` |
 | `why_failed` | Error lines and implicated files for a run, a pasted log or an evidence handle | Reads a bounded 1 MiB tail and redacts it; a pasted log or an evidence handle records an outcome that `ground` then lists |
 
@@ -105,7 +105,10 @@ one applies and the tool's arguments; an unknown tool is a JSON-RPC `-32602`.
   `ground.recent_failed_runs`.
 - **No surprise execution.** Command mode is off on every bind. It needs
   `XMUSTARD_WHY_FAILED_COMMANDS=1` at startup and an authenticated admin, and even then
-  it is trusted host-code execution, not a sandbox.
+  it is trusted host-code execution, not a sandbox. Every allowed command is recorded as
+  one governance audit event before it runs, and the Rust core runs it with an
+  environment scrubbed of the daemon's own configuration and secrets (one policy for
+  every `run-*` subcommand, WS-21B).
 
 ## Evidence you can recover
 
@@ -152,8 +155,10 @@ one applies and the tool's arguments; an unknown tool is a JSON-RPC `-32602`.
 - **Pi adapter.** An in-repo extension, pinned to Pi 0.87.1, registers the nine tools
   as direct HTTP calls plus `xmustard_expand` ([Pi README](../integrations/pi/README.md)).
   Its built-in tool reduction, masking and compaction go through evidence capture,
-  which works in release builds since v0.1.1; its end-to-end test passes 9 of 18 tests
-  (nine need a large-result fixture, a WS-24 follow-up).
+  which works in release builds since v0.1.1. Its end-to-end test passes 21 of 21
+  tests after `9ea53650` (2026-10-24); at the v0.1.1 cut it passed 9 of 18, because
+  the large-result cases needed a multi-page `impact` answer a fresh fixture no
+  longer produced.
 - **Codex, OpenCode and Cursor: MCP configuration only.** v0.1.1 has no Codex hook
   package, OpenCode plugin or Cursor hook. The server already decodes their hook
   bodies and shapes results for each through one shaper registry
@@ -226,7 +231,6 @@ The full posture is in [SECURITY](SECURITY.md).
 
 | Item | Workstream |
 |---|---|
-| `why_failed` command-mode hardening | WS-21B |
 | Dedupe, code anchors, tiered conflicts and structured claims for memory (merged into `feat/parity-v2` after the v0.1.1 cut) | WS-27 |
 | Tiered memory and its own pushed surface | WS-31 |
 | Impact v2: tiers, risk and typed filters (merged into `feat/parity-v2` after the v0.1.1 cut) | WS-35 |

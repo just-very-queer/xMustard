@@ -68,7 +68,7 @@ func listIntegrationRouteSpecs() []integrationRouteSpec {
 	}
 }
 
-func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
+func registerIntegrationRoutes(mux routeRegistrar) {
 	mux.HandleFunc(configureIntegrationRoute.Pattern(), func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
 		provider := strings.TrimSpace(r.URL.Query().Get("provider"))
@@ -77,7 +77,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
 			return
 		}
-		result, err := workspaceops.ConfigureIntegration(dataDir, workspaceID, provider, settings)
+		result, err := workspaceops.ConfigureIntegration(dataDirOf(r), workspaceID, provider, settings)
 		if writeIntegrationError(w, err) {
 			return
 		}
@@ -86,7 +86,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 
 	mux.HandleFunc(listIntegrationConfigsRoute.Pattern(), func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
-		result, err := workspaceops.GetIntegrationConfigs(dataDir, workspaceID)
+		result, err := workspaceops.GetIntegrationConfigs(dataDirOf(r), workspaceID)
 		if writeIntegrationError(w, err) {
 			return
 		}
@@ -103,7 +103,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 
 	mux.HandleFunc(importGitHubIssuesRoute.Pattern(), func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
-		result, err := workspaceops.ImportGitHubIssues(dataDir, workspaceID, r.URL.Query().Get("repo"), r.URL.Query().Get("state"))
+		result, err := workspaceops.ImportGitHubIssues(dataDirOf(r), workspaceID, r.URL.Query().Get("repo"), r.URL.Query().Get("state"))
 		if writeIntegrationError(w, err) {
 			return
 		}
@@ -117,7 +117,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 			return
 		}
 		request.WorkspaceID = workspaceID
-		result, err := workspaceops.CreateGitHubPR(dataDir, workspaceID, request)
+		result, err := workspaceops.CreateGitHubPR(dataDirOf(r), workspaceID, request)
 		if writeIntegrationError(w, err) {
 			return
 		}
@@ -128,7 +128,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 		workspaceID := r.PathValue("workspace_id")
 		event := strings.TrimSpace(r.URL.Query().Get("event"))
 		message := strings.TrimSpace(r.URL.Query().Get("message"))
-		result, err := workspaceops.SendSlackNotification(dataDir, workspaceID, event, optionalPtr(message))
+		result, err := workspaceops.SendSlackNotification(dataDirOf(r), workspaceID, event, optionalPtr(message))
 		if writeIntegrationError(w, err) {
 			return
 		}
@@ -138,7 +138,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 	mux.HandleFunc(syncIssueToLinearRoute.Pattern(), func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
 		issueID := r.PathValue("issue_id")
-		result, err := workspaceops.SyncIssueToLinear(dataDir, workspaceID, issueID)
+		result, err := workspaceops.SyncIssueToLinear(dataDirOf(r), workspaceID, issueID)
 		if writeIntegrationError(w, err) {
 			return
 		}
@@ -148,7 +148,7 @@ func registerIntegrationRoutes(mux routeRegistrar, dataDir string) {
 	mux.HandleFunc(syncIssueToJiraRoute.Pattern(), func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("workspace_id")
 		issueID := r.PathValue("issue_id")
-		result, err := workspaceops.SyncIssueToJira(dataDir, workspaceID, issueID)
+		result, err := workspaceops.SyncIssueToJira(dataDirOf(r), workspaceID, issueID)
 		if writeIntegrationError(w, err) {
 			return
 		}

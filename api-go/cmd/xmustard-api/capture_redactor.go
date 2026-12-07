@@ -29,11 +29,14 @@ import (
 
 // captureRedactor wraps the capture spool writer with the streaming secret redactor.
 // Every build sets it (the xmustard_e2e build chains a test marker in front, see
-// capture_redactor_e2e.go). The capture route and the WS-23 hook routes both use it,
-// each through failClosed. While it is nil the capture route refuses (503
-// redaction_unavailable) and the hook routes capture nothing; when it fails the
-// capture route refuses (503 redaction_failed) and a hook leaves the client its
-// native output.
+// capture_redactor_e2e.go). Four retention paths use it, each through failClosed: the
+// capture route, the WS-23 hook routes, the delivery middleware's two spools (a
+// delivered tool result and the ground result it retains), and POST .../evidence.
+// While it is nil the capture route, the delivery middleware and POST .../evidence
+// refuse (503 redaction_unavailable) and the hook routes capture nothing; when it
+// fails the capture route and POST .../evidence refuse (503 redaction_failed), a
+// delivered call is not a success envelope, and a hook leaves the client its native
+// output.
 var captureRedactor = func(w io.Writer) evidence.StreamRedactor {
 	return workspaceops.OutputRedactor().NewWriter(w)
 }

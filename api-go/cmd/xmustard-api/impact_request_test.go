@@ -439,3 +439,72 @@ printf '{"symbol":"Serve","impacted_count":120,"by_depth":[{"depth":1,"total":12
 	// these budgets. The M22 row in reviews/ws-59e/r5/slop-audit.md is the honest
 	// record of that, not this sweep.
 }
+
+// WS-59f: op=rename and op=delete route to the plan read, not the occurrence read, and
+// the plan's own arguments reach the core. The stub core echoes its argv so the test can
+// prove a rename ran `symbolgraph plan` with --op=rename and --new-name, and a delete ran
+// it with --op=delete.
+func TestImpactPlanOperationsRouteToThePlanRead(t *testing.T) {
+	srv, dir := newRouteServer(t)
+	argsLog := filepath.Join(t.TempDir(), "core-args")
+	core := filepath.Join(t.TempDir(), "xmustard-core")
+	script := `#!/bin/sh
+echo "$@" >> ` + argsLog + `
+case " $* " in
+  *" plan "*) printf '{"found":true,"safe":false,"safety":"unsafe","total":1,"offset":0,"edits":[],"blocking_refs":[]}' ;;
+  *) printf '{"found":true,"op":"refs","total":0,"occurrences":[]}' ;;
+esac
+`
+	if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	ws, root := "wsPlan", t.TempDir()
+	snap, _ := json.Marshal(map[string]any{"workspace": map[string]any{"workspace_id": ws, "root_path": root}})
+	if err := os.MkdirAll(filepath.Join(dir, "workspaces", ws), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workspaces", ws, "snapshot.json"), snap, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, q := range []string{
+		"?symbol=Store&op=rename&new_name=Open",
+		"?symbol=Store&op=delete",
+	} {
+		resp, err := http.Get(srv.URL + "/api/workspaces/" + ws + "/changes/since-index" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", q, resp.StatusCode, body)
+		}
+	}
+	args, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(args), "plan") {
+		t.Fatalf("a plan request did not run `symbolgraph plan`: %s", args)
+	}
+	if !strings.Contains(string(args), "--op=rename") || !strings.Contains(string(args), "--new-name=Open") {
+		t.Fatalf("the rename's own arguments did not reach the core: %s", args)
+	}
+	if !strings.Contains(string(args), "--op=delete") {
+		t.Fatalf("the delete did not reach the core: %s", args)
+	}
+
+	// a new_name on delete is refused at the route, before any core runs
+	before, _ := os.ReadFile(argsLog)
+	resp, err := http.Get(srv.URL + "/api/workspaces/" + ws + "/changes/since-index?symbol=Store&op=delete&new_name=Open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("new_name beside op=delete: status %d, want 400", resp.StatusCode)
+	}
+	after, _ := os.ReadFile(argsLog)
+	if string(before) != string(after) {
+		t.Fatalf("a refused plan request ran the core: %s", after)
+	}
+}
