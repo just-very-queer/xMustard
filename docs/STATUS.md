@@ -499,13 +499,17 @@ subjects differ.
   never safe when the index does not declare the symbol. A plan is labelled `unsafe`
   when its rows are not all bound edges, which today a rename's never are, because the
   index binds no reference to its declaration. xMustard never applies an edit.
+- WS-21B (hardening for `why_failed` command mode) sits on `fix/w2-ws21b` awaiting merge.
+  The environment scrub now has one owner in the Rust core (`rust-core/src/childenv.rs`)
+  for every `run-*` subcommand, an allowed command is audited, and `docs/SECURITY.md`
+  states the enforced policy (no sandbox; the closed table narrows a command). See the
+  WS-21B plan record.
 - WS-RT16 (the behind-index overlay): the branch is WIP and does not compile — its
   `OverlayGraph` is "still to write" — so it is not merged. Its plan section is in the
   parity plan.
 
 **Planned**
 
-- WS-21B: hardening for `why_failed` command mode.
 - Wave 3, including WS-50 (the parity evaluation suite and final parity-scale gate).
 
 ## Check it yourself
