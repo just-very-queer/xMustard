@@ -14,6 +14,7 @@ import (
 
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/evidence"
+	"xmustard/api-go/internal/hooks"
 	"xmustard/api-go/internal/workspaceops"
 )
 
@@ -40,7 +41,21 @@ func newAPIHandlerFor(p exposurePosture) http.Handler {
 	return newAPIHandlerForWithHookDependencies(p, nil)
 }
 
+// newAPIHandlerForWithMatchers builds the table with a set that is already compiled
+// (serverConfig.matchers, WS-N16), so the daemon parses XMUSTARD_HOOK_MATCHERS once at
+// startup rather than again per route table.
+func newAPIHandlerForWithMatchers(p exposurePosture, matchers *hooks.MatcherSet) http.Handler {
+	return newAPIHandlerForMatchers(p, nil, matchers)
+}
+
 func newAPIHandlerForWithHookDependencies(p exposurePosture, deps *hookDependencies) http.Handler {
+	return newAPIHandlerForMatchers(p, deps, nil)
+}
+
+// newAPIHandlerForMatchers is the one builder: deps and matchers are either a handed-down
+// value or nil, and a nil matcher set is compiled from the environment here (a test or an
+// embedding that builds the table without serverConfig).
+func newAPIHandlerForMatchers(p exposurePosture, deps *hookDependencies, matchers *hooks.MatcherSet) http.Handler {
 	mux := newGatedMux()
 	registerRoutes(mux)
 	limits := evidence.LimitsFromEnv()
@@ -55,7 +70,11 @@ func newAPIHandlerForWithHookDependencies(p exposurePosture, deps *hookDependenc
 	registerEvidenceRoutes(mux, store)
 	registerEvidenceCaptureRoutes(mux, store)
 	registerOutcomeRoutes(mux, store)
-	registerHookRoutes(mux, store, deps)
+	if matchers != nil {
+		registerHookRoutesWithMatchers(mux, store, deps, matchers)
+	} else {
+		registerHookRoutes(mux, store, deps)
+	}
 	return routeGateMiddleware(p, mux, evidenceDeliveryMiddleware(store, toolBudgetMiddleware(mux)))
 }
 

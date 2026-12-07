@@ -205,6 +205,13 @@ func castVerdict(ctx context.Context, tx govstore.Tx, dataDir, workspaceID, root
 	if err := checkOwnerDistinct(ctx, tx, dataDir, e, in, voter); err != nil {
 		return ContextEntry{}, false, err
 	}
+	// a delegated principal's vote is refused here, before it is recorded (WS-N13); the
+	// lifecycle-relevant check stays alongside the other count-affecting guards
+	if ownerBoundVerdicts[in.Verdict] {
+		if err := checkDelegationDistinct(ctx, tx, dataDir, workspaceID, e, in, voter); err != nil {
+			return ContextEntry{}, false, err
+		}
+	}
 	if _, err := tx.RecordVote(ctx, in, actor); err != nil {
 		return ContextEntry{}, false, err
 	}
