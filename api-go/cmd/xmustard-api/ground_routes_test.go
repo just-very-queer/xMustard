@@ -66,7 +66,7 @@ esac
 			t.Fatal(err)
 		}
 	}
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: dir}, newAPIHandler())))
 	t.Cleanup(srv.Close)
 	return srv.URL + "/api/workspaces/ws/session-grounding", coreLog
 }

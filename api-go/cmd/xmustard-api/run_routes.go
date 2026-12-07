@@ -61,7 +61,7 @@ func startIssueRun(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.StartIssueRun(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), request)
+	result, err := workspaceops.StartIssueRun(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), request)
 	reply(w, result, err, respondError)
 }
 
@@ -70,7 +70,7 @@ func probeRuntime(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.ProbeRuntime(dataDir(), r.PathValue("workspace_id"), request.Runtime, request.Model)
+	result, err := workspaceops.ProbeRuntime(dataDirOf(r), r.PathValue("workspace_id"), request.Runtime, request.Model)
 	reply(w, result, err, respondError)
 }
 
@@ -79,7 +79,7 @@ func readRunLog(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		offset = 0 // absent or not a number: from the start
 	}
-	result, err := workspaceops.ReadRunLog(dataDir(), r.PathValue("workspace_id"), r.PathValue("run_id"), offset)
+	result, err := workspaceops.ReadRunLog(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("run_id"), offset)
 	reply(w, result, err, notFoundRun)
 }
 
@@ -88,6 +88,6 @@ func dismissImprovement(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.DismissImprovement(dataDir(), r.PathValue("workspace_id"), r.PathValue("run_id"), r.PathValue("suggestion_id"), request)
+	result, err := workspaceops.DismissImprovement(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("run_id"), r.PathValue("suggestion_id"), request)
 	reply(w, result, err, notFoundAsIs)
 }

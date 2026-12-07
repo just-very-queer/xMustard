@@ -1,13 +1,13 @@
 # Configuration — WS-CFG spec (owner review pending)
 
-**Status.** Spec only. Nothing reads `xmustard.toml` yet; this document is what goal §3.5b's WS-CFG row lands before any code, and the owner reviews it before the code row starts. Everything in "Today" was measured on `feat/parity-v2` at `b94221fb` with a read site cited for each claim. Everything in "Proposed" is planned behaviour with no reader, written as planned with its row (WS-CFG; the code row carries WS-48's struct).
+**Status.** Spec only. Nothing reads `xmustard.toml` yet; this document is what goal §3.5b's WS-CFG row lands before any code, and the owner reviews it before the code row starts. WS-48 (2026-12-07) landed the single `config` struct and its load-once test that this row's code builds on; the "Today" list below is updated to name it, and no file reader exists yet. Everything in "Today" was measured on `feat/parity-v2` at `b94221fb` with a read site cited for each claim. Everything in "Proposed" is planned behaviour with no reader, written as planned with its row (WS-CFG; the code row carries WS-48's struct).
 
 ## Today
 
 Configuration reaches the binaries four ways, none of them one operator-editable file:
 
-1. **Environment variables** (`XMUSTARD_*`), read at startup or per call.
-   - server: `XMUSTARD_API_HOST`, `XMUSTARD_API_PORT`, `XMUSTARD_AUTH`, `XMUSTARD_API_TLS_CERT`, `XMUSTARD_API_TLS_KEY`, `XMUSTARD_ALLOW_INSECURE_BIND`, `XMUSTARD_DATA_DIR` (`api-go/cmd/xmustard-api/main.go`, `serverConfig`/`loadServerConfig`), `XMUSTARD_SHUTDOWN_DRAIN_SECONDS` (`main.go:144`).
+1. **Environment variables** (`XMUSTARD_*`), read at startup or per call. Since WS-48 the API server's own inputs are loaded once, at startup, into one `config` (`api-go/cmd/xmustard-api/config.go`, `loadConfig`/`loadConfigFrom`); the server's per-key variable, default and malformed-value rule are the table at the top of that file. A value changed on a running process is not re-read; restart to reconfigure.
+   - server: `XMUSTARD_API_HOST`, `XMUSTARD_API_PORT`, `XMUSTARD_AUTH`, `XMUSTARD_API_TLS_CERT`, `XMUSTARD_API_TLS_KEY`, `XMUSTARD_ALLOW_INSECURE_BIND`, `XMUSTARD_DATA_DIR`, `XMUSTARD_SHUTDOWN_DRAIN_SECONDS` (`api-go/cmd/xmustard-api/config.go`, `config`/`loadConfig`).
    - exposure posture: `XMUSTARD_PROFILE` (`core|platform`, default core), `XMUSTARD_PLATFORM`, `XMUSTARD_CORE_ONLY` (legacy), `XMUSTARD_READ_ONLY`, `XMUSTARD_DISABLED_TOOLS`, `XMUSTARD_ALLOWED_HOSTS`, `XMUSTARD_ALLOWED_ORIGINS`, `XMUSTARD_WORKSPACE_ALLOWLIST`, `XMUSTARD_MAX_BODY_BYTES`, `XMUSTARD_MAX_INFLIGHT_BODIES`, `XMUSTARD_EVIDENCE_MAX_ORIGINAL_BYTES` (`api-go/cmd/xmustard-api/security_middleware.go`, `route_gates.go`).
    - MCP: `XMUSTARD_MCP_SCHEMA` (`lean|full`, blank is lean; `api-go/internal/mcpserver/schema.go:129`), `XMUSTARD_MCP_STANDING_MEMORY` (on unless `0`; `api-go/cmd/xmustard-api/mcp_routes.go:116`), `XMUSTARD_MCP_AUTO_REGISTER`, `XMUSTARD_WORKSPACE_ID`.
    - registration: `XMUSTARD_REGISTER_ROOTS`, `XMUSTARD_REGISTER_LIMIT` (default 50, `DefaultRegisterLimit`, `api-go/internal/workspaceops/register_roots.go:90`), `XMUSTARD_REGISTER_CWD_WHEN_ROOTS_UNKNOWN` (off by default; `api-go/cmd/xmustard-mcp/main.go:53`, `api-go/internal/mcpserver/server.go:174`), `XMUSTARD_UPSTREAM_ROOTS`.

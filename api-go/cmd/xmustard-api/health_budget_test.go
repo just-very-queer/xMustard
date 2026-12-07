@@ -60,7 +60,7 @@ func TestHealthReportsAuthStateWithoutDisclosingToken(t *testing.T) {
 		t.Fatalf("unexpected auth state: %v", body["auth"])
 	}
 	t.Setenv("XMUSTARD_AUTH", "off")
-	if got := healthAuthState(); got["required"] != false || got["credentials_configured"] != true {
+	if got := healthAuthState(loadConfig()); got["required"] != false || got["credentials_configured"] != true {
 		t.Fatalf("off mode auth state should report configured credentials but not require auth: %v", got)
 	}
 }
@@ -114,7 +114,7 @@ func TestHealthReportsShimEnumerationError(t *testing.T) {
 	previous := listHealthShims
 	listHealthShims = func() ([]shims.Process, error) { return nil, errors.New("injected enumeration failure") }
 	t.Cleanup(func() { listHealthShims = previous })
-	got := healthBudgetBlock().Shims
+	got := healthBudgetBlock(loadConfig()).Shims
 	if got.Available || got.Error != "injected enumeration failure" {
 		t.Fatalf("shim status = %+v", got)
 	}
@@ -247,7 +247,7 @@ func TestHealthBodyCapsMatchTheLimitsTheServerEnforces(t *testing.T) {
 			f := newEvidenceFixture(t, true) // built with these overrides in place
 			b := dig(t, getHealth(t, f.srv.URL), "budget")
 
-			streamLimit := maxRequestBodyBytesConfigured()
+			streamLimit := loadConfig().maxBodyBytes
 			storeLimit := evidence.LimitsFromEnv().MaxOriginal
 			wantCap := streamLimit
 			if c.storeBinds {
@@ -261,10 +261,10 @@ func TestHealthBodyCapsMatchTheLimitsTheServerEnforces(t *testing.T) {
 				t.Fatalf("capture_body_cap_bytes: want %d, got %d", wantCap, int64(got))
 			}
 			// the advertised cap must be one the running server enforces: the value
-			// captured when this server was built, not one recomputed from the
+			// captured when this server's config was loaded, not one recomputed from the
 			// environment now, which is what round 4 found the helpers doing
-			if captureBodyCap != wantCap {
-				t.Fatalf("cap captured at construction %d is not the advertised %d", captureBodyCap, wantCap)
+			if got := loadConfig().limits.capture; got != wantCap {
+				t.Fatalf("cap captured at construction %d is not the advertised %d", got, wantCap)
 			}
 		})
 	}
@@ -352,8 +352,13 @@ func TestHealthBudgetBlockNeedsAuthWhenEnforced(t *testing.T) {
 		return budget.TreeSample{At: time.Now(), Supported: true, Processes: 1, RSSBytes: 1 << 20, SelfRSSBytes: 1 << 20}, nil
 	}})
 	t.Cleanup(func() { budget.Gov = prev })
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
-	defer srv.Close()
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+	t.Cleanup(srv.Close)
+	reload := func() {
+		srv.Close()
+		srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+		t.Cleanup(srv.Close)
+	}
 	health := func(token string) map[string]any {
 		t.Helper()
 		req, _ := http.NewRequest("GET", srv.URL+"/api/health", nil)
@@ -384,6 +389,7 @@ func TestHealthBudgetBlockNeedsAuthWhenEnforced(t *testing.T) {
 	}
 	for _, mode := range []string{"auto", "required"} {
 		t.Setenv("XMUSTARD_AUTH", mode)
+		reload()
 		time.Sleep(300 * time.Millisecond) // past the health sample cache
 		before := samples.Load()
 		for _, tok := range []string{"", "not-a-token"} {
@@ -400,6 +406,7 @@ func TestHealthBudgetBlockNeedsAuthWhenEnforced(t *testing.T) {
 		}
 	}
 	t.Setenv("XMUSTARD_AUTH", "off")
+	reload()
 	if b := health(""); !full(b) {
 		t.Fatalf("auth off shows the block: %v", b)
 	}

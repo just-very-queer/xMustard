@@ -79,9 +79,6 @@ import (
 // registered root holding the event's cwd, and is then checked like a workspace path:
 // served by this deployment and in the token's scope.
 
-// defaultHookBudget is how long a hook answer may take; past it the route answers empty.
-const defaultHookBudget = 180 * time.Millisecond
-
 const (
 	hookSearchHits   = 5   // index hits a search pre-hook injects
 	hookMemoryLimit  = 5   // memories one pre-hook considers
@@ -96,14 +93,6 @@ const (
 	// projection cached at it serves every session until memory changes.
 	hookProjectionChars = 9000
 )
-
-// hookBudget is XMUSTARD_HOOK_BUDGET_MS, from 20 to 5,000 ms (default 180).
-func hookBudget() time.Duration {
-	if ms, err := strconv.Atoi(strings.TrimSpace(os.Getenv("XMUSTARD_HOOK_BUDGET_MS"))); err == nil && ms >= 20 && ms <= 5000 {
-		return time.Duration(ms) * time.Millisecond
-	}
-	return defaultHookBudget
-}
 
 type hookDependencies struct {
 	mu         sync.RWMutex
@@ -179,6 +168,7 @@ type hookServer struct {
 	sessions *hooks.Sessions
 	queue    chan hookQueued
 	deps     *hookDependencies
+	config   config // the loaded config, for the drain (no request context to read it from)
 }
 
 // hookCall is one hook request being answered.
@@ -282,19 +272,19 @@ func endSubagent(s *hooks.Sessions, key hooks.SessionKey) {
 	s.End(key)
 }
 
-func newHookServer(store *evidence.Store, deps *hookDependencies) *hookServer {
+func newHookServer(c config, store *evidence.Store, deps *hookDependencies) *hookServer {
 	if deps == nil {
 		deps = defaultHookDependencies()
 	}
 	s := &hookServer{store: store, reg: evidence.DefaultRegistry(), sessions: hooks.NewSessions(hooks.DefaultLimits, time.Now),
-		queue: make(chan hookQueued, hookQueueDepth), deps: deps}
+		queue: make(chan hookQueued, hookQueueDepth), deps: deps, config: c}
 	go s.drain()
 	return s
 }
 
 // registerHookRoutes mounts one route per client event.
-func registerHookRoutes(mux routeRegistrar, store *evidence.Store, deps *hookDependencies) *hookServer {
-	s := newHookServer(store, deps)
+func registerHookRoutes(mux routeRegistrar, c config, store *evidence.Store, deps *hookDependencies) *hookServer {
+	s := newHookServer(c, store, deps)
 	for _, client := range hooks.Clients {
 		for _, ev := range client.Events {
 			mux.HandleFunc("POST /api/hooks/"+client.Name+"/"+ev.Name, s.handle(client, ev))
@@ -328,7 +318,7 @@ func (s *hookServer) handle(client hooks.Client, ev hooks.Event) http.HandlerFun
 			writeHookAnswer(w, nil)
 			return
 		}
-		ctx, cancel := context.WithTimeout(budget.WithoutHeavyWait(r.Context()), hookBudget())
+		ctx, cancel := context.WithTimeout(budget.WithoutHeavyWait(r.Context()), configOf(r).hookBudget)
 		defer cancel()
 		type answered struct {
 			out       *hooks.Reply
@@ -427,10 +417,10 @@ func (s *hookServer) resolve(c *hookCall) bool {
 		if !workspaceops.IsSafeID(id) {
 			return false
 		}
-		ws, err = workspaceops.LookupWorkspace(dataDir(), id)
+		ws, err = workspaceops.LookupWorkspace(s.config.dataDir, id)
 		found = err == nil
 	} else {
-		ws, found, err = workspaceops.WorkspaceForPath(dataDir(), c.in.Cwd)
+		ws, found, err = workspaceops.WorkspaceForPath(s.config.dataDir, c.in.Cwd)
 	}
 	if err != nil || !found {
 		return false
@@ -439,7 +429,7 @@ func (s *hookServer) resolve(c *hookCall) bool {
 		return false
 	}
 	if p := principalFromContext(c.r.Context()); p != nil && !p.AllowsWorkspace(ws.WorkspaceID) {
-		workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+		workspaceops.RecordAuthAudit(s.config.dataDir, workspaceops.AuthAuditEvent{
 			Action: "denied", Actor: p.ID, Detail: "workspace " + ws.WorkspaceID + " not in token scope (hook " + c.ev.Name + ")",
 			Method: c.r.Method, Path: c.r.URL.Path, RemoteAddr: c.r.RemoteAddr,
 		})
@@ -486,21 +476,21 @@ func (s *hookServer) grounding(ctx context.Context, c *hookCall, watch bool, ses
 		// ground's spawn-free part without its memory section: the runs it reports are
 		// run outcomes, not memory, so a deployment that withholds recall still gets
 		// them and the ground line stays whole.
-		g = workspaceops.HookGroundingNoMemory(ctx, dataDir(), c.ws.WorkspaceID)
+		g = workspaceops.HookGroundingNoMemory(ctx, s.config.dataDir, c.ws.WorkspaceID)
 	} else {
-		g = workspaceops.HookGrounding(ctx, dataDir(), c.ws.WorkspaceID, c.caller)
+		g = workspaceops.HookGrounding(ctx, s.config.dataDir, c.ws.WorkspaceID, c.caller)
 	}
 	res := hookResult{context: hooks.Compose(append([]string{groundLine(c.ws, g)}, session...)...)}
 	if !c.recallRefused {
 		budget := min(hooks.Room(res.context), hookProjectionChars)
-		if p, err := workspaceops.CoreProjection(ctx, dataDir(), c.ws.WorkspaceID, budget); err == nil && p.Text != "" {
+		if p, err := workspaceops.CoreProjection(ctx, s.config.dataDir, c.ws.WorkspaceID, budget); err == nil && p.Text != "" {
 			offered := p.ProjectionOffered()
 			if ids := slices.Collect(maps.Keys(offered)); len(ids) == 0 || len(s.sessions.Unseen(c.key, ids)) > 0 {
 				res.context, res.offered = oneNotice(hooks.Compose(res.context, p.Text)), offered
 			}
 		}
 	}
-	if idx, err := workspaceops.ReadHookMemoryIndex(ctx, dataDir(), c.ws.WorkspaceID); err == nil && watch {
+	if idx, err := workspaceops.ReadHookMemoryIndex(ctx, s.config.dataDir, c.ws.WorkspaceID); err == nil && watch {
 		res.watch = watchPaths(c.ws, idx.Anchors)
 	}
 	return res
@@ -533,7 +523,7 @@ func (s *hookServer) sessionContext(ctx context.Context, c *hookCall) []string {
 	if !ok {
 		return parts
 	}
-	h, err := workspaceops.HookSessionHandoff(ctx, dataDir(), c.ws.WorkspaceID, c.caller, key, mode.own, mode.prior)
+	h, err := workspaceops.HookSessionHandoff(ctx, s.config.dataDir, c.ws.WorkspaceID, c.caller, key, mode.own, mode.prior)
 	if err != nil || h == nil {
 		return parts
 	}
@@ -605,7 +595,7 @@ func (s *hookServer) userPrompt(ctx context.Context, c *hookCall) hookResult {
 	if c.recallRefused {
 		return hookResult{}
 	}
-	idx, err := workspaceops.ReadHookMemoryIndex(ctx, dataDir(), c.ws.WorkspaceID)
+	idx, err := workspaceops.ReadHookMemoryIndex(ctx, s.config.dataDir, c.ws.WorkspaceID)
 	if err != nil || len(idx.Triggers) == 0 {
 		return hookResult{}
 	}
@@ -732,7 +722,7 @@ func (s *hookServer) memoryContext(ctx context.Context, c *hookCall, query strin
 	if c.recallRefused {
 		return "", nil
 	}
-	cands, err := workspaceops.HookMemories(ctx, dataDir(), c.ws.WorkspaceID, c.caller, query, paths, hookMemoryLimit)
+	cands, err := workspaceops.HookMemories(ctx, s.config.dataDir, c.ws.WorkspaceID, c.caller, query, paths, hookMemoryLimit)
 	if err != nil || len(cands) == 0 {
 		return "", nil
 	}
@@ -781,7 +771,7 @@ func (s *hookServer) push(ctx context.Context, c *hookCall, surface injection.Su
 	if len(ids) == 0 {
 		return "", nil
 	}
-	m, err := workspaceops.AdmitMemory(ctx, dataDir(), c.ws.WorkspaceID, surface, ids)
+	m, err := workspaceops.AdmitMemory(ctx, s.config.dataDir, c.ws.WorkspaceID, surface, ids)
 	if err != nil {
 		return "", nil
 	}
@@ -876,7 +866,7 @@ const hookMaxChangedRows = 16
 func (s *hookServer) record(c *hookCall, ev workspaceops.LedgerEvent) {
 	if base := ledgerBase(c); base != nil {
 		ev.LedgerSession = *base
-		workspaceops.RecordSession(dataDir(), ev)
+		workspaceops.RecordSession(s.config.dataDir, ev)
 	}
 }
 
@@ -1103,7 +1093,7 @@ func (s *hookServer) cwdChanged(ctx context.Context, c *hookCall) hookResult {
 	if !c.bound {
 		return res
 	}
-	if idx, err := workspaceops.ReadHookMemoryIndex(ctx, dataDir(), c.ws.WorkspaceID); err == nil {
+	if idx, err := workspaceops.ReadHookMemoryIndex(ctx, s.config.dataDir, c.ws.WorkspaceID); err == nil {
 		res.watch = append(res.watch, watchPaths(c.ws, idx.Anchors)...)
 	}
 	return res
@@ -1178,7 +1168,7 @@ func (s *hookServer) drain() {
 			e.effect(s.sessions, q.key)
 		}
 		if q.ledger != nil {
-			workspaceops.RecordBoundary(dataDir(), e.boundary, workspaceops.LedgerEvent{LedgerSession: *q.ledger, Text: q.text})
+			workspaceops.RecordBoundary(s.config.dataDir, e.boundary, workspaceops.LedgerEvent{LedgerSession: *q.ledger, Text: q.text})
 		}
 		hookStats.drained.Add(1)
 	}

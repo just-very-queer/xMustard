@@ -29,7 +29,6 @@ type routeSpec struct {
 // evidence store, so newAPIHandlerFor mounts them. The areas that register through a
 // routeRegistrar join through routesOf.
 func apiRouteAreas() [][]routeSpec {
-	dir := dataDir() // the eval, repo-config and integration handlers keep the directory read here
 	return [][]routeSpec{
 		authRoutes,
 		toolRoutes,
@@ -47,9 +46,9 @@ func apiRouteAreas() [][]routeSpec {
 		governanceRoutes,
 		codeIntelRoutes,
 		terminalRoutes,
-		routesOf(func(m routeRegistrar) { registerEvalRoutes(m, dir) }),
-		routesOf(func(m routeRegistrar) { registerRepoConfigRoutes(m, dir) }),
-		routesOf(func(m routeRegistrar) { registerIntegrationRoutes(m, dir) }),
+		routesOf(registerEvalRoutes),
+		routesOf(registerRepoConfigRoutes),
+		routesOf(registerIntegrationRoutes),
 	}
 }
 
@@ -153,35 +152,36 @@ func invalidOnPhrase(other failure, phrases ...string) failure {
 	}
 }
 
-// Handlers of the common route shape: call one workspaceops function with the data
-// directory (read per request), the path's workspace id and, by constructor, one more
+// Handlers of the common route shape: call one workspaceops function with the loaded
+// data directory (configOf, never a per-request environment read), the path's
+// workspace id and, by constructor, one more
 // path value (item), one query value (key) or the decoded JSON body (a malformed body
 // is a 400 before the call), then reply with fail as the route's failure.
 
 func dirCall[T any](op func(dataDir string) (T, error), fail failure) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		result, err := op(dataDir())
+		result, err := op(dataDirOf(r))
 		reply(w, result, err, fail)
 	}
 }
 
 func wsCall[T any](op func(dataDir, workspaceID string) (T, error), fail failure) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		result, err := op(dataDir(), r.PathValue("workspace_id"))
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"))
 		reply(w, result, err, fail)
 	}
 }
 
 func itemCall[T any](item string, op func(dataDir, workspaceID, id string) (T, error), fail failure) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		result, err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue(item))
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue(item))
 		reply(w, result, err, fail)
 	}
 }
 
 func queryCall[T any](key string, op func(dataDir, workspaceID, value string) (T, error), fail failure) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		result, err := op(dataDir(), r.PathValue("workspace_id"), r.URL.Query().Get(key))
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), r.URL.Query().Get(key))
 		reply(w, result, err, fail)
 	}
 }
@@ -194,7 +194,7 @@ func requiredQueryCall[T any](key string, op func(dataDir, workspaceID, value st
 		if !ok {
 			return
 		}
-		result, err := op(dataDir(), r.PathValue("workspace_id"), value)
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), value)
 		reply(w, result, err, fail)
 	}
 }
@@ -205,7 +205,7 @@ func wsBodyCall[B, T any](op func(dataDir, workspaceID string, body B) (T, error
 		if !decodeJSONBody(w, r, &body) {
 			return
 		}
-		result, err := op(dataDir(), r.PathValue("workspace_id"), body)
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), body)
 		reply(w, result, err, fail)
 	}
 }
@@ -216,7 +216,7 @@ func itemBodyCall[B, T any](item string, op func(dataDir, workspaceID, id string
 		if !decodeJSONBody(w, r, &body) {
 			return
 		}
-		result, err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue(item), body)
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue(item), body)
 		reply(w, result, err, fail)
 	}
 }
@@ -226,7 +226,7 @@ func itemBodyCall[B, T any](item string, op func(dataDir, workspaceID, id string
 func itemDelete(item string, op func(dataDir, workspaceID, id string) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue(item)
-		err := op(dataDir(), r.PathValue("workspace_id"), id)
+		err := op(dataDirOf(r), r.PathValue("workspace_id"), id)
 		reply(w, map[string]any{"ok": true, item: id}, err, notFoundResource)
 	}
 }
@@ -236,7 +236,7 @@ func itemDelete(item string, op func(dataDir, workspaceID, id string) error) htt
 func issueItemDelete(item string, op func(dataDir, workspaceID, issueID, id string) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue(item)
-		err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), id)
+		err := op(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), id)
 		reply(w, map[string]any{"ok": true, item: id}, err, notFoundResource)
 	}
 }

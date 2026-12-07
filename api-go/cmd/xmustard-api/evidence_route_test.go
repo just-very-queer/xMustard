@@ -31,6 +31,16 @@ type evidenceFixture struct {
 	keyFile string
 }
 
+// reload rebuilds the fixture's server from the current environment: a test that
+// changes a configuration variable after the fixture's first load reloads here, since
+// the API reads its configuration once.
+func (f *evidenceFixture) reload(t *testing.T) {
+	t.Helper()
+	f.srv.Close()
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+	t.Cleanup(f.srv.Close)
+}
+
 // newEvidenceFixture serves the real handler stack over a temp data dir with a fake
 // Rust core: `search` prints a large JSON result containing one failure among many
 // passes, and `repo-key` reports the content of keyFile as a complete identity.
@@ -62,7 +72,7 @@ changetrack) printf '{"head_sha":"abc","content_hash":"h","dirty":false,"changed
 esac
 `)
 	t.Setenv("XMUSTARD_CORE_BIN", core)
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -222,7 +232,7 @@ func TestEvidenceExpiryRestartAndQuota(t *testing.T) {
 	_ = json.Unmarshal(b, &d)
 	// restart: a fresh handler stack over the same data dir still serves the handle
 	f.srv.Close()
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
 	if got, _ := f.expandAll(t, d.Handle, ""); !bytes.Equal(got, f.big) {
 		t.Fatalf("original not readable after restart")
 	}

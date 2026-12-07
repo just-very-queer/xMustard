@@ -92,7 +92,7 @@ func newHookFixture(t testing.TB) *hookFixture {
 		[]string{"src/billing.go"}, nil, true)
 	f.memory(t, "billing-peer", "billing currency", "Currency conversion happens before rounding.", []string{"src/billing.go"}, nil, false)
 	f.memory(t, "deploy", "deploy canary", "Deploys go through the canary stage for 30 minutes before full rollout.", nil, []string{"trigger-deploy"}, true)
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandlerForWithHookDependencies(postureFromEnv(), f.deps))))
+	f.resetServer(t)
 	t.Cleanup(f.srv.Close)
 	f.fakeWorker()
 	return f
@@ -154,6 +154,18 @@ func (f *hookFixture) fakeWorker() {
 		}
 		return json.RawMessage(fmt.Sprintf(`{"files":[{"path":%q,"language":"go","status":"checked","errors":%s,"truncated":false}]}`, rels[0], errs)), nil
 	})
+}
+
+// resetServer (re)builds the hook fixture's server from the current environment, so a
+// test that changes a configuration variable after the fixture's first load reloads
+// here: the API reads its configuration once.
+func (f *hookFixture) resetServer(t testing.TB) {
+	t.Helper()
+	if f.srv != nil {
+		f.srv.Close()
+	}
+	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandlerForWithHookDependencies(loadConfig(), postureFromEnv(), f.deps))))
+	t.Cleanup(f.srv.Close)
 }
 
 func (f *hookFixture) post(t testing.TB, token, event, body string) (int, []byte) {
@@ -408,6 +420,7 @@ func TestHookRefusedCaptureFailsOpenWithoutBusyNote(t *testing.T) {
 func TestHookShapeMismatchFallsBackWithinBudget(t *testing.T) {
 	f := newHookFixture(t)
 	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "1500")
+	f.resetServer(t)
 	b, _ := json.Marshal(map[string]any{"session_id": "s", "cwd": f.root, "hook_event_name": "PostToolUse", "tool_name": "Bash",
 		"tool_input":    map[string]any{"command": "go test ./..."},
 		"tool_response": map[string]any{"stdout": goTestLog(400), "stderr": ""}}) // no "interrupted": not the Bash output schema
@@ -427,6 +440,7 @@ func TestHookShapeMismatchFallsBackWithinBudget(t *testing.T) {
 func TestHookTimeoutFailsOpenWithEmptyOutput(t *testing.T) {
 	f := newHookFixture(t)
 	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "60")
+	f.resetServer(t)
 	release := make(chan struct{})
 	defer close(release)
 	f.deps.setSearch(func(ctx context.Context, _ workspaceops.ResolvedWorkspace, _ string, _ int) (json.RawMessage, error) {
@@ -536,6 +550,7 @@ func TestHookPushBudgetsFramesAndMarksOnlyWhatIsDelivered(t *testing.T) {
 
 	// the budget runs out after admission (the pre-edit syntax baseline hangs)
 	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "800")
+	f.resetServer(t)
 	f.deps.setSyntax(func(ctx context.Context, _ workspaceops.ResolvedWorkspace, _ []string) (json.RawMessage, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -803,7 +818,7 @@ func TestHookSocketServesOnlyHookRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: onlyHookRoutes(bodyLimitMiddleware(authMiddleware(f.dir, "auto", newAPIHandler())))}
+	srv := &http.Server{Handler: onlyHookRoutes(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: f.dir}, newAPIHandler())))}
 	go srv.Serve(ln)
 	defer srv.Close()
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {

@@ -33,7 +33,7 @@ var verificationRoutes = []routeSpec{
 
 func listVerificationProfileHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	result, err := workspaceops.ListVerificationProfileHistory(dataDir(), r.PathValue("workspace_id"), q.Get("profile_id"), q.Get("issue_id"))
+	result, err := workspaceops.ListVerificationProfileHistory(dataDirOf(r), r.PathValue("workspace_id"), q.Get("profile_id"), q.Get("issue_id"))
 	reply(w, result, err, notFoundWorkspace)
 }
 
@@ -53,7 +53,7 @@ func runVerificationProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	result, err := workspaceops.RunIssueVerificationProfile(ctx, dataDir(), workspaceID, issueID, profileID, request.RunID)
+	result, err := workspaceops.RunIssueVerificationProfile(ctx, dataDirOf(r), workspaceID, issueID, profileID, request.RunID)
 	reply(w, result, err, notFoundAsIs)
 }
 
@@ -67,12 +67,12 @@ func parseCoverageReport(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	result, err := workspaceops.ParseCoverageReport(ctx, dataDir(), workspaceID, reportPath, q.Get("run_id"), q.Get("issue_id"))
+	result, err := workspaceops.ParseCoverageReport(ctx, dataDirOf(r), workspaceID, reportPath, q.Get("run_id"), q.Get("issue_id"))
 	reply(w, result, err, notFoundAsIs)
 }
 
 func readCoverage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	result, err := workspaceops.GetCoverage(dataDir(), r.PathValue("workspace_id"), q.Get("issue_id"), q.Get("run_id"))
+	result, err := workspaceops.GetCoverage(dataDirOf(r), r.PathValue("workspace_id"), q.Get("issue_id"), q.Get("run_id"))
 	reply(w, result, err, notFound("No coverage data found"))
 }
