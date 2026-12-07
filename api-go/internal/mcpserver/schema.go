@@ -191,6 +191,13 @@ func (t *Tool) OutputSchema() map[string]any {
 	return map[string]any{"type": "object", "properties": props}
 }
 
+// ListEntry renders the tool for tools/list under the negotiated protocol version
+// and schema profile: the entry stdio and HTTP publish. The generated published
+// contract (internal/mcpschema) is built from it.
+func (t *Tool) ListEntry(version string, profile SchemaProfile) map[string]any {
+	return t.listEntry(version, profile)
+}
+
 // listEntry renders the tool for tools/list under the negotiated protocol version
 // and schema profile.
 func (t *Tool) listEntry(version string, profile SchemaProfile) map[string]any {

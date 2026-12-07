@@ -181,8 +181,12 @@ func readWorkspaceSymbolRows(dsn string, schema string, workspaceID string, quer
 }
 
 func findBestDiagnosticSymbolLink(ctx context.Context, connection semanticMaterializationConn, schema string, workspaceID string, relativePath string, startLine int, endLine int, diagnosticFingerprint string) (*DiagnosticLinkContext, *DiagnosticLinkedSymbol, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return nil, nil, err
+	}
 	var payload []byte
-	err := connection.QueryRow(
+	err = connection.QueryRow(
 		ctx,
 		fmt.Sprintf(`
 			select coalesce(jsonb_agg(jsonb_build_object(
@@ -243,8 +247,12 @@ func findBestDiagnosticSymbolLink(ctx context.Context, connection semanticMateri
 }
 
 func hasMaterializedSymbolSummary(ctx context.Context, connection semanticMaterializationConn, schema string, workspaceID string, relativePath string) (bool, error) {
+	schema, err := requirePostgresSchemaIdentifier(schema, ErrInvalidDiagnosticsRequest)
+	if err != nil {
+		return false, err
+	}
 	var ready bool
-	err := connection.QueryRow(
+	err = connection.QueryRow(
 		ctx,
 		fmt.Sprintf("select exists(select 1 from %s.file_symbol_summaries where workspace_id = $1 and path = $2)", schema),
 		workspaceID,
