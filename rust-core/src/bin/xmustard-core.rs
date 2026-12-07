@@ -1020,7 +1020,7 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
 
     let sub = need(
         &mut args,
-        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|trace|changes|resolve|blast-radius|find-symbol|overview|context> [--identity-key=K] [--name=value ...] ...",
+        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|plan|trace|changes|resolve|blast-radius|find-symbol|overview|context> [--identity-key=K] [--name=value ...] ...",
     )?;
     let (key, args) = identity_flag(args);
     let mut rest: Vec<String> = args.collect();
@@ -1037,7 +1037,14 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
     let bad_flag = |e: String| CmdError::new(2, format!("symbolgraph {sub}: {e}"));
     let takes_flags = matches!(
         sub.as_str(),
-        "impact" | "trace" | "changes" | "find-symbol" | "overview" | "context" | "occurrences"
+        "impact"
+            | "trace"
+            | "changes"
+            | "find-symbol"
+            | "overview"
+            | "context"
+            | "occurrences"
+            | "plan"
     );
     if !takes_flags && !flags.is_empty() {
         return Err(bad_flag(format!(
@@ -1270,6 +1277,18 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             q.apply_flags(flags).map_err(bad_flag)?;
             let src = source(&root, &ws);
             json(&occurrences::answer(&src, &ws, &q).map_err(|e| CmdError::new(2, e))?)
+        }
+        "plan" => {
+            // impact op=rename|delete (WS-59f, PAR-IMP-09): a read-only refactor plan
+            use xmustard_core::index::plan;
+            let u = usage(" <name_path|uid> (flags: op, new-name, limit, cursor)");
+            let root = need(&mut args, &u)?;
+            let ws = need(&mut args, &u)?;
+            let target = need(&mut args, &u)?;
+            let mut q = plan::Query::new(&target, "rename");
+            q.apply_flags(flags).map_err(bad_flag)?;
+            let src = source(&root, &ws);
+            json(&plan::answer(&src, &ws, &q).map_err(|e| CmdError::new(2, e))?)
         }
         "resolve" => {
             // memory anchors (WS-27): the declarations of the names a memory mentions,

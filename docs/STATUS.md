@@ -309,6 +309,12 @@ first-parent merge commit on `feat/parity-v2`.
 
 **On workstream branches, not yet merged**
 
+- **WS-59f**: `impact op=rename|delete`, read-only refactor plans. A rename returns the
+  `{path, range, old, new}` edits it would make, one per use, each with its provenance and
+  a snippet; a delete returns whether removing the symbol is safe and the references that
+  block it. A plan is labelled `unsafe` when its rows are not all bound edges, which today
+  a rename's never are, because the index binds no reference to its declaration. xMustard
+  never applies an edit.
 - WS-RT16 (the behind-index overlay): the branch is WIP and does not compile — its
   `OverlayGraph` is "still to write" — so it is not merged. Its plan section is in the
   parity plan.

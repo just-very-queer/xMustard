@@ -119,7 +119,11 @@ func toolBudgetMiddleware(next http.Handler) http.Handler {
 				// other's cursor.
 				out = workspaceops.ReconcileImpactPaging(ws, q, out)
 				if op := q.Get("op"); op != "" {
+					// an occurrence page (WS-59d) and a plan (WS-59f, edits or
+					// blocking_refs) are the same paged shape over different members;
+					// each recognises its own list and ignores the other's.
 					out = workspaceops.ReconcileOccurrencePaging(ws, q.Get("symbol"), op, out)
+					out = workspaceops.ReconcilePlanPaging(ws, q.Get("symbol"), op, out)
 				}
 				settled, serr := spec.Settle(out, req, page)
 				if serr != nil {

@@ -22,8 +22,11 @@ var impactTool = &Tool{
 	// schema profile; the docs resource documents them. cursor= continues a cut tier
 	// (WS-59e), and the two paging members are listed for the same reason.
 	Advanced: append([]Arg{
-		{Name: "op", Type: typeString, Enum: workspaceops.OccurrenceOps,
-			Desc: "symbol-level occurrences instead of the depth tiers: refs (every use), definition (what declares it), implementations (types implementing it)"},
+		{Name: "op", Type: typeString, Enum: workspaceops.ImpactOps,
+			Desc: "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)"},
+		// WS-59f: rename's own argument, a proposed name the plan writes; a plan never
+		// applies it. Advanced like the rest, documented at xmustard://docs/tools.
+		{Name: "new_name", Type: typeString, MaxLen: 256, Desc: "op=rename: the name the plan writes"},
 		{Name: "direction", Type: typeString, Enum: []string{"upstream", "downstream"}, Desc: "dependents (default) or dependencies"},
 		{Name: "relation_types", Type: typeString, List: true, Enum: workspaceops.RelationTypes, MaxLen: 128,
 			Desc: "edge kinds (default CALLS,IMPORTS,EXTENDS,IMPLEMENTS)"},
@@ -87,8 +90,8 @@ var impactTool = &Tool{
 // declared argument is forwarded by the one table; budgetQuery omits it because the
 // budget layer does not page impact's tiers.
 var impactQuery = []string{"path", "symbol", "from", "to", "direction", "scope", "base", "head", "worktree",
-	"op", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset", "summary_only",
-	"timeout_ms", "cursor"}
+	"op", "new_name", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset",
+	"summary_only", "timeout_ms", "cursor"}
 
 // impactDoc is the docs resource's paragraph on impact v2.
 const impactDoc = `symbol= accepts a name, Container.name, a UID or a file path; a class or interface is also seeded with its constructors and its file (upstream) or its members (downstream). Results group by depth: 1 WILL BREAK, 2 LIKELY AFFECTED, 3+ MAY NEED TESTING, each paged by limit and offset. risk (upstream only) is CRITICAL when direct dependents >= 30, modules >= 5 or impacted >= 200; HIGH at 15, 3, 100; MEDIUM at 5 direct or 30 impacted; LOW otherwise; UNKNOWN when the target does not resolve (impacted_count is null) or an upstream walk finds no dependents. A resolved downstream request has no risk score. epistemic.completeness is exact only when no resolver drop, lexical edge, coverage loss or cap could hide a dependent; otherwise lower_bound with causes and boundaries. Arguments of another form (for example direction with from=&to=, or two of symbol=, path= and from=&to=) are refused.
@@ -102,4 +105,6 @@ from=&to= searches downstream (from depends on to), then upstream; max_depth def
 A tier that limit cut reports has_more and a next_cursor; pass it back as cursor= to continue at the next page. It is signed for the ranking that asked for the page, so two calls that differ in symbol, scope, symbols, direction, max_depth, timeout_ms, summary_only, relation_types, min_confidence, include_tests or limit do not accept each other's cursor. cursor= and offset= both name the page position, so giving both is refused; the trace (from=&to=) and file (path=) forms have no tier page and refuse a cursor. A summary_only page carries no items and issues no cursor. If max_chars trims the page below what the core returned (the output_budget report names the stage), next_cursor is re-signed to continue at the first item you did not receive, so it still skips nothing. When a rung removed the tiers altogether there is nothing to sign: has_more is false, truncated names the cut, and offset= reaches the rest.
 
 op= (WS-59d) replaces the depth tiers with the symbol-level occurrences of the symbol: op=refs lists every use of the name, op=definition the symbols that declare it, op=implementations the types that implement or extend it. Each occurrence carries the containing symbol's name path, kind and line, the reference's own kind, a ±1-line snippet of the reference (numbered, secret words masked), and its provenance: name_match when the reference's language has a scope resolver, lexical otherwise, and either way a lead rather than proof. The reference table records which symbol contains a use, not that the use binds to the target, so a same-language name match is reported as a name match and never as a resolved edge; the row is the caller's to judge from its snippet. A reference outside any symbol is reported with kind File and the file's path as the name. The occurrence page is paged by limit and continued by next_cursor, which is bound to this symbol and this operation; a cursor from another occurrence call, an edited one, or one passed with offset is refused. completeness is exact only when every occurrence is a resolved edge and no reference to the name went unbound; a name match or a lexical row makes it lower_bound with the cause counts. offset, direction, relation_types, min_confidence, include_tests, max_depth, summary_only and timeout_ms describe the tier walk, so they are not read with op=.
+
+op=rename and op=delete (WS-59f) answer a read-only refactor plan: xMustard never applies an edit. op=rename takes new_name (at most 256 bytes) and returns edits, each {path, range, old, new} with the reference's provenance (name_match or lexical), its confidence and a ±1-line snippet. range is {line, col, end_line, end_col}, 1-based, counting characters on the line. A plan is safe only when it is complete and every edit is a bound edge; the reference table binds no reference to the declaration it uses, so a same-language name match is a namesake's use as readily as the target's, and a rename is labelled unsafe (safety: unsafe) with the lexical and name_match causes in epistemic. op=delete returns safe and blocking_refs: safe is true only when nothing references the symbol, and every reference that does is listed as a blocking ref, each with its containing symbol's name and kind, its range, provenance and snippet. Plan rows page by limit and continue by next_cursor, bound to this symbol and this operation; a cursor from an occurrence list, another plan, an edited one or one passed with offset is refused. new_name is refused with any operation but rename.
 `
