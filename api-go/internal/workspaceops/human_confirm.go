@@ -119,6 +119,7 @@ var rememberFields = []struct {
 		return shownText(derefStr(q.Description))
 	}},
 	{"expires", contentOps, func(q RememberRequest) string { return shownText(q.Expires) }},
+	{"valid_from", proposeOps, func(q RememberRequest) string { return shownText(q.ValidFrom) }},
 	{"reason", entryOps, func(q RememberRequest) string { return shownText(q.Reason) }},
 }
 

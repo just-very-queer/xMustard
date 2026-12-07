@@ -248,7 +248,14 @@ step of `make check-backend`.
   `stale_observed` and `needs_reverify`, `ground` lists `at_risk_memories`, and a distinct
   verifier's approval clears one. `recall` gains `as_of`, `valid_only` and `seed`
   (graph-proximity ranking with bounded diversity), and `explain` and `impact` carry the
-  memories anchored to what they describe. No schema change.
+  memories anchored to what they describe. No schema change. A follow-up (2026-12-07)
+  built the three deferred pieces additively: `refs_stale` on a recall entry (a dangling
+  `references` relation or prose entry id, with the target's lifecycle and fuzzy candidate
+  suggestions, read through a lean per-id lookup of only the ids a page references), `remember(valid_from)` to backdate a memory's interval
+  start (a backdated proposal is created rather than folded into a corroboration, so the
+  start is never dropped), and seeding a queryless recall from the working tree's changed
+  symbol (decoded from `dirty_symbols[].symbol` and qualified by path, from the same
+  working-changes read that supplies the focus paths). No schema change.
 - **WS-40a** (`221f81e`): Codex hooks (`integrations/codex`). `xmustard-hook codex <Event>` posts
   ten Codex events to `/api/hooks/codex/<Event>` (`Stop` and `PreCompact` joined in
   `ws40a`), and `xmustard-ops codex-hooks
