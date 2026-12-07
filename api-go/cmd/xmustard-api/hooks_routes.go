@@ -150,12 +150,19 @@ var hookStats struct {
 	answered, timedOut, failOpen, enqueued, dropped, drained atomic.Int64
 }
 
+// matcherRejected counts calls an operator's matcher (WS-N16) declined, kept apart from
+// failOpen because a declined call is the configuration working, not a failure. It is
+// per process rather than per server because /api/health reports the one service's use,
+// the same way hookStats does.
+var matcherRejected atomic.Int64
+
 // hookUsage is the operator's view of the hook service in /api/health: answers given,
 // answers the budget cut to empty, bodies it could not read (empty answers too), and
 // the queued events and those dropped because the queue was full.
 func hookUsage() map[string]int64 {
 	usage := map[string]int64{"answered": hookStats.answered.Load(), "timed_out": hookStats.timedOut.Load(),
-		"fail_open": hookStats.failOpen.Load(), "enqueued": hookStats.enqueued.Load(), "dropped": hookStats.dropped.Load()}
+		"fail_open": hookStats.failOpen.Load(), "enqueued": hookStats.enqueued.Load(), "dropped": hookStats.dropped.Load(),
+		"matcher_rejected": matcherRejected.Load()}
 	for k, v := range workspaceops.LedgerUsage() {
 		usage["ledger_"+k] = v
 	}
@@ -169,6 +176,12 @@ type hookServer struct {
 	queue    chan hookQueued
 	deps     *hookDependencies
 	config   config // the loaded config, for the drain (no request context to read it from)
+	// matchers is the operator's compiled matcher set (WS-N16, XMUSTARD_HOOK_MATCHERS),
+	// set once at registration and read-only afterwards. It narrows which calls an
+	// event's handler acts on; nil matches every call, which is the behaviour before
+	// the row. The built-in client matchers (cursorMatchers, codexMatchers, the
+	// plugin's hooks.json) are the clients' own and are not touched.
+	matchers *hooks.MatcherSet
 }
 
 // hookCall is one hook request being answered.
@@ -282,9 +295,27 @@ func newHookServer(c config, store *evidence.Store, deps *hookDependencies) *hoo
 	return s
 }
 
-// registerHookRoutes mounts one route per client event.
+// registerHookRoutes mounts one route per client event. The operator's matchers
+// (XMUSTARD_HOOK_MATCHERS) come compiled from the loaded config (WS-N16); a config built
+// without loadConfig compiles them here, and a registration whose patterns do not compile
+// panics at startup, so an invalid configuration stops the daemon instead of silently
+// matching every call.
 func registerHookRoutes(mux routeRegistrar, c config, store *evidence.Store, deps *hookDependencies) *hookServer {
+	matchers := c.matchers
+	if matchers == nil {
+		var err error
+		if matchers, err = hooks.CompileMatcherSet(os.Getenv(hooks.MatcherEnv)); err != nil {
+			panic(err) // startup: an invalid matcher is a configuration error, not match-all
+		}
+	}
+	return registerHookRoutesWithMatchers(mux, c, store, deps, matchers)
+}
+
+// registerHookRoutesWithMatchers mounts the routes with an already-compiled set, so a
+// caller that validated the environment itself (loadConfig) shares one compile.
+func registerHookRoutesWithMatchers(mux routeRegistrar, c config, store *evidence.Store, deps *hookDependencies, matchers *hooks.MatcherSet) *hookServer {
 	s := newHookServer(c, store, deps)
+	s.matchers = matchers
 	for _, client := range hooks.Clients {
 		for _, ev := range client.Events {
 			mux.HandleFunc("POST /api/hooks/"+client.Name+"/"+ev.Name, s.handle(client, ev))
@@ -311,6 +342,15 @@ func (s *hookServer) handle(client hooks.Client, ev hooks.Event) http.HandlerFun
 			return
 		}
 		caller, _ := principalScope(r)
+		// The operator's matcher (WS-N16) narrows the event before any work: a call the
+		// event's compiled matcher declines is answered empty, so the client keeps its
+		// native output, exactly as for an unreadable body. The matcher was compiled at
+		// registration; nothing here parses or compiles a pattern.
+		if !s.matchers.Matches(client.Name, ev.Name, in.ToolName) {
+			matcherRejected.Add(1)
+			writeHookAnswer(w, nil)
+			return
+		}
 		call := &hookCall{r: r, client: client, ev: ev, in: in, body: body, caller: caller, key: hooks.Key(caller, in.Session(), in.AgentID),
 			recallRefused: toolDisabledFor(postureFrom(r), callerOf(r), "recall")}
 		if ev.Mode == hooks.Enqueue {

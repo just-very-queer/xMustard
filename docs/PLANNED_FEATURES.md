@@ -47,7 +47,7 @@ Legend: ✅ built · 🟡 partial/foundation · ⬜ planned (little/no code)
 - ✅ Eval/replay harness: scenarios, baseline comparison, variant rollups, fresh-replay rankings, **multi-batch timelines** with movement
 - ✅ Ticket context + acceptance criteria; 🟡 deeper inbound Jira/Linear ingestion (basic ingest built)
 - ✅ Threat models; ✅ browser dumps; ✅ vulnerability records + **security disposition** (exploitability/suppression/risk-acceptance) + **security acceptance criteria**
-- ✅ Audit log; ✅ policy gates (allowed runtimes / required profiles / budget / sensitive)
+- ✅ Audit log; ✅ policy records (`PUT .../policy`) with the run-policy evaluation (`POST .../policy/evaluate`, and surfaced per run in the run insight): allowed runtimes / budget / sensitive / plan approval produce block- and warn-severity violations; required verification profiles are recorded and reported only, not enforced
 - ✅ Agent identity registry + ownership history; ✅ run confidence + run briefs; ✅ review packets
 
 ### B. Runtime layer (connects codex/opencode/others)

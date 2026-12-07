@@ -12,13 +12,13 @@ import (
 // see route_gates.go.
 var governanceRoutes = []routeSpec{
 	{"GET /api/workspaces/{workspace_id}/policy", wsCall(workspaceops.GetWorkspacePolicy, respondError)},
-	{"PUT /api/workspaces/{workspace_id}/policy", wsBodyCall(workspaceops.SetWorkspacePolicy, notFoundOrInvalid("Workspace not found"))},
+	{"PUT /api/workspaces/{workspace_id}/policy", callerBodyCall(workspaceops.SetWorkspacePolicy, notFoundOrInvalid("Workspace not found"))},
 	{"POST /api/workspaces/{workspace_id}/policy/evaluate", wsBodyCall(workspaceops.EvaluateRunAgainstPolicy, respondError)},
 	{"GET /api/workspaces/{workspace_id}/audit-log", listAuditEvents},
 	{"POST /api/workspaces/{workspace_id}/audit-log", wsBodyCall(workspaceops.RecordAuditEvent, notFoundOrInvalid("Workspace not found"))},
 	{"GET /api/workspaces/{workspace_id}/security/dispositions", wsCall(workspaceops.ListSecurityDispositions, respondError)},
 	{"GET /api/workspaces/{workspace_id}/security/findings/{finding_id}/disposition", itemCall("finding_id", workspaceops.GetSecurityDisposition, respondError)},
-	{"PUT /api/workspaces/{workspace_id}/security/findings/{finding_id}/disposition", itemBodyCall("finding_id", workspaceops.SetSecurityDisposition, notFoundOrInvalid("Workspace not found"))},
+	{"PUT /api/workspaces/{workspace_id}/security/findings/{finding_id}/disposition", callerItemBodyCall("finding_id", workspaceops.SetSecurityDisposition, notFoundOrInvalid("Workspace not found"))},
 	{"GET /api/workspaces/{workspace_id}/security/review-packet", wsCall(workspaceops.BuildSecurityReviewPacket, respondError)},
 	{"GET /api/workspaces/{workspace_id}/security/acceptance-criteria", wsCall(workspaceops.GetSecurityAcceptanceCriteria, respondError)},
 	{"PUT /api/workspaces/{workspace_id}/security/acceptance-criteria", wsBodyCall(workspaceops.SetSecurityAcceptanceCriteria, notFoundOrInvalid("Workspace not found"))},

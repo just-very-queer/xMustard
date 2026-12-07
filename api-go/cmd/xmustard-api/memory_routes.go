@@ -199,7 +199,7 @@ func approverLifecycleWrite(w http.ResponseWriter, r *http.Request,
 // memoryAuthorityErrors are the refusals of a memory write that answer 403 and are
 // audited: the caller is authenticated but lacks authority over this entry.
 var memoryAuthorityErrors = []error{workspaceops.ErrNotEntryAuthor, workspaceops.ErrApproverRequired,
-	workspaceops.ErrVerifierRequired, workspaceops.ErrSameOwner}
+	workspaceops.ErrVerifierRequired, workspaceops.ErrSameOwner, workspaceops.ErrDelegatedSelfVerify}
 
 // respondMemoryWrite answers a governed-memory write. A write the memory policy refuses
 // answers its violations ({field, rule, limit, actual}): 403, audited, when only a human

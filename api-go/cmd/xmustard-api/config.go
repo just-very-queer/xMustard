@@ -48,6 +48,7 @@ package main
 // | in-flight body cap           | XMUSTARD_MAX_INFLIGHT_BODIES     | 12                 | kept at the default                 |
 // | shutdown drain               | XMUSTARD_SHUTDOWN_DRAIN_SECONDS  | 15 s               | kept at the default                 |
 // | hook answer budget           | XMUSTARD_HOOK_BUDGET_MS          | 180 ms             | kept at the default (20..5000 ms)   |
+// | operator hook matchers       | XMUSTARD_HOOK_MATCHERS           | none               | compiled once; invalid stops startup |
 // | upstream reference roots     | XMUSTARD_UPSTREAM_ROOTS          | empty              | non-absolute entries are dropped    |
 // | MCP auto-registration        | XMUSTARD_MCP_AUTO_REGISTER       | on (only "0" off)  | anything but "0" is on              |
 // | MCP standing memory          | XMUSTARD_MCP_STANDING_MEMORY     | on (only "0" off)  | anything but "0" is on              |
@@ -69,7 +70,9 @@ import (
 	"strings"
 	"time"
 
+	"xmustard/api-go/internal/compaction"
 	"xmustard/api-go/internal/evidence"
+	"xmustard/api-go/internal/hooks"
 	"xmustard/api-go/internal/workspaceops"
 )
 
@@ -143,6 +146,16 @@ type config struct {
 	// registration roots and limit, why_failed commands
 	posture    exposurePosture
 	postureErr error
+	// matchers is XMUSTARD_HOOK_MATCHERS compiled once at load (WS-N16) and handed to
+	// the hook routes, so the daemon parses the variable once at startup and never on the
+	// event path; matchersErr refuses startup for a pattern that does not compile.
+	matchers    *hooks.MatcherSet
+	matchersErr error
+	// compactionErr is the WS-N15 per-adapter compaction declaration check: every
+	// adapter this build serves must declare a condenser or an explicit no-compaction
+	// reason. Nothing at run time compacts yet (the HAR-09 gateway is not built), so this
+	// is the registration-time refusal the row asks for, with no behaviour change.
+	compactionErr error
 }
 
 // loadConfig reads every input once from the process environment.
@@ -181,6 +194,8 @@ func loadConfigFrom(getenv func(string) string) config {
 		postureErr:        postureErr,
 	}
 	c.posture.Loopback = c.loopback()
+	c.matchers, c.matchersErr = hooks.CompileMatcherSet(getenv(hooks.MatcherEnv))
+	c.compactionErr = compaction.RequireAdapters(servedCompactionAdapters())
 	// The evidence store's limits are loaded here, once, and reused when the store is
 	// built, so the per-original cap part of the capture cap health advertises is the
 	// one the store enforces.
@@ -285,6 +300,18 @@ func validateStartup(c config) error {
 	if c.postureErr != nil {
 		return c.postureErr
 	}
+	// XMUSTARD_HOOK_MATCHERS holds only patterns that compile (WS-N16), so an invalid
+	// matcher is a startup error rather than a route that has to match every call; the set
+	// loadConfig compiled is the one the hook routes serve.
+	if c.matchersErr != nil {
+		return c.matchersErr
+	}
+	// Every adapter this build serves declares a compaction policy (WS-N15): a condenser
+	// or an explicit no-compaction reason. Nothing compacts at run time yet, so the check
+	// changes no behaviour; it refuses a build that adds an adapter with no declaration.
+	if c.compactionErr != nil {
+		return c.compactionErr
+	}
 	switch c.authMode {
 	case "auto", "required", "off":
 	default:
@@ -387,4 +414,16 @@ func absolutePaths(raw string) []string {
 		}
 	}
 	return out
+}
+
+// servedCompactionAdapters is every adapter this build carries a client's conversation
+// for: the capture clients plus every hook client (WS-N15). The compaction package's
+// shipped table declares a policy for each of them, and a test holds the two lists
+// together, so this is a live registration check rather than a static one.
+func servedCompactionAdapters() []string {
+	names := evidence.ClientNames()
+	for _, c := range hooks.Clients {
+		names = append(names, c.Name, c.Format)
+	}
+	return names
 }

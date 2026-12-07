@@ -282,6 +282,21 @@ func (c memoryCaller) id() string {
 	return workspaceops.OpenModeIdentity
 }
 
+// actorOf is the caller's identity for a governance record (an audit event's actor).
+// It is derived from the authenticated principal, never from a request body: open
+// mode's single local identity, else the principal's id, and "" for the anonymous
+// state XMUSTARD_AUTH=off leaves with tokens configured (whose role gates already
+// refused every governance write).
+func actorOf(r *http.Request) string {
+	if p := principalFromContext(r.Context()); p != nil {
+		return p.ID
+	}
+	if !workspaceops.HasAuthConfigured(dataDir()) {
+		return workspaceops.OpenModeIdentity
+	}
+	return ""
+}
+
 // actor binds a memory write to the caller and marks whether it happened in open mode.
 // For content edits an admin edits any entry, anyone else only entries they authored;
 // the open-mode caller already passes every requireRole gate (it is the local
@@ -296,6 +311,15 @@ func (c memoryCaller) actor() workspaceops.ContextActor {
 	}
 	if c.principal != nil {
 		a.Owner, a.Kind = c.principal.Owner, c.principal.Kind
+		a.DelegatedBy = c.principal.DelegatedBy
+		// Approval and operator capability are never inherited (WS-N13, OQ-N13
+		// default): a delegate is never an approver or an admin, whatever its stored
+		// record says, so a hand-edited role cannot sign through this path either. The
+		// middleware already refuses a wider record; this keeps the actor honest on the
+		// surfaces that build one directly.
+		if a.DelegatedBy != "" {
+			a.Approver, a.Admin = false, false
+		}
 	}
 	return a
 }
@@ -559,6 +583,20 @@ func authMiddleware(c serverConfig, next http.Handler) http.Handler {
 		}
 		if principal == nil {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// A delegated principal is a separate identity holding only the capability scope
+		// its parent granted (WS-N13). A stored record wider than the grant resolves
+		// capped and marked, and is refused here rather than served with widened access;
+		// approval is never inherited from the parent either way.
+		if principal.DelegationExceeded {
+			workspaceops.RecordAuthAudit(dataDir, workspaceops.AuthAuditEvent{
+				Action: workspaceops.ActionDelegationRefused, Actor: principal.ID,
+				Detail: "delegated by " + principal.DelegatedBy + ": stored role exceeds the granted capability scope",
+				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
+			})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "delegated token is wider than the capability scope its parent granted",
+				"reason": "delegation_refused"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey, principal)))

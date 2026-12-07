@@ -250,7 +250,8 @@ step of `make check-backend`.
   (graph-proximity ranking with bounded diversity), and `explain` and `impact` carry the
   memories anchored to what they describe. No schema change.
 - **WS-40a** (`221f81e`): Codex hooks (`integrations/codex`). `xmustard-hook codex <Event>` posts
-  eight Codex events to `/api/hooks/codex/<Event>`, and `xmustard-ops codex-hooks
+  ten Codex events to `/api/hooks/codex/<Event>` (`Stop` and `PreCompact` joined in
+  `ws40a`), and `xmustard-ops codex-hooks
   config|status|trust` writes `hooks.json` and records trust only after the user types
   `trust` at their own terminal. Needs a source build until the next release.
 - **WS-40b** (`2ad3315`): the OpenCode plugin (`integrations/opencode`), written against the 2.x

@@ -196,7 +196,7 @@ func TestCodexHookScopeAndRoles(t *testing.T) {
 	if code, out := f.postTo(t, f.agent, "codex", "SessionStart", body); code != 200 || len(out) != 0 {
 		t.Fatalf("a PostToolUse body at SessionStart got %d %s", code, out)
 	}
-	for _, event := range []string{"Stop", "PreCompact", "PostToolUseFailure", "CwdChanged"} {
+	for _, event := range []string{"PostToolUseFailure", "CwdChanged", "FileChanged", "WorktreeRemove", "PostToolBatch"} {
 		if code, _ := f.postTo(t, f.agent, "codex", event, `{}`); code == http.StatusOK {
 			t.Errorf("unrouted Codex event %s was answered", event)
 		}
