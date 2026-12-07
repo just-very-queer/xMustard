@@ -69,6 +69,7 @@ pub mod resolve;
 pub mod retained;
 pub mod scan;
 pub mod schema;
+pub mod status;
 pub mod trace;
 pub mod uid;
 pub mod watch;
@@ -1999,18 +2000,43 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
             "exists": false,
             "root": root.to_string_lossy(),
             "index_path": path.to_string_lossy(),
+            // no index answered: unknown counts, never zeros (WS-N20)
+            "status": status::advisory(),
         }));
     };
-    let get = |k: &str| meta::get(&conn, k).ok().flatten().unwrap_or_default();
+    // One deferred read transaction: `meta::coverage` runs several statements over
+    // `files`, `symbols`, `refs`, `imports`, `chunks` and `edges`, and an incremental
+    // update commits them in batches under the dirty flag before it bumps `generation`
+    // in its final transaction. Reading the generation and then the counts in autocommit
+    // would mix two commits of an update that is still producing the next generation, and
+    // would pair the payload's `incremental_in_progress` with a different commit than the
+    // counts, so every read below — the rebuild check, the counts and the meta strings —
+    // goes through this one pinned snapshot. A deferred transaction takes no lock until
+    // its first read and this connection is read-only, so nothing is ever written.
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    let get = |k: &str| meta::get(&tx, k).ok().flatten().unwrap_or_default();
     let stored_retention =
         ContentRetention::parse(&get("content_retention")).unwrap_or(cfg.content_retention);
     let mut eff = cfg.clone();
     eff.content_retention = stored_retention;
-    let rebuild_reason = full_rebuild_reason(&conn, &eff).map_err(sql_err)?;
-    let coverage = meta::coverage(&conn, &eff).map_err(sql_err)?;
+    let rebuild_reason = full_rebuild_reason(&tx, &eff).map_err(sql_err)?;
+    let coverage = meta::coverage(&tx, &eff).map_err(sql_err)?;
+    let in_progress = meta::get(&tx, meta::DIRTY_FLAG)
+        .map_err(sql_err)?
+        .as_deref()
+        == Some("1");
+    let generation: Option<i64> = meta::get(&tx, "generation")
+        .map_err(sql_err)?
+        .and_then(|g| g.parse().ok());
     let db_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let fact_cache_entries: i64 = conn
+    let fact_cache_entries: i64 = tx
         .query_row("SELECT count(*) FROM fact_cache", [], |r| r.get(0))
+        .map_err(sql_err)?;
+    let last_run = tx
+        .query_row("SELECT value FROM meta WHERE key = 'last_run'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
         .map_err(sql_err)?;
     let mut v = serde_json::json!({
         "command": "stats",
@@ -2026,12 +2052,27 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
         "analyzer_version": get("analyzer_version"),
         "analyzer_current": get("analyzer_version") == analyzer_version(),
         "content_retention": get("content_retention"),
-        "incremental_in_progress": get(meta::DIRTY_FLAG) == "1",
+        "incremental_in_progress": in_progress,
         "needs_full_rebuild": rebuild_reason,
         "fact_cache_entries": fact_cache_entries,
-        "last_run": serde_json::from_str::<serde_json::Value>(&get("last_run")).unwrap_or(serde_json::Value::Null),
+        "last_run": last_run
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .unwrap_or(serde_json::Value::Null),
         "coverage": coverage,
+        // one status payload (WS-N20). The counts come from `coverage`, read above in the
+        // same pinned snapshot as `generation`, so the two describe one generation — the
+        // current one, since a committed update bumps `generation` with its final
+        // coverage write. While an update is in flight (`incremental_in_progress`) the
+        // store already holds that update's batched rows but still names the PREVIOUS
+        // generation, so no pair of counts and generation is truthful: the counts are
+        // nulled, never reported as a mix.
+        "status": status::payload(
+            status::LIVE,
+            generation,
+            (!in_progress).then(|| reader::StatusCounts::of(&coverage)).as_ref(),
+        ),
     });
+    tx.commit().map_err(sql_err)?;
     if digest {
         // the FTS5 vocabulary table lives in the connection's temp schema, which a
         // read-only connection may create.

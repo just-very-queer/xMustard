@@ -208,6 +208,15 @@ peer invariant, so the API and the store agree on who is a peer.
   workspace-scoped write is never affected, so citing a run as provenance stays free.
   The principals are compared case-insensitively, and the key is read on every
   run-scoped write rather than cached.
+- The shared context prepended to a run prompt is read through the STARTING
+  principal's reader view (WS-29b), the same scope rule recall applies:
+  `applyActiveContextToPrompt` lists promoted entries with the starter as the reader,
+  so another principal's `private`, `dir`, `run` or `session` memory never appears in
+  a run's prompt, while the starter's own memory and workspace memory do. The routes
+  that start a run (`StartIssueRun`, `StartAgentQuery` and its provider path, an
+  eval-scenario replay) set the starter from the authenticated token; it is never
+  decoded from the request body. A path with no principal (open mode) carries
+  workspace-visible memory only.
 - Every memory write records its principal, owner and kind, the session and tool-call
   ids the transport sent (`X-Xmustard-Session-Id`, `X-Xmustard-Call-Id`: printable
   text, else 400; an id over 128 bytes is recorded as its prefix plus a digest, not
@@ -331,10 +340,12 @@ refuse text are explicit and fail closed.
 - **The policy config** is a file under the workspace's data directory, changed only by
   `xmustard-ops policy set` under an admin's human token (the WS-57 checks, and the
   admin role on top), recorded as a `memory_policy` event with the old and new digests
-  and the approval label. An unreadable or invalid stored policy refuses every write
-  and every push until it is replaced (fail closed). Like the rest of the store, the
-  file is writable by the user's processes: it records a human's decision and the API
-  enforces it, but it is not tamper-proof.
+  and the approval label. The new file is staged beside the live one before the
+  transaction and renamed into place only after the event commits, so a failed commit
+  leaves the old policy in force and no new file on disk. An unreadable or invalid
+  stored policy refuses every write and every push until it is replaced (fail closed).
+  Like the rest of the store, the file is writable by the user's processes: it records a
+  human's decision and the API enforces it, but it is not tamper-proof.
 - **Tiers.** Served memory is core or deferred (an entry stored with no tier is
   deferred). Only a human approver moves an entry between tiers (`remember(op=tier)`
   over the API, or `xmustard-ops memory tier`), only served memory enters the core tier,
@@ -399,7 +410,7 @@ gate and registers any directory.
 | Read-only mode | `XMUSTARD_READ_ONLY=1` | Mutating routes answer `403 read_only`, and `remember`/`verify` disappear from `tools/list`. Three kinds of non-GET route stay available: capture and revocation of the caller's own tool output (the Claude Code hook routes included), policy evaluation, and token revoke, so an admin can cut off a leaked token without leaving read-only mode. The client hook routes stay served too, and write no shared state there: a capture records no run outcome, and the session ledger records nothing (no row, snapshot, capsule or mined candidate). The `/mcp` endpoint stays available too; its tool calls meet their own gates. Minting, token rotate and the workspace-wide evidence purge are refused: rotate re-mints the secret under the caller's `ttl_seconds`, so read-only mode does not mint. |
 | Tool disable | `XMUSTARD_DISABLED_TOOLS=impact,why_failed` | The tool's route answers `403 tool_disabled` and the tool leaves `tools/list`. Unknown names stop startup. |
 | Workspace allowlist | `XMUSTARD_WORKSPACE_ALLOWLIST=ws-a,ws-b` | Other workspace ids answer `403 workspace_not_allowed`. The same rule filters `GET /api/workspaces` and checks `POST /api/workspaces/load` (by the id the root would get) and the terminal routes. |
-| Remote execution | profile | Terminals exist only in the platform profile and need `admin`. |
+| Remote execution | profile | Terminals exist only in the platform profile and need `admin`. The shell's environment is the daemon's without the credentials that would hand it the daemon's authority: every `XMUSTARD_*` variable whose name marks it a token, secret, password, key or DSN (`XMUSTARD_AUTH_TOKENS`, `XMUSTARD_PG_DSN`, the TLS key, the approver and bearer tokens) is dropped whether or not its value looks like one, plus every variable the redactor's `SecretEnv` classifies as a secret by name or value. The rest (PATH, HOME, TERM, LANG, the data dir and profile) stays, since a login shell needs it (`workspaceops.terminalEnv`). |
 | why_failed command mode | `XMUSTARD_WHY_FAILED_COMMANDS=1` (default `0`: off on every bind, loopback included) | Read at startup. On, `why_failed` with `command` runs a test, build or lint command for an authenticated `admin` only; off, every command answers `403 commands_disabled`. Enabled command mode is trusted execution of the repository's code on the server host by admin credentials; the program allow-list is not a sandbox ([Commands why_failed runs](#commands-why_failed-runs-ws-21)). Logs and evidence handles are explained either way. Anything but `0` or `1` stops startup. |
 | Registration roots | `XMUSTARD_REGISTER_ROOTS=/srv/checkouts:/home/ci/src` (OS path list: `:` on Unix, `;` on Windows) | Where a non-admin token may register a git work tree. Empty (the default) means only `admin` registers. Each entry must be an absolute path and not a filesystem root, or the API stops at startup. See [Workspace registration](#workspace-registration). |
 | Registration limit | `XMUSTARD_REGISTER_LIMIT=50` (the default) | How many workspaces one non-admin principal may register. A load over the limit answers `403 registration_not_allowed`, refusal `register_limit`. Anything but a positive integer stops startup. |
@@ -586,6 +597,11 @@ Absolute paths, `..` escapes, and paths that leave the root through a symlink
 symlink-refusing descriptor walk (`api-go/internal/workspaceops/safepath_unix.go`),
 so a path swapped for a symlink later is still refused. `explain` applies the same
 symlink check to its `path` before the core reads the file.
+
+`project-info` reads a workspace's compose files, its Vite config and a Go
+entrypoint through the same no-follow, bounded, same-fd opener, so a file swapped for
+a symlink between discovery and read is skipped like a missing one. Its paths come
+from the Go-owned discovery (`api-go/internal/workspaceops/project_info.go`).
 
 Fixed in v0.1.1, a known issue in v0.1.0: that walk compared its final descriptor
 with the root descriptor it had already closed, so when the OS handed the same number

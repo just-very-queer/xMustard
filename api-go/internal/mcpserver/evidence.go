@@ -63,6 +63,9 @@ func NewSessionID(prefix string) string {
 	return prefix + hex.EncodeToString(b[:])
 }
 
+// SessionKey names this connection for the session's output accounting (byteaccount.go).
+func (e *Evidence) SessionKey() string { return e.SessionID }
+
 type callIDKey struct{}
 
 // WithCallID records the JSON-RPC id of the request ctx serves, sent as the evidence
