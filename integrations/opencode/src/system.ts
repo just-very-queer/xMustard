@@ -15,8 +15,9 @@
 // A system part OpenCode already carries a ground line in is left alone, and any
 // failure leaves the system parts exactly as OpenCode built them.
 
-import { getJSON } from "./http.ts";
+import { getJSON, XmustardHttpError } from "./http.ts";
 import type { PluginConfig } from "./config.ts";
+import { CAPTURE_PAUSE_MS } from "./capture.ts";
 import type { ContextView } from "./mask.ts";
 
 export const GROUND_PREFIX = "[xmustard ground] ";
@@ -53,18 +54,31 @@ export interface GroundingView {
 	stale_memory?: number | null;
 	pending_for_you?: number | null;
 	blocked_by_failing_verification?: boolean | null;
-	// the budget's report, present on a budgeted request: a section it reduced to counts
-	// reports its signal here (the list's length) instead of in the section
-	output_budget?: { signals?: Readonly<Record<string, unknown>> };
+	// the budget's report, present on a budgeted request. At the counts stage a list is
+	// removed from its section and its length is reported in
+	// `sections.<name>.total.<member>` (groundbudget apply.go, sectionReport.Total); the
+	// signals map carries a list's length only when its whole section is omitted.
+	output_budget?: {
+		signals?: Readonly<Record<string, unknown>>;
+		sections?: Readonly<Record<string, { total?: Readonly<Record<string, unknown>>; kept?: Readonly<Record<string, unknown>> }>>;
+	};
 }
 
 const count = (n: number | null | undefined): string => (typeof n === "number" ? String(n) : "?");
 
-// signalCount reads a numeric signal the budget reported for a reduced section.
-const signalCount = (g: GroundingView, member: string): number | undefined => {
-	const v = g.output_budget?.signals?.[member];
-	return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-};
+const numberOf = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+// sectionTotal reads the total a reduced section reported for a list at the counts
+// stage: `sections.<section>.total.<member>`.
+const sectionTotal = (g: GroundingView, section: string, member: string): number | undefined => numberOf(g.output_budget?.sections?.[section]?.total?.[member]);
+
+// signalCount reads a numeric signal the budget reported for a section it omitted.
+const signalCount = (g: GroundingView, member: string): number | undefined => numberOf(g.output_budget?.signals?.[member]);
+
+// groundCount reads a count for a member: its scalar in the result, else the total of a
+// section reduced to counts, else the signal of a section omitted, else undefined.
+const groundCount = (g: GroundingView, section: string, member: string, scalar: number | null | undefined): number | undefined =>
+	numberOf(scalar) ?? sectionTotal(g, section, member) ?? signalCount(g, member);
 
 // groundLine renders ground's summary as the hook does (hooks_routes.go groundLine):
 // workspace, root, failed runs with up to five ids, stale memory and pending memory.
@@ -75,10 +89,11 @@ export function groundLine(g: GroundingView, workspaceID: string, root: string):
 		runs = String(ids.length);
 		if (ids.length > 0) runs += ` (${ids.slice(0, 5).join(", ")})`;
 	} else if (typeof g.blocked_by_failing_verification === "boolean") {
-		// the budget reduced the runs section to a count: use it rather than "0"
-		runs = String(signalCount(g, "recent_failed_runs") ?? (g.blocked_by_failing_verification ? "?" : 0));
+		// the budget reduced or omitted the runs section: use its count rather than "0",
+		// and its total at the counts stage, when the list itself is gone
+		runs = String(groundCount(g, "runs", "recent_failed_runs", undefined) ?? (g.blocked_by_failing_verification ? "?" : 0));
 	}
-	return `${GROUND_PREFIX}workspace ${workspaceID} at ${root}: ${runs} failed run(s), ${count(g.stale_memory ?? signalCount(g, "stale_memory"))} stale memory, ${count(g.pending_for_you ?? signalCount(g, "pending_for_you"))} pending memory await your verification. ` +
+	return `${GROUND_PREFIX}workspace ${workspaceID} at ${root}: ${runs} failed run(s), ${count(g.stale_memory ?? groundCount(g, "memory", "stale_memory", undefined))} stale memory, ${count(g.pending_for_you ?? groundCount(g, "memory", "pending_for_you", undefined))} pending memory await your verification. ` +
 		"Changes, drift and index coverage are not sampled by hooks; the xmustard ground tool reports them.";
 }
 
@@ -98,6 +113,10 @@ export class GroundInjector {
 	private readonly now: () => number;
 	private readonly seen = new Map<string, number>();
 	private readonly roots = new Map<string, string>();
+	// After an outage the ground lookup is paused, so a session that has not yet been
+	// injected retries at most once per window instead of paying the timeout on every
+	// model request of the outage.
+	private pausedUntil = 0;
 
 	constructor(cfg: PluginConfig, workspace: () => Promise<string | undefined>, now: () => number = Date.now) {
 		this.cfg = cfg;
@@ -111,6 +130,7 @@ export class GroundInjector {
 		try {
 			if (!ctx?.sessionID || !Array.isArray(ctx.system) || injected(ctx.system)) return;
 			if (this.seen.has(ctx.sessionID)) return;
+			if (this.now() < this.pausedUntil) return;
 			const ws = await this.workspace();
 			if (!ws) return;
 			const g = (await getJSON(
@@ -123,9 +143,19 @@ export class GroundInjector {
 			const root = await this.rootOf(ws);
 			ctx.system = [{ type: "text", text: groundLine(g, ws, root) }, ...ctx.system];
 			this.remember(ctx.sessionID);
-		} catch {
-			// fail open
+		} catch (err) {
+			// fail open; an unreachable or slow daemon pauses the lookup for a window, as
+			// the capturer pauses capture
+			this.noteFailure(err);
 		}
+	}
+
+	// noteFailure pauses the lookup after a timeout or an unreachable daemon, so only
+	// the first request of the window pays the timeout.
+	private noteFailure(err: unknown): void {
+		if (!(err instanceof XmustardHttpError)) return;
+		if (err.failure !== "unreachable" && err.failure !== "timeout") return;
+		this.pausedUntil = this.now() + CAPTURE_PAUSE_MS;
 	}
 
 	private async rootOf(ws: string): Promise<string> {

@@ -20,8 +20,12 @@ these things:
   pending memory) is added to the request's system parts once per session, as a
   SessionStart substitute. The ground request is budgeted (`sections=summary,runs,memory`
   with a 6,000-character cap), so a large session history cannot push it past the
-  plugin's 64 KiB read cap and drop the line. The per-entry standing-memory projection
-  stays the server's; `ground` returns it in full.
+  plugin's 64 KiB read cap and drop the line. A count that a reduced section reports in
+  `output_budget.sections.<name>.total` (the counts stage) or in `output_budget.signals`
+  (an omitted section) is still rendered. After an unreachable or timed-out daemon the
+  lookup pauses for 30 seconds, so a session not yet injected does not pay the 1.5 s
+  timeout on every model request. The per-entry standing-memory projection stays the
+  server's; `ground` returns it in full.
 - **Compaction snapshot (2.x).** At OpenCode's session `compaction` hook the plugin
   supplies the summary itself (`result`), so the model is never asked to summarize.
   The ≤2 KiB snapshot names the goal, open failures, files, memory proposals and the
@@ -30,7 +34,13 @@ these things:
   handles; when more were retained, one further handle names an index document that
   lists every one, so nothing retained is left without a pointer.
 - **Description trimming (O13, 2.x).** Another MCP server's tool descriptions above
-  1 KiB are shortened to their first sentence through the tool transform. xMustard's
+  1 KiB are shortened to their first sentence through the tool transform. Which tools
+  count as another server's is decided against the configured MCP server names (read
+  from the mcp transform's `list()`, because the tool editor does not expose them): a
+  tool whose namespace (`options.namespace`, where 2.x keeps it) or id prefix names one
+  of those servers. OpenCode's own plugin tools are namespaced too (`opencode`,
+  `opencode.session`, `automation`), so a namespace alone is not enough, and with no
+  configured names known the transform trims nothing rather than everything. xMustard's
   own nine descriptions are never touched (the server budgets them).
 
 Every failure leaves OpenCode's own result in place. This covers the daemon being
@@ -95,7 +105,7 @@ can only be lowered.
 
 | API | Hook | What the plugin does |
 | --- | --- | --- |
-| 2.x | `mcp.transform` | Adds the `xmustard` remote entry: `url` with `client=opencode` and `workspace`, `Authorization` and `X-Xmustard-Workspace` headers, `oauth: false`. OpenCode 2.0.1 appends `codemode=false` to a remote URL; the daemon ignores it. |
+| 2.x | `mcp.transform` | Adds the `xmustard` remote entry: `url` with `client=opencode` and `workspace`, `Authorization` and `X-Xmustard-Workspace` headers, `oauth: false`. OpenCode 2.0.1 appends `codemode=false` to a remote URL; the daemon ignores it. It also records the configured server names the description trimming reads. |
 | 2.x | tool `execute.after` | Reduces a large text result of a listed tool, or of another server's MCP tool called directly: `result.content` becomes the projection and `metadata` gains `truncated: true` and an `xmustard` record (handle, sizes, reducer). A failed call's message is reduced the same way, through the error's own class. Calls made inside a code-mode `execute` program are left to the program, and the `execute` result is reduced like any other. |
 | 2.x | tool `execute.before` | Tracks `execute` calls in flight, to tell code-mode calls apart. |
 | 2.x | session `context` | Masks older results in the request's messages (copies; nothing stored changes), then adds the ground line (asked for budgeted) to the request's system parts when the session has not seen it yet. The set of masked results only grows every 5 turns, so the prompt prefix stays stable between windows. The latest failure is never masked. |
@@ -142,9 +152,10 @@ repeat the text and are never posted. The answer's `shape.payload` is
 - `node test/smoke/smoke.mjs` runs the installed OpenCode (`opencode2`) in a throwaway
   home. A local fake plays the daemon and an OpenAI-compatible model, so no paid model
   runs. The smoke checks the plugin load, the MCP binding, a reduced shell result
-  reaching the model, the injected ground line, the `mcp-config` form, masking, and the
+  reaching the model, the injected ground line, the `mcp-config` form, masking, a
+  configured peer server's long tool description reaching the model trimmed, and the
   compaction snapshot through a private `opencode2 serve` (a prompt, then
-  `POST /api/session/{id}/compact`). The Stage A capture-body check is gated on the
-  running version: 2.0.1's preview and 2.4.5's head/tail preview are each asserted only
-  on that version. It passed on OpenCode 2.4.5; the 2.0.1 run predates the compaction
-  and system stages.
+  `POST /api/session/{id}/compact`, with the fake model recording no request for it).
+  The Stage A capture-body check is gated on the running version: 2.0.1's preview and
+  2.4.5's head/tail preview are each asserted only on that version. It passed 17/17 on
+  OpenCode 2.4.5; the 2.0.1 run predates the compaction, system and trimming stages.

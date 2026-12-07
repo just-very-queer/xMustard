@@ -8,10 +8,14 @@
 // rewriting them here would drift from the documented surface. Only tools registered
 // by another MCP server are shortened, and only when they exceed the cap; the first
 // sentence is kept (through its terminator) so the tool still says what it does, and
-// the result says how much was removed. The editor's `namespace` decides that when it
-// is set; otherwise only an id under a configured server's name qualifies, so another
-// plugin's `<namespace>_<tool>` (or a built-in OpenCode later adds with an underscore)
-// is left alone.
+// the result says how much was removed. Which tools are another server's is decided
+// against the configured MCP server names: an MCP tool's namespace (OpenCode puts the
+// server name in `options.namespace`, seen live on 2.4.5 as `peer_search` with
+// `options.namespace: "peer"`) or its id prefix must name a server the user configured.
+// OpenCode's own plugin tools are namespaced too (`opencode`, `opencode.session`,
+// `automation`, `browser`, `machine`), so a namespace alone proves nothing; and when
+// the configured names are not known the transform trims nothing rather than
+// everything, because another integration's tool must never be rewritten.
 //
 // The trim is applied once per registration pass: an editor is opened on every MCP
 // reload, and the transform re-reads each tool, so applying it to an already-trimmed
@@ -26,21 +30,26 @@ import { sanitize } from "./reduce.ts";
 export const DESCRIPTION_MAX_BYTES = 1_024;
 
 // ToolView is one registered tool as the transform editor exposes it: `id` is the
-// effective name, "<namespace>_<name>" for an MCP tool.
+// effective name, "<namespace>_<name>" for a namespaced tool, and the namespace lives
+// in `options.namespace` (checked live on 2.4.5: an MCP tool came as
+// `{id: "peer_search", name: "search", options: {namespace: "peer"}}`; OpenCode's own
+// plugin tools carry `opencode`, `opencode.session`, `automation` and so on). The
+// top-level `namespace` is kept for a version that moves it there.
 export interface ToolView {
 	readonly id: string;
 	readonly name?: string;
 	readonly namespace?: string;
+	readonly options?: { readonly namespace?: string };
 	description?: string;
 }
 
-// ToolEditorView is the tool transform editor as far as trimming reads it: the tools it
-// lists, the writer for one of them, and the configured MCP server names when the
-// version exposes them.
+// ToolEditorView is the tool transform editor as far as trimming reads it: the tools
+// it lists and the writer for one of them. The live editor (2.4.5) exposes
+// list/get/namespace/add/update/remove and no `servers()`; the configured server names
+// come from the mcp transform editor's `list()`, which the caller passes in.
 export interface ToolEditorView {
 	list(): Iterable<ToolView>;
 	update(id: string, fn: (tool: ToolView) => void): unknown;
-	servers?(): Iterable<string>;
 }
 
 const SENTENCE_END = new Set([".", "!", "?", "\n"]);
@@ -89,33 +98,47 @@ export function ownTool(id: string, serverName: string): boolean {
 	return id.startsWith(`${sanitize(serverName)}_`);
 }
 
-// isMcpTool reports a tool another MCP server registered. Preferred signal: the
-// editor's `namespace`, which OpenCode sets to the server's name for an MCP tool and
-// leaves unset for a built-in or a plugin's own tool. Only when the editor gives no
-// namespace does the name stand in: a built-in has no underscore (2.0.1) or a fixed
-// one, and an underscored name that is neither a known built-in nor a known MCP
-// server's `<server>_<tool>` is left alone (the Go shaper treats an underscored name
-// as a plugin's `<namespace>_<tool>` too, so trimming it would reach into another
-// integration's surface).
+// namespaceOf reads a tool's namespace: `options.namespace` (where 2.x puts it), else
+// the top-level `namespace` a future version may expose.
+export function namespaceOf(t: ToolView): string | undefined {
+	const ns = t.options?.namespace ?? t.namespace;
+	return typeof ns === "string" && ns !== "" ? ns : undefined;
+}
+
+// isMcpTool reports a tool another MCP server registered. An MCP tool is one whose
+// namespace (2.x's `options.namespace`) or id prefix names a server the user
+// configured: OpenCode namespaces its own plugin tools too (`opencode`,
+// `opencode.session`, `automation`, `browser`, `machine`), so a namespace alone proves
+// nothing, and the check must fail closed. When the configured server names are not
+// known nothing is trimmed: another integration's tool must never be rewritten.
+// OpenCode 1.x built-ins whose names hold an underscore (reduce.ts keeps the same set):
+// none is ever another server's tool, whatever a configured server is called.
 const UNDERSCORED_BUILTINS = new Set(["apply_patch", "plan_enter", "plan_exit"]);
 
 export function isMcpTool(t: ToolView, servers?: Iterable<string>): boolean {
-	if (typeof t.namespace === "string" && t.namespace !== "") return true;
+	if (servers === undefined) return false;
+	const names = [...servers].filter((n) => n !== "");
+	if (names.length === 0) return false;
+	if (UNDERSCORED_BUILTINS.has(t.id)) return false;
+	// OpenCode names a namespaced tool "<namespace>.<name>" with the namespace sanitized
+	// the same way a server name is (Xn = KS({name})), so compare sanitized names.
+	const ns = namespaceOf(t);
+	if (ns !== undefined) {
+		for (const name of names) {
+			if (ns === sanitize(name)) return true;
+		}
+	}
 	const id = t.id;
-	if (!id.includes("_") || UNDERSCORED_BUILTINS.has(id)) return false;
-	if (servers === undefined) return true;
-	// the id's prefix names a configured MCP server (its own name, or a namespace the
-	// tool registered under); anything else is some other plugin's tool, left alone
-	for (const name of servers) {
-		if (name !== "" && id.startsWith(`${name}_`)) return true;
+	for (const name of names) {
+		if (id.startsWith(`${sanitize(name)}_`)) return true;
 	}
 	return false;
 }
 
 // trimmedDescription is the description the transform writes for t, or undefined when
-// t is not a peer MCP tool or already fits. `servers` names the configured MCP servers
-// when known: an underscored id under none of them is another plugin's tool, which
-// this transform does not touch. The 2.x editor's `update` writes a tool's fields;
+// t is not a peer MCP tool or already fits. `servers` names the configured MCP servers:
+// without them nothing is trimmed (fail closed), so an underscored tool from another
+// plugin is never rewritten. The 2.x editor's `update` writes a tool's fields;
 // `list()` entries are not guaranteed to be the live registration.
 export function trimmedDescription(t: ToolView, serverName: string, maxBytes: number = DESCRIPTION_MAX_BYTES, servers?: Iterable<string>): string | undefined {
 	if (ownTool(t.id, serverName) || !isMcpTool(t, servers)) return undefined;

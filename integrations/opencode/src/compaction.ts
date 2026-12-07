@@ -324,7 +324,7 @@ export interface CompactionOutcome {
 // retained for the same handle list, so a re-run of the hook captures nothing twice.
 export interface CompactionOptions {
 	signal?: AbortSignal;
-	indexCache?: Map<string, string>;
+	indexCache?: Map<string, { handle: string; expiresAt?: string }>;
 }
 
 // buildCompaction assembles the snapshot, or returns a reason to leave compaction to
@@ -386,21 +386,26 @@ export async function buildCompaction(
 	if (overflow > 0) {
 		const body = indexBody(all, workspaceId);
 		const key = `${workspaceId ?? ""}\u0000${all.map((h) => h.handle).join(",")}`;
-		indexHandle = opts.indexCache?.get(key);
+		// a cached index handle is reused only while it is still live: every other handle
+		// is re-checked against EXPIRY_MARGIN_MS, so a cached one must be too, or the
+		// summary names an index document that is expiring or gone.
+		const cachedIndex = opts.indexCache?.get(key);
+		const at = Date.now();
+		if (cachedIndex !== undefined && isLive(cachedIndex.expiresAt, at)) indexHandle = cachedIndex.handle;
 		if (indexHandle === undefined) {
 			try {
 				const rec = await reducer.retain({ tool: INDEX_TOOL, sessionID: view.sessionID, callID: `compaction-index:${all[0].handle}`, input: {}, text: body });
 				if (!rec) return { fallback: "no handle for the compaction index" };
 				indexHandle = rec.handle;
+				if (opts.indexCache) {
+					opts.indexCache.set(key, { handle: indexHandle, expiresAt: rec.expires_at });
+					for (const oldest of opts.indexCache.keys()) {
+						if (opts.indexCache.size <= MAX_INDEX_CACHE) break;
+						opts.indexCache.delete(oldest);
+					}
+				}
 			} catch (err) {
 				return { fallback: `retaining the compaction index: ${err instanceof Error ? err.message : String(err)}` };
-			}
-			if (opts.indexCache) {
-				opts.indexCache.set(key, indexHandle);
-				for (const oldest of opts.indexCache.keys()) {
-					if (opts.indexCache.size <= MAX_INDEX_CACHE) break;
-					opts.indexCache.delete(oldest);
-				}
 			}
 		}
 	}
@@ -425,7 +430,7 @@ export async function buildCompaction(
 // createCompactor returns the 2.x "compaction" hook: it sets `view.result` when it
 // can carry the handles, and leaves it unset (OpenCode's own summary) otherwise.
 export function createCompactor(cfg: CompactionConfigView, reducer: Reducer, workspace: () => Promise<string | undefined>) {
-	const indexCache = new Map<string, string>();
+	const indexCache = new Map<string, { handle: string; expiresAt?: string }>();
 	return async (view: CompactionView): Promise<void> => {
 		if (!cfg.enabled) return;
 		try {

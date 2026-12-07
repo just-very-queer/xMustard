@@ -119,21 +119,23 @@ export function analyzeV1(messages: ReadonlyArray<{ info: { role: string }; part
 	return { turn, results };
 }
 
+// Most call ids a long-lived 1.x process remembers stubs for, so the map never grows
+// without bound (mask.ts bounds its sessions the same way).
+const MAX_V1_STUBS = 1_024;
+
 export class V1Masker {
 	private readonly afterTurns: number;
 	private readonly minBytes: number;
 	private readonly reducer: Reducer;
-	private readonly workspace: () => Promise<string>;
 	private readonly now: () => number;
 	// the stub and the handle's expiry, so an expired stub is dropped from the request
 	// rather than naming a handle the model can no longer recover (mask.ts does the same)
 	private readonly stubs = new Map<string, { text: string; expiresAt?: string }>();
 
-	constructor(cfg: { afterTurns: number; minBytes: number }, reducer: Reducer, workspace: () => Promise<string>, now: () => number = Date.now) {
+	constructor(cfg: { afterTurns: number; minBytes: number }, reducer: Reducer, now: () => number = Date.now) {
 		this.afterTurns = cfg.afterTurns;
 		this.minBytes = cfg.minBytes;
 		this.reducer = reducer;
-		this.workspace = workspace;
 		this.now = now;
 	}
 
@@ -159,7 +161,12 @@ export class V1Masker {
 					const rec: EvidenceRecord | undefined = this.reducer.handle(r.id) ?? (await this.reducer.retain(outcome));
 					if (!rec) continue;
 					stub = { text: this.stubFor(r, rec), expiresAt: rec.expires_at };
+					this.stubs.delete(r.id);
 					this.stubs.set(r.id, stub);
+					for (const oldest of this.stubs.keys()) {
+						if (this.stubs.size <= MAX_V1_STUBS) break;
+						this.stubs.delete(oldest);
+					}
 				}
 				const parts = output.messages[r.message].parts;
 				const p = parts[r.part];
@@ -182,7 +189,7 @@ export async function serverV1(input: V1PluginInput, options?: Record<string, un
 	const workspaces = new WorkspaceResolver(cfg);
 	const reducer = new Reducer(cfg, new Capturer(cfg), () => workspaces.resolve(input.directory), "opencode/1");
 	const ws = cfg.registerMcp ? await workspaces.resolve(input.directory, SETUP_LOOKUP_MS).catch(() => undefined) : undefined;
-	const masker = cfg.mask.enabled ? new V1Masker(cfg.mask, reducer, () => workspaces.resolve(input.directory)) : undefined;
+	const masker = cfg.mask.enabled ? new V1Masker(cfg.mask, reducer) : undefined;
 	return {
 		async config(config) {
 			if (!cfg.registerMcp) return;

@@ -114,15 +114,21 @@ export async function setupV2(ctx: PluginV2.Context): Promise<PluginV2.Cleanup> 
 	const workspaces = new WorkspaceResolver(cfg);
 	const reducer = new Reducer(cfg, new Capturer(cfg), () => workspaces.resolve(dir), `opencode/${ctx.app.version}`);
 	const registrations: { dispose(): Promise<void> }[] = [];
-	if (cfg.registerMcp) {
-		const ws = await workspaces.resolve(dir, SETUP_LOOKUP_MS).catch(() => undefined);
-		const entry = mcpEntry(cfg, ws);
-		registrations.push(
-			await ctx.mcp.transform((editor) => {
-				if (!editor.get(cfg.serverName)) editor.set(cfg.serverName, entry);
-			}),
-		);
-	}
+	// The configured MCP server names, read from the mcp editor: the tool editor (2.4.5)
+	// does not expose them, and trimming must judge a tool against a real server name so
+	// another plugin's namespaced tool is never rewritten. The mcp transform is
+	// registered even with mcp:false for this reason; before it has run the list is
+	// empty, and trimming (which fails closed) then leaves every tool alone.
+	const configuredServers = new Set<string>();
+	const ws = cfg.registerMcp ? await workspaces.resolve(dir, SETUP_LOOKUP_MS).catch(() => undefined) : undefined;
+	const entry = cfg.registerMcp ? mcpEntry(cfg, ws) : undefined;
+	registrations.push(
+		await ctx.mcp.transform((editor) => {
+			if (entry && !editor.get(cfg.serverName)) editor.set(cfg.serverName, entry);
+			configuredServers.clear();
+			for (const [name] of editor.list()) configuredServers.add(name);
+		}),
+	);
 	const codeMode = new CodeModeCalls();
 	registrations.push(
 		await ctx.tool.hook("execute.before", (i) => {
@@ -134,10 +140,9 @@ export async function setupV2(ctx: PluginV2.Context): Promise<PluginV2.Cleanup> 
 		registrations.push(
 			await ctx.tool.transform((editor) => {
 				// list() names the effective tools; update() writes the ones we shorten. The
-				// server names, when the editor reports them, bound the fallback heuristic: an
-				// underscored id under none of them is another plugin's tool, left alone.
+				// names are those the mcp transform saw; with none known nothing is trimmed.
 				const view = editor as unknown as ToolEditorView;
-				const servers = typeof view.servers === "function" ? [...view.servers()] : undefined;
+				const servers = [...configuredServers];
 				for (const t of view.list()) {
 					const desc = trimmedDescription(t, cfg.serverName, cfg.trim.maxBytes, servers);
 					if (desc !== undefined) view.update(t.id, (tool) => void (tool.description = desc));

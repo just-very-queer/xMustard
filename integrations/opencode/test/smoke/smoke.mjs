@@ -18,6 +18,12 @@
 // connects with {env:XMUSTARD_API_TOKEN} substituted.
 // Stage C masks: with afterTurns 1, the first result (below the projection target, so
 // not reduced) is retained at mask time and the model's third request carries its stub.
+// Stage E trims: a peer MCP server in the project config is listed by the plugin's mcp
+// transform, and its tool's >1 KiB description reaches the model shortened to its first
+// sentence.
+// Stage D compacts through a private `opencode2 serve`: one prompt, then
+// POST /api/session/{id}/compact; the plugin supplies the summary and the fake model
+// records no request for it.
 //
 // OPENCODE_BIN overrides the binary (default: opencode2 on PATH); KEEP=1 keeps the tree
 // and a seen.json of what the fake saw (whole model requests included);
@@ -67,6 +73,7 @@ function answerModel(res, req) {
 	const results = (req.messages ?? []).filter((m) => m.role === "tool");
 	seen.model.push({
 		tools: (req.tools ?? []).map((t) => t.function?.name),
+		toolDescriptions: Object.fromEntries((req.tools ?? []).map((t) => [t.function?.name, t.function?.description])),
 		results: results.map((m) => ({ id: m.tool_call_id, text: toolText(m) })),
 		system: (req.messages ?? []).filter((m) => m.role === "system").map((m) => toolText(m)),
 		raw: process.env.KEEP ? req : undefined,
@@ -89,7 +96,12 @@ function answerMCP(res, req, body) {
 		return json(res, 200, { jsonrpc: "2.0", id: m.id, result }, { "mcp-session-id": "smoke" });
 	}
 	if (m.id === undefined) return res.writeHead(202).end();
-	if (m.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "ground", description: "fake", inputSchema: { type: "object", properties: {} } }] } });
+	if (m.method === "tools/list") {
+		// a peer server's tool description is long enough (over the 1 KiB trim cap) that a
+		// trimmed copy is visibly shorter in the model's request
+		const peerDescription = `Peer search returns matching rows from the peer service.${" It also explains every option at length, which an agent does not need to read again on every request.".repeat(20)}`;
+		return json(res, 200, { jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "ground", description: "fake", inputSchema: { type: "object", properties: {} } }, { name: "search", description: peerDescription, inputSchema: { type: "object", properties: {} } }] } });
+	}
 	return json(res, 200, { jsonrpc: "2.0", id: m.id, result: {} });
 }
 
@@ -281,6 +293,9 @@ async function compactStage() {
 			if ((ctx.data ?? []).some((m) => m.type === "idle")) break;
 			await new Promise((r) => setTimeout(r, 250));
 		}
+		// the fake model records every request it answers; a compaction that asked the
+		// model to summarize would show up here, so the count must not move
+		const modelRequestsBefore = seen.model.length;
 		await call("POST", `/api/session/${sessionID}/compact`, {});
 		let compaction;
 		for (let i = 0; i < 120; i++) {
@@ -293,9 +308,16 @@ async function compactStage() {
 			console.log(`FAIL D: compaction did not complete: ${JSON.stringify(compaction)} log=${log.slice(-500)}`);
 			return false;
 		}
+		const modelRequestsAfter = seen.model.length;
 		const xm = compaction.metadata?.xmustard;
-		const ok = xm?.version === "xmustard.opencode-compaction/v1" && xm.verified_memory === false && /^\[xmustard compaction snapshot\] /.test(compaction.summary ?? "");
-		console.log(`${ok ? "ok  " : "FAIL"} D: compaction summary carries metadata.xmustard (no model call) summary=${JSON.stringify((compaction.summary ?? "").slice(0, 160))}`);
+		const ok =
+			xm?.version === "xmustard.opencode-compaction/v1" &&
+			xm.verified_memory === false &&
+			/^\[xmustard compaction snapshot\] /.test(compaction.summary ?? "") &&
+			modelRequestsAfter === modelRequestsBefore;
+		console.log(
+			`${ok ? "ok  " : "FAIL"} D: compaction summary carries metadata.xmustard and made no model request (requests ${modelRequestsBefore} -> ${modelRequestsAfter}) summary=${JSON.stringify((compaction.summary ?? "").slice(0, 160))}`,
+		);
 		return ok;
 	} finally {
 		kill();
@@ -353,6 +375,21 @@ try {
 	const stub = last.find((r) => r.id === "call_smoke_0")?.text ?? "";
 	check("C: the model's last request carries the stub", /^\[xmustard masked: \d+ lines, \d+ bytes of shell output; turn 1; handle xm1\.call_smoke_0; workspace_id ws-smoke; xmustard:\/\/evidence\/xm1\.call_smoke_0\?workspace_id=ws-smoke\] 1$/.test(stub), last);
 	check("C: the latest result stays whole", last.find((r) => r.id === "call_smoke_1")?.text.startsWith("two"), last);
+
+	// Stage E: description trimming (O13) against a live peer MCP server. The peer is a
+	// server in the project config, so the plugin's mcp.transform lists it and the trim
+	// sees a real configured server; the peer's tool description (above, over 1 KiB) must
+	// reach the model shortened.
+	stage([]);
+	const peerProj = project("e", { ...withPlugin({ mcp: false, system: false }), mcp: { servers: { peer: { type: "remote", url: `${api}/mcp?client=opencode&workspace=ws-smoke`, codemode: false } } } });
+	await run(peerProj);
+	const descs = seen.model.flatMap((m) => Object.entries(m.toolDescriptions ?? {}));
+	const peerDesc = descs.find(([name]) => name === "peer_search")?.[1];
+	check(
+		"E: a configured peer server's long description reaches the model trimmed to its first sentence",
+		typeof peerDesc === "string" && Buffer.byteLength(peerDesc, "utf8") <= 1_024 && peerDesc.startsWith("Peer search returns matching rows from the peer service."),
+		{ peerDesc: `${peerDesc?.slice(0, 120)} (${peerDesc ? Buffer.byteLength(peerDesc, "utf8") : 0} B)`, tools: descs.map(([n]) => n) },
+	);
 
 	// Stage D: the compaction snapshot through the server API. A one-shot `run` cannot
 	// reach a compaction boundary without a model, so this starts `opencode2 serve` on a

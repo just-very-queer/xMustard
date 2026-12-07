@@ -315,12 +315,16 @@ describe("2.x execute.after", () => {
 // ---- 2.x setup ----------------------------------------------------------------------
 
 describe("2.x setup", () => {
-	function fakeContext(existing?: string) {
-		const servers = new Map<string, unknown>(existing ? [[existing, { type: "remote", url: "user" }]] : []);
+	// fakeContext models the editors the setup drives. `existing` is a user entry under
+	// xMustard's own name; `userServers` are other MCP servers the user configured, which
+	// the mcp editor lists and the trim decides against.
+	function fakeContext(existing?: string, userServers: string[] = ["github"]) {
+		const servers = new Map<string, unknown>(userServers.map((n) => [n, { type: "remote", url: `user-${n}` }]));
+		if (existing) servers.set(existing, { type: "remote", url: "user" });
 		const hooks = new Map<string, (i: unknown) => unknown>();
 		let disposed = 0;
 		const reg = () => ({ dispose: async () => void disposed++ });
-		const tools = new Map<string, { id: string; description: string; namespace?: string }>();
+		const tools = new Map<string, { id: string; description: string; options?: { namespace?: string }; namespace?: string }>();
 		const transforms: string[] = [];
 		const ctx = {
 			app: { name: "opencode", version: "2.0.1", channel: "latest" },
@@ -328,7 +332,8 @@ describe("2.x setup", () => {
 			options: {},
 			mcp: {
 				transform: async (cb: (e: unknown) => void) => {
-					cb({ get: (n: string) => servers.get(n), set: (n: string, v: unknown) => servers.set(n, v) });
+					// the live editor (2.4.5) exposes list/get/set/update/remove, no servers()
+					cb({ list: () => [...servers.keys()].map((n) => [n, servers.get(n)]), get: (n: string) => servers.get(n), set: (n: string, v: unknown) => servers.set(n, v) });
 					return reg();
 				},
 			},
@@ -336,10 +341,11 @@ describe("2.x setup", () => {
 				hook: async (name: string, cb: (i: unknown) => unknown) => (hooks.set(`tool.${name}`, cb), reg()),
 				transform: async (cb: (e: unknown) => void) => {
 					transforms.push("tool.transform");
+					// no `servers()`: the live tool editor does not have one; configured names come
+					// from the mcp editor the setup already ran
 					cb({
 						list: () => [...tools.values()],
 						update: (id: string, fn: (t: unknown) => void) => (tools.has(id) && fn(tools.get(id)), undefined),
-						servers: () => ["xmustard", "github"],
 					});
 					return reg();
 				},
@@ -376,13 +382,40 @@ describe("2.x setup", () => {
 		// registered, with a peer tool whose description is over the cap
 		const f = fakeContext();
 		const long = `${"word ".repeat(400)}end.`;
-		f.tools.set("github_search", { id: "github_search", namespace: "github", description: long });
+		// 2.x names a namespaced tool "<namespace>_<name>" and puts the namespace in
+		// options.namespace (checked live: {id: "peer_search", options: {namespace: "peer"}})
+		f.tools.set("github_search", { id: "github_search", options: { namespace: "github" }, description: long });
 		f.tools.set("xmustard_recall", { id: "xmustard_recall", description: long });
-		f.tools.set("acme_deploy", { id: "acme_deploy", description: long });
+		f.tools.set("acme_deploy", { id: "acme_deploy", options: { namespace: "acme" }, description: long });
 		await setupV2(f.ctx as never);
 		assert.ok(Buffer.byteLength(f.tools.get("github_search")?.description ?? "", "utf8") < 1_024, "the peer tool's description was shortened");
 		assert.equal(f.tools.get("xmustard_recall")?.description, long, "xMustard's own tools are never touched");
 		assert.equal(f.tools.get("acme_deploy")?.description, long, "a plugin namespace no server backs is left alone");
+	});
+	test("another plugin's namespaced tool is left alone without a configured server", () => {
+		// a namespace alone does not mark an MCP tool: OpenCode's own plugin tools carry
+		// one ("opencode", "opencode.session", "automation"), and so does another plugin's
+		// ("acme"). Only a namespace naming a configured server qualifies.
+		assert.ok(!isMcpTool({ id: "opencode_worktree_list", options: { namespace: "opencode" } }, ["xmustard", "github"]));
+		assert.ok(!isMcpTool({ id: "acme_deploy", options: { namespace: "acme" } }, ["xmustard", "github"]));
+		assert.ok(isMcpTool({ id: "github_search", options: { namespace: "github" } }, ["xmustard", "github"]));
+		assert.ok(isMcpTool({ id: "github_search" }, ["xmustard", "github"]), "an id prefix under a configured server qualifies");
+		assert.equal(trimmedDescription({ id: "widgets_list", options: { namespace: "widgets" }, description: `${"x".repeat(2_000)}` }, "xmustard", DESCRIPTION_MAX_BYTES, ["xmustard"]), undefined);
+	});
+	test("with no configured servers known, nothing is trimmed (fail closed)", () => {
+		const long = `${"word ".repeat(400)}end.`;
+		const tool = { id: "github_search", options: { namespace: "github" }, description: long };
+		assert.equal(trimmedDescription(tool, "xmustard", DESCRIPTION_MAX_BYTES, undefined), undefined);
+		assert.equal(trimmedDescription(tool, "xmustard", DESCRIPTION_MAX_BYTES, []), undefined);
+		assert.ok(!isMcpTool({ id: "github_search" }, undefined));
+	});
+	test("a setup with mcp:false still reads the configured server names for trimming", async () => {
+		const f = fakeContext();
+		f.ctx.options = { mcp: false };
+		const long = `${"word ".repeat(400)}end.`;
+		f.tools.set("github_search", { id: "github_search", options: { namespace: "github" }, description: long });
+		await setupV2(f.ctx as never);
+		assert.ok(Buffer.byteLength(f.tools.get("github_search")?.description ?? "", "utf8") < 1_024);
 	});
 	test("the default export serves both plugin APIs", () => {
 		assert.equal(plugin.id, "xmustard");
@@ -622,6 +655,25 @@ describe("2.x compaction snapshot", () => {
 		assert.equal(v.result, undefined);
 		assert.equal(api.captures.length, 0, "nothing was retained after the abort");
 	});
+	test("an abort mid-retention stops new captures and leaves the summary to OpenCode", async () => {
+		// the abort fires on the first retention: mapLimit starts at most RETAIN_CONCURRENCY
+		// workers, so the ones already in flight finish, no new work starts, and the
+		// post-retention aborted check stops the result
+		const ac = new AbortController();
+		const realAnswer = api.answer;
+		api.answer = (c) => {
+			ac.abort();
+			return realAnswer(c);
+		};
+		try {
+			const v: CompactionView = { ...view(8), signal: ac.signal };
+			await createCompactor({ enabled: true, snapshotBytes: DEFAULT_COMPACTION_BYTES }, reducer(), async () => "ws-1")(v);
+			assert.equal(v.result, undefined, "an abort mid-retention leaves OpenCode's summary");
+			assert.ok(api.captures.length >= 1 && api.captures.length < 8, `retention stopped early (${api.captures.length} of 8)`);
+		} finally {
+			api.answer = realAnswer;
+		}
+	});
 	test("indexBody lists every handle newest first with its expand URI", () => {
 		const body = indexBody([{ label: "shell `a`", bytes: 10, handle: "xm1.a" }, { label: "shell `b`", bytes: 20, handle: "xm1.b" }], "ws-1");
 		assert.match(body, /^\[xmustard compaction index\] xmustard\.opencode-compaction\/v1/);
@@ -706,18 +758,35 @@ describe("2.x system injection", () => {
 		assert.ok(Number(q.get("max_chars")) <= 6000);
 	});
 	test("a section the budget reduced to counts still renders its count", () => {
-		// the runs list omitted at the counts stage moves its length to output_budget.signals
-		const g = { summary: "", blocked_by_failing_verification: true, stale_memory: 2, pending_for_you: 1, output_budget: { signals: { recent_failed_runs: 7 } } };
-		assert.match(groundLine(g, "ws-1", "/repo"), /: 7 failed run\(s\), 2 stale memory, 1 pending memory/);
+		// at the counts stage the list is removed from its section and its length is
+		// reported in sections.<name>.total.<member> (groundbudget sectionReport.Total)
+		const counts = {
+			summary: "",
+			blocked_by_failing_verification: true,
+			output_budget: {
+				degraded_stage: "counts",
+				sections: { runs: { state: "counts", total: { recent_failed_runs: 7 } }, memory: { state: "counts", total: { stale_memory: 4, pending_for_you: 5 } } },
+			},
+		};
+		assert.match(groundLine(counts, "ws-1", "/repo"), /: 7 failed run\(s\), 4 stale memory, 5 pending memory/);
+		// the signals map carries a list's length only when its whole section is omitted
+		const omitted = { summary: "", blocked_by_failing_verification: true, stale_memory: 2, pending_for_you: 1, output_budget: { signals: { recent_failed_runs: 3 } } };
+		assert.match(groundLine(omitted, "ws-1", "/repo"), /: 3 failed run\(s\), 2 stale memory, 1 pending memory/);
 		const noRunSignal = { blocked_by_failing_verification: true, stale_memory: null, pending_for_you: null, output_budget: { signals: { stale_memory: 4, pending_for_you: 5 } } };
 		assert.match(groundLine(noRunSignal, "w", "/r"), /: \? failed run\(s\), 4 stale memory, 5 pending memory/);
 	});
-	test("an unreachable daemon leaves the system parts alone", async () => {
+	test("an unreachable daemon leaves the system parts alone and pauses the lookup", async () => {
 		const cfg = config({ apiBase: "http://127.0.0.1:9" });
-		const inj = new GroundInjector(cfg, async () => "ws-1");
+		let calls = 0;
+		const inj = new GroundInjector(cfg, async () => (calls++, "ws-1"));
 		const ctx = { sessionID: "ses_u", messages: [], system: [{ type: "text", text: "base" }] };
 		await inj.apply(ctx);
 		assert.deepEqual(ctx.system, [{ type: "text", text: "base" }]);
+		// the session was not injected, so a later request would retry; within the pause
+		// window it must not pay the timeout again
+		assert.equal(calls, 1);
+		await inj.apply(ctx);
+		assert.equal(calls, 1, "the lookup is paused after the outage");
 	});
 });
 
@@ -743,24 +812,29 @@ describe("tool description trimming (O13)", () => {
 			{ id: "read", description: "short" },
 			{ id: "github_fetch", description: "already short" },
 		];
-		const trimmed = trimmedDescription(tools[0], "xmustard", DESCRIPTION_MAX_BYTES);
+		const servers = ["github", "xmustard"];
+		const trimmed = trimmedDescription(tools[0], "xmustard", DESCRIPTION_MAX_BYTES, servers);
 		assert.ok(trimmed && Buffer.byteLength(trimmed, "utf8") < Buffer.byteLength(tools[0].description, "utf8"));
-		assert.equal(trimmedDescription(tools[1], "xmustard", DESCRIPTION_MAX_BYTES), undefined, "xMustard's own tools are the server's");
-		assert.equal(trimmedDescription(tools[2], "xmustard", DESCRIPTION_MAX_BYTES), undefined, "built-ins are not MCP tools");
-		assert.equal(trimmedDescription(tools[3], "xmustard", DESCRIPTION_MAX_BYTES), undefined, "already fits");
+		assert.equal(trimmedDescription(tools[1], "xmustard", DESCRIPTION_MAX_BYTES, servers), undefined, "xMustard's own tools are the server's");
+		assert.equal(trimmedDescription(tools[2], "xmustard", DESCRIPTION_MAX_BYTES, servers), undefined, "built-ins are not MCP tools");
+		assert.equal(trimmedDescription(tools[3], "xmustard", DESCRIPTION_MAX_BYTES, servers), undefined, "already fits");
 		assert.ok(ownTool("xmustard_recall", "xmustard") && !ownTool("github_search", "xmustard"));
-		assert.ok(isMcpTool({ id: "github_search" }) && !isMcpTool({ id: "read" }));
+		assert.ok(isMcpTool({ id: "github_search" }, servers) && !isMcpTool({ id: "read" }, servers));
 	});
-	test("the editor's namespace decides; without it only a configured server's prefix qualifies", () => {
+	test("a configured server's namespace or prefix decides; another plugin's tool is left alone", () => {
 		const desc = sentence(400);
 		// a plugin's <namespace>_<tool> is another integration's surface: left alone when the
 		// configured servers do not include it
-		assert.equal(trimmedDescription({ id: "acme_deploy", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["github"]), undefined);
+		assert.equal(trimmedDescription({ id: "acme_deploy", description: desc, options: { namespace: "acme" } }, "xmustard", DESCRIPTION_MAX_BYTES, ["github"]), undefined);
 		// a configured MCP server's tool is shortened even without a namespace
 		assert.ok(trimmedDescription({ id: "github_search", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["github"]));
-		// an explicit namespace always marks an MCP tool
-		assert.ok(trimmedDescription({ id: "widgets_list", namespace: "widgets", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["xmustard"]));
-		// an underscored built-in stays untouched
+		// the namespace names a configured server (2.x: options.namespace)
+		assert.ok(trimmedDescription({ id: "github_search", options: { namespace: "github" }, description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["github"]));
+		// another plugin's namespace under no configured server stays untouched
+		assert.equal(trimmedDescription({ id: "widgets_list", options: { namespace: "widgets" }, description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["xmustard"]), undefined);
+		// the top-level namespace form a version may expose is read too
+		assert.equal(trimmedDescription({ id: "widgets_list", namespace: "widgets", description: desc }, "xmustard", DESCRIPTION_MAX_BYTES, ["xmustard"]), undefined);
+		// an underscored built-in stays untouched even beside a server whose name it starts with
 		assert.ok(!isMcpTool({ id: "apply_patch" }, ["github"]));
 	});
 });
@@ -785,7 +859,7 @@ describe("1.x masking", () => {
 		return out;
 	}
 	test("older results are replaced by a stub; the latest stays whole", async () => {
-		const masker = new V1Masker({ afterTurns: 1, minBytes: 2048 }, reducer(), async () => "ws-1");
+		const masker = new V1Masker({ afterTurns: 1, minBytes: 2048 }, reducer());
 		const messages = v1History(3, (t) => `first line of ${t}\n${"y".repeat(3000)}`);
 		await masker.apply({ messages }, "ses_v1");
 		const { results } = analyzeV1(messages);
@@ -795,7 +869,7 @@ describe("1.x masking", () => {
 		assert.ok(messages[6].parts[0].state?.output === `first line of 3\n${"y".repeat(3000)}`);
 	});
 	test("a failed call is masked through state.error and the latest failure is never masked", async () => {
-		const masker = new V1Masker({ afterTurns: 1, minBytes: 512 }, reducer(), async () => "ws-1");
+		const masker = new V1Masker({ afterTurns: 1, minBytes: 512 }, reducer());
 		const messages = v1History(2, (t) => `out ${t}\n${"y".repeat(1000)}`);
 		// turn 2 fails; turn 1 is a large success that may be masked
 		messages[4].parts[0].state = { status: "error", input: { command: "step 2" }, error: `boom\n${"z".repeat(1000)}` };
@@ -832,7 +906,7 @@ describe("1.x masking", () => {
 		// expiry, as mask.ts does, and retains a fresh handle for the same result
 		let clock = Date.parse("2025-01-01T00:00:00Z");
 		reducerClock = () => clock;
-		const masker = new V1Masker({ afterTurns: 1, minBytes: 2048 }, reducer(), async () => "ws-1", () => clock);
+		const masker = new V1Masker({ afterTurns: 1, minBytes: 2048 }, reducer(), () => clock);
 		const messages = v1History(3, (t) => `first ${t}\n${"y".repeat(3000)}`);
 		// the first retain answers with a handle that expires within the margin
 		const realAnswer = api.answer;

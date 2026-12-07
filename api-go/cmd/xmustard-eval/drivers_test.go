@@ -347,6 +347,15 @@ func TestDriverInvocationsPerArm(t *testing.T) {
 	if inv.Stdin != "p" || strings.Contains(strings.Join(inv.Args, " "), `t"k`) {
 		t.Fatalf("opencode: prompt from stdin, no credential on argv: %v", inv.Args)
 	}
+	// the version probe (runner.go clientVersion) must name the binary Build runs: one
+	// default per driver, so an unset clients.opencode.bin records opencode2's version,
+	// not the 1.x `opencode`'s
+	if inv.Bin != defaultBin("opencode") || defaultBin("opencode") != "opencode2" {
+		t.Fatalf("opencode default bin %q, version probe %q", inv.Bin, defaultBin("opencode"))
+	}
+	if got := binOr(ClientConfig{Bin: "custom-oc"}, defaultBin("opencode")); got != "custom-oc" {
+		t.Fatalf("a configured bin must win: %q", got)
+	}
 	for _, want := range []string{"OPENCODE_CONFIG=" + filepath.Join(ocDir, "opencode.json"), "HOME=" + filepath.Join(ocDir, "home"), "OPENCODE_DISABLE_AUTOUPDATE=1"} {
 		if !slices.Contains(inv.Env, want) {
 			t.Fatalf("opencode env missing %q: %v", want, inv.Env)

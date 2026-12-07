@@ -145,6 +145,16 @@ func binOr(c ClientConfig, def string) string {
 	return def
 }
 
+// defaultBin is the client binary a driver runs when clients.<driver>.bin is unset.
+// Build and the manifest's version probe (runner.go clientVersion) both read it, so the
+// recorded version names the binary that actually ran.
+func defaultBin(driver string) string {
+	if driver == "opencode" {
+		return "opencode2" // the 2.x CLI; `opencode` is the 1.x binary
+	}
+	return driver
+}
+
 // ---- claude ----
 
 type claudeDriver struct{}
@@ -578,7 +588,7 @@ func (opencodeDriver) Build(req DriverRequest, prompt string) (Invocation, error
 		env = append(env, "OPENCODE_CONFIG="+path)
 	}
 	args = append(args, req.Client.Args...)
-	return Invocation{Bin: binOr(req.Client, "opencode2"), Args: args, Env: env, Stdin: prompt}, nil
+	return Invocation{Bin: binOr(req.Client, defaultBin("opencode")), Args: args, Env: env, Stdin: prompt}, nil
 }
 
 func (opencodeDriver) Parse(r io.Reader, xmServer string) Transcript {
