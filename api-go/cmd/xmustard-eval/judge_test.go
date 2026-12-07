@@ -55,7 +55,7 @@ printf '%s\n' "$root" > .tools/root
 	path := filepath.Join(dir, "corpus.yaml")
 	mustWrite(t, path, `schema: xmustard.eval/v1
 name: abs
-tasks:
+`+testDataset+`tasks:
   - id: abs
     class: bugfix
     repo: {fixture: fixtures/app}

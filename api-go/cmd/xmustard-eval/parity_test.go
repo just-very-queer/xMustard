@@ -26,8 +26,19 @@ var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // loadParityCorpusOffline loads a copy of the corpus whose path repositories are empty
 // directories, so the schema, the memory fixtures and the oracle and patch files are
-// checked without the clones.
+// checked without the clones. The copy is a git checkout with one commit, so the
+// corpus's omitted dataset commit resolves to that revision, exactly as it does in the
+// real checkout; a copy outside git is refused for the missing commit (WS-N31).
 func loadParityCorpusOffline(t *testing.T) *Corpus {
+	t.Helper()
+	return loadTestCorpus(t, parityOfflineCopy(t, true))
+}
+
+// parityOfflineCopy copies the parity corpus tree into a fresh temp directory and, when
+// asGit is true, makes the corpus directory its own checkout with one commit. The copy's
+// path repositories (../../../research/...) land outside that checkout, so they stay
+// "not cloned" and the loader checks their gold against the corpus alone.
+func parityOfflineCopy(t *testing.T, asGit bool) string {
 	t.Helper()
 	root := t.TempDir()
 	dir := filepath.Join(root, "eval", "tasks", "parity")
@@ -39,7 +50,15 @@ func loadParityCorpusOffline(t *testing.T) *Corpus {
 			t.Fatal(err)
 		}
 	}
-	return loadTestCorpus(t, filepath.Join(dir, "corpus.yaml"))
+	if asGit {
+		for _, a := range [][]string{{"init", "-q", "-b", "main"}, {"add", "-A"},
+			{"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "offline copy"}} {
+			if _, err := git(dir, a...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return filepath.Join(dir, "corpus.yaml")
 }
 
 // parityRepos are the path repositories the corpus names, as written in it.

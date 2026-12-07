@@ -6,6 +6,13 @@ task has a hidden `node:test` oracle, and each oracle was validated to fail on t
 starting state and pass with the task's reference patch. The corpus schema, arms,
 isolation and metrics are described in `../README.md`.
 
+The corpus's WS-N31 block records `contamination_check: not_run`: no contamination
+check has been performed, and the oracle validation proves solvability, not
+contamination. Because the corpus has been in this public repository since 2026-09-28,
+a model trained after that date could in principle have seen it, and nothing recorded
+here rules that out. Until a real check is recorded, a parity result is flagged
+(`not_comparable_reasons`) and kept out of direct comparison, as OQ-N31 requires.
+
 This README is not hidden from the agent at run time, so it names the tasks but not
 their solutions, their gold files or their seeded memories. Those are in `corpus.yaml`,
 `oracles/` and `references/`, which a run hides.

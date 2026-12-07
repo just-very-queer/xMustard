@@ -113,6 +113,13 @@ func (c *RunConfig) client() ClientConfig { return c.Clients[c.Driver] }
 func (c *RunConfig) prepare(corpus *Corpus, outDir string) error {
 	errs := c.prepareDriver()
 	errs = append(errs, c.prepareArms()...)
+	// WS-N31: a new result must name its dataset version, so `run` refuses here, before
+	// doing any work, and not only when Execute starts. `report` reads a legacy
+	// eval.json through writeReport, which never calls prepare, so old results stay
+	// readable.
+	if !corpus.Dataset.Versioned() {
+		errs = append(errs, errors.New("refusing to run: corpus "+corpus.Path+" names no dataset version (WS-N31); state dataset.name, dataset.version and dataset.commit"))
+	}
 	c.fillDefaults(corpus)
 	errs = append(errs, c.checkPeers()...)
 	errs = append(errs, c.checkTaskFilter(corpus)...)
@@ -372,6 +379,8 @@ type RunRecord struct {
 	RSS          *RSSSummary    `json:"rss,omitempty"`
 	Stack        *StackInfo     `json:"stack,omitempty"`
 	Memory       *MemoryMetrics `json:"memory,omitempty"`
+	Gold         *GoldResult    `json:"gold,omitempty"`        // engine-lane code gold
+	MemoryGold   *GoldResult    `json:"memory_gold,omitempty"` // memory-lane gold, a separate headline
 	Isolation    *Isolation     `json:"isolation,omitempty"`
 	Artifacts    string         `json:"artifacts,omitempty"`
 	StartedAt    string         `json:"started_at,omitempty"`
@@ -388,6 +397,7 @@ type Manifest struct {
 	Corpus         string            `json:"corpus"`
 	CorpusName     string            `json:"corpus_name"`
 	CorpusSHA256   string            `json:"corpus_sha256"`
+	CorpusSchema   string            `json:"corpus_schema"`
 	CorpusFiles    map[string]string `json:"corpus_files_sha256"` // oracle sources and reference patches as loaded
 	HiddenRepos    []string          `json:"hidden_repository_paths,omitempty"`
 	Config         RunConfig         `json:"config"`
@@ -401,6 +411,13 @@ type Manifest struct {
 	// ExecutorMaxRSS is the executor's own peak RSS, a separate line: it is not part
 	// of the measured xMustard tree.
 	ExecutorMaxRSS int64 `json:"executor_max_rss_bytes,omitempty"`
+	// WS-N31 benchmark provenance. LegacyManifest marks an eval.json written before the
+	// dataset block existed: its result is readable, and is reported unversioned/unknown
+	// and excluded from direct comparison. BenchmarkCodeVersion is the executor
+	// revision; Dataset is the corpus's provenance block as loaded.
+	LegacyManifest       bool              `json:"legacy_manifest,omitempty"`
+	BenchmarkCodeVersion string            `json:"benchmark_code_version"`
+	Dataset              DatasetProvenance `json:"dataset"`
 }
 
 const manifestSchema = "xmustard.eval.manifest/v1"
@@ -419,6 +436,16 @@ type executor struct {
 // Execute runs every selected task under every arm, writes runs.jsonl, eval.json and
 // the report into cfg.outDir, and returns ctx's error when interrupted.
 func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, error) {
+	// WS-N31: a new result must name its dataset. Refuse first, before the output
+	// directory is created or a temp work root is made, so a refused run leaves nothing
+	// behind; a legacy result (an eval.json from before this field) stays readable
+	// through `report`, which never calls Execute.
+	if !corpus.Dataset.Versioned() {
+		q := corpus.Dataset.normalized()
+		return nil, fmt.Errorf("refusing to record an unversioned result: corpus %s names no dataset version (dataset name %q, version %q, commit %q); "+
+			"state dataset.name, dataset.version and dataset.commit (WS-N31); a result without a dataset version is refused",
+			corpus.Path, q.Name, q.Version, q.Commit)
+	}
 	if err := os.MkdirAll(cfg.outDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -465,9 +492,11 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 	}()
 
 	m := &Manifest{Schema: manifestSchema, StartedAt: nowUTC(), Corpus: corpus.Path, CorpusName: corpus.Name,
-		CorpusSHA256: corpus.SHA256, CorpusFiles: corpus.FileSHA256, HiddenRepos: cfg.hiddenRepos,
+		CorpusSHA256: corpus.SHA256, CorpusSchema: corpus.Schema, CorpusFiles: corpus.FileSHA256, HiddenRepos: cfg.hiddenRepos,
 		Config: *cfg, Containment: cfg.contain, DryRun: cfg.Fake || cfg.Stack.Kind == StackStub,
 		Host: map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "cpus": runtime.NumCPU(), "go": runtime.Version()}}
+	m.BenchmarkCodeVersion = benchmarkCodeVersion
+	m.Dataset = corpus.Dataset.normalized()
 	m.Config.Peers = nil
 	for _, p := range cfg.Peers {
 		p.Env = nil // may hold credentials
@@ -811,6 +840,82 @@ func (ex *executor) openRun(e *runEnv, rep int, repo, sha string) *runFailure {
 	return nil
 }
 
+// scoreGold scores the task's WS-N30 gold from the run's own evidence: the ranked hits
+// its search results carried (the transcript's xMustard results, in order), the line
+// ranges its diff wrote (the harness's diff.patch), the paths it changed, the harness's
+// own tool-call and wall counts, the recall deliveries of its seeded memories, and the
+// fixture-planted secrets that reached the model. The engine lane (code gold) and the
+// memory lane (seeded memories) are scored separately; nothing here reads a client's
+// self-report.
+func (ex *executor) scoreGold(e *runEnv, churn *DiffChurn) (*GoldResult, *GoldResult) {
+	t, rec := e.t, e.rec
+	if len(t.GoldFiles) == 0 && len(t.GoldSymbols) == 0 && len(t.GoldSpans) == 0 && len(t.GoldEditLocs) == 0 &&
+		(t.Memory == nil || len(t.Memory.Seed) == 0) {
+		return nil, nil
+	}
+	var delivered []goldHit
+	var results []ToolResult
+	toolCalls, xmBytes, deliveries, reduced := 0, 0, 0, 0
+	if rec.Transcript != nil {
+		results = rec.Transcript.XmResults
+		toolCalls = len(results)
+		for _, r := range results {
+			xmBytes += r.Bytes
+			if r.Tool != "search" {
+				continue
+			}
+			hits := goldHitsFromSearch(r.Text, deliveries)
+			// A compacted result whose projection carries no hits is the case where
+			// the transcript cannot show what the search delivered: count it so the
+			// run's coverage reads as a lower bound. A reduced result that still
+			// carries hits was read, so it is not counted.
+			if len(hits) == 0 && reducedDelivery(r.Text) {
+				reduced++
+			}
+			delivered = append(delivered, hits...)
+			deliveries++
+		}
+	}
+	wall := goldWallMS(rec)
+	patch, _ := os.ReadFile(filepath.Join(e.art, "diff.patch"))
+	code := scoreGold(t, delivered, diffEditSpans(string(patch)), deliveries, churn.Files, toolCalls, wall, xmBytes)
+	// A planted secret is attributed to one lane (the first result that carried it
+	// verbatim), so one leak is one count and is not also charged to the other lane.
+	engineLeaks, memoryLeaks := redactionLeaksByLane(t, results)
+	if code != nil {
+		code.RedactionLeaks = engineLeaks
+		code.ReducedResults = reduced
+	}
+	// The memory lane exists only where the arm seeded the task's memory; every other
+	// arm has no seeded memory to retrieve.
+	var mem *GoldResult
+	if e.arm.SeedsMemory {
+		var seeds []SeedResult
+		if rec.Stack != nil {
+			seeds = rec.Stack.Seeds
+		}
+		mem = scoreMemoryGold(t, results, seeds, toolCalls, wall, xmBytes)
+	}
+	if mem != nil {
+		mem.RedactionLeaks = memoryLeaks
+	} else if code != nil {
+		// The memory lane exists only on an arm that seeded memory. A leak whose first
+		// carrier is a recall or ground result has no memory row to land on there, so it
+		// is charged to the run's engine row rather than dropped: a planted secret that
+		// reached the model must always be counted on exactly one lane.
+		code.RedactionLeaks += memoryLeaks
+	}
+	return code, mem
+}
+
+// goldWallMS is the run's agent wall time from the harness's own client exit, nil-safe.
+func goldWallMS(rec *RunRecord) int64 {
+	if rec.Client == nil {
+		return 0
+	}
+	return rec.Client.WallMS
+}
+
 // closeRun is the run's cleanup, whatever its outcome. Nothing the run started may
 // outlive it that the sweep can find; the worktree goes back to its path; the judge
 // copy holds the staged oracle, so it never outlives the run; and the run directory
@@ -1032,6 +1137,7 @@ func (ex *executor) judgePhase(ctx context.Context, e *runEnv) *runFailure {
 	}
 	rec.Churn = &churn
 	rec.Localization = editLocalization(t.GoldFiles, churn.Files)
+	rec.Gold, rec.MemoryGold = ex.scoreGold(e, &churn)
 	if t.Verify != nil {
 		var f *runFailure
 		if held, f = ex.verifyPhase(ctx, e, finalTree); f != nil {
