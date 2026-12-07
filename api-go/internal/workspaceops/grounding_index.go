@@ -46,9 +46,13 @@ type groundingIndex struct {
 // and symbol counts of the generation that answered, `provenance` saying what answered
 // (live: a one-shot store read; snapshot: the resident service's in-memory snapshot;
 // advisory: no readable index), `generation` naming that snapshot and `observed_at`
-// when it was read. A count is null when unknown — advisory, or a generation whose
-// counts could not be read — and zero only when a generation that was read holds none,
-// so an absent index is distinguishable from an empty populated one.
+// when the answering call read it. `observed_at` is the time of the call for every
+// provenance, not the instant a snapshot was loaded: a snapshot may have been resident
+// for minutes and may trail the store, so `generation`, not the timestamp, says which
+// index state the counts describe. A count is null when unknown — advisory, a store
+// mid-update, or a generation whose counts could not be read — and zero only when a
+// generation that was read holds none, so an absent index is distinguishable from an
+// empty populated one.
 type IndexStatus struct {
 	Provenance    string `json:"provenance"`
 	Generation    *int64 `json:"generation"`

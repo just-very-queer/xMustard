@@ -13,14 +13,16 @@
 //!   count is `null` — unknown, never zero. A count of zero is a fact about a
 //!   generation that was read, and only such a generation can report one.
 //!
-//! `observed_at` is when this call read the index. It appears in every payload, the
-//! advisory case included: it says when the absence was observed.
-
-use std::path::Path;
+//! `observed_at` is when the call that produced the payload read the index, for every
+//! provenance. It is not the instant a `snapshot` generation was loaded: a resident
+//! snapshot answers long after it was opened, so a caller must read it as "this is when
+//! the answering call looked", and the generation (not the timestamp) says which index
+//! state the counts describe. It appears in every payload, the advisory case included:
+//! it says when the absence was observed.
 
 use serde_json::{Value, json};
 
-use super::reader::{self, Opened, StatusCounts};
+use super::reader::{Opened, StatusCounts};
 
 /// `live`, `snapshot` or `advisory`: the source the counts came from.
 pub const LIVE: &str = "live";
@@ -38,7 +40,11 @@ pub fn advisory() -> Value {
 
 /// One payload. `counts` is None when the answering generation's counts were not
 /// readable: every count is then `null` on the wire, never `0`.
-pub fn payload(provenance: &'static str, generation: Option<i64>, counts: Option<&StatusCounts>) -> Value {
+pub fn payload(
+    provenance: &'static str,
+    generation: Option<i64>,
+    counts: Option<&StatusCounts>,
+) -> Value {
     let n = |get: &dyn Fn(&StatusCounts) -> usize| -> Value {
         counts.map_or(Value::Null, |c| json!(get(c)))
     };
@@ -72,16 +78,6 @@ pub fn for_opened(opened: &Opened) -> Value {
     )
 }
 
-/// The payload for `root`: what the next query on this root would read (the resident
-/// snapshot inside `serve`, else a one-shot read), or the advisory payload when no
-/// index answers. Never takes the writer lock and never polls.
-pub fn for_root(root: &Path) -> Value {
-    match reader::open(root) {
-        Some(opened) => for_opened(&opened),
-        None => advisory(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,7 +102,15 @@ mod tests {
         assert_eq!(v["provenance"], ADVISORY);
         assert!(v["generation"].is_null());
         assert!(v["observed_at"].as_str().is_some_and(|s| s.ends_with('Z')));
-        for k in ["files", "eligible_files", "chunks", "symbols", "references", "edges", "complete"] {
+        for k in [
+            "files",
+            "eligible_files",
+            "chunks",
+            "symbols",
+            "references",
+            "edges",
+            "complete",
+        ] {
             assert!(v[k].is_null(), "{k} must be null, not 0: {v}");
         }
     }

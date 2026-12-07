@@ -8,17 +8,23 @@
 
 use std::fs;
 use std::io::{BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use xmustard_core::index;
 use xmustard_core::serve::{read_header, write_frame};
 
 const BIN: &str = env!("CARGO_BIN_EXE_xmustard-core");
 
 fn git(root: &Path, args: &[&str]) {
-    let out = Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -96,7 +102,12 @@ impl Serve {
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut s = Serve { child, stdin, stdout, next: 0 };
+        let mut s = Serve {
+            child,
+            stdin,
+            stdout,
+            next: 0,
+        };
         s.call("initialize", &[]);
         s
     }
@@ -138,7 +149,9 @@ impl Drop for Serve {
 }
 
 fn corpus_value(v: &Value, key: &str) -> u64 {
-    v[key].as_u64().unwrap_or_else(|| panic!("{key} is not a count: {v}"))
+    v[key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{key} is not a count: {v}"))
 }
 
 // A populated index is never reported as 0 files/chunks/symbols, from either provenance.
@@ -154,7 +167,10 @@ fn a_populated_index_reports_its_own_nonzero_counts() {
     let st = &stats["status"];
     assert_eq!(st["provenance"], "live", "{stats:#}");
     let generation = corpus_value(st, "generation");
-    assert!(st["observed_at"].as_str().is_some_and(|s| s.ends_with('Z')), "{st}");
+    assert!(
+        st["observed_at"].as_str().is_some_and(|s| s.ends_with('Z')),
+        "{st}"
+    );
     assert!(corpus_value(st, "files") >= 2, "{st}");
     assert!(corpus_value(st, "chunks") >= 1, "{st}");
     assert!(corpus_value(st, "symbols") >= 3, "{st}");
@@ -170,27 +186,31 @@ fn a_populated_index_reports_its_own_nonzero_counts() {
     assert!(corpus_value(&st, "symbols") >= 3, "{st}");
 }
 
-// The acceptance line: a stale snapshot (the store advanced under the resident service)
-// answers with its OWN counts and generation, and the newly committed files are not
-// reflected in either until the snapshot swaps — the counts never drop to 0 and never
-// borrow the newer store's rows.
+// A real stale snapshot: a snapshot opened at generation 1 keeps answering after the
+// store advances to generation 2, and its status reports generation 1 with exactly
+// generation 1's counts — never the newer store's rows, and never 0. A single shared
+// index directory per test means the resident service has already swapped by the time
+// `symbolgraph coverage` runs, so this holds snapshots through the one-shot reader API
+// (`open_at`) the way `index_query.rs` does.
 #[test]
-fn a_stale_snapshot_reports_its_own_generation_and_never_zero() {
+fn a_stale_snapshot_reports_its_own_generation_and_counts() {
     let r = repo();
     let root = r.path().to_str().unwrap().to_string();
     let dir = index_dir();
-    run(&["index", "build", &root], dir.path());
-    let first_gen = corpus_value(&run(&["index", "stats", &root], dir.path())["status"], "generation");
+    let built = run(&["index", "build", &root], dir.path());
+    let db = PathBuf::from(built["index_path"].as_str().unwrap());
+    let first = run(&["index", "stats", &root], dir.path());
+    let st1 = &first["status"];
+    assert_eq!(st1["provenance"], "live", "{first:#}");
+    let gen1 = corpus_value(st1, "generation");
+    let (files1, symbols1) = (corpus_value(st1, "files"), corpus_value(st1, "symbols"));
 
-    let mut s = Serve::start(dir.path());
-    let before = s.index_status(&root);
-    assert_eq!(before["provenance"], "snapshot", "{before}");
-    assert_eq!(before["generation"], first_gen);
-    let files_before = corpus_value(&before, "files");
-    let symbols_before = corpus_value(&before, "symbols");
-    assert!(files_before > 0 && symbols_before > 0, "{before}");
+    // pin generation 1 for the whole test
+    let pinned =
+        index::reader::open_at(r.path(), &db, index::csr::GraphStorage::from_env()).unwrap();
+    assert_eq!(pinned.snapshot.generation as u64, gen1);
 
-    // a new file lands and the store advances while the resident snapshot is pinned
+    // advance the store while the pinned snapshot stays alive
     write(
         r.path(),
         "pkg/new.go",
@@ -199,33 +219,115 @@ fn a_stale_snapshot_reports_its_own_generation_and_never_zero() {
     git(r.path(), &["add", "-A"]);
     git(r.path(), &["commit", "-qm", "add"]);
     run(&["index", "update", &root], dir.path());
-    let second_gen = corpus_value(&run(&["index", "stats", &root], dir.path())["status"], "generation");
-    assert!(second_gen > first_gen);
+    let second = run(&["index", "stats", &root], dir.path());
+    let st2 = &second["status"];
+    let gen2 = corpus_value(st2, "generation");
+    assert!(gen2 > gen1, "{second:#}");
+    assert!(
+        corpus_value(st2, "files") > files1,
+        "the new file is counted: {st2}"
+    );
 
-    // the service still holds the old generation until it notices the store changed;
-    // a fresh `index stats` sees the new one. Whichever answered, its counts are non-zero
-    // and paired with its own generation.
+    // the pinned snapshot's status is its own generation's, row for row
+    let stale = index::status::for_opened(&pinned);
+    assert_eq!(stale["provenance"], "live", "{stale}");
+    assert_eq!(
+        stale["generation"], gen1,
+        "a pinned snapshot borrowed a newer generation: {stale}"
+    );
+    assert_eq!(corpus_value(&stale, "files"), files1, "{stale}");
+    assert_eq!(corpus_value(&stale, "symbols"), symbols1, "{stale}");
+    assert_ne!(files1, 0, "a populated generation never reports 0");
+    assert_ne!(corpus_value(&stale, "files"), corpus_value(st2, "files"));
+
+    // the resident service, on a fresh index, swaps rather than lying: its snapshot
+    // reports the newest generation's counts when it has observed the store change
+    let mut s = Serve::start(dir.path());
     let after = s.index_status(&root);
-    let generation = corpus_value(&after, "generation");
-    assert!(generation == first_gen || generation == second_gen, "{after}");
-    if after["provenance"] == "snapshot" {
-        // a pinned snapshot reports the older generation's counts, never the new
-        // store's rows
+    assert_eq!(after["provenance"], "snapshot", "{after}");
+    assert_eq!(after["generation"], gen2, "{after}");
+    assert_eq!(
+        corpus_value(&after, "files"),
+        corpus_value(st2, "files"),
+        "{after}"
+    );
+}
+
+// `index stats` is one SQLite snapshot: while an incremental update is in flight the
+// store already holds that update's batched rows but still names the previous
+// generation, so the counts are null rather than a mix of two commits. Two separate
+// production windows are reproduced, each read through the real CLI:
+//
+// 1. after `index update` committed its new rows and graph segment but before its
+//    final `COMMIT` (the store is dirty and the new segment may already be visible to a
+//    reader of the file), and
+// 2. the in-place apply loop's intermediate commits: the dirty flag is set and rows are
+//    already written, which is what a concurrent reader sees for most of an update.
+#[test]
+fn stats_during_an_update_reports_no_counts_rather_than_a_mix() {
+    let r = repo();
+    let root = r.path().to_str().unwrap().to_string();
+    let dir = index_dir();
+    let built = run(&["index", "build", &root], dir.path());
+    let db = built["index_path"].as_str().unwrap().to_string();
+    let before = run(&["index", "stats", &root], dir.path());
+    let gen_before = corpus_value(&before["status"], "generation");
+    let files_before = corpus_value(&before["status"], "files");
+
+    // window 1: rows the update wrote are committed and the dirty flag is set; meta's
+    // generation is not bumped yet. `index stats` must not pair the old generation with
+    // a mix of the old and new rows.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             UPDATE meta SET value = '1' WHERE key = 'incremental_in_progress';
+             INSERT INTO files(path, lang, role, size, mtime_ns, stat_key, content_hash, parse_status, flags, symbol_count, line_count, fact_symbols)
+             VALUES ('mid-update.go', 'go', 'source', 1, 0, 'x', 'y', 'none', 0, 0, 1, 0);",
+        )
+        .unwrap();
+    }
+    let mid = run(&["index", "stats", &root], dir.path());
+    let st = &mid["status"];
+    assert_eq!(mid["incremental_in_progress"], true, "{mid:#}");
+    assert_eq!(st["provenance"], "live", "{st}");
+    assert_eq!(
+        st["generation"], gen_before,
+        "a mid-update read still names the previous generation: {st}"
+    );
+    for k in [
+        "files",
+        "eligible_files",
+        "chunks",
+        "symbols",
+        "references",
+        "edges",
+        "complete",
+    ] {
         assert!(
-            after["files"].as_u64().unwrap_or(0) > 0,
-            "a stale snapshot dropped its counts to 0: {after}"
+            st[k].is_null(),
+            "{k} must be null while an update is in flight, not a torn count: {st}"
         );
-    } else {
-        assert_eq!(after["provenance"], "live");
     }
 
-    // one-shot stats: the current store, the new generation, its own counts
-    let stats = run(&["index", "stats", &root], dir.path());
-    let st = &stats["status"];
-    assert_eq!(st["provenance"], "live", "{stats:#}");
-    assert_eq!(st["generation"], second_gen);
-    assert!(corpus_value(st, "files") > files_before, "the new file is counted: {st}");
-    assert!(corpus_value(st, "symbols") > symbols_before, "the new symbols are counted: {st}");
+    // window 2: clear the interrupt so the next `index update` runs, then the store is
+    // clean again and the same generation reports its own counts.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "UPDATE meta SET value = '0' WHERE key = 'incremental_in_progress';
+             DELETE FROM files WHERE path = 'mid-update.go';",
+        )
+        .unwrap();
+    }
+    let after = run(&["index", "stats", &root], dir.path());
+    let st = &after["status"];
+    assert_eq!(st["generation"], gen_before, "{st}");
+    assert_eq!(
+        corpus_value(st, "files"),
+        files_before,
+        "the clean store reports the generation's own counts again: {st}"
+    );
 }
 
 // Absent differs from empty: a directory with no index answers advisory with null
@@ -286,7 +388,11 @@ fn stats_reports_the_store_it_reads() {
     assert!(corpus_value(&first["status"], "files") >= 2);
     assert_eq!(first["status"]["provenance"], "live");
 
-    write(r.path(), "pkg/c.ts", "export function three(): number { return 3; }\n");
+    write(
+        r.path(),
+        "pkg/c.ts",
+        "export function three(): number { return 3; }\n",
+    );
     git(r.path(), &["add", "-A"]);
     git(r.path(), &["commit", "-qm", "c"]);
     run(&["index", "update", &root], dir.path());
