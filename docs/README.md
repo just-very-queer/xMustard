@@ -32,6 +32,7 @@ Read these in order.
 | Evaluation corpus and the `xmustard-eval` executor | [eval/tasks](../eval/tasks/README.md) |
 | Active execution plan, with implementation records per workstream | [Parity build plan](plans/2026-09-25-parity-build-plan.md) |
 | Requirements behind that plan | [Parity requirements](research/PARITY_REQUIREMENTS_2026-09-25.md) |
+| Rust dependency policy: necessity, footprint, optionality, and the exhaustive-lint pair | [rust-core/DEPENDENCY_POLICY.md](../rust-core/DEPENDENCY_POLICY.md) |
 | Measurements by workstream | [WS-07 index RSS](benchmarks/2026-09-25-ws07-index-rss.md), [D-02 FTS5 vs tantivy](benchmarks/2026-09-25-d02-fts5-vs-tantivy.md), [WS-13 relay RSS](benchmarks/2026-09-26-ws13-relay-rss.md), [WS-14 resident index](benchmarks/2026-09-26-ws14-resident-index.md), [WS-16 language packs](benchmarks/2026-09-26-ws16-language-packs.md), [WS-17 resolver](benchmarks/2026-09-26-ws17-resolver.md), [WS-18 hybrid search](benchmarks/2026-09-28-ws18-hybrid-search.md), [WS-15 watcher](benchmarks/2026-09-28-ws15-watcher.md) |
 | Release history | [Changelog](CHANGELOG.md) |
 | Tool-output reduction and assurance design, dated 2026-09-24; its status lines predate the release | [Context layer](CONTEXT_LAYER.md) |

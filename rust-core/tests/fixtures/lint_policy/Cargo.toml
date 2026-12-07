@@ -1,0 +1,18 @@
+# WS-N28 fixture: a standalone package (an empty `[workspace]` keeps it out of
+# rust-core's workspace) whose manifest copies the lint pair from
+# `rust-core/Cargo.toml`'s `[workspace.lints.clippy]`. `tests/lint_policy.rs`
+# builds it with clippy and asserts both warnings fire on the exhaustive types and
+# stay quiet on the `#[non_exhaustive]` ones.
+[package]
+name = "lint-policy-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.clippy]
+exhaustive_enums = "warn"
+exhaustive_structs = "warn"
+
+[dependencies]

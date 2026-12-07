@@ -272,6 +272,23 @@ func TestRenderHitsFramesAndScansIndexText(t *testing.T) {
 	}
 }
 
+func TestRenderHitsPrefersTheVersionedStatus(t *testing.T) {
+	// WS-N2: a rollback reads `diverged` in the legacy field and `regressed` in status_v2;
+	// the note an agent acts on uses the versioned word.
+	raw := `{"hits":[{"kind":"symbol","name":"HandleRequest","path":"api/h.go","line":10,"lanes_matched":["bm25"]}],
+		"freshness":{"source":"index","indexed_commit":"0123456789abcdef","status":"diverged","status_v2":"regressed","dirty_paths_touching_result":[]}}`
+	out := RenderHits("HandleRequest", []byte(raw), 5)
+	if !strings.Contains(out, "index at 0123456789ab: regressed") {
+		t.Fatalf("rendered hits use the legacy status: %s", out)
+	}
+	// a core that predates status_v2 still renders its legacy word
+	old := `{"hits":[{"kind":"symbol","name":"HandleRequest","path":"api/h.go","line":10,"lanes_matched":["bm25"]}],
+		"freshness":{"source":"index","indexed_commit":"0123456789abcdef","status":"behind","dirty_paths_touching_result":[]}}`
+	if out := RenderHits("HandleRequest", []byte(old), 5); !strings.Contains(out, "index at 0123456789ab: behind") {
+		t.Fatalf("rendered hits dropped the legacy status when status_v2 is absent: %s", out)
+	}
+}
+
 // A dirty list capped by the core names only the first paths; the count and the
 // completeness flag the envelope now carries must reach the rendered line, so a
 // shortened list of changed paths is never read as the whole set.

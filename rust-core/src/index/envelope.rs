@@ -40,6 +40,12 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_DIRTY_PATHS: usize = 50;
 
 /// How the indexed commit relates to `HEAD`.
+///
+/// `Regressed` is the rollback case WS-N2 separates from `Diverged`: the index reflects
+/// a commit that `HEAD` no longer reaches because `HEAD` moved back to one of its
+/// ancestors. The serialized envelope keeps the legacy vocabulary in `status` (where
+/// `Regressed` folds to `diverged`, so an exhaustive client of the old field sees no new
+/// value) and names it in `status_v2` (OQ-N2, decided 2026-12-06).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -47,10 +53,39 @@ pub enum Status {
     Current,
     /// The indexed commit is an ancestor of `HEAD`, `behind_by` commits back.
     Behind,
-    /// Neither contains the other (or `HEAD` moved back past the indexed commit).
+    /// The indexed commit is ahead of `HEAD` and `HEAD` is one of its ancestors (the
+    /// working branch moved back past the indexed commit).
+    #[serde(rename = "diverged")]
+    Regressed,
+    /// Neither contains the other.
     Diverged,
     /// Git failed, timed out, or no commit is recorded.
     Unknown,
+}
+
+impl Status {
+    /// The versioned vocabulary (`status_v2`): the same words as the legacy field, plus
+    /// `regressed`, which the legacy field folds into `diverged`.
+    pub fn versioned(self) -> &'static str {
+        match self {
+            Status::Current => "current",
+            Status::Behind => "behind",
+            Status::Regressed => "regressed",
+            Status::Diverged => "diverged",
+            Status::Unknown => "unknown",
+        }
+    }
+
+    /// The relation implied by one `rev-list --left-right --count indexed...head`:
+    /// commits only in the indexed commit, then commits only in `HEAD`.
+    fn classify(left: u64, right: u64) -> (Status, Option<u64>) {
+        match (left, right) {
+            (0, 0) => (Status::Current, None),
+            (0, n) => (Status::Behind, Some(n)),
+            (_, 0) => (Status::Regressed, None),
+            _ => (Status::Diverged, None),
+        }
+    }
 }
 
 /// The indexed commit's relation to `HEAD`, observed at `at`.
@@ -105,7 +140,10 @@ pub fn relate(root: &Path, indexed_commit: &str) -> Relation {
 }
 
 /// `git rev-list --left-right --count indexed...head`: commits only in the indexed
-/// commit (left) and only in `HEAD` (right).
+/// commit (left) and only in `HEAD` (right). One count answers all four relations:
+/// `(0,n)` is behind, `(n,0)` is regressed (the index is ahead of a `HEAD` that is its
+/// ancestor), `(n,m)` with both positive is diverged, and `(0,0)` says the two commits
+/// are the same (reachable only if `HEAD` moved while the relation was read).
 fn ahead_behind(root: &Path, indexed: &str, head: &str) -> (Status, Option<u64>) {
     let range = format!("{indexed}...{head}");
     let counts = git_line(root, &["rev-list", "--left-right", "--count", &range]).and_then(|l| {
@@ -113,8 +151,7 @@ fn ahead_behind(root: &Path, indexed: &str, head: &str) -> (Status, Option<u64>)
         Some((it.next()??, it.next()??))
     });
     match counts {
-        Some((0, n)) => (Status::Behind, Some(n)),
-        Some(_) => (Status::Diverged, None),
+        Some((left, right)) => Status::classify(left, right),
         None => (Status::Unknown, None),
     }
 }
@@ -127,7 +164,13 @@ pub struct Freshness {
     pub source: &'static str,
     pub indexed_commit: String,
     pub head: String,
+    /// The legacy vocabulary: `current`, `behind`, `diverged` or `unknown`. A
+    /// `Regressed` relation serializes as `diverged` here, so an exhaustive client of
+    /// this field sees no value it did not know (OQ-N2 keeps the old field).
     pub status: Status,
+    /// The versioned vocabulary: the four legacy words plus `regressed`. A reader that
+    /// wants the rollback case reads this field; `status` keeps its old meaning.
+    pub status_v2: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behind_by: Option<u64>,
     /// Result paths whose size or mtime differs from what the index recorded (edited
@@ -198,6 +241,7 @@ impl Freshness {
             indexed_commit: rel.indexed_commit.clone(),
             head: rel.head.clone(),
             status: rel.status,
+            status_v2: rel.status.versioned(),
             behind_by: rel.behind_by,
             dirty_paths_touching_result: Vec::new(),
             dirty_paths_checked: 0,
@@ -409,5 +453,44 @@ mod tests {
         assert!(v.get("dirty_paths_checked").is_none());
         assert!(v.get("dirty_paths_omitted").is_none());
         assert!(v.get("dirty_paths_truncated").is_none());
+    }
+
+    /// One `rev-list --left-right --count indexed...head` answers every relation: the
+    /// indexed commit alone (left), `HEAD` alone (right).
+    #[test]
+    fn one_count_separates_regressed_from_diverged() {
+        assert_eq!(Status::classify(0, 0), (Status::Current, None));
+        assert_eq!(Status::classify(0, 3), (Status::Behind, Some(3)));
+        // HEAD is an ancestor of the indexed commit: the branch moved back
+        assert_eq!(Status::classify(2, 0), (Status::Regressed, None));
+        // neither is an ancestor of the other
+        assert_eq!(Status::classify(2, 3), (Status::Diverged, None));
+    }
+
+    /// The legacy field keeps its four words and folds the rollback case into
+    /// `diverged`; the versioned field adds `regressed` (OQ-N2).
+    #[test]
+    fn the_legacy_status_field_never_gains_a_new_word() {
+        let rel = |status| Relation {
+            indexed_commit: "b".into(),
+            head: "a".into(),
+            status,
+            behind_by: None,
+            at: Instant::now(),
+            git_epoch: None,
+        };
+        for (status, legacy, versioned) in [
+            (Status::Current, "current", "current"),
+            (Status::Behind, "behind", "behind"),
+            (Status::Diverged, "diverged", "diverged"),
+            (Status::Regressed, "diverged", "regressed"),
+            (Status::Unknown, "unknown", "unknown"),
+        ] {
+            let f =
+                Freshness::from_relation("index", Path::new("."), &rel(status), "v".into(), None);
+            let v = serde_json::to_value(&f).unwrap();
+            assert_eq!(v["status"], legacy, "{status:?}");
+            assert_eq!(v["status_v2"], versioned, "{status:?}");
+        }
     }
 }
