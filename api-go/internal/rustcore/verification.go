@@ -26,7 +26,8 @@ type VerificationCommandResult struct {
 	Success  bool   `json:"success"`
 	TimedOut bool   `json:"timed_out"`
 	// Outcome is the closed pass|fail|unverified verdict. Empty on a record
-	// written before WS-N27, which NormalizeVerificationOutcome reads as unverified.
+	// written before WS-N27; NormalizeVerificationOutcome then derives it from the
+	// success flag, and a timeout always reads unverified, never pass.
 	Outcome       string `json:"outcome,omitempty"`
 	DurationMS    int64  `json:"duration_ms"`
 	StdoutExcerpt string `json:"stdout_excerpt"`
@@ -82,9 +83,11 @@ type VerificationProfileResult struct {
 	CreatedAt             string                        `json:"created_at"`
 }
 
-// NormalizeVerificationOutcome maps a stored outcome to the closed vocabulary. An
-// empty or unknown value reads as unverified: a record that never said pass is
-// never treated as one.
+// NormalizeVerificationOutcome maps a stored outcome to the closed vocabulary. A
+// known outcome passes through, with a timeout demoted to unverified. A record with
+// no outcome derives it from its success flag, because a preserved older record that
+// recorded a zero exit is positive evidence that step ran; a timeout always reads
+// unverified regardless. An unknown string is never a pass.
 func NormalizeVerificationOutcome(outcome string, success bool, timedOut bool) string {
 	switch strings.ToLower(strings.TrimSpace(outcome)) {
 	case VerificationOutcomePass:

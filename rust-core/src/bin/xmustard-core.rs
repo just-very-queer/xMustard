@@ -838,17 +838,26 @@ fn run_goal_command(mut args: Args) -> CmdResult {
             }))
         }
         "approve" => {
+            // The approver is authenticated from a bearer token, never asserted as a
+            // name: a plain string was a second, unchecked path to `complete`
+            // (WS-N27). The request JSON is `{"token": "...", "token_source":
+            // "file|terminal|environment|bearer", "note": "..."}`.
             let usage = "xmustard-core goal approve <data_dir> <workspace_id> <goal_id> <approval_json_path>";
             let data_dir = need(&mut args, usage)?;
             let workspace_id = need(&mut args, usage)?;
             let goal_id = need(&mut args, usage)?;
             let approval_path = need(&mut args, usage)?;
             let request: serde_json::Value = read_json_request(&approval_path)?;
-            let approval: goal::GoalApproval =
-                serde_json::from_value(request.get("approval").cloned().unwrap_or_default())
-                    .map_err(|err| {
-                        CmdError::failed(format!("goal: failed to decode approval: {err}"))
-                    })?;
+            let token = request
+                .get("token")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let token_source = request
+                .get("token_source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("file")
+                .to_string();
             let note = request
                 .get("note")
                 .and_then(|v| v.as_str())
@@ -858,7 +867,8 @@ fn run_goal_command(mut args: Args) -> CmdResult {
                 Path::new(&data_dir),
                 &workspace_id,
                 &goal_id,
-                &approval,
+                &token,
+                &token_source,
                 &note,
             )
             .map_err(goal_fail)?;

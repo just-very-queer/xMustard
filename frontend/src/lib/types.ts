@@ -1544,6 +1544,8 @@ export type GoalRecord = {
   resumption_notes?: string
   /** pass | fail | unverified (WS-N27); unverified never counts as a pass. */
   verification_status?: string
+  /** Set when a `complete` request was refused: the status did not take effect. */
+  withheld?: boolean
   /** Human approvers' decisions, the only approval basis; evidence never is. */
   approvals?: GoalApproval[]
   evidence?: GoalEvidence[]

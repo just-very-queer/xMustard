@@ -126,7 +126,7 @@ func TestRoleMatrixEveryRoute(t *testing.T) {
 			req = req.WithContext(context.WithValue(req.Context(), principalCtxKey, pr))
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
-			want := pr.Has(g.Role)
+			want := gateAllows(g, pr)
 			if allowed, ok := explicit[pattern]; ok {
 				want = slices.Contains(allowed, spec)
 			}

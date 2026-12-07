@@ -172,13 +172,11 @@ func TestGoalSkipReasonDoesNotCompleteTheGoal(t *testing.T) {
 		t.Fatalf("skip and audit evidence not recorded: %#v", blocked.Evidence)
 	}
 
-	// Only a human approver's approval completes it, and it stays unverified.
-	approved, err := ApproveGoal(dataDir, workspaceID, created.GoalID, GoalApproval{
-		Approver:  "alice",
-		Owner:     "alice",
-		Assurance: "user_presence",
-		Note:      "reviewed the docs slice",
-	}, "docs-only")
+	// Only a human approver's authenticated token completes it, and it stays
+	// unverified. The approver is not asserted: the token must resolve against the
+	// data dir's token store.
+	token := mintGoalApprover(t, dataDir, "alice", "alice")
+	approved, err := ApproveGoal(dataDir, workspaceID, created.GoalID, token, TokenBearer, "docs-only")
 	if err != nil {
 		t.Fatalf("approve goal: %v", err)
 	}
@@ -213,10 +211,8 @@ func TestGoalApprovalCannotOverrideAFailedStep(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("append iteration: %v", err)
 	}
-	if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, GoalApproval{
-		Approver: "alice",
-		Note:     "ship it",
-	}, "ship it"); err == nil {
+	token := mintGoalApprover(t, dataDir, "alice", "alice")
+	if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, token, TokenBearer, "ship it"); err == nil {
 		t.Fatalf("an approval must not complete a goal whose suite is red")
 	}
 	goal, err := GetGoal(dataDir, workspaceID, created.GoalID)
@@ -231,6 +227,10 @@ func TestGoalApprovalCannotOverrideAFailedStep(t *testing.T) {
 	}
 	if len(goal.Approvals) != 0 {
 		t.Fatalf("no approval should be recorded on a refusal: %#v", goal.Approvals)
+	}
+	// The refusal leaves a durable goal-audit item (the audit the brief asks for).
+	if !hasAudit(goal, "Approval withheld") {
+		t.Fatalf("a refused approval should record a goal-audit item: %#v", goal.Evidence)
 	}
 }
 
@@ -255,11 +255,34 @@ func TestGoalSelfApprovalIsRefusedAtTheShim(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("skip status: %v", err)
 	}
-	if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, GoalApproval{
-		Approver: "alice",
-	}, "mine"); err == nil {
-		t.Fatalf("a proposer must not approve its own goal")
+	// The same principal — and a second token of the same owner — cannot approve.
+	for _, id := range []string{"alice", "alice-laptop"} {
+		token := mintGoalApprover(t, dataDir, id, "alice")
+		if _, err := ApproveGoal(dataDir, workspaceID, created.GoalID, token, TokenBearer, "mine"); err == nil {
+			t.Fatalf("principal %q (owner alice) must not approve the goal it proposed", id)
+		}
 	}
+}
+
+// mintGoalApprover mints a human approver token under id whose owner is owner.
+func mintGoalApprover(t *testing.T, dataDir, id, owner string) string {
+	t.Helper()
+	raw, err := MintIdentityToken(dataDir, id, RoleHumanApprover, 0, nil,
+		TokenIdentity{Owner: owner, Kind: PrincipalHuman})
+	if err != nil {
+		t.Fatalf("mint approver %q: %v", id, err)
+	}
+	return raw
+}
+
+// hasAudit reports whether the goal carries a goal-audit item with label.
+func hasAudit(goal *GoalRecord, label string) bool {
+	for _, e := range goal.Evidence {
+		if e.Kind == "goal-audit" && e.Label == label {
+			return true
+		}
+	}
+	return false
 }
 
 // WS-N27: the reserved bookkeeping kinds are refused as caller evidence, so a

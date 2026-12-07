@@ -68,7 +68,7 @@ func TestGoalHumanApprovalRefusalIsAudited(t *testing.T) {
 func TestGoalHumanApprovalRequiresCompleteStatus(t *testing.T) {
 	t.Setenv("XMUSTARD_PLATFORM", "1")
 	srv, dir := newRouteServer(t)
-	human, err := workspaceops.MintIdentityToken(dir, "alice", "proposer+human-approver", 0, nil,
+	human, err := workspaceops.MintIdentityToken(dir, "alice", workspaceops.RoleHumanApprover, 0, nil,
 		workspaceops.TokenIdentity{Owner: "alice", Kind: workspaceops.PrincipalHuman})
 	if err != nil {
 		t.Fatal(err)

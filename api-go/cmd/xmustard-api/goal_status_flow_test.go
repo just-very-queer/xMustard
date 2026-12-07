@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"xmustard/api-go/internal/workspaceops"
 )
@@ -66,7 +68,7 @@ func TestGoalSkipStaysBlockedUntilHumanApproval(t *testing.T) {
 		t.Fatalf("an agent-kind approval must be refused, got %d %v", code, out)
 	}
 
-	human, err := workspaceops.MintIdentityToken(dir, "alice", "proposer+human-approver", 0, nil,
+	human, err := workspaceops.MintIdentityToken(dir, "alice", workspaceops.RoleHumanApprover, 0, nil,
 		workspaceops.TokenIdentity{Owner: "alice", Kind: workspaceops.PrincipalHuman})
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +122,8 @@ func TestGoalProposerCannotForgeApprovalEvidence(t *testing.T) {
 // WS-N27: a human approver who proposed the goal cannot approve their own work.
 func TestGoalSelfApprovalIsRefused(t *testing.T) {
 	_, dir, _, base := goalFlowServer(t)
+	// Creating a goal is a proposer action, so this token holds both roles; the
+	// approval half is still refused as self-approval.
 	alice, err := workspaceops.MintIdentityToken(dir, "alice", "proposer+human-approver", 0, nil,
 		workspaceops.TokenIdentity{Owner: "alice", Kind: workspaceops.PrincipalHuman})
 	if err != nil {
@@ -140,6 +144,86 @@ func TestGoalSelfApprovalIsRefused(t *testing.T) {
 		`{"status":"complete","human_approved":true,"approval_note":"my own work"}`)
 	if code == http.StatusOK && out["status"] == "complete" {
 		t.Fatalf("a proposer must not approve its own goal, got %d %v", code, out)
+	}
+	// The caught self-approval is a denied transition: it leaves an auth audit event.
+	// Denied events are persisted at most once a second process-wide, so retry past
+	// another test's denial like TestGoalHumanApprovalRefusalIsAudited does.
+	audited := false
+	for try := 0; try < 3 && !audited; try++ {
+		if try > 0 {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", alice,
+			`{"status":"complete","human_approved":true,"approval_note":"my own work"}`)
+		for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
+			if ev.Action == "denied" && strings.Contains(ev.Detail, "goal approval refused") {
+				audited = true
+			}
+		}
+	}
+	if !audited {
+		t.Fatal("a refused approval should leave an auth audit event")
+	}
+}
+
+// WS-N27 finding: a token minted as human-approver only (the documented reviewer
+// shape) reaches the status route and approves a distinct proposer's skipped goal.
+// The route gate accepts proposer or human-approver; the approval itself still needs
+// a human approver.
+func TestGoalHumanApproverOnlyTokenCanApprove(t *testing.T) {
+	_, dir, _, base := goalFlowServer(t)
+	dev, err := workspaceops.MintToken(dir, "dev", "proposer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := workspaceops.MintIdentityToken(dir, "alice", workspaceops.RoleHumanApprover, 0, nil,
+		workspaceops.TokenIdentity{Owner: "alice", Kind: workspaceops.PrincipalHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := sendJSON(t, "POST", base+"/goals", dev,
+		`{"title":"Docs slice","objective":"Document the change without a runtime command."}`)
+	if code != http.StatusOK {
+		t.Fatalf("create goal: %d %v", code, out)
+	}
+	goalID, _ := out["goal_id"].(string)
+	code, out = sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", dev,
+		`{"status":"complete","verification_skipped_reason":"no command applies"}`)
+	if code != http.StatusOK || out["status"] != "blocked" {
+		t.Fatalf("skip should leave it blocked: %d %v", code, out)
+	}
+	code, out = sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", alice,
+		`{"status":"complete","human_approved":true,"approval_note":"reviewed the diff"}`)
+	if code != http.StatusOK {
+		t.Fatalf("a human-approver-only token must reach the handler, got %d %v", code, out)
+	}
+	if out["status"] != "complete" {
+		t.Fatalf("the approval should complete the goal, got %v", out["status"])
+	}
+	if out["verification_status"] != "unverified" {
+		t.Fatalf("an approval must not manufacture a pass, got %v", out["verification_status"])
+	}
+}
+
+// WS-N27 finding: a token with no human-approver role that mints an ApprovalNote
+// cannot approve (the approval still needs a human's token) — and the denial is
+// audited. This holds even though the route gate admits a proposer.
+func TestGoalAgentApprovalIsRefusedEvenWithASkip(t *testing.T) {
+	_, dir, _, base := goalFlowServer(t)
+	bot, err := workspaceops.MintToken(dir, "bot", "proposer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := sendJSON(t, "POST", base+"/goals", bot,
+		`{"title":"Docs slice","objective":"Document the change without a runtime command."}`)
+	if code != http.StatusOK {
+		t.Fatalf("create goal: %d %v", code, out)
+	}
+	goalID, _ := out["goal_id"].(string)
+	code, out = sendJSON(t, "PATCH", base+"/goals/"+goalID+"/status", bot,
+		`{"status":"complete","verification_skipped_reason":"no command applies","human_approved":true}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("an agent's approval must be refused, got %d %v", code, out)
 	}
 }
 

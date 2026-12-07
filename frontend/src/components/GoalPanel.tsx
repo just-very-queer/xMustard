@@ -155,9 +155,9 @@ export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }:
       setSkipReason('')
       await refreshGoals(selectedGoal.goal_id)
       // A skip reason does not complete the goal: the core answers 200 with the
-      // goal still blocked and unverified (skip is not approve, WS-N27). Say so
-      // instead of claiming the requested status took effect.
-      if (statusDraft === 'complete' && updated.status !== 'complete') {
+      // goal still blocked and unverified and `withheld: true` (skip is not approve,
+      // WS-N27). Say so instead of claiming the requested status took effect.
+      if (statusDraft === 'complete' && (updated.withheld || updated.status !== 'complete')) {
         setMessage(
           `Completion withheld: ${updated.verification_status ?? 'unverified'}. ` +
             'A skip reason is not an approval; a human approver must approve it.',
@@ -324,7 +324,7 @@ export function GoalPanel({ workspaceId, runtime, model, verificationProfiles }:
           </button>
         </div>
         <label className="detail-section field-stack" htmlFor="goal-skip-reason">
-          <span className="filter-label">Verification skip reason, required only when completing without evidence</span>
+          <span className="filter-label">Verification skip reason (recorded for audit; a human approver must still approve)</span>
           <textarea id="goal-skip-reason" className="text-area" rows={2} value={skipReason} onChange={(event) => setSkipReason(event.target.value)} />
         </label>
       </div>

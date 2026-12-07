@@ -456,12 +456,26 @@ func routeGateMiddleware(p exposurePosture, mux *gatedMux, next http.Handler) ht
 		}
 		// A nil principal got past auth: open mode, or auth switched off. Handlers
 		// that need more (requireRole) keep their own check for that case.
-		if pr := principalFromContext(r.Context()); pr != nil && !pr.Has(g.Role) {
+		if pr := principalFromContext(r.Context()); pr != nil && !gateAllows(g, pr) {
 			denyMissingRole(w, r, pr, g.Role)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// gateAllows reports whether p satisfies a route gate: its primary role or any
+// AnyRole alternative.
+func gateAllows(g routeGate, p *workspaceops.Principal) bool {
+	if p.Has(g.Role) {
+		return true
+	}
+	for _, role := range g.AnyRole {
+		if p.Has(role) {
+			return true
+		}
+	}
+	return false
 }
 
 // denyMissingRole audits and answers a 403 that names the missing role.

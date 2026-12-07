@@ -30,6 +30,16 @@ func goalCallerID(r *http.Request) string {
 	return workspaceops.OpenModeIdentity
 }
 
+// goalCallerOwner is the owner of the principal to stamp on a goal record. One
+// person can hold several tokens, so self-approval compares owners as well as ids
+// (WS-N27). It is never read from the request body either.
+func goalCallerOwner(r *http.Request) string {
+	if p := principalFromContext(r.Context()); p != nil && strings.TrimSpace(p.Owner) != "" {
+		return p.Owner
+	}
+	return goalCallerID(r)
+}
+
 // goalCreateCall creates a goal, stamping the authenticated caller as its
 // proposer so an approval cannot come from that same principal (WS-N27).
 func goalCreateCall() http.HandlerFunc {
@@ -39,6 +49,7 @@ func goalCreateCall() http.HandlerFunc {
 			return
 		}
 		body.CreatedBy = goalCallerID(r)
+		body.CreatedByOwner = goalCallerOwner(r)
 		result, err := workspaceops.CreateGoal(dataDir(), r.PathValue("workspace_id"), body)
 		reply(w, result, err, notFoundOrInvalid("Workspace not found"))
 	}
@@ -53,6 +64,7 @@ func goalIterationCall() http.HandlerFunc {
 			return
 		}
 		body.Author = goalCallerID(r)
+		body.AuthorOwner = goalCallerOwner(r)
 		result, err := workspaceops.AppendGoalIteration(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"), body)
 		reply(w, result, err, notFoundOrInvalid("Missing resource"))
 	}
@@ -102,19 +114,13 @@ func goalStatusCall() http.HandlerFunc {
 				})
 				return
 			}
-			assurance := workspaceops.AssuranceAdvisory
-			if p.PresenceOnly {
-				// A presence-only token is refused as a bearer token above, so this
-				// branch is unreachable over HTTP; kept so the label follows the token.
-				assurance = workspaceops.AssuranceUserPresence
-			}
+			// The core re-authenticates this same token against the data dir's token
+			// store, so an approval is never a caller-asserted name. A caller whose
+			// credential arrived only in the context (an in-process test) still needs
+			// a token for the core to check; without one the approval is refused.
+			token := bearerTokenFromContext(r.Context())
 			goal, err := workspaceops.ApproveGoal(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"),
-				workspaceops.GoalApproval{
-					Approver:  p.ID,
-					Owner:     p.Owner,
-					Assurance: assurance,
-					Note:      strings.TrimSpace(body.ApprovalNote),
-				}, strings.TrimSpace(body.ApprovalNote))
+				token, workspaceops.TokenBearer, strings.TrimSpace(body.ApprovalNote))
 			if err == nil {
 				// A recorded approval is itself an authorization event worth keeping.
 				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
@@ -126,11 +132,33 @@ func goalStatusCall() http.HandlerFunc {
 					RemoteAddr: r.RemoteAddr,
 					Detail:     "goal approval recorded",
 				})
+			} else {
+				// A refused approval is a denied transition too, whether the refusal is
+				// self-approval, a red suite or an unknown goal (WS-N27).
+				workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+					Action:     "denied",
+					Actor:      p.ID,
+					Role:       p.Role,
+					Path:       r.URL.Path,
+					Method:     r.Method,
+					RemoteAddr: r.RemoteAddr,
+					Detail:     "goal approval refused: " + err.Error(),
+				})
 			}
 			reply(w, goal, err, notFoundOrInvalid("Missing resource"))
 			return
 		}
+		// A plain status change (not an approval) still needs the proposer role: the
+		// widened route gate admits a human-approver token so it can approve, not so
+		// it can move a goal's status arbitrarily.
+		if !requireRole(w, r, workspaceops.RoleProposer) {
+			return
+		}
 		goal, err := workspaceops.UpdateGoalStatus(dataDir(), r.PathValue("workspace_id"), r.PathValue("goal_id"), body)
+		// A refused `complete` is answered 200 with the goal still blocked and
+		// unverified; the body carries `withheld: true`, and a client that only checks
+		// the status code must not read it as complete (WS-N27). The core leaves the
+		// goal's status alone for a draft or archived goal it refuses to complete.
 		reply(w, goal, err, notFoundOrInvalid("Missing resource"))
 	}
 }

@@ -67,20 +67,43 @@ rather than completed. Repeating the same skip records one skip and one audit
 item, not one per request.
 
 The one way a skipped/unverified goal reaches `complete` is a human approver's
-approval (`xmustard-core goal approve`, or PATCH `…/status` with
-`human_approved` and `status: "complete"`), refused unless the caller is an
-authenticated human approver (kind human, human-approver role, not open mode).
-The approval decision is stored in its own `approvals` field on the goal, not
-read back from evidence: an iteration cannot write the reserved
-`goal-approval`/`goal-audit`/`verification-skip` kinds, and a proposer token that
-appends `goal-approval` evidence cannot complete the goal. Approval is refused
-for a goal whose suite is red (`verification_status` `fail`), and the approver
-must be a principal distinct from the goal's proposer (`created_by`) and its
-iteration authors (`author`): a human cannot approve its own work. Open mode
-(no credentials) is one identity and cannot approve, so a skipped goal there
-stays `blocked` until verification passes; the local approval path is
-`xmustard-core goal approve <data_dir> <workspace_id> <goal_id> <approval.json>`
-with an approval object `{"approver": "<human principal id>"}`.
+approval, refused unless the caller is an authenticated human approver (kind
+human, human-approver role, not open mode). The approver is proven from a bearer
+token, never asserted as a name, and the check runs twice: the delivery layer
+(`PATCH …/status` with `human_approved` and `status: "complete"`, or the local
+`xmustard-ops goal approve` command) authenticates the token the way the other
+approver commands do (`workspaceops.AuthorizeHumanApprover`), and the core
+re-authenticates the same token against the data dir's token store before it
+records anything. That is why `xmustard-core goal approve` takes a token, not an
+approver name: it is a transport, not a second, unchecked way in.
+
+The approval decision is stored in its own `approvals` field on the goal, with
+`authenticated: true`; only such a record is an approval basis, so a hand-edited
+`goals.json` or a record written before this check cannot complete a goal, and
+evidence is never read back as an approval. An iteration cannot write the
+reserved `goal-approval`/`goal-audit`/`verification-skip` kinds. Approval is
+refused for a goal whose suite is red (`verification_status` `fail`), and the
+approver must be a principal *and owner* distinct from the goal's proposer
+(`created_by`) and its iteration authors (`author`): one person holding two
+tokens of different ids but the same owner still cannot approve their own work.
+
+Open mode (no credentials) is one identity and cannot approve, so a skipped goal
+there stays `blocked` until verification passes. The local approval path is
+`xmustard-ops goal approve <workspace_id> <goal_id> [--note TEXT] [--token-file
+PATH]`, which reads the token typed at the terminal, from the file or from
+`XMUSTARD_APPROVER_TOKEN`.
+
+Every withheld approval is recorded: the core appends an "Approval withheld"
+`goal-audit` item for a self-approval or a red suite, and the HTTP route records
+an auth audit event (action `denied`) for any refusal, an unknown goal included.
+
+A skipped goal's `complete` request is answered 200 with the goal still `blocked`
+and unverified, and the returned record carries `withheld: true` so a client that
+only checks the status code does not read it as done. An archived goal is not
+demoted by a refused request. A goal completed before this gate existed, with
+neither a passing step nor an approval, reads in the ledger as "Complete
+(legacy): no passing step or approval recorded" and is reported for review rather
+than described as approved.
 
 An approval completes the goal but keeps it labelled `unverified`; it never
 manufactures a pass. The ledger says "Complete by human approval: verification
@@ -145,6 +168,9 @@ to the Rust CLI through `rustcore.RunGoalCommand`. The duplicated Go
 implementation was deleted — one source of truth, not two. The
 `GoalRecord`/`GoalEvidence`/request types remain in Go as the wire contract, and
 `TestGoalRustWireParity` plus the lifecycle tests run the real Rust binary.
+The core's approval path re-authenticates the approver's token against the Go-owned
+`agent_tokens.json` (`rust-core/src/approvers.rs`), so the two layers agree on what
+an authenticated human approver is, and the core CLI is not a way around that check.
 Historical goal-runtime benchmark numbers are in `docs/BENCHMARKS.md`; the
 `xmustard-core bench` harness that produced them was removed on 2026-09-25 (WS-25).
 

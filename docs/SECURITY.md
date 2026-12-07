@@ -89,7 +89,7 @@ A token carries a role spec: one role, or several joined with `+`.
 | `reader` | read routes and the read tools (`ground`, `recall`, `search`, `explain`, `impact`, `diagnostics`, and `why_failed` reading a run or outcome by id) |
 | `proposer` | reader, plus `remember`, `why_failed` with a `log` or `evidence_handle` (records a run-independent outcome; never runs anything), editing memory it authored, platform writes, and registering a git work tree under `XMUSTARD_REGISTER_ROOTS` ([Workspace registration](#workspace-registration)) |
 | `verifier` | reader, plus `verify` |
-| `human-approver` | reader, plus policy changes and approvals (workspace policy, security acceptance criteria and dispositions, run-plan approve/reject, run accept); with a token of kind `human`, the `xmustard-ops` approval commands ([Human approvals](#human-approvals-ws-57)) |
+| `human-approver` | reader, plus policy changes and approvals (workspace policy, security acceptance criteria and dispositions, run-plan approve/reject, run accept, and a goal approval on `PATCH …/goals/{goal_id}/status`); with a token of kind `human`, the `xmustard-ops` approval commands and `xmustard-ops goal approve` ([Human approvals](#human-approvals-ws-57)) |
 | `indexer` | reader, plus `POST /api/workspaces/{id}/index` (rebaseline) |
 | `admin` | every role, plus token administration, settings, providers, Postgres bootstrap, integration credentials, verification-profile definitions, terminals, registering any directory as a workspace and, only where the operator enabled command mode, `why_failed` with a `command` ([Commands why_failed runs](#commands-why_failed-runs-ws-21)) |
 
@@ -1246,7 +1246,7 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `GET /api/workspaces/{workspace_id}/goals/{goal_id}/context` | platform | reader | served |  |  |
 | `POST /api/workspaces/{workspace_id}/goals/{goal_id}/iterations` | platform | proposer | refused |  |  |
 | `GET /api/workspaces/{workspace_id}/goals/{goal_id}/ledger` | platform | reader | served |  |  |
-| `PATCH /api/workspaces/{workspace_id}/goals/{goal_id}/status` | platform | proposer | refused |  |  |
+| `PATCH /api/workspaces/{workspace_id}/goals/{goal_id}/status` | platform | proposer or human-approver | refused |  | sets a status; a human approval completes a skipped goal |
 | `GET /api/workspaces/{workspace_id}/guidance` | platform | reader | served |  |  |
 | `POST /api/workspaces/{workspace_id}/guidance/customize` | platform | proposer | refused |  |  |
 | `POST /api/workspaces/{workspace_id}/guidance/starters` | platform | proposer | refused |  | writes files into the repository |

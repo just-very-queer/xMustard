@@ -44,7 +44,10 @@ type GoalIterationRecord struct {
 	// Author is the authenticated principal that appended the iteration, stamped
 	// by the caller. A human approver distinct from every author must approve a
 	// skipped goal (WS-N27).
-	Author       string         `json:"author,omitempty"`
+	Author string `json:"author,omitempty"`
+	// AuthorOwner is the owner of the principal above, also stamped by the caller.
+	// One person can hold several tokens, so self-approval compares owners too.
+	AuthorOwner  string         `json:"author_owner,omitempty"`
 	Summary      string         `json:"summary"`
 	Outcome      string         `json:"outcome,omitempty"`
 	Runtime      string         `json:"runtime,omitempty"`
@@ -61,7 +64,10 @@ type GoalRecord struct {
 	Objective   string `json:"objective"`
 	// CreatedBy is the authenticated principal that created the goal, stamped by
 	// the caller. A human approver must be a different principal (WS-N27).
-	CreatedBy              string   `json:"created_by,omitempty"`
+	CreatedBy string `json:"created_by,omitempty"`
+	// CreatedByOwner is the owner of the principal above, also stamped by the
+	// caller; self-approval compares owners too.
+	CreatedByOwner         string   `json:"created_by_owner,omitempty"`
 	Status                 string   `json:"status"`
 	AcceptanceCriteria     []string `json:"acceptance_criteria,omitempty"`
 	CurrentTranche         string   `json:"current_tranche,omitempty"`
@@ -79,6 +85,9 @@ type GoalRecord struct {
 	CreatedAt   string         `json:"created_at"`
 	UpdatedAt   string         `json:"updated_at"`
 	CompletedAt *string        `json:"completed_at,omitempty"`
+	// Withheld is set on the record a refused `complete` returns: the requested
+	// status did not take effect (WS-N27). It is never persisted.
+	Withheld bool `json:"withheld,omitempty"`
 }
 
 // The closed goal verification statuses (WS-N27). Only "pass" lets a goal
@@ -103,6 +112,8 @@ type GoalCreateRequest struct {
 	// CreatedBy is stamped by the delivery layer from the authenticated caller, not
 	// read from the request body, so a proposer cannot claim another principal.
 	CreatedBy string `json:"created_by,omitempty"`
+	// CreatedByOwner, likewise, is the authenticated caller's owner (WS-N27).
+	CreatedByOwner string `json:"created_by_owner,omitempty"`
 }
 
 type GoalStatusUpdateRequest struct {
@@ -129,6 +140,8 @@ type GoalIterationAppendRequest struct {
 	// Author is stamped by the delivery layer from the authenticated caller, not
 	// read from the request body (WS-N27).
 	Author string `json:"author,omitempty"`
+	// AuthorOwner is stamped the same way (WS-N27).
+	AuthorOwner string `json:"author_owner,omitempty"`
 }
 
 func ListGoals(dataDir string, workspaceID string) ([]GoalRecord, error) {
@@ -197,31 +210,39 @@ func GetGoal(dataDir string, workspaceID string, goalID string) (*GoalRecord, er
 
 // GoalApproval is a human approver's decision recorded against a goal (WS-N27).
 // Skip is not approve: only this record lets a skipped/unverified goal complete.
+// The fields are for display; the core derives them from the authenticated token
+// when one is written, so a caller cannot assert them.
 type GoalApproval struct {
 	Approver  string `json:"approver"`
 	Owner     string `json:"owner,omitempty"`
 	Assurance string `json:"assurance,omitempty"`
 	Note      string `json:"note,omitempty"`
 	At        string `json:"at,omitempty"`
+	// Authenticated is true only for an approval the core recorded after
+	// authenticating the approver's bearer token. The gate counts only these.
+	Authenticated bool `json:"authenticated,omitempty"`
 }
 
 // ApproveGoal records a human approver's approval and completes a goal that was
-// pending on a skip. The caller must have authenticated the approver; this layer
-// does not re-check the token, so callers must refuse an unauthenticated request
-// before it reaches here.
-func ApproveGoal(dataDir string, workspaceID string, goalID string, approval GoalApproval, note string) (*GoalRecord, error) {
+// pending on a skip. The approver is not asserted: `token`, read from
+// `tokenSource` (Terminal, File, Environment or Bearer), is authenticated by the
+// core against the data dir's token store, the same check the HTTP route makes.
+func ApproveGoal(dataDir string, workspaceID string, goalID string, token string, tokenSource string, note string) (*GoalRecord, error) {
 	if _, err := loadSnapshot(dataDir, workspaceID); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(approval.Approver) == "" {
-		return nil, fmt.Errorf("a goal approval needs the approver's principal id: %w", ErrInvalidInput)
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("a goal approval needs the approver's bearer token: %w", ErrInvalidInput)
 	}
 	root, err := goalDataRoot(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	approval.At = nowUTC()
-	reqPath, cleanup, err := writeGoalRequest(map[string]any{"approval": approval, "note": note})
+	reqPath, cleanup, err := writeGoalRequest(map[string]any{
+		"token":        strings.TrimSpace(token),
+		"token_source": strings.TrimSpace(tokenSource),
+		"note":         note,
+	})
 	if err != nil {
 		return nil, err
 	}

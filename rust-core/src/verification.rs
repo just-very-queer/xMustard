@@ -397,14 +397,26 @@ fn run_managed_command_with_program(
     let started_at = Instant::now();
     let timeout = Duration::from_secs(timeout_seconds.max(1));
 
-    // A spawn failure here is NOT_STARTED: the command never ran, so the `?` propagates
-    // an error the caller treats as a non-retryable, side-effect-free failure (distinct
-    // from a STARTED_UNKNOWN timeout below, which must never be re-run).
-    let child = managed_command
+    // A spawn failure here is NOT_STARTED: the command never ran. It is not an I/O
+    // error the caller has to interpret — a step that could not start is exactly the
+    // `unverified` outcome WS-N27 defines — so the result records it with
+    // `timed_out: false`, `success: false` and a stderr excerpt explaining why.
+    let child = match managed_command
         .current_dir(&resolved_cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            return Ok(build_unstarted_command_result(
+                display_command,
+                &resolved_cwd,
+                started_at.elapsed(),
+                &format!("could not start the command: {err}"),
+            ));
+        }
+    };
 
     let (code, success, timed_out, stdout, stderr) =
         drain_child_with_timeout(child, timeout, started_at)?;
@@ -451,6 +463,7 @@ pub fn run_verification_profile(
 
     let mut coverage_command_result = None;
     let mut coverage_result = None;
+    let mut coverage_missing = false;
     let resolved_report_path =
         resolve_report_path(workspace_root, profile.coverage_report_path.as_deref());
 
@@ -468,16 +481,20 @@ pub fn run_verification_profile(
             .as_ref()
             .map(|item| item.success)
             .unwrap_or(true);
-        if coverage_ok
-            && let Some(report_path) = resolved_report_path.as_ref()
-            && report_path.exists()
-        {
-            coverage_result = Some(parse_coverage_file(
-                report_path,
-                &profile.workspace_id,
-                run_id,
-                issue_id,
-            )?);
+        // A configured coverage report is a required piece of evidence: when the file
+        // is absent or unreadable the profile's outcome is `unverified`, never a
+        // pass, because a missing report proves nothing (WS-N27).
+        if coverage_ok && let Some(report_path) = resolved_report_path.as_ref() {
+            if report_path.exists() {
+                coverage_result = Some(parse_coverage_file(
+                    report_path,
+                    &profile.workspace_id,
+                    run_id,
+                    issue_id,
+                )?);
+            } else {
+                coverage_missing = true;
+            }
         }
     }
 
@@ -488,14 +505,18 @@ pub fn run_verification_profile(
             .unwrap_or(true);
 
     // The aggregate outcome folds every required step's own outcome: any
-    // unverified step (a timeout or a step that could not start) keeps the whole
-    // profile unverified, and only all-pass is a pass (WS-N27).
+    // unverified step (a timeout, a step that could not start, or a configured
+    // coverage report that is missing) keeps the whole profile unverified, and only
+    // all-pass is a pass (WS-N27).
     let mut outcome = attempts
         .last()
         .map(|item| item.outcome)
         .unwrap_or(VerificationOutcome::Unverified);
     if let Some(coverage) = coverage_command_result.as_ref() {
         outcome = combine_outcomes(outcome, coverage.outcome);
+    }
+    if coverage_missing {
+        outcome = combine_outcomes(outcome, VerificationOutcome::Unverified);
     }
     if outcome.is_pass() && !overall_success {
         outcome = VerificationOutcome::Fail;
@@ -928,6 +949,29 @@ fn build_managed_command_result(
         duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
         stdout_excerpt: truncate_excerpt(stdout, excerpt_limit),
         stderr_excerpt: truncate_excerpt(stderr, excerpt_limit),
+        created_at: Utc::now().to_rfc3339(),
+    }
+}
+
+/// A step whose program could not start: the command never ran, so the result is
+/// `unverified` (never a pass or a decisive fail) and carries the reason in its
+/// stderr excerpt. `timed_out` stays false because nothing was started to time out.
+fn build_unstarted_command_result(
+    command: &str,
+    cwd: &Path,
+    duration: Duration,
+    reason: &str,
+) -> RustManagedCommandResult {
+    RustManagedCommandResult {
+        command: command.to_string(),
+        cwd: cwd.to_string_lossy().to_string(),
+        exit_code: None,
+        success: false,
+        timed_out: false,
+        outcome: VerificationOutcome::Unverified,
+        duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        stdout_excerpt: String::new(),
+        stderr_excerpt: truncate_excerpt(reason, MANAGED_COMMAND_EXCERPT_LIMIT),
         created_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1469,5 +1513,60 @@ mod tests {
         assert!(out.is_char_boundary(0));
         assert!(out.starts_with("aaaaaaaaa"));
         assert!(out.contains("truncated"));
+    }
+
+    // WS-N27: a configured coverage report that is missing is a required piece of
+    // evidence that did not arrive, so the profile is unverified, never a pass.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn a_missing_coverage_report_is_unverified() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let profile = RustVerificationProfileInput {
+            profile_id: "covers".to_string(),
+            workspace_id: "w".to_string(),
+            name: "Covers".to_string(),
+            description: "report never written".to_string(),
+            test_command: "printf 'ok\\n'".to_string(),
+            coverage_command: None,
+            coverage_report_path: Some("coverage.info".to_string()),
+            coverage_format: "lcov".to_string(),
+            max_runtime_seconds: 2,
+            retry_count: 0,
+            source_paths: vec![],
+            built_in: false,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let result = run_verification_profile(temp_dir.path(), &profile, None, None).expect("runs");
+        assert!(result.success, "the test command itself passed");
+        assert_eq!(
+            result.outcome,
+            VerificationOutcome::Unverified,
+            "a missing configured report must not read as pass"
+        );
+        assert!(result.coverage_result.is_none());
+    }
+
+    // WS-N27: a step that cannot even start is `unverified` (a result), not an I/O
+    // error: the caller gets a decisive outcome it can gate on.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn a_step_that_cannot_start_is_unverified() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let args = vec![
+            "definitely-not-a-real-program-xmustard".to_string(),
+            "arg".to_string(),
+        ];
+        let result = run_managed_command(temp_dir.path(), &args, 2)
+            .expect("an unstartable step is a result, not an I/O error");
+        assert!(!result.success);
+        assert!(!result.timed_out);
+        assert_eq!(result.outcome, VerificationOutcome::Unverified);
+        assert!(result.exit_code.is_none());
+        assert!(
+            result.stderr_excerpt.contains("could not start"),
+            "the excerpt should explain why: {:?}",
+            result.stderr_excerpt
+        );
     }
 }
