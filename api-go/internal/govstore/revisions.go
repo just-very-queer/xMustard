@@ -93,6 +93,11 @@ type RevisionReader interface {
 	// RevisionOwners returns each named revision's author and recorded owner without
 	// reading its content.
 	RevisionOwners(ctx context.Context, keys []PendingKey) (map[PendingKey]RevisionOwner, error)
+	// RevisionHeaders returns the header fields the approval queue renders for many
+	// named revisions at once (author, created_at, title, reason, the digest fields and
+	// whether the body was dropped) and never the body: a queue listing must not read a
+	// revision's content for a row it will not show, and must not pay one query per row.
+	RevisionHeaders(ctx context.Context, keys []PendingKey) (map[PendingKey]RevisionHeader, error)
 }
 
 // RevisionWriter writes revisions.
@@ -192,6 +197,70 @@ func (r *reader) EntryContents(ctx context.Context, ids []string) (map[string]En
 			out[id] = c
 		}
 		// A failed step ends the loop early; report it instead of a partial result.
+		err = rows.Err()
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// RevisionHeader is what the approval queue's listing reads of a revision before it
+// renders the item: the author and creation time it filters and sorts by, and the
+// fields of an item it shows. Content is not carried. ContentDigest is the recorded
+// digest, which is what a proposal is checked against once its body is read for
+// rendering; the body itself is read only for the rows a page actually shows.
+type RevisionHeader struct {
+	EntryID        string `json:"entry_id"`
+	Revision       int64  `json:"revision"`
+	Title          string `json:"title,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Author         string `json:"author"`
+	CreatedAt      string `json:"created_at"`
+	ContentDigest  string `json:"content_digest"`
+	ContentDropped bool   `json:"content_dropped,omitempty"`
+}
+
+// revisionHeaderCols reads only the header fields. It deliberately leaves out the body
+// column and the content fallback: a B-tree read of a revision reads its whole row
+// including the body's overflow pages, so a query that names content pays for it even
+// when it discards it (WS-FIX-22 removed that from the guard; WS-FIX-22b removes it
+// from the queue's listing).
+const revisionHeaderCols = `entry_id, revision, title, reason, author, created_at, content_digest, content IS NULL`
+
+// RevisionHeaders reads RevisionHeader for many entry revisions at once, in chunks of
+// maxInArgs/2 keys (each key costs two bind parameters). Every key it is asked about
+// and can answer is present in the result; a revision that does not exist is absent,
+// so the caller fails closed on that row rather than admitting it.
+func (r *reader) RevisionHeaders(ctx context.Context, keys []PendingKey) (map[PendingKey]RevisionHeader, error) {
+	out := make(map[PendingKey]RevisionHeader, len(keys))
+	for start := 0; start < len(keys); start += maxInArgs / 2 {
+		chunk := keys[start:min(start+maxInArgs/2, len(keys))]
+		args := make([]any, 0, 2*len(chunk))
+		clauses := make([]string, len(chunk))
+		for i, k := range chunk {
+			clauses[i] = "(entry_id = ? AND revision = ?)"
+			args = append(args, k.EntryID, k.Revision)
+		}
+		rows, err := r.query(ctx, "SELECT "+revisionHeaderCols+" FROM revisions WHERE "+
+			strings.Join(clauses, " OR ")+" ORDER BY entry_id, revision", args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var h RevisionHeader
+			var dropped int
+			if err := rows.Scan(&h.EntryID, &h.Revision, &h.Title, &h.Reason, &h.Author, &h.CreatedAt,
+				&h.ContentDigest, &dropped); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			h.ContentDropped = dropped == 1
+			out[PendingKey{EntryID: h.EntryID, Revision: h.Revision}] = h
+		}
 		err = rows.Err()
 		if cerr := rows.Close(); err == nil {
 			err = cerr
