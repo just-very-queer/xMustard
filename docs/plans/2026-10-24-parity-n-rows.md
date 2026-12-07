@@ -114,7 +114,14 @@ Shared gate vocabulary: **Go gate** = `cd api-go && go vet ./... && go test -cou
 
 ### WS-N11 — Deterministic chunk retry (M, Go)
 
-**Source:** `research-2026-10-03/REPORT.md` §3.3. **Status:** Not implemented as proposal. Review parser/records exist, but no chunk retry API or typed “cannot fit” outcome found (`api-go/internal/review`, `workspaceops/review_record.go`).
+**Source:** `research-2026-10-03/REPORT.md` §3.3. **Status:** Implemented (review build tag; OQ-N11 default one bounded retry for explicit transient classes).
+
+- **Orchestrator:** the review-run orchestrator is `api-go/internal/review/run.go` (`Partition`, `Run`, `Policy`, `ErrTransient`, `ErrCannotFit`) with its workspace binding in `api-go/internal/workspaceops/review_run.go` (`PlanReviewChunks`, `RunReviewChunks`) and `xmustard-ops review plan`, all behind `-tags review`. It seals the change with the same bytes merge approval digests and partitions the diff at whole-file boundaries into deterministic chunks (fixed byte/line budgets, per-chunk content digests, diff-order ids), then reviews them sequentially.
+- **Error classes:** classification is by type, never by text. `ErrTransient` is the only retried class, under a fixed attempt cap (2 by default, clamped to 4) and a doubling backoff bounded at 2 s, honoring cancellation; `ErrCannotFit` is terminal and attempted once; any other error is terminal. A part of the diff no chunk can carry (a section whose path cannot be read, or text before the first section) is `ErrCannotFit`, so a complete verdict never hides an unreviewed part of the change.
+- **Seal classes:** a failure while sealing the change keeps its own class. `gitdiff.Run` reports the context's error when it ended, so a seal the deadline or a cancel stopped is `context.DeadlineExceeded`/`context.Canceled` (never retried), and `ResolveCommit` no longer folds a context error into `ErrBadRef`; invalid input and an unknown workspace keep theirs, and any other git failure is transient.
+- **Verdict:** successful chunks publish beside the failed chunk ids/reasons, and the verdict is complete only when no chunk failed, so partial output never reads as a clean run.
+- **Process/network posture:** the plan binds the change through the hardened git reads `review approve` and `review anchor` already make; it adds no model call and no network, and the retry loop starts nothing. No existing synchronous path retries by default, and the work is sequential.
+- **CLI:** `xmustard-ops review plan` checks each chunk against the bounds the caller asked for, so a single section over them is reported `cannot_fit` and fails the run.
 
 **Contract:** Existing review execution partitions work deterministically; retry only transient/fallback-eligible chunk failures under fixed attempt cap and backoff; non-fit is distinct terminal error, never retried. Persist/publish successful sibling chunks, list failed chunk IDs/reasons; overall run cannot be clean while any chunk failed.
 
