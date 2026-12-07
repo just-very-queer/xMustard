@@ -266,6 +266,11 @@ measurements, upgrade steps and known limits:
   v0.1.0 after d771ea0 shipped `xmustard-hook` in the release archive and in
   `make build`/`make install`, and after 853e21f moved the formula to v0.1.1.
   Corrected the facts; no behavior changed.
+- The Pi adapter e2e claim ("9 of its 18 tests") was true at the v0.1.1 cut and is
+  stale since `9ea53650` (2026-10-24), which replaced the fixture; the suite passes
+  21 of 21. STATUS, FEATURES, `README.md`, `integrations/pi/README.md` and the parity
+  plan now say so (2026-12-06). The plan's WS-24 record also now carries the owner's
+  2026-12-06 ratification of the capture `target` contract.
 
 ## [0.1.0] - 2026-09-28
 

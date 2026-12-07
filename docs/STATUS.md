@@ -7,7 +7,9 @@ what was measured, what is still missing, and what comes next.
 
 Updated 2026-09-28 for `v0.1.1`, cut from `feat/parity-v2` at `1c64982`. The full
 change list is in the [v0.1.1 release notes](releases/v0.1.1.md); the first release's
-are in the [v0.1.0 notes](releases/v0.1.0.md).
+are in the [v0.1.0 notes](releases/v0.1.0.md). Two facts were corrected on 2026-12-06
+after changes merged: the Pi adapter e2e now passes 21 of 21 (`9ea53650`), and the
+owner approved untracking `backend/data` (`fix/ws-26-untrack`).
 
 ## At a glance
 
@@ -152,10 +154,12 @@ What these numbers do not show:
   On the evaluation corpus's real repositories (pi-mono, cline), the process tree
   peaked at 91.7-120.9 MiB through the stdio shim, over the line in 5, 8 and 7 of 10
   runs. The final parity gate arrives with WS-50.
-- **The Pi adapter e2e passes in part: 9 of its 18 tests.** Its unit tests and the
-  WS-24 capture suite pass. Nine tests need a multi-page result from `impact` with no
-  arguments, which a freshly baselined fixture no longer produces; a large-result
-  fixture is an open WS-24 follow-up.
+- **The Pi adapter e2e passes.** The unit tests pass, and the e2e suite is 21 of 21
+  (merge `9ea53650`, 2026-10-24): the adapter sends `client=pi` on its evidence posts,
+  so Go applies Pi's projection profile, and the large cases seed one long-titled
+  recall entry whose result pages. At the v0.1.1 cut it passed 9 of 18, because the
+  nine large-result tests needed a multi-page `impact` answer that a freshly
+  baselined fixture no longer produced.
 - **The Claude Code plugin needs a source checkout.** Its hook client is not in the
   release archive. Index hits and syntax reports in hooks, and the watcher, need
   `XMUSTARD_CORE_WORKER=1`. A static hook client that gives up in the last ~20 ms of
@@ -216,8 +220,9 @@ What these numbers do not show:
 - **Checks, not guarantees.** The injection scan matches known instruction patterns,
   so a paraphrase passes. Merge attestations are records; they block a merge only where
   a hook or CI check runs `xmustard-ops review gate`.
-- **Tracked runtime data.** Files under `backend/data` are still tracked; `.gitignore`
-  now ignores the directory, and untracking the 80 files waits on the owner.
+- **Tracked runtime data.** Files under `backend/data` were tracked through v0.1.1;
+  `.gitignore` ignored the directory. The owner approved untracking the 80 files on
+  2026-12-06, and branch `fix/ws-26-untrack` does it (commit `eaa0c43e`).
 
 ## In progress
 
@@ -480,8 +485,6 @@ subjects differ.
 **Planned**
 
 - WS-21B: hardening for `why_failed` command mode.
-- A large-result fixture for the Pi adapter e2e (WS-24 follow-up; WS-41 removed the
-  `run --` dependency, the fixture itself is still missing).
 - Wave 3, including WS-50 (the parity evaluation suite and final parity-scale gate).
 
 ## Check it yourself
