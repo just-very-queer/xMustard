@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -58,11 +59,19 @@ func TestRunRefusesAnUnversionedResult(t *testing.T) {
 			if perr := raw.prepare(c, out); perr == nil || !strings.Contains(perr.Error(), "names no dataset version") {
 				t.Fatalf("prepare: %v", perr)
 			}
-			// Execute refuses too, so a caller that skips prepare cannot record one.
-			cfg := &RunConfig{Driver: "claude", Fake: true, Containment: ContainNone, outDir: out, workRoot: t.TempDir()}
+			// Execute refuses too, so a caller that skips prepare cannot record one. The
+			// refusal comes first in Execute: no output directory and no temp work root
+			// is created before it.
+			cfg := &RunConfig{Driver: "claude", Fake: true, Containment: ContainNone, outDir: out}
 			_, err := Execute(context.Background(), cfg, c)
 			if err == nil || !strings.Contains(err.Error(), "refusing to record an unversioned result") {
 				t.Fatalf("want a refusal, got %v", err)
+			}
+			if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+				t.Fatalf("a refused run created the output directory %s", out)
+			}
+			if cfg.workRoot != "" {
+				t.Fatalf("a refused run created a temp work root %s", cfg.workRoot)
 			}
 			if _, statErr := os.Stat(filepath.Join(out, "eval.json")); !os.IsNotExist(statErr) {
 				t.Fatal("a refused run wrote eval.json")
@@ -103,18 +112,22 @@ func TestLegacyResultStaysReadableAsUnversioned(t *testing.T) {
 	}
 }
 
-// TestStaleDatasetIsLabelledByDate: a dataset documented stale is labelled stale with
-// its basis, and its numbers are not compared directly.
+// TestStaleDatasetIsLabelledByDate: a dataset documented stale is labelled stale with a
+// structural date and its basis, and its numbers are not compared directly.
 func TestStaleDatasetIsLabelledByDate(t *testing.T) {
 	m := syntheticManifest()
 	m.Dataset.Freshness = FreshnessStale
 	m.Dataset.FreshnessBasis = "reference implementation last moved 2024-08-13"
+	m.Dataset.StaleSince = "2024-08-13"
 	rep := buildReport(m, syntheticRecords())
 	if rep.Dataset.Freshness != FreshnessStale || rep.Dataset.DirectComparisonAllowed {
 		t.Fatalf("stale dataset %+v", rep.Dataset)
 	}
-	if !hasWarning(rep, "labelled stale") || !hasWarning(rep, "2024-08-13") {
+	if !hasWarning(rep, "labelled stale since 2024-08-13") || !hasWarning(rep, "2024-08-13") {
 		t.Fatalf("warnings %v", rep.Warnings)
+	}
+	if !strings.Contains(renderMarkdown(rep), "| Freshness | stale (last current 2024-08-13) |") {
+		t.Fatalf("markdown does not carry the stale date:\n%s", renderMarkdown(rep))
 	}
 }
 
@@ -193,6 +206,9 @@ func TestDatasetValidateRefusesIncompleteBlocks(t *testing.T) {
 		want string
 	}{
 		{"absent v2", DatasetProvenance{}, "dataset is required"},
+		{"stale needs a date", DatasetProvenance{Name: "d", Version: "v1", Commit: commit, Freshness: FreshnessStale, FreshnessBasis: "moved"}, "stale_since is required"},
+		{"stale_since date", DatasetProvenance{Name: "d", Version: "v1", Commit: commit, Freshness: FreshnessStale, FreshnessBasis: "moved", StaleSince: "Aug 2024"}, "stale_since must be a YYYY-MM-DD"},
+		{"stale_since with current", DatasetProvenance{Name: "d", Version: "v1", Commit: commit, Freshness: FreshnessCurrent, FreshnessBasis: "here", StaleSince: "2024-08-13"}, "only meaningful with freshness"},
 		{"bad commit", DatasetProvenance{Name: "d", Version: "v1", Commit: "abc"}, "full 40-character commit id"},
 		{"bad freshness", DatasetProvenance{Name: "d", Version: "v1", Commit: commit, Freshness: "fresh"}, "freshness must be one of"},
 		{"bad check", DatasetProvenance{Name: "d", Version: "v1", Commit: commit, Decontamination: &DecontaminationWindow{WindowStart: "2026-01-01", Check: "maybe"}}, "contamination_check must be one of"},
@@ -282,16 +298,39 @@ func TestCorpusResolvesTheDatasetCommit(t *testing.T) {
 }
 
 // TestShippedCorporaAreVersioned: every corpus this repository ships states a
-// versioned, well-formed WS-N31 block, so a run against it records a comparable result
-// rather than being refused.
+// well-formed WS-N31 block, and its commit is the revision of the checkout it is read
+// from rather than a fixed placeholder, so two revisions of a corpus never compare as
+// the same dataset commit. The same corpus copied outside git is refused for the
+// missing commit, which is the fail-closed behaviour a non-git export gets.
+//
+// The parity corpus states no completed contamination check, so it is versioned and
+// well formed but flagged: a parity result is kept out of direct comparison until a
+// check is recorded (OQ-N31). The two harness fixtures, which claim no parity, are
+// comparable.
 func TestShippedCorporaAreVersioned(t *testing.T) {
-	corpora := map[string]*Corpus{
-		"seed.yaml":          loadTestCorpus(t, "../../../eval/tasks/seed.yaml"),
-		"granularities.yaml": loadTestCorpus(t, "../../../eval/tasks/gold/granularities.yaml"),
-		// the parity corpus's path repositories are not cloned in CI, so load it offline
-		"parity/corpus.yaml": loadParityCorpusOffline(t),
+	corpora := []struct {
+		name       string
+		path       string
+		c          *Corpus
+		comparable bool
+		reason     string
+	}{
+		{name: "seed.yaml", path: "../../../eval/tasks/seed.yaml", comparable: true},
+		{name: "granularities.yaml", path: "../../../eval/tasks/gold/granularities.yaml", comparable: true},
+		// the parity corpus's path repositories are not cloned in CI, so load it offline.
+		// Its contamination check is not run, so a parity result is flagged, not compared.
+		{name: "parity/corpus.yaml", path: parityCorpus, comparable: false,
+			reason: "contamination check was not run"},
 	}
-	for name, c := range corpora {
+	for i := range corpora {
+		path := corpora[i].path
+		if strings.Contains(path, "parity") {
+			path = parityOfflineCopy(t, true)
+		}
+		corpora[i].c = loadTestCorpus(t, path)
+	}
+	for _, tc := range corpora {
+		c, name := tc.c, tc.name
 		t.Run(name, func(t *testing.T) {
 			if !c.Dataset.Versioned() {
 				t.Fatalf("%s dataset %+v", name, c.Dataset)
@@ -300,11 +339,59 @@ func TestShippedCorporaAreVersioned(t *testing.T) {
 				t.Fatalf("%s dataset: %v", name, errs)
 			}
 			a := assessDataset(c.Dataset, false, "2026-12-07T00:00:00Z", "test")
-			if !a.DirectComparisonAllowed {
-				t.Fatalf("%s assessment %+v", name, a)
+			if a.DirectComparisonAllowed != tc.comparable {
+				t.Fatalf("%s allowed %v, want %v (%+v)", name, a.DirectComparisonAllowed, tc.comparable, a)
+			}
+			if !tc.comparable && !hasReason(a, tc.reason) {
+				t.Fatalf("%s reasons %v, want %q", name, a.NotComparableReasons, tc.reason)
+			}
+			// the commit is provenance the loader resolved, so the file must not pin it
+			raw, err := os.ReadFile(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if regexp.MustCompile(`(?m)^\s+commit:`).Match(raw) {
+				t.Fatalf("%s declares a fixed dataset commit; omit it so the loader records the checkout's revision", name)
 			}
 		})
 	}
+	if !corpora[2].c.Dataset.Versioned() {
+		t.Fatalf("offline parity copy dataset %+v", corpora[2].c.Dataset)
+	}
+	// the same corpus outside a git checkout declares no commit, so it is refused
+	// rather than run against a fabricated dataset revision
+	if _, err := LoadCorpus(parityOfflineCopy(t, false)); err == nil || !strings.Contains(err.Error(), "dataset.commit is required") {
+		t.Fatalf("a corpus outside git must be refused for its commit, got %v", err)
+	}
+}
+
+// TestParityCorpusStatesNoCompletedContaminationCheck: parity results must not be
+// compared directly on a contamination basis that was never checked. The corpus has
+// been in this public repository since 2026-09-28, so a passing status would rest on
+// nothing; the recorded status is not_run until a real check exists.
+func TestParityCorpusStatesNoCompletedContaminationCheck(t *testing.T) {
+	c := loadTestCorpus(t, parityOfflineCopy(t, true))
+	w := c.Dataset.Decontamination
+	if w == nil {
+		t.Fatal("the parity corpus has no decontamination window")
+	}
+	if w.Check != ContaminationNotRun {
+		t.Fatalf("contamination_check %q, want %q until a check is recorded", w.Check, ContaminationNotRun)
+	}
+	a := assessDataset(c.Dataset, false, "2026-12-07T00:00:00Z", "test")
+	if a.DirectComparisonAllowed || !hasReason(a, "was not run") {
+		t.Fatalf("parity assessment %+v", a)
+	}
+}
+
+// hasReason reports whether the assessment carries a reason containing want.
+func hasReason(a DatasetAssessment, want string) bool {
+	for _, r := range a.NotComparableReasons {
+		if strings.Contains(r, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // TestSeedCorpusRecordsAVersionedResult: the real Execute path on the seed corpus

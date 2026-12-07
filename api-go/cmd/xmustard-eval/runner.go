@@ -436,6 +436,16 @@ type executor struct {
 // Execute runs every selected task under every arm, writes runs.jsonl, eval.json and
 // the report into cfg.outDir, and returns ctx's error when interrupted.
 func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, error) {
+	// WS-N31: a new result must name its dataset. Refuse first, before the output
+	// directory is created or a temp work root is made, so a refused run leaves nothing
+	// behind; a legacy result (an eval.json from before this field) stays readable
+	// through `report`, which never calls Execute.
+	if !corpus.Dataset.Versioned() {
+		q := corpus.Dataset.normalized()
+		return nil, fmt.Errorf("refusing to record an unversioned result: corpus %s names no dataset version (dataset name %q, version %q, commit %q); "+
+			"state dataset.name, dataset.version and dataset.commit (WS-N31); a result without a dataset version is refused",
+			corpus.Path, q.Name, q.Version, q.Commit)
+	}
 	if err := os.MkdirAll(cfg.outDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -457,16 +467,6 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 		workRoot = real
 	}
 	cfg.workRoot = workRoot
-	// WS-N31: a new result must name its dataset. Refuse before any run starts or any
-	// output is written, so an unversioned result cannot be produced at all; a legacy
-	// result (an eval.json from before this field) stays readable through `report`.
-	if !corpus.Dataset.Versioned() {
-		_ = os.RemoveAll(workRoot)
-		q := corpus.Dataset.normalized()
-		return nil, fmt.Errorf("refusing to record an unversioned result: corpus %s names no dataset version (dataset name %q, version %q, commit %q); "+
-			"state dataset.name, dataset.version and dataset.commit (WS-N31); a result without a dataset version is refused",
-			corpus.Path, q.Name, q.Version, q.Commit)
-	}
 	ex := &executor{cfg: cfg, corpus: corpus, driver: d, registry: newWorktreeRegistry()}
 	if err := makeRunAreas(workRoot); err != nil {
 		_ = os.RemoveAll(workRoot)

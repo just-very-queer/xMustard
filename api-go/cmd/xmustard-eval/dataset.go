@@ -50,9 +50,13 @@ type DatasetProvenance struct {
 	// it, the loader records the revision of the checkout the corpus was read from
 	// (with "-dirty" when its bytes differ from that commit) or "unrecorded". The
 	// byte-level pin the harness enforces is corpus_sha256, re-hashed during the run.
-	Commit          string                 `yaml:"commit,omitempty" json:"commit,omitempty"`
-	Freshness       string                 `yaml:"freshness,omitempty" json:"freshness"`
-	FreshnessBasis  string                 `yaml:"freshness_basis,omitempty" json:"freshness_basis,omitempty"`
+	Commit         string `yaml:"commit,omitempty" json:"commit,omitempty"`
+	Freshness      string `yaml:"freshness,omitempty" json:"freshness"`
+	FreshnessBasis string `yaml:"freshness_basis,omitempty" json:"freshness_basis,omitempty"`
+	// StaleSince is the date the dataset was last current, required with
+	// `freshness: stale` so a stale label names a date a later tool can read, not only
+	// a sentence in freshness_basis.
+	StaleSince      string                 `yaml:"stale_since,omitempty" json:"stale_since,omitempty"`
 	Decontamination *DecontaminationWindow `yaml:"decontamination,omitempty" json:"decontamination,omitempty"`
 }
 
@@ -74,6 +78,7 @@ type DecontaminationWindow struct {
 func (d DatasetProvenance) normalized() DatasetProvenance {
 	if !d.Versioned() {
 		d.Freshness = FreshnessUnversioned
+		d.StaleSince = ""
 		return d
 	}
 	if strings.TrimSpace(d.Freshness) == "" {
@@ -104,10 +109,10 @@ func (d DatasetProvenance) validate(required bool) []error {
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 	absent := strings.TrimSpace(d.Name) == "" && strings.TrimSpace(d.Version) == "" &&
 		(strings.TrimSpace(d.Commit) == "" || strings.TrimSpace(d.Commit) == commitUnrecorded) &&
-		d.Decontamination == nil && strings.TrimSpace(d.Freshness) == ""
+		d.Decontamination == nil && strings.TrimSpace(d.Freshness) == "" && strings.TrimSpace(d.StaleSince) == ""
 	if absent {
 		if required {
-			add("dataset is required: name, version and commit, with a decontamination window and contamination check (WS-N31); a new result without a dataset version is refused")
+			add("dataset is required: name, version and commit (WS-N31); a new result without a dataset version is refused. A decontamination window with a contamination check is also required for direct comparison")
 		}
 		return errs
 	}
@@ -139,6 +144,18 @@ func (d DatasetProvenance) validate(required bool) []error {
 	if d.Freshness == FreshnessCurrent || d.Freshness == FreshnessStale {
 		if strings.TrimSpace(d.FreshnessBasis) == "" {
 			add("dataset.freshness_basis is required when freshness is %q: a freshness claim must say how it was determined", d.Freshness)
+		}
+	}
+	if d.Freshness == FreshnessStale {
+		if strings.TrimSpace(d.StaleSince) == "" {
+			add("dataset.stale_since is required when freshness is %q: the date the dataset was last current, so the staleness is structural, not only free text", FreshnessStale)
+		}
+	} else if strings.TrimSpace(d.StaleSince) != "" {
+		add("dataset.stale_since is only meaningful with freshness %q, got freshness %q", FreshnessStale, d.Freshness)
+	}
+	if strings.TrimSpace(d.StaleSince) != "" {
+		if _, err := time.Parse("2006-01-02", d.StaleSince); err != nil {
+			add("dataset.stale_since must be a YYYY-MM-DD date, got %q", d.StaleSince)
 		}
 	}
 	if d.Decontamination != nil {
@@ -219,7 +236,7 @@ func assessDataset(d DatasetProvenance, legacy bool, startedAt, codeVersion stri
 	switch d.Freshness {
 	case FreshnessCurrent:
 	case FreshnessStale:
-		bad("dataset %s is labelled stale (%s): do not compare these numbers directly", d.label(), d.FreshnessBasis)
+		bad("dataset %s is labelled stale since %s (%s): do not compare these numbers directly", d.label(), firstNonEmpty(d.StaleSince, "an unrecorded date"), d.FreshnessBasis)
 	default:
 		bad("dataset %s records no freshness: flagged as unknown rather than compared silently (OQ-N31)", d.label())
 	}

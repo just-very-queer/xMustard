@@ -1017,9 +1017,13 @@ func renderMarkdown(r *Report) string {
 	if d.OutsideWindow != nil {
 		outside = strconv.FormatBool(*d.OutsideWindow)
 	}
+	freshness := firstNonEmpty(d.Freshness, FreshnessUnknown)
+	if d.Freshness == FreshnessStale && d.StaleSince != "" {
+		freshness += " (last current " + d.StaleSince + ")"
+	}
 	w("| Dataset | %s |\n| Benchmark code version | %s |\n| Dataset version | %s |\n| Dataset commit | %s |\n| Freshness | %s |\n| Decontamination window | %s |\n| Contamination check | %s |\n| Result outside window | %s |\n| Direct comparison allowed | %t |\n",
 		mdCell(firstNonEmpty(d.Name, "unrecorded")), mdCell(firstNonEmpty(d.BenchmarkCodeVersion, "unrecorded")), mdCell(firstNonEmpty(d.Version, "unversioned")),
-		mdCell(firstNonEmpty(d.Commit, "unversioned")), mdCell(firstNonEmpty(d.Freshness, FreshnessUnknown)), mdCell(window), mdCell(check), outside, d.DirectComparisonAllowed)
+		mdCell(firstNonEmpty(d.Commit, "unversioned")), mdCell(freshness), mdCell(window), mdCell(check), outside, d.DirectComparisonAllowed)
 	w("| Runs | %s |\n\n", countsLine(r.Counts))
 	if len(r.Warnings) > 0 {
 		w("## Warnings\n\n")

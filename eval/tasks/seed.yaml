@@ -10,11 +10,12 @@ schema: xmustard.eval/v2
 name: seed
 description: Harness seed tasks (bugfix, feature, memory lifecycle) on generated Go fixtures.
 # WS-N31 provenance. The seed is a harness fixture, not an evaluation corpus: current
-# is claimed only for harness purposes and the basis says so.
+# is claimed only for harness purposes and the basis says so. The commit is the
+# revision of the checkout the corpus is read from, recorded by the loader (with
+# -dirty when this file's bytes differ from it); it is never a fixed placeholder.
 dataset:
   name: seed
   version: seed-1
-  commit: 1111111111111111111111111111111111111111
   freshness: current
   freshness_basis: "harness fixtures regenerated from this file; not an evaluation dataset"
   decontamination:

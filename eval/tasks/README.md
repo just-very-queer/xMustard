@@ -70,10 +70,13 @@ description: free text
 dataset:                        # required in v2: WS-N31 benchmark provenance
   name: parity-v1               # the dataset's name
   version: parity-v1.0          # its version: a new result without one is refused
-  commit: <full sha>            # its commit; omitted, the loader records the checkout's HEAD
-                                # (with -dirty when the corpus bytes differ from it)
+  # commit: <full sha>          # usually omitted: the loader records the checkout's HEAD
+                                # (with -dirty when the corpus bytes differ from it) and
+                                # refuses an export outside git that declares none
   freshness: current            # current | stale; a claim needs freshness_basis
   freshness_basis: "..."        # how that was determined
+  # stale_since: 2024-08-13     # required with freshness: stale (the date it was last
+                                # current); refused with any other freshness
   decontamination:              # optional, but its absence is flagged and blocks comparison
     window_start: 2026-12-07    # YYYY-MM-DD; a result before it (or after window_end) is outside
     window_end: 2027-06-01      # optional
@@ -136,8 +139,11 @@ A stored benchmark result names the data it measured and the harness that measur
 Every `run` writes that provenance into `eval.json` and `report.json`:
 
 - **dataset** name, **version** and **commit**;
-- **benchmark_code_version**, the executor's own revision (from the build's VCS stamp:
-  a full sha, `-dirty` when the tree was modified at build time);
+- **benchmark_code_version**, the executor's own revision from the build's VCS stamp:
+  the module version plus a 12-character short revision for a tagged build
+  (`v1.2.3+abc123def456`), the short revision alone for a local one
+  (`abc123def456`), with `-dirty` when the tree was modified at build time, or
+  `unknown` when the build carried no VCS stamp;
 - the **decontamination window** (when a result on this dataset can be trusted) and the
   **contamination-check status** (`passed`, `failed` or `not_run`).
 
@@ -145,19 +151,22 @@ The rules are fail-closed (OQ-N31: unknown or flagged unless documented, never
 silently compared):
 
 - **A new result without a dataset version is refused.** A v2 corpus must state
-  `dataset.name`, `dataset.version` and `dataset.commit`; `run` (in config validation
-  and again in the executor) refuses before any run starts or any output is written, so
-  an unversioned result cannot be produced. A v1 corpus may omit the block; it then
-  produces an unversioned result that `run` still refuses, because refusal is about the
-  new result, not the old corpus.
+  `dataset.name`, `dataset.version` and `dataset.commit`; the loader records the commit
+  from the checkout when the corpus omits it, so only a non-git export without a
+  declared commit is refused for it. `run` (in config validation and again in the
+  executor, before any output directory or temp work root exists) refuses before any
+  run starts, so an unversioned result cannot be produced. A v1 corpus may omit the
+  block; it then produces an unversioned result that `run` still refuses, because
+  refusal is about the new result, not the old corpus.
 - **An old result stays readable.** `report --out DIR` on an `eval.json` from before
   this block existed succeeds; its numbers are preserved, and the report labels the
   result `unversioned` (freshness `unversioned`) and excludes it from direct
   comparison.
-- **A stale dataset is labelled stale.** `freshness: stale` with a basis is reported as
-  labelled stale (for example a reference implementation that last moved on a dated
-  commit), and its numbers are not compared directly. A dataset that documents no
-  freshness is `unknown`, which is flagged.
+- **A stale dataset is labelled stale by date.** `freshness: stale` with a basis and a
+  `stale_since` date (required, `YYYY-MM-DD`) is reported as labelled stale (for
+  example a reference implementation that last moved on a dated commit) with that date,
+  and its numbers are not compared directly. A dataset that documents no freshness is
+  `unknown`, which is flagged.
 - **An outside-window result is flagged.** A result that started before
   `window_start`, or after a documented `window_end`, has `outside_window: true` and a
   warning; it is excluded from direct comparison rather than silently compared. A
@@ -169,6 +178,13 @@ the dataset, version, commit, freshness, window, check and verdict in its header
 A result is comparable only when it is versioned, its freshness is `current`, its check
 passed, and it is inside the window. The byte-level integrity pin remains
 `corpus_sha256`; a declared dataset commit is provenance, not the guard.
+
+The change is additive under the unchanged version strings. From this revision an
+`xmustard.eval.report/v2` carries an always-present `dataset_provenance` key and an
+`xmustard.eval.manifest/v1` carries `dataset` and `benchmark_code_version`; a reader
+that ignores unknown keys is unaffected. No code in this repository reads those two
+files (the `report.json` readers under `scripts/bench` read a different file), so no
+dual-read is needed; a strict reader of an older shape would reject the added keys.
 
 ### Memory fixtures (PAR-EVAL-02)
 
