@@ -77,7 +77,7 @@ func startAgentQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.Caller = callerOf(r).ID
-	result, err := workspaceops.StartAgentQuery(dataDir(), r.PathValue("workspace_id"), request)
+	result, err := workspaceops.StartAgentQuery(dataDirOf(r), r.PathValue("workspace_id"), request)
 	reply(w, result, err, respondError)
 }
 
