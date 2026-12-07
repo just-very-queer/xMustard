@@ -73,6 +73,14 @@ func coreChildEnv(sub string) []string {
 // +15.3); see docs/benchmarks/2026-09-26-ws14-resident-index.md.
 const serveMmapThreshold = "131072"
 
+// The resident worker's own Git children inherit the setting, as they already inherit the
+// arena cap. They are the core's tools, not operator or repository programs: run-* and
+// lsp-* stay one-shot and never get it, and the core builds a verification or managed
+// command's environment itself (rust-core/src/childenv.rs).
+//
+// The RSS tests that start serve (rust-core/tests/index_query.rs, search_hybrid.rs) and
+// scripts/bench/ws35_impact_rss.py set the same value as a literal; change them together.
+//
 // withServeMmapThreshold adds MALLOC_MMAP_THRESHOLD_ on Linux unless the operator set
 // it. env is coreChildEnv's environment so far; nil means inherit, which is the case when
 // the operator chose MALLOC_ARENA_MAX, so the threshold is then added to the inherited

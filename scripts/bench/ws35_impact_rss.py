@@ -9,8 +9,9 @@ with impact v2 on the resident path):
    peak RSS (wait4).
 2. Reads the generation's graph segment: bytes per symbol, and each section's bytes
    (the footer names them).
-3. Starts `BIN serve --max-inflight=4 --trim-idle-ms=0` (MALLOC_ARENA_MAX=1, as the Go
-   supervisor starts the resident worker) and sends rounds of impact v2 (depth 3),
+3. Starts `BIN serve --max-inflight=4 --trim-idle-ms=0` (MALLOC_ARENA_MAX=1 and
+   MALLOC_MMAP_THRESHOLD_=131072, as the Go supervisor starts the resident worker; figures
+   recorded before 2026-12-08 ran with glibc's adjusting threshold) and sends rounds of impact v2 (depth 3),
    trace and search for names taken from the index. ps-RSS is sampled every 50 ms.
    `base` is the service after `initialize`; `steady` after the first rounds.
 4. Edits one source file, runs `index update` (one-shot) while the rounds continue, and
@@ -96,7 +97,7 @@ def probe_names(conn, n):
 
 class Serve:
     def __init__(self, binp):
-        env = dict(os.environ, MALLOC_ARENA_MAX="1")
+        env = dict(os.environ, MALLOC_ARENA_MAX="1", MALLOC_MMAP_THRESHOLD_="131072")
         self.p = subprocess.Popen([binp, "serve", "--max-inflight=4", "--trim-idle-ms=0"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.next = 0

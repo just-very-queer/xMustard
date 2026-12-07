@@ -145,7 +145,10 @@ fixed (`rustcore.serveMmapThreshold`); an operator's own value wins. The test st
 | overlapping, debug, fixed threshold | 3 | +15.9 to +16.3 | +19.7 to +20.3 | +16.1 to +17.7 | +9.6 to +11.0 |
 
 No line was changed. Allocations of 128 KiB or more now take an mmap and a munmap each,
-where the adjusted threshold had moved them onto the heap.
+where the adjusted threshold had moved them onto the heap. The BM25 cache line in
+`rust-core/tests/search_hybrid.rs` (`resident_bm25_cache_stays_within_its_line`, run
+with `XMUSTARD_PARITY_FIXTURES`) also starts `serve` with the fixed threshold now; it has
+not been re-measured under it.
 
 Three findings changed the code while it was measured:
 
