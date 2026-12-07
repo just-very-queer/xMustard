@@ -178,8 +178,10 @@ type EditLocationOptions struct {
 
 // BuildIssueContextPacketWith is BuildIssueContextPacket with the opt-in
 // edit-location prediction (WS-N18). A disabled option builds exactly the default
-// packet: the prediction costs one extra core read, so it is never on by accident.
-func BuildIssueContextPacketWith(dataDir string, workspaceID string, issueID string, edit EditLocationOptions) (*IssueContextPacket, error) {
+// packet: the prediction costs one extra core read, so it is never on by accident. The
+// ctx bounds that core call (a client disconnect cancels it) and carries the request's
+// budget scope; a disabled option never calls the core at all.
+func BuildIssueContextPacketWith(ctx context.Context, dataDir string, workspaceID string, issueID string, edit EditLocationOptions) (*IssueContextPacket, error) {
 	packet, err := BuildIssueContextPacket(dataDir, workspaceID, issueID)
 	if err != nil {
 		return nil, err
@@ -189,7 +191,7 @@ func BuildIssueContextPacketWith(dataDir string, workspaceID string, issueID str
 	}
 	// The prediction is additive evidence: a core that cannot answer it (no index, a
 	// degraded store) is reported in its own causes, never as an error of the packet.
-	result, err := PredictEditLocations(context.Background(), dataDir, workspaceID, EditLocationRequest{
+	result, err := PredictEditLocations(ctx, dataDir, workspaceID, EditLocationRequest{
 		IssueText: editLocationPrompt(packet.Issue),
 		Limit:     edit.Limit,
 	})

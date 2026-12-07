@@ -113,11 +113,20 @@ func PredictEditLocations(ctx context.Context, dataDir, workspaceID string, req 
 	if terms == nil {
 		terms = []string{}
 	}
+	// OQ-N18's default is `lower_bound` unless completeness is proven. Anything but the
+	// literal `exact` or `lower_bound` — a member an older core omitted, a value a future
+	// core may add — is a lower bound, and names itself as a cause rather than rendering
+	// as `Edit locations ():`.
+	completeness := wire.Completeness
+	if completeness != "exact" && completeness != "lower_bound" {
+		completeness = "lower_bound"
+		causes = append(causes, "the core reported no recognised completeness marker ("+strconv.Quote(wire.Completeness)+"), so the answer is a lower bound")
+	}
 	return &EditLocationResult{
 		Candidates:          candidates,
 		Total:               wire.Total,
 		CandidatesTruncated: wire.CandidatesTruncated,
-		Completeness:        wire.Completeness,
+		Completeness:        completeness,
 		Causes:              causes,
 		QueryTerms:          terms,
 		Freshness:           wire.Freshness,

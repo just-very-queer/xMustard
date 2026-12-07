@@ -8,14 +8,22 @@
 //! written cannot be found here and the answer says so instead of pretending.
 //!
 //! Completeness is `exact` only when nothing in the answer could be hiding a candidate:
-//! the code index answered this read, it is at HEAD, its coverage is complete (no loss
-//! reasons and no envelope cut), no term the index can search was dropped, at least one
-//! region matched, the **best-ranked** region has an indexed declaration, the BM25 pool
-//! was not filled to its bound, and neither the page nor the candidate cap cut the list.
+//! the code index answered this read, it is at HEAD, no listed candidate path changed on
+//! disk since it was indexed, its coverage is complete (no loss reasons and no envelope
+//! cut), no term the index can search was dropped, at least one region matched, the
+//! **best-ranked** region has an indexed declaration, the BM25 pool was not filled to its
+//! bound, and neither the page nor the candidate cap cut the list.
 //! Every other state is `lower_bound` with a machine-readable `causes` list. That is
 //! OQ-N18's default: opt-in, and `lower_bound` unless completeness is proven; a partial
 //! list is a lower bound on the set of edit locations even when every region it lists is
 //! complete.
+//!
+//! A clean commit relation is not enough for `exact`: an indexed commit equal to HEAD with
+//! a working tree holding uncommitted edits is the normal state while an agent works, and
+//! a candidate path edited since the index was written may have moved, while newer code in
+//! it was never searched. The stage discovers candidates from `index.db` only and stats the
+//! paths it lists (the same freshness pass every navigation answer runs) to disclose that
+//! state as a `lower_bound` cause instead of pretending.
 //!
 //! Only the best-ranked candidate's declaration decides `exact`: a gap chunk at rank 2
 //! is a region the answer lists beside a located symbol, not a missing symbol for the
@@ -87,6 +95,11 @@ pub struct Inputs {
     pub index_answered: bool,
     /// The index's commit relation is current (it holds the tree at HEAD).
     pub index_at_head: bool,
+    /// A listed candidate path changed on disk since the index recorded it (size or
+    /// mtime differs): its span may have moved and newer code in it was never searched.
+    /// HEAD equal to the indexed commit does not rule this out — a working tree with
+    /// uncommitted edits is the normal state while an agent works.
+    pub dirty_result_paths: bool,
     /// The index's coverage reports no loss reason and no envelope cut.
     pub coverage_complete: bool,
     /// Query terms past [`fts::MAX_TERMS`] that were not searched.
@@ -115,6 +128,7 @@ impl Inputs {
         Inputs {
             index_answered: false,
             index_at_head: false,
+            dirty_result_paths: false,
             coverage_complete: false,
             terms_dropped: 0,
             top_without_symbol: false,
@@ -143,6 +157,13 @@ pub fn classify(inputs: &Inputs) -> (&'static str, Vec<String>) {
     if inputs.index_answered && !inputs.coverage_complete {
         causes.push(
             "the index reports coverage losses, so a region it could not read is not searched"
+                .to_string(),
+        );
+    }
+    if inputs.dirty_result_paths {
+        causes.push(
+            "a candidate path changed on disk since it was indexed, so its span may have \
+             moved and newer code there is not searched"
                 .to_string(),
         );
     }
@@ -400,6 +421,10 @@ pub fn answer(
         .with_text(|conn| rank(conn, issue_text))
         .map_err(|e| format!("edit-location: {e}"))?;
     let coverage = opened.coverage();
+    // The freshness pass stats every listed path; compute it once here, both to decide
+    // `dirty_result_paths` and to hand it to the envelope, never twice.
+    let shown = &ranked.candidates[..ranked.candidates.len().min(limit)];
+    let freshness = src.freshness(shown.iter().map(|c| c.path.as_str()));
     let (completeness, causes) = if terms.is_empty() {
         (
             "lower_bound",
@@ -409,6 +434,7 @@ pub fn answer(
         classify(&Inputs {
             index_answered: true,
             index_at_head: opened.relation.status == super::envelope::Status::Current,
+            dirty_result_paths: !freshness.dirty_paths_touching_result.is_empty(),
             coverage_complete: coverage.complete && !coverage.truncated,
             terms_dropped: fts::terms_dropped(issue_text),
             top_without_symbol: ranked.top_without_symbol,
@@ -417,14 +443,12 @@ pub fn answer(
             truncated: ranked.total > limit,
         })
     };
-    let shown = &ranked.candidates[..ranked.candidates.len().min(limit)];
-    let paths: Vec<&str> = shown.iter().map(|c| c.path.as_str()).collect();
     out["candidates"] = serde_json::to_value(shown).map_err(|e| e.to_string())?;
     out["total"] = ranked.total.into();
     out["candidates_truncated"] = (ranked.total > limit).into();
     out["completeness"] = completeness.into();
     out["causes"] = serde_json::json!(causes);
-    namepath::envelope(&mut out, src, workspace_id, paths);
+    namepath::envelope_with(&mut out, src, workspace_id, freshness);
     Ok(out)
 }
 
@@ -560,14 +584,75 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_since_the_index_is_a_dirty_result_path_and_a_lower_bound() {
+        // HEAD still equals the indexed commit, but the working tree carries an edit: the
+        // listed span may have moved and the new code was never indexed. `exact` must not
+        // be claimed; the cause must name the path condition, and the envelope must list
+        // the dirty path too.
+        let dir = indexed(&[("store/retry.go", RETRY)]);
+        let clean = run(&dir, "RetryWithBackoff", 10);
+        assert_eq!(clean["completeness"], "exact", "{clean}");
+        fs::write(
+            dir.path().join("store/retry.go"),
+            format!("{RETRY}\n// an uncommitted tail edit\n"),
+        )
+        .unwrap();
+        let out = run(&dir, "RetryWithBackoff", 10);
+        assert_eq!(out["completeness"], "lower_bound", "{out}");
+        let causes: Vec<&str> = out["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        assert!(
+            causes
+                .iter()
+                .any(|c| c.contains("changed on disk since it was indexed")),
+            "a cause must name the dirty path: {out}"
+        );
+        assert_eq!(
+            out["freshness"]["dirty_paths_touching_result"],
+            serde_json::json!(["store/retry.go"]),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn candidates_are_never_discovered_from_the_working_tree() {
         let dir = indexed(&[("store/retry.go", RETRY)]);
-        let before = prediction(&run(&dir, "RetryWithBackoff backoff", 10));
-        // Delete the source file: the index still holds the facts, so the prediction is
-        // unchanged. A stage that scanned the tree would lose its candidate here.
+        let before = run(&dir, "RetryWithBackoff backoff", 10);
+        let before_candidates = serde_json::json!({
+            "candidates": before["candidates"],
+            "total": before["total"],
+            "query_terms": before["query_terms"],
+        })
+        .to_string();
+        // Delete the source file: the index still holds the facts, so the candidates are
+        // unchanged. A stage that scanned the tree would lose its candidate here. The
+        // deletion is a dirty result path, so the marker and causes do change, and that
+        // disclosure is asserted rather than ignored.
         fs::remove_file(dir.path().join("store/retry.go")).unwrap();
-        let after = prediction(&run(&dir, "RetryWithBackoff backoff", 10));
-        assert_eq!(before, after, "the stage may not read the working tree");
+        let after = run(&dir, "RetryWithBackoff backoff", 10);
+        let after_candidates = serde_json::json!({
+            "candidates": after["candidates"],
+            "total": after["total"],
+            "query_terms": after["query_terms"],
+        })
+        .to_string();
+        assert_eq!(
+            before_candidates, after_candidates,
+            "the stage may not read the working tree to discover candidates"
+        );
+        assert_eq!(after["completeness"], "lower_bound", "{after}");
+        assert!(
+            after["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("changed on disk")),
+            "the stale span must be disclosed: {after}"
+        );
     }
 
     #[test]
@@ -646,6 +731,7 @@ mod tests {
         let complete = Inputs {
             index_answered: true,
             index_at_head: true,
+            dirty_result_paths: false,
             coverage_complete: true,
             terms_dropped: 0,
             top_without_symbol: false,
@@ -660,6 +746,13 @@ mod tests {
                 "behind HEAD",
                 Inputs {
                     index_at_head: false,
+                    ..complete
+                },
+            ),
+            (
+                "dirty result path",
+                Inputs {
+                    dirty_result_paths: true,
                     ..complete
                 },
             ),
@@ -717,6 +810,7 @@ mod tests {
         let (_, causes) = classify(&Inputs {
             index_answered: true,
             index_at_head: false,
+            dirty_result_paths: true,
             coverage_complete: false,
             terms_dropped: 2,
             top_without_symbol: true,
@@ -724,18 +818,23 @@ mod tests {
             pool_cut: true,
             truncated: true,
         });
-        assert_eq!(causes.len(), 7, "{causes:?}");
+        assert_eq!(causes.len(), 8, "{causes:?}");
         let mut seen = BTreeSet::new();
         for cause in &causes {
             assert!(seen.insert(cause), "duplicate cause {cause}");
         }
         assert!(causes[0].contains("not at HEAD"));
+        assert!(causes[1].contains("coverage losses"));
+        assert_eq!(
+            causes[2],
+            "a candidate path changed on disk since it was indexed, so its span may have moved and newer code there is not searched"
+        );
         // the pool-cut cause reads as one sentence: no run of spaces from a lost `\`
         // continuation, and it names the bound and what was lost
         assert_eq!(
-            causes[5],
+            causes[6],
             "the ranked pool is bounded at 60 chunks, so a matching region past it was never ranked"
         );
-        assert!(causes[6].contains("cap of 20"));
+        assert!(causes[7].contains("cap of 20"));
     }
 }

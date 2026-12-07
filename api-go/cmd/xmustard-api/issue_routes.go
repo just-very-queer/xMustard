@@ -75,7 +75,7 @@ func issueContext(w http.ResponseWriter, r *http.Request) {
 		}
 		edit.Limit = limit
 	}
-	result, err := workspaceops.BuildIssueContextPacketWith(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), edit)
+	result, err := workspaceops.BuildIssueContextPacketWith(r.Context(), dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), edit)
 	reply(w, result, err, notFoundResource)
 }
 

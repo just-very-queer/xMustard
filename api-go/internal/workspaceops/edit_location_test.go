@@ -135,6 +135,36 @@ func TestPredictEditLocationsNormalisesNilMembers(t *testing.T) {
 			t.Fatalf("a decoded answer must carry %s: %s", empty, encoded)
 		}
 	}
+
+	// An answer of `{}`: no completeness marker at all. OQ-N18's default is `lower_bound`
+	// unless completeness is proven, so the empty marker must not pass through (it would
+	// render as `Edit locations ():`); it becomes `lower_bound` and names itself.
+	core, _ = editLocationCore(t, `{}`)
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	bare, err := PredictEditLocations(context.Background(), dataDir, workspaceID, EditLocationRequest{IssueText: "export"})
+	if err != nil {
+		t.Fatalf("predict edit locations: %v", err)
+	}
+	if bare.Completeness != "lower_bound" {
+		t.Fatalf("an answer with no marker must be lower_bound, got %q", bare.Completeness)
+	}
+	if len(bare.Causes) != 1 || !strings.Contains(bare.Causes[0], "no recognised completeness marker") {
+		t.Fatalf("the unrecognised marker must name itself as a cause: %#v", bare.Causes)
+	}
+
+	// An unknown non-empty marker is normalised the same way, and still names itself.
+	core, _ = editLocationCore(t, `{"completeness":"partial"}`)
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	unknown, err := PredictEditLocations(context.Background(), dataDir, workspaceID, EditLocationRequest{IssueText: "export"})
+	if err != nil {
+		t.Fatalf("predict edit locations: %v", err)
+	}
+	if unknown.Completeness != "lower_bound" {
+		t.Fatalf("an unknown marker must be lower_bound, got %q", unknown.Completeness)
+	}
+	if len(unknown.Causes) != 1 || !strings.Contains(unknown.Causes[0], `"partial"`) {
+		t.Fatalf("the unknown marker must be quoted in its cause: %#v", unknown.Causes)
+	}
 }
 
 // The prediction is opt-in (OQ-N18): the default packet carries no edit_locations member
@@ -162,7 +192,7 @@ func TestIssueContextPacketEditLocationsAreOptIn(t *testing.T) {
 	core, _ := editLocationCore(t, `{"candidates":[],"total":0,"candidates_truncated":false,`+
 		`"completeness":"lower_bound","causes":["no indexed region matches the issue text"],"query_terms":["export"]}`)
 	t.Setenv("XMUSTARD_CORE_BIN", core)
-	opted, err := BuildIssueContextPacketWith(dataDir, workspaceID, issueID, EditLocationOptions{Enabled: true})
+	opted, err := BuildIssueContextPacketWith(context.Background(), dataDir, workspaceID, issueID, EditLocationOptions{Enabled: true})
 	if err != nil {
 		t.Fatalf("build issue context packet with edit locations: %v", err)
 	}
@@ -192,7 +222,7 @@ func TestIssueContextPacketEditLocationFailureIsLocal(t *testing.T) {
 	}
 	t.Setenv("XMUSTARD_CORE_BIN", failing)
 
-	packet, err := BuildIssueContextPacketWith(dataDir, workspaceID, issueID, EditLocationOptions{Enabled: true})
+	packet, err := BuildIssueContextPacketWith(context.Background(), dataDir, workspaceID, issueID, EditLocationOptions{Enabled: true})
 	if err != nil {
 		t.Fatalf("a failed prediction must not fail the packet: %v", err)
 	}
