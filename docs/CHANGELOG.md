@@ -10,6 +10,14 @@ Merged into `feat/parity-v2` after v0.1.1 and not yet released. Branches still u
 review are listed in [Status](STATUS.md#in-progress).
 
 ### Added
+- Operator-configurable hook matchers (WS-N16). `XMUSTARD_HOOK_MATCHERS` takes a JSON
+  array of `{"client","event","matcher"}` objects, compiled at startup into an
+  immutable set (`api-go/internal/hooks/matcher.go`); the syntax is Codex's own
+  (empty or `*` matches every call, a `|`-joined list of tool names is exact, anything
+  else is a Go RE2 regexp). An invalid pattern refuses startup instead of matching
+  every call; a call the matcher declines answers empty, so the client keeps its native
+  output. Unset means every event acts on every call as before, and the built-in
+  client matchers are unchanged.
 - The Rust workspace lint and dependency policy (WS-N28, OQ-N28). `rust-core/Cargo.toml`
   sets `[workspace.lints.clippy]` `exhaustive_enums` and `exhaustive_structs` to `warn`,
   so a public enum or struct that is exhaustive warns when a variant or field is added,
