@@ -5,9 +5,10 @@
 // session_before_compact supplies a snapshot compaction whose details carry handles.
 //
 // Load-time work is registration only: no sidecar, socket, timer or network call.
-// Configuration (see README.md): XMUSTARD_API_BASE, optional XMUSTARD_TOKEN (sent as
-// a bearer token, never logged), optional XMUSTARD_WORKSPACE_ID (else the workspace
-// is resolved from Pi's working directory), XMUSTARD_PI_DELIVERY=source|hook,
+// Configuration (see README.md): XMUSTARD_API_BASE, optional XMUSTARD_API_TOKEN (the
+// name every other client reads; XMUSTARD_TOKEN stays as a fallback for older setups;
+// sent as a bearer token, never logged), optional XMUSTARD_WORKSPACE_ID (else the
+// workspace is resolved from Pi's working directory), XMUSTARD_PI_DELIVERY=source|hook,
 // lower-only XMUSTARD_PI_TOOL_TIMEOUT_MS / XMUSTARD_PI_PROJECTION_TIMEOUT_MS /
 // XMUSTARD_PI_PROJECTION_TARGET_BYTES, XMUSTARD_PI_BUILTINS, XMUSTARD_PI_MASK*,
 // XMUSTARD_PI_COMPACTION.

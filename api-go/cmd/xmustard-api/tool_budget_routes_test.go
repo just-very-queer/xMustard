@@ -21,7 +21,7 @@ func budgetServer(t *testing.T) (base string) {
 	_, dir, ws := workerWorkspace(t)
 	t.Setenv("XMUSTARD_DATA_DIR", dir)
 	t.Setenv("XMUSTARD_CORE_BIN", core)
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(serverConfig{authMode: "auto", dataDir: dir}, newAPIHandler())))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { waitRegistrationBaselines(t) })
 	return srv.URL + "/api/workspaces/" + ws

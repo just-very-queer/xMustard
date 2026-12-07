@@ -36,7 +36,7 @@ func updateSettings(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.UpdateSettings(dataDir(), request)
+	result, err := workspaceops.UpdateSettings(dataDirOf(r), request)
 	if errors.Is(err, workspaceops.ErrInvalidInput) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -52,7 +52,7 @@ func addProvider(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	result, err := workspaceops.AddOpenAIProvider(dataDir(), req)
+	result, err := workspaceops.AddOpenAIProvider(dataDirOf(r), req)
 	reply(w, result, err, withStatus(http.StatusBadRequest))
 }
 
@@ -61,17 +61,17 @@ func removeProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	err := workspaceops.RemoveOpenAIProvider(dataDir(), name)
+	err := workspaceops.RemoveOpenAIProvider(dataDirOf(r), name)
 	reply(w, map[string]any{"removed": name}, err, notFoundAsIs)
 }
 
 func listProviderModels(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ListProviderModels(dataDir(), r.PathValue("name"))
+	result, err := workspaceops.ListProviderModels(dataDirOf(r), r.PathValue("name"))
 	reply(w, result, err, notFoundAsIs)
 }
 
 func probeProvider(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ProbeOpenAIProvider(dataDir(), r.PathValue("name"))
+	result, err := workspaceops.ProbeOpenAIProvider(dataDirOf(r), r.PathValue("name"))
 	reply(w, result, err, notFoundAsIs)
 }
 
@@ -85,7 +85,7 @@ func chatWithProvider(w http.ResponseWriter, r *http.Request) {
 	if req.Model == "" {
 		req.Model = q.Get("model")
 	}
-	result, err := workspaceops.OpenAIChat(dataDir(), r.PathValue("name"), req)
+	result, err := workspaceops.OpenAIChat(dataDirOf(r), r.PathValue("name"), req)
 	reply(w, result, err, notFoundAsIs)
 }
 
@@ -102,7 +102,7 @@ func routeModel(w http.ResponseWriter, r *http.Request) {
 	if req.TaskHint == "" {
 		req.TaskHint = q.Get("task_hint")
 	}
-	result, err := workspaceops.RouteModel(dataDir(), req)
+	result, err := workspaceops.RouteModel(dataDirOf(r), req)
 	reply(w, result, err, notFoundAsIs)
 }
 
@@ -115,7 +115,7 @@ func routeAndChat(w http.ResponseWriter, r *http.Request) {
 	if body.Prompt == "" {
 		body.Prompt = r.URL.Query().Get("prompt")
 	}
-	result, err := workspaceops.RouteAndChat(dataDir(), body.RouteRequest, body.ImageURLs)
+	result, err := workspaceops.RouteAndChat(dataDirOf(r), body.RouteRequest, body.ImageURLs)
 	reply(w, result, err, notFoundAsIs)
 }
 
@@ -127,6 +127,6 @@ func setModelRoute(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &rule) {
 		return
 	}
-	result, err := workspaceops.SetModelRoute(dataDir(), rule)
+	result, err := workspaceops.SetModelRoute(dataDirOf(r), rule)
 	reply(w, result, err, notFoundAsIs)
 }

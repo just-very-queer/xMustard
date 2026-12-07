@@ -78,7 +78,9 @@ var recallTool = &Tool{
 		"each with its commit, ancestry decided by git and cached) held then, including memories since superseded or expired; " +
 		"`valid_only` keeps only those still valid now. `seed` (a symbol name path or UID) ranks the served memories anchored " +
 		"within 3 hops of it in the code graph, each earning 1/(1+hops) (`score_details.graph_distance`), and reorders the best " +
-		"100 for diversity; `seed` reports the walk. A memory a change reached carries `needs_reverify`, `stale_since` and " +
+		"100 for diversity; `seed` reports the walk (with no query, paths or seed, the first symbol the working tree changed seeds it). " +
+		"An entry whose `references` relation or prose entry id names a retired, replaced or purged memory carries `refs_stale`: " +
+		"the reference, its target's state and up to five served candidates it may have meant. A memory a change reached carries `needs_reverify`, `stale_since` and " +
 		"`stale_anchors`; ground lists them as `at_risk_memories`, and a distinct verifier's approval re-baselines and clears one. " +
 		"`kind` is one of remember's kinds; `tier` keeps core or deferred memory. `topic` matches the topic and every topic under it (a/b " +
 		"matches a/b/c). `path_prefix` keeps entries with a path under it. `since` and `until` bound updated_at " +

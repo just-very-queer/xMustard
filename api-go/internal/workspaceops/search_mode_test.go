@@ -128,7 +128,7 @@ func TestSearchBudgetCursorCarriesLangAndMode(t *testing.T) {
 	q := url.Values{
 		"q": {"retry"}, "lang": {"go"}, "mode": {SearchModeText}, "path_glob": {"**/*.go"},
 	}
-	sign := SearchCursor("ws", q)
+	sign := SearchCursor("ws", q, "")
 	cursor := sign(10)
 
 	off, err := decodeSearchCursor(cursor, SearchRequest{

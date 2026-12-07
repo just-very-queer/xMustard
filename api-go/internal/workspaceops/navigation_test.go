@@ -95,10 +95,10 @@ func TestSymbolSearchFlagsAndCursor(t *testing.T) {
 	}
 	// the budget layer signs the same cursors
 	q := url.Values{"mode": {"symbol"}, "q": {"Store/Capture"}, "path_glob": {"svc/**"}, "kinds": {"-Variable"}}
-	if SearchCursor(ws, q)(2) != cursor {
+	if SearchCursor(ws, q, "")(2) != cursor {
 		t.Fatal("SearchCursor must sign the symbol ranking")
 	}
-	if SearchCursor(ws, url.Values{"q": {"Store/Capture"}})(2) != hybrid || SearchCursor(ws, q)(0) != "" {
+	if SearchCursor(ws, url.Values{"q": {"Store/Capture"}}, "")(2) != hybrid || SearchCursor(ws, q, "")(0) != "" {
 		t.Fatal("SearchCursor must sign the hybrid ranking, and no cursor at the start")
 	}
 }
@@ -149,7 +149,7 @@ func TestExplainCursorsAreBoundToTheirList(t *testing.T) {
 		"other depth":     func() (int, error) { return DecodeExplainCursor("ws", url.Values{"path": {"svc"}, "depth": {"2"}}, c) },
 		"other workspace": func() (int, error) { return DecodeExplainCursor("ws2", q, c) },
 		"search cursor": func() (int, error) {
-			return DecodeExplainCursor("ws", q, SearchCursor("ws", url.Values{"q": {"svc"}})(3))
+			return DecodeExplainCursor("ws", q, SearchCursor("ws", url.Values{"q": {"svc"}}, "")(3))
 		},
 		"zero":    func() (int, error) { return DecodeExplainCursor("ws", q, ExplainCursor("ws", q)(0)) },
 		"garbage": func() (int, error) { return DecodeExplainCursor("ws", q, "nope") },

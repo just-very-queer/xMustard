@@ -2140,3 +2140,92 @@ func TestParseCodeAnchorValue(t *testing.T) {
 		}
 	}
 }
+
+// RelationsFor reads the edges touching any of many entries in one batched call, and
+// reports an edge whose endpoints are both in the set once.
+func TestRelationsForBatchesEdges(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	for _, id := range []string{"a", "b", "c", "d"} {
+		propose(t, s, id, "title "+id, "content of "+id, "docs/"+id+".md")
+	}
+	mustUpdate(t, s, func(tx Tx) error {
+		if err := tx.AddRelation(ctx, "a", "b", RelationReferences, carol); err != nil {
+			return err
+		}
+		if err := tx.AddRelation(ctx, "b", "c", RelationRefines, carol); err != nil {
+			return err
+		}
+		return tx.AddRelation(ctx, "a", "d", RelationContradicts, carol)
+	})
+	// an edge touches the set when either end is in it, and the a->b edge is listed once
+	// though both ends match
+	rels, err := s.RelationsFor(ctx, []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rels) != 3 {
+		t.Fatalf("RelationsFor = %+v, want a->b, b->c and a->d", rels)
+	}
+	ab := 0
+	for _, rel := range rels {
+		if rel.FromID == "a" && rel.ToID == "b" {
+			ab++
+		}
+	}
+	if ab != 1 {
+		t.Fatalf("the a->b edge listed %d times, want once", ab)
+	}
+	// an empty set reads nothing
+	if got, err := s.RelationsFor(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("RelationsFor(nil) = %+v, %v", got, err)
+	}
+}
+
+// RetiredEntriesOf reads only the retired entries among the given ids, with just the
+// columns the reference pass needs (id, lifecycle, superseded_by, merged_into): a served
+// or missing id is absent, and a superseded target names its replacement.
+func TestRetiredEntriesOfReadsOnlyReferencedRetiredIDs(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	served := propose(t, s, "live", "live", "a served memory")
+	other := propose(t, s, "live2", "live2", "another served memory")
+	retired := propose(t, s, "r1", "r1", "a retired memory")
+	// peer verification needs two distinct peer approvals on the served revision
+	for _, id := range []string{"live", "live2"} {
+		vote(t, s, id, bob, VerdictApprove)
+		vote(t, s, id, carol, VerdictApprove)
+		promotePeer(t, s, id)
+	}
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.Transition(ctx, retired.ID, TransitionInput{To: LifecycleArchived, Reason: "old"}, bob)
+		return err
+	})
+	got, err := s.RetiredEntriesOf(ctx, []string{served.ID, other.ID, retired.ID, "no-such-id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("RetiredEntriesOf = %+v, want only the archived entry", got)
+	}
+	if e, ok := got[retired.ID]; !ok || e.Lifecycle != LifecycleArchived {
+		t.Fatalf("the archived entry was not reported: %+v", got)
+	}
+	// a superseded target carries the entry that replaced it; the replacement must be
+	// served, so promote it first
+	replacement := propose(t, s, "r2", "r2", "the replacement")
+	vote(t, s, replacement.ID, bob, VerdictApprove)
+	vote(t, s, replacement.ID, carol, VerdictApprove)
+	promotePeer(t, s, replacement.ID)
+	mustUpdate(t, s, func(tx Tx) error {
+		return tx.Supersede(ctx, SupersedeInput{NewID: replacement.ID, OldIDs: []string{"live2"}, Reason: "moved"}, bob)
+	})
+	sup, err := s.RetiredEntriesOf(ctx, []string{"live2"})
+	if err != nil || sup["live2"].SupersededBy != replacement.ID || sup["live2"].Lifecycle != LifecycleSuperseded {
+		t.Fatalf("superseded target = %+v, %v", sup, err)
+	}
+	// ids are chunked past the IN-argument bound; an empty list reads nothing
+	if got, err := s.RetiredEntriesOf(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("RetiredEntriesOf(nil) = %+v, %v", got, err)
+	}
+}

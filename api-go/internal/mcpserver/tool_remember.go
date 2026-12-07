@@ -43,6 +43,7 @@ var rememberTool = &Tool{
 		{Name: "description", Type: typeString, Desc: "one-line description (deferred index)"},
 		{Name: "supersedes", Type: typeString, List: true, MaxLen: 1024, Desc: "entries this replaces"},
 		{Name: "expires", Type: typeString, Desc: "last UTC date served (YYYY-MM-DD)"},
+		{Name: "valid_from", Type: typeString, MaxLen: 64, Desc: "when the fact became true (date or RFC 3339 time)"},
 		// Provenance (WS-19B): checked before the write.
 		{Name: "evidence", Type: typeString, List: true, MaxLen: 1024, Desc: "evidence handles it rests on"},
 		{Name: "run_id", Type: typeString, Desc: "run it came from"},
@@ -100,7 +101,10 @@ var rememberTool = &Tool{
 		"workspace at most XMUSTARD_MEMORY_ACTIVE_ENVELOPE (100000) active memories. " +
 		"`tier`: core memory is pushed into every session (initialize instructions, SessionStart) once a human approver " +
 		"approved its served revision; deferred memory (the default) appears there only as a title in the deferred index. " +
-		"Choosing a tier, at proposal or with op=tier (entry_id, tier, reason), needs a human approver, and core must fit the " +
+		"`valid_from` (a UTC date or an RFC 3339 time) backdates when the fact became true: the " +
+		"memory's validity interval starts there instead of at its promotion, so recall `as_of` finds it at any point " +
+		"inside it. It is validated and refused by name when malformed, not defaulted. Choosing a tier, at proposal " +
+		"or with op=tier (entry_id, tier, reason), needs a human approver, and core must fit the " +
 		"workspace's core budget. The workspace's write policy checks every write server-side: a refusal lists its " +
 		"violations as {field, rule, limit, actual}.",
 	// Proposing is additive (never destroys state) and not idempotent: each call is a
@@ -114,7 +118,7 @@ var rememberTool = &Tool{
 		// content goes in the JSON BODY, not the URL, so durable memory text is not
 		// exposed in access logs / error strings (XM-NEW-018).
 		payload := map[string]any{}
-		for _, k := range []string{"content", "title", "op", "entry_id", "reason", "old_string", "new_string", "description", "expires", "run_id", "kind", "topic", "tier", "session_id", "job_id", "decision"} {
+		for _, k := range []string{"content", "title", "op", "entry_id", "reason", "old_string", "new_string", "description", "expires", "valid_from", "run_id", "kind", "topic", "tier", "session_id", "job_id", "decision"} {
 			if a[k] != "" {
 				payload[k] = a[k]
 			}

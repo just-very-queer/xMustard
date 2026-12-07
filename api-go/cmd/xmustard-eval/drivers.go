@@ -26,10 +26,12 @@ import (
 //	codex   codex exec --json; final events {"type":"turn.completed"|"turn.failed"}
 //	pi      pi --mode rpc; the harness sends a prompt, waits for agent_settled, then
 //	        asks get_session_stats, whose response is the final accounting event
+//	opencode opencode run --standalone --auto --format json; the prompt on stdin, and
+//	        each step_finish's tokens and cost sum to the accounting
 //
 // Token and cost numbers come only from those final events (plus a price table for
 // codex, which reports no cost). Nothing is estimated from text length.
-var driverNames = []string{"claude", "codex", "pi"}
+var driverNames = []string{"claude", "codex", "pi", "opencode"}
 
 // xmustardTools are the nine agent tools plus the Pi adapter's expansion tool.
 var xmustardTools = []string{"ground", "recall", "remember", "verify", "search", "explain", "impact", "diagnostics", "why_failed", "xmustard_expand"}
@@ -130,6 +132,8 @@ func driverByName(name string) (Driver, error) {
 		return codexDriver{}, nil
 	case "pi":
 		return piDriver{}, nil
+	case "opencode":
+		return opencodeDriver{}, nil
 	}
 	return nil, fmt.Errorf("unknown driver %q (want one of %v)", name, driverNames)
 }
@@ -139,6 +143,16 @@ func binOr(c ClientConfig, def string) string {
 		return c.Bin
 	}
 	return def
+}
+
+// defaultBin is the client binary a driver runs when clients.<driver>.bin is unset.
+// Build and the manifest's version probe (runner.go clientVersion) both read it, so the
+// recorded version names the binary that actually ran.
+func defaultBin(driver string) string {
+	if driver == "opencode" {
+		return "opencode2" // the 2.x CLI; `opencode` is the 1.x binary
+	}
+	return driver
 }
 
 // ---- claude ----
@@ -493,6 +507,150 @@ func (piDriver) Parse(r io.Reader, _ string) Transcript {
 		}
 	} else {
 		t.Usage.Reasoning = msgUsage.Reasoning
+	}
+	return t
+}
+
+// ---- opencode ----
+
+// opencodeDriver runs OpenCode 2.x's one-shot headless run:
+//
+//	opencode run --standalone --auto --format json	the prompt on stdin
+//
+// `--standalone` gives the run a private server, so it cannot touch the operator's
+// background service; `--archived` keeps the session out of the inbox. OpenCode has no
+// `--ephemeral`/`--no-session` flag, so the driver points HOME and every XDG directory
+// at the private ConfigDir: a run never reads the operator's config or writes a session
+// into their store, and the harness removes the tree with the workRoot. The JSON stream
+// (checked against 2.4.5) emits step_start, text, reasoning, tool_use, step_finish and
+// error events; each step_finish carries the step's `tokens` and `cost`, which summed
+// are the session's accounting, and each tool_use carries the call's model text (a
+// failed call's text is its state.error, recorded with IsError). The stream names no
+// MCP server inventory, so Parse leaves Transcript.MCPServers empty: the report's
+// baseline-contamination guard ("baseline run had an operator MCP server") does not
+// cover this driver, and a baseline opencode run's hygiene rests on the harness's
+// isolation (a private OPENCODE_CONFIG holding only the arm's servers).
+type opencodeDriver struct{}
+
+func (opencodeDriver) Interactive() bool { return false }
+
+func (opencodeDriver) Build(req DriverRequest, prompt string) (Invocation, error) {
+	args := []string{"run", "--standalone", "--auto", "--format", "json", "--archived"}
+	if req.Model != "" {
+		args = append(args, "--model", req.Model)
+	}
+	if len(req.HookArgs) > 0 {
+		return Invocation{}, errors.New("opencode: hook arguments are not wired yet (the WS-40b plugin is configured through opencode.json, which this driver writes from clients.opencode.args)")
+	}
+	// OpenCode reads its config from -c/--config, or $OPENCODE_CONFIG when one is given.
+	// The driver writes one file into the private ConfigDir, so a project's own
+	// opencode.json cannot leak in and server credentials stay off the command line.
+	var env []string
+	if req.ConfigDir != "" {
+		// a hermetic client: no operator config, no session store, no autoupdate
+		home := filepath.Join(req.ConfigDir, "home")
+		for _, d := range []struct{ name, sub string }{
+			{"HOME", home}, {"XDG_CONFIG_HOME", filepath.Join(home, ".config")}, {"XDG_DATA_HOME", filepath.Join(home, ".local", "share")},
+			{"XDG_STATE_HOME", filepath.Join(home, ".local", "state")}, {"XDG_CACHE_HOME", filepath.Join(home, ".cache")},
+		} {
+			if err := os.MkdirAll(d.sub, 0o700); err != nil {
+				return Invocation{}, err
+			}
+			env = append(env, d.name+"="+d.sub)
+		}
+		env = append(env, "OPENCODE_DISABLE_AUTOUPDATE=1")
+		cfg := map[string]any{}
+		if req.Arm.IsolateMCP {
+			// isolated arms: only the servers this arm supplies, under the 2.x `mcp.servers`
+			// form (the native placement). OpenCode merges a project config over this one, so
+			// the arm's servers win by being the only ones here.
+			servers := map[string]any{}
+			for _, s := range req.Servers {
+				entry := map[string]any{"type": "local", "command": append([]string{s.Command}, s.Args...)}
+				if len(s.Env) > 0 {
+					entry["environment"] = s.Env
+				}
+				servers[s.Name] = entry
+			}
+			cfg["mcp"] = map[string]any{"servers": servers}
+		}
+		if req.Model != "" {
+			cfg["model"] = req.Model
+		}
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			return Invocation{}, err
+		}
+		path := filepath.Join(req.ConfigDir, "opencode.json")
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			return Invocation{}, err
+		}
+		env = append(env, "OPENCODE_CONFIG="+path)
+	}
+	args = append(args, req.Client.Args...)
+	return Invocation{Bin: binOr(req.Client, defaultBin("opencode")), Args: args, Env: env, Stdin: prompt}, nil
+}
+
+func (opencodeDriver) Parse(r io.Reader, xmServer string) Transcript {
+	t := Transcript{ToolCalls: map[string]int{}, CostSource: CostUnpriced, UsageSource: "step_finish"}
+	var costSeen bool
+	var cost float64
+	eachJSONLine(r, &t, func(ev map[string]any) {
+		part := obj(ev["part"])
+		switch str(ev["type"]) {
+		case "step_start":
+			t.NumTurns++
+		case "tool_use":
+			name := str(part["tool"])
+			t.ToolCalls[name]++
+			state := obj(part["state"])
+			isErr := str(state["status"]) == "error"
+			var text string
+			if isErr {
+				// a failed call's model text is state.error (a string or content blocks); it is
+				// recorded with IsError so memoryMetrics counts a failed remember/verify as
+				// failed, not absent, as the other drivers do
+				text = contentText(state["error"])
+			} else if str(state["status"]) == "completed" {
+				// OpenCode registers another server's MCP tool as "<server>_<tool>" and carries
+				// its `metadata.content` text blocks; a built-in's output is `state.output`.
+				text = contentText(obj(state["metadata"])["content"])
+			}
+			if !isErr && text == "" {
+				return
+			}
+			res := ToolResult{Tool: name, Text: text, Bytes: len(text), IsError: isErr}
+			if xmServer != "" && strings.HasPrefix(name, xmServer+"_") {
+				res.Tool = strings.TrimPrefix(name, xmServer+"_")
+				t.XmResults = append(t.XmResults, res)
+			} else if strings.Contains(name, "_") {
+				t.PeerResults = append(t.PeerResults, res)
+			}
+		case "step_finish":
+			tok := obj(part["tokens"])
+			cache := obj(tok["cache"])
+			t.Usage.Input += int64(num(tok["input"]))
+			t.Usage.Output += int64(num(tok["output"]))
+			t.Usage.Reasoning += int64(num(tok["reasoning"]))
+			t.Usage.CacheRead += int64(num(cache["read"]))
+			t.Usage.CacheWrite += int64(num(cache["write"]))
+			if c, ok := part["cost"].(float64); ok {
+				cost += c
+				costSeen = true
+			}
+			// every step that finished is a completed final event: the run may end with
+			// step_finish and no separate result event
+			t.FinalEvent, t.FinalKind = true, "step_finish"
+		case "error":
+			t.IsError = true
+			t.ErrorText = firstNonEmpty(str(obj(ev["error"])["message"]), t.ErrorText)
+		}
+	})
+	t.Usage.Total = t.Usage.Input + t.Usage.CacheRead + t.Usage.CacheWrite + t.Usage.Output
+	t.UsageReported = t.FinalEvent && !t.IsError
+	if costSeen {
+		c := math.Round(cost*1e9) / 1e9
+		t.CostUSD, t.CostSource = &c, CostClientFinal
 	}
 	return t
 }

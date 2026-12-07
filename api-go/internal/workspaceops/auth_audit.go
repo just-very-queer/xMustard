@@ -50,9 +50,13 @@ func clipField(s string) string {
 	return s
 }
 
+// ActionDelegationRefused is the audit action recorded when a delegated token is
+// refused because the delegation it carries is broken or wider than its grant (WS-N13).
+const ActionDelegationRefused = "delegation_refused"
+
 type AuthAuditEvent struct {
 	EventID    string `json:"event_id"`
-	Action     string `json:"action"` // mint | revoke | rotate | denied | register
+	Action     string `json:"action"` // mint | revoke | rotate | denied | register | delegation_refused
 	Actor      string `json:"actor"`  // principal id performing the action (or "anonymous")
 	TokenID    string `json:"token_id,omitempty"`
 	Role       string `json:"role,omitempty"`

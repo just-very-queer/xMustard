@@ -62,7 +62,7 @@ func registerGroundRoutes(mux routeRegistrar) {
 				"argument": "query"})
 			return
 		}
-		result, err := workspaceops.BuildSessionGroundingWith(r.Context(), dataDir(), r.PathValue("workspace_id"),
+		result, err := workspaceops.BuildSessionGroundingWith(r.Context(), dataDirOf(r), r.PathValue("workspace_id"),
 			workspaceops.GroundOptions{Caller: callerOf(r).ID, SessionID: session, Since: since, Query: query})
 		if err != nil {
 			respondError(w, err)

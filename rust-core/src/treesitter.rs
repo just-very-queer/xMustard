@@ -60,6 +60,9 @@ pub fn extract_symbols_limited(
     let Some(tree) = parser.parse(source, None) else {
         return Some((Vec::new(), false));
     };
+    // Retained-heap hooks (WS-N17), as in the index's extraction sites: the probe owns
+    // the tree.
+    let tree = crate::index::retained::TrackedTree::new(tree);
     let Some(query) = lang::tag_query(lang) else {
         return Some((Vec::new(), false));
     };

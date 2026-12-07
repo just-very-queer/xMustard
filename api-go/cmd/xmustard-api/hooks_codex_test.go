@@ -196,7 +196,7 @@ func TestCodexHookScopeAndRoles(t *testing.T) {
 	if code, out := f.postTo(t, f.agent, "codex", "SessionStart", body); code != 200 || len(out) != 0 {
 		t.Fatalf("a PostToolUse body at SessionStart got %d %s", code, out)
 	}
-	for _, event := range []string{"Stop", "PreCompact", "PostToolUseFailure", "CwdChanged"} {
+	for _, event := range []string{"PostToolUseFailure", "CwdChanged", "FileChanged", "WorktreeRemove", "PostToolBatch"} {
 		if code, _ := f.postTo(t, f.agent, "codex", event, `{}`); code == http.StatusOK {
 			t.Errorf("unrouted Codex event %s was answered", event)
 		}
@@ -278,7 +278,14 @@ func TestCodexHooksEndToEnd(t *testing.T) {
 		t.Skip("node is not on PATH")
 	}
 	f := newHookFixture(t)
-	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "") // the fixture's 3 s; unset is the default
+	// the fixture loads a 3 s budget; unset is the production default, and the
+	// daemon reads its configuration once, so the server must be rebuilt below for
+	// the timing block (and its client) to run at the default 180 ms, not 3 s
+	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "")
+	f.resetServer(t)
+	if f.budget != hookBudgetDefault {
+		t.Fatalf("the rebuilt server answers under %v, not the production default %v", f.budget, hookBudgetDefault)
+	}
 	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "xmustard-hook")
 	build := exec.Command("go", "build", "-o", bin, ".")

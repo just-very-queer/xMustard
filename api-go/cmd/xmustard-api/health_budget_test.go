@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +61,7 @@ func TestHealthReportsAuthStateWithoutDisclosingToken(t *testing.T) {
 		t.Fatalf("unexpected auth state: %v", body["auth"])
 	}
 	t.Setenv("XMUSTARD_AUTH", "off")
-	if got := healthAuthState(); got["required"] != false || got["credentials_configured"] != true {
+	if got := healthAuthState(loadConfig()); got["required"] != false || got["credentials_configured"] != true {
 		t.Fatalf("off mode auth state should report configured credentials but not require auth: %v", got)
 	}
 }
@@ -114,7 +115,7 @@ func TestHealthReportsShimEnumerationError(t *testing.T) {
 	previous := listHealthShims
 	listHealthShims = func() ([]shims.Process, error) { return nil, errors.New("injected enumeration failure") }
 	t.Cleanup(func() { listHealthShims = previous })
-	got := healthBudgetBlock().Shims
+	got := healthBudgetBlock(loadConfig()).Shims
 	if got.Available || got.Error != "injected enumeration failure" {
 		t.Fatalf("shim status = %+v", got)
 	}
@@ -221,7 +222,9 @@ func TestHealthReportsBudgetBlock(t *testing.T) {
 // Each case builds a fresh fixture after the overrides are set, so the server the
 // response comes from is the server those overrides built: the middleware and the
 // evidence store each fix their limits at construction, and health reports those values
-// rather than re-reading the environment.
+// rather than re-reading the environment. The expected caps are computed from the
+// case's own literals, and the construction-time check compares f.cfg, the config the
+// fixture built its server from, so it can fail independently of the HTTP assertions.
 func TestHealthBodyCapsMatchTheLimitsTheServerEnforces(t *testing.T) {
 	defaultPoolCapped := budget.CapToPool(maxRequestBodyBytes)
 	cases := []struct {
@@ -229,16 +232,13 @@ func TestHealthBodyCapsMatchTheLimitsTheServerEnforces(t *testing.T) {
 		bodyCap  string
 		storeCap string
 		wantOrd  int64
-		// storeBinds names which of the two limits binds the capture cap; the value
-		// itself comes from the limits the fixture was built with, never from a literal
-		storeBinds bool
 	}{
-		{name: "defaults", storeBinds: true, wantOrd: defaultPoolCapped},
-		{name: "store override", storeCap: "5000000", storeBinds: true, wantOrd: defaultPoolCapped},
+		{name: "defaults", wantOrd: defaultPoolCapped},
+		{name: "store override", storeCap: "5000000", wantOrd: defaultPoolCapped},
 		{name: "body override below the store limit", bodyCap: "5000000", wantOrd: 5000000},
 		// the store still binds, and this case separates the capture cap from the
 		// pool-capped ordinary cap, which is what keeps the original defect reachable
-		{name: "body override above the store limit", bodyCap: "67108864", storeBinds: true, wantOrd: defaultPoolCapped},
+		{name: "body override above the store limit", bodyCap: "67108864", wantOrd: defaultPoolCapped},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -247,12 +247,18 @@ func TestHealthBodyCapsMatchTheLimitsTheServerEnforces(t *testing.T) {
 			f := newEvidenceFixture(t, true) // built with these overrides in place
 			b := dig(t, getHealth(t, f.srv.URL), "budget")
 
-			streamLimit := maxRequestBodyBytesConfigured()
-			storeLimit := evidence.LimitsFromEnv().MaxOriginal
-			wantCap := streamLimit
-			if c.storeBinds {
-				wantCap = storeLimit
+			// The expected caps come from this case's own literal values, never from a
+			// fresh environment read, so each assertion below is independent of the
+			// others and of the loader.
+			streamLimit := int64(maxRequestBodyBytes)
+			if c.bodyCap != "" {
+				streamLimit = parseTestInt(c.bodyCap)
 			}
+			storeLimit := int64(evidence.DefaultMaxOriginal)
+			if c.storeCap != "" {
+				storeLimit = parseTestInt(c.storeCap)
+			}
+			wantCap := min(streamLimit, storeLimit)
 
 			if got := num(t, b, "request_body_cap_bytes"); int64(got) != c.wantOrd {
 				t.Fatalf("request_body_cap_bytes: want %d, got %d", c.wantOrd, int64(got))
@@ -260,14 +266,27 @@ func TestHealthBodyCapsMatchTheLimitsTheServerEnforces(t *testing.T) {
 			if got := num(t, b, "capture_body_cap_bytes"); int64(got) != wantCap {
 				t.Fatalf("capture_body_cap_bytes: want %d, got %d", wantCap, int64(got))
 			}
-			// the advertised cap must be one the running server enforces: the value
-			// captured when this server was built, not one recomputed from the
-			// environment now, which is what round 4 found the helpers doing
-			if captureBodyCap != wantCap {
-				t.Fatalf("cap captured at construction %d is not the advertised %d", captureBodyCap, wantCap)
+			// the advertised cap must be one the running server enforces: the limit
+			// carried by the config this server was built from, not one recomputed from
+			// the environment now, which is what round 4 found the helpers doing
+			if got := f.cfg.limits.capture; got != wantCap {
+				t.Fatalf("cap captured at construction %d is not the advertised %d", got, wantCap)
+			}
+			if got := f.cfg.limits.stream; got != streamLimit {
+				t.Fatalf("stream limit at construction %d is not the configured %d", got, streamLimit)
 			}
 		})
 	}
+}
+
+// parseTestInt is the cases table's own speller of the integers it sets in the
+// environment.
+func parseTestInt(s string) int64 {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	return n
 }
 
 // Correction to PAR-RT-04: no capture path waits on the heavy slot. With the slot held
@@ -352,8 +371,13 @@ func TestHealthBudgetBlockNeedsAuthWhenEnforced(t *testing.T) {
 		return budget.TreeSample{At: time.Now(), Supported: true, Processes: 1, RSSBytes: 1 << 20, SelfRSSBytes: 1 << 20}, nil
 	}})
 	t.Cleanup(func() { budget.Gov = prev })
-	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(dir, "auto", newAPIHandler())))
-	defer srv.Close()
+	srv := httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+	t.Cleanup(srv.Close)
+	reload := func() {
+		srv.Close()
+		srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+		t.Cleanup(srv.Close)
+	}
 	health := func(token string) map[string]any {
 		t.Helper()
 		req, _ := http.NewRequest("GET", srv.URL+"/api/health", nil)
@@ -384,6 +408,7 @@ func TestHealthBudgetBlockNeedsAuthWhenEnforced(t *testing.T) {
 	}
 	for _, mode := range []string{"auto", "required"} {
 		t.Setenv("XMUSTARD_AUTH", mode)
+		reload()
 		time.Sleep(300 * time.Millisecond) // past the health sample cache
 		before := samples.Load()
 		for _, tok := range []string{"", "not-a-token"} {
@@ -400,6 +425,7 @@ func TestHealthBudgetBlockNeedsAuthWhenEnforced(t *testing.T) {
 		}
 	}
 	t.Setenv("XMUSTARD_AUTH", "off")
+	reload()
 	if b := health(""); !full(b) {
 		t.Fatalf("auth off shows the block: %v", b)
 	}

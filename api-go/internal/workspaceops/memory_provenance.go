@@ -43,6 +43,7 @@ func (a ContextActor) storeActor(root string) govstore.Actor {
 	return govstore.Actor{
 		Principal: id, Owner: fallbackString(a.Owner, id), Kind: a.Kind, SessionID: a.SessionID,
 		CallID: a.CallID, RunID: a.RunID, Evidence: a.Evidence, HeadSHA: sha, Branch: branch, Approval: a.Approval,
+		DelegatedBy: strings.TrimSpace(a.DelegatedBy),
 	}
 }
 
@@ -134,6 +135,186 @@ func principalDistinctness(dataDir string) string {
 	}
 	return DistinctOwner
 }
+
+// ErrDelegatedSelfVerify: a delegated principal may not verify with its own token, or
+// with a sibling under the same parent, a proposal written under the parent (WS-N13).
+// Approval is never inherited: a delegate's own verdict never stands in for its
+// parent's, and a proposal written under a parent token needs an independent verifier
+// exactly as a delegate's does. The refusal is audited.
+var ErrDelegatedSelfVerify = errors.New("a delegated principal cannot verify memory written under the parent that delegated it")
+
+// delegationLineage tells whose approval authority a write rests on: the principal that
+// wrote it and, when that principal's token is delegated, its parent. Every delegated
+// sibling under one parent shares that parent, so two delegates cannot verify each
+// other's write as an independent voice either.
+type delegationLineage struct{ author, parent string }
+
+// authorLineage is the lineage recorded for the entry's author, read from the entry's
+// propose event, which records the delegation the write was made under. The token store
+// answers only for a write that recorded nothing (an import, or an event that does not
+// decode): a revoked or re-minted token must not change what an existing write's lineage
+// was, and a store edit must not turn an ordinary write into a delegated one (WS-N13).
+func authorLineage(ctx context.Context, r govstore.Reader, dataDir string, e govstore.Entry) (delegationLineage, error) {
+	events, err := r.ListEvents(ctx, govstore.EventFilter{WorkspaceID: e.WorkspaceID, EntryID: e.ID,
+		Types: []string{govstore.EventPropose}, Limit: 1})
+	if err != nil {
+		return delegationLineage{}, err
+	}
+	if len(events) > 0 {
+		if parent, recorded := recordedDelegation(events[0]); recorded {
+			return delegationLineage{author: fallbackString(e.Source, events[0].Principal), parent: parent}, nil
+		}
+	}
+	rec := recordedPrincipal(dataDir, e.Source)
+	return delegationLineage{author: fallbackString(e.Source, rec.ID), parent: rec.DelegatedBy}, nil
+}
+
+// revisionLineage is the lineage of the revision voted on: the entry's source lineage for
+// the proposal, the recorded one of the edit event for a later revision (the edit's
+// author; only a proposal records source_owner).
+func revisionLineage(ctx context.Context, r govstore.Reader, dataDir string, e govstore.Entry, rev int64) (delegationLineage, error) {
+	if rev == 0 {
+		rev = e.Revision
+	}
+	rv, err := r.GetRevision(ctx, e.ID, rev)
+	if err != nil {
+		return delegationLineage{}, err
+	}
+	if rv.Revision == 1 && sameOwner(rv.Author, e.Source) {
+		return authorLineage(ctx, r, dataDir, e)
+	}
+	events, err := r.ListEvents(ctx, govstore.EventFilter{WorkspaceID: e.WorkspaceID, EntryID: e.ID,
+		Types: []string{govstore.EventEdit}, Revision: rv.Revision, Limit: 1})
+	if err != nil {
+		return delegationLineage{}, err
+	}
+	if len(events) > 0 {
+		if parent, recorded := recordedDelegation(events[0]); recorded {
+			return delegationLineage{author: fallbackString(rv.Author, events[0].Principal), parent: parent}, nil
+		}
+	}
+	return lineageOf(dataDir, rv.Author), nil
+}
+
+// recordedDelegation is the delegated_by a write's own event recorded, and whether the
+// event recorded its provenance at all. Every write this build makes records a provenance
+// object; a write from before it existed is ordinary, so an absent key is an empty
+// parent, not a reason to ask the token store. Only an event with no decodable provenance
+// (recorded=false) leaves the lineage to the store.
+func recordedDelegation(ev govstore.Event) (delegatedBy string, recorded bool) {
+	if len(ev.Data) == 0 {
+		return "", false
+	}
+	var d struct {
+		Provenance map[string]json.RawMessage `json:"provenance"`
+	}
+	if json.Unmarshal(ev.Data, &d) != nil || d.Provenance == nil {
+		return "", false
+	}
+	var parent string
+	if raw, ok := d.Provenance["delegated_by"]; ok {
+		_ = json.Unmarshal(raw, &parent)
+	}
+	return strings.TrimSpace(parent), true
+}
+
+// lineageOf resolves principal's recorded identity and delegation from the token store.
+func lineageOf(dataDir, principal string) delegationLineage {
+	rec := recordedPrincipal(dataDir, principal)
+	return delegationLineage{author: fallbackString(principal, rec.ID), parent: rec.DelegatedBy}
+}
+
+// recordedPrincipal is the principal id's token record, or a zero Principal when the
+// token is gone (its writes keep the identity it recorded, which has no delegation).
+func recordedPrincipal(dataDir, id string) Principal {
+	for _, p := range ListPrincipals(dataDir) {
+		if strings.EqualFold(strings.TrimSpace(p.ID), strings.TrimSpace(id)) {
+			return p
+		}
+	}
+	return Principal{}
+}
+
+// checkDelegationDistinct refuses a verification verdict on a peer-gated entry when a
+// delegation connects the voter to the write, so a delegated principal cannot verify its
+// own memory through the parent that delegated it (WS-N13, OQ-N13 default: a delegate is
+// a SEPARATE principal and approval is never inherited). Delegation is one level
+// (validateDelegation refuses a delegate as parent), so every write has at most one
+// parent and the comparison is exact. The lineage comes from the write's own event (see
+// authorLineage), not the live token store, so revoking a delegate's token does not turn
+// its earlier writes into ordinary ones. Everyone writes their own memory, so an ordinary
+// peer is always independent; the arms that refuse are:
+//
+//   - a delegated write under parent P, and the voter is that write's author (a delegate
+//     approving its own write), P itself (approval inherited through the parent token),
+//     or another delegate of P (two delegates of one parent are not two independent
+//     voices);
+//   - the voter is a delegate of the entry's or revision's author (a delegate approving
+//     on the parent's behalf).
+//
+// A write under an ordinary token, and a vote by an ordinary token, are unchanged: parent
+// direct approval rules stay exactly what the author-exclusion arm already makes them, so
+// the direct-call behavior existing integrations rely on is preserved. A single-assertion
+// gate is the operator opting out of peers, so it is left alone. A refusal is audited so
+// the operator sees a delegate reaching for its parent's approval.
+func checkDelegationDistinct(ctx context.Context, r govstore.Reader, dataDir, workspaceID string, e govstore.Entry,
+	in govstore.VoteInput, voter ContextActor) error {
+	why, parent, err := delegationBlock(ctx, r, dataDir, e, in.Revision, voter.ID, voter.DelegatedBy)
+	if err != nil {
+		return err
+	}
+	if why == "" {
+		return nil
+	}
+	_ = recordAuditEventNoGuard(dataDir, workspaceID, AuditEvent{
+		Actor: voter.ID, Action: AuditDelegationRefused, TargetType: "memory_entry",
+		TargetID: e.ID, Details: why + " (delegated by " + parent + ")",
+	})
+	return fmt.Errorf("%w: %s %s %s", ErrDelegatedSelfVerify, voter.ID, why, e.ID)
+}
+
+// delegationBlock answers why voterID (whose delegating parent is voterParent, "" for an
+// ordinary token) may not verify revision rev of e, or "" when it may. It reads only; the
+// verdict guard audits what it reports, and a listing (the approval queue) filters with it
+// without writing an audit for a vote that never happens.
+func delegationBlock(ctx context.Context, r govstore.Reader, dataDir string, e govstore.Entry, rev int64,
+	voterID, voterParent string) (why, parent string, err error) {
+	if e.RequiredVerifications <= 1 && (rev == 0 || rev == e.Revision) {
+		return "", "", nil
+	}
+	el, err := authorLineage(ctx, r, dataDir, e)
+	if err != nil {
+		return "", "", err
+	}
+	rl, err2 := revisionLineage(ctx, r, dataDir, e, rev)
+	if err2 != nil {
+		return "", "", err2
+	}
+	voterParent = strings.TrimSpace(voterParent)
+	for _, l := range []delegationLineage{el, rl} {
+		if l.parent == "" {
+			continue
+		}
+		switch {
+		case sameOwner(l.author, voterID):
+			return "wrote the entry and cannot verify it", l.parent, nil
+		case sameOwner(l.parent, voterID):
+			return "cannot verify a write made under its own parent", l.parent, nil
+		case voterParent != "" && sameOwner(voterParent, l.parent):
+			return "cannot verify a sibling delegate's write", l.parent, nil
+		}
+	}
+	if voterParent != "" && (sameOwner(el.author, voterParent) || sameOwner(rl.author, voterParent)) {
+		// The voter holds the parent's token rather than its own: whichever principal the
+		// parent calls "me" here, its own token never stands in for an independent voice.
+		return "cannot approve on its parent's behalf", voterParent, nil
+	}
+	return "", "", nil
+}
+
+// AuditDelegationRefused is the audit action recorded when a delegated principal's
+// verification verdict is refused under WS-N13.
+const AuditDelegationRefused = "delegation_verify_refused"
 
 // ownerBoundVerdicts are the verdicts that decide verification, so the owner-distinct
 // policy applies to them.

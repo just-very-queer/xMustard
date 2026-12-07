@@ -83,7 +83,7 @@ func listIssues(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	reviewReadyOnly, _ := strconv.ParseBool(q.Get("review_ready_only"))
 	driftOnly, _ := strconv.ParseBool(q.Get("drift_only"))
-	result, err := workspaceops.ListIssues(dataDir(), r.PathValue("workspace_id"), q.Get("q"),
+	result, err := workspaceops.ListIssues(dataDirOf(r), r.PathValue("workspace_id"), q.Get("q"),
 		splitCSV(q.Get("severity")), splitCSV(q.Get("issue_status")), splitCSV(q.Get("source")), splitCSV(q.Get("label")),
 		driftOnly, optionalBool(r, "needs_followup"), reviewReadyOnly)
 	reply(w, result, err, notFoundSnapshot)
@@ -91,22 +91,22 @@ func listIssues(w http.ResponseWriter, r *http.Request) {
 
 func listSignals(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	result, err := workspaceops.ListSignals(dataDir(), r.PathValue("workspace_id"), q.Get("q"), q.Get("severity"), optionalBool(r, "promoted"))
+	result, err := workspaceops.ListSignals(dataDirOf(r), r.PathValue("workspace_id"), q.Get("q"), q.Get("severity"), optionalBool(r, "promoted"))
 	reply(w, result, err, notFoundSnapshot)
 }
 
 func deleteSavedView(w http.ResponseWriter, r *http.Request) {
-	err := workspaceops.DeleteSavedView(dataDir(), r.PathValue("workspace_id"), r.PathValue("view_id"))
+	err := workspaceops.DeleteSavedView(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("view_id"))
 	reply(w, map[string]any{"ok": true}, err, notFoundResource)
 }
 
 func suggestFixDraft(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.SuggestFixDraft(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), r.URL.Query().Get("run_id"))
+	result, err := workspaceops.SuggestFixDraft(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), r.URL.Query().Get("run_id"))
 	reply(w, result, err, notFoundResource)
 }
 
 func readIssueWork(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.ReadIssueWork(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), r.URL.Query().Get("runbook_id"))
+	result, err := workspaceops.ReadIssueWork(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), r.URL.Query().Get("runbook_id"))
 	reply(w, result, err, notFoundResource)
 }
 
@@ -115,11 +115,11 @@ func captureContextReplay(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBodyIfPresent(w, r, &request) {
 		return
 	}
-	result, err := workspaceops.CaptureIssueContextReplay(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), request)
+	result, err := workspaceops.CaptureIssueContextReplay(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), request)
 	reply(w, result, err, notFoundResource)
 }
 
 func compareContextReplay(w http.ResponseWriter, r *http.Request) {
-	result, err := workspaceops.CompareIssueContextReplay(dataDir(), r.PathValue("workspace_id"), r.PathValue("issue_id"), r.PathValue("replay_id"))
+	result, err := workspaceops.CompareIssueContextReplay(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue("issue_id"), r.PathValue("replay_id"))
 	reply(w, result, err, notFoundResource)
 }

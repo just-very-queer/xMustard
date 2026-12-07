@@ -60,7 +60,7 @@ func admitWorkspaceLoad(w http.ResponseWriter, r *http.Request, req *workspaceop
 		req.RootPath, registerRoot = path, root
 		lookup = workspaceops.LookupWorkspaceDir
 	}
-	before, err := lookup(dataDir(), req.RootPath)
+	before, err := lookup(dataDirOf(r), req.RootPath)
 	if err != nil || !posture.allowsWorkspace(before.ID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "workspace root is not served by this deployment", "reason": "workspace_not_allowed"})
 		return adm, false
@@ -114,7 +114,7 @@ func (a workspaceLoadAdmission) finish(w http.ResponseWriter, r *http.Request, r
 
 // denyRegistration audits a refused non-admin registration and answers 403.
 func denyRegistration(w http.ResponseWriter, r *http.Request, p *workspaceops.Principal, code, msg string) {
-	workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+	workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 		Action: "denied", Actor: p.ID, Role: p.Role,
 		Detail: "workspace registration refused (" + code + "): " + msg,
 		Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
@@ -128,7 +128,7 @@ func (a workspaceLoadAdmission) audit(r *http.Request, root string) {
 	if a.before.Registered {
 		return
 	}
-	now, err := workspaceops.LookupWorkspaceRoot(dataDir(), root)
+	now, err := workspaceops.LookupWorkspaceRoot(dataDirOf(r), root)
 	if err != nil || !now.Registered {
 		return
 	}
@@ -138,7 +138,7 @@ func (a workspaceLoadAdmission) audit(r *http.Request, root string) {
 	if a.restricted {
 		detail += " (non-admin, under XMUSTARD_REGISTER_ROOTS)"
 	}
-	workspaceops.RecordAuthAudit(dataDir(), workspaceops.AuthAuditEvent{
+	workspaceops.RecordAuthAudit(dataDirOf(r), workspaceops.AuthAuditEvent{
 		Action: "register", Actor: c.ID, Role: c.Role, Detail: detail,
 		Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 	})
