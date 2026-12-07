@@ -867,14 +867,15 @@ func (req RememberRequest) proposal() ProposeContextRequest {
 }
 
 // NormalizeRememberOp is the op Remember runs for raw: trimmed, lower case, propose
-// when blank. An unknown op is invalid input.
-// RememberOpJob answers a consolidation job rather than proposing memory directly (WS-32a).
+// when blank. An unknown op is invalid input. RememberOpJob is routed before Remember
+// (AnswerJob answers a job and rewrites the proposal op), so it is named separately here
+// rather than accepted: a caller that reaches Remember with "job" skipped that route.
 const RememberOpJob = "job"
 
 func NormalizeRememberOp(raw string) (string, error) {
 	op := fallbackString(strings.ToLower(strings.TrimSpace(raw)), "propose")
 	if _, ok := rememberOps[op]; !ok {
-		return "", fmt.Errorf("op %q is not propose, supersede, edit, retire, restore, tier or job: %w", raw, ErrInvalidInput)
+		return "", fmt.Errorf("op %q is not propose, supersede, edit, retire, restore or tier: %w", raw, ErrInvalidInput)
 	}
 	return op, nil
 }
