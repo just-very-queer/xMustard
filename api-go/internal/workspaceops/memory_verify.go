@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"strings"
 	"time"
 
@@ -325,6 +326,13 @@ func entryState(e govstore.Entry, now time.Time) string {
 // (govstore.VerificationMode), and records both. An entry promoted without a drift
 // baseline gets one captured now; newlyBaselined reports that, so the caller can boost
 // its paths in the feedback layer after the commit.
+//
+// A proposal's requested interval start (remember(valid_from), PAR-PROV-02) waits in its
+// metadata until it is promoted, because the promotion may be a later verifier's: on the
+// transition to promoted the start is passed to the store, which takes it only then and
+// never moves a start already recorded, and the waiting metadata is cleared in the same
+// transaction. The returned entry carries the store's own start, so a caller sees the
+// interval it asked for.
 func settleEntry(ctx context.Context, tx govstore.Tx, workspaceID, entryID string, threshold int, root string,
 	actor govstore.Actor) (out ContextEntry, newlyBaselined bool, err error) {
 	e0, ce, err := loadEntryTx(ctx, tx, workspaceID, entryID)
@@ -344,10 +352,24 @@ func settleEntry(ctx context.Context, tx govstore.Tx, workspaceID, entryID strin
 		}
 		ce.VerificationMode = govstore.VerificationMode(tally, ce.RequiredVerifications, threshold)
 	}
-	e, err := tx.SetPromotion(ctx, entryID, govstore.Promotion{Status: ce.Status, Promoted: ce.Promoted,
-		VerificationMode: ce.VerificationMode}, actor)
+	promo := govstore.Promotion{Status: ce.Status, Promoted: ce.Promoted, VerificationMode: ce.VerificationMode}
+	pendingStart := e0.Metadata[validFromKey]
+	if ce.Promoted && !e0.Promoted {
+		promo.ValidFrom = pendingStart // the proposal's backdated start, taken on the transition only
+	}
+	e, err := tx.SetPromotion(ctx, entryID, promo, actor)
 	if err != nil {
 		return ContextEntry{}, false, err
+	}
+	ce.ValidFrom, ce.ValidFromCommit = e.ValidFrom, e.ValidFromCommit
+	if ce.Promoted && !e0.Promoted && pendingStart != "" {
+		// the waiting start has done its work; keep the metadata a served memory needs small
+		meta := maps.Clone(e.Metadata)
+		delete(meta, validFromKey)
+		if _, err := tx.SetClassification(ctx, entryID, govstore.Classification{Kind: e.Kind, Topic: e.Topic,
+			Tags: e.Tags, Metadata: meta}, actor); err != nil {
+			return ContextEntry{}, false, err
+		}
 	}
 	ce.UpdatedAt = e.UpdatedAt
 	if ce.Promoted {

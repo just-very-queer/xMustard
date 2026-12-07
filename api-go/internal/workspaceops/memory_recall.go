@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -531,7 +532,7 @@ func RecallWith(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		}
 		res["consistency_withheld"] = mismatched
 	}
-	return finishRecall(workspaceID, req, res, page), nil
+	return finishRecall(ctx, dataDir, workspaceID, req, res, page), nil
 }
 
 // recallConsistencyAttempts bounds how often recall re-reads when content changed
@@ -586,8 +587,13 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	// only boost matching memories so a dirty tree still yields recency top-N.
 	focus := cleanPaths(req.Paths)
 	explicit := req.Query != "" || len(focus) > 0 || req.Seed != ""
+	// One working-change read carries both implicit signals: the changed paths that
+	// boost matching memory and the first changed symbol a queryless recall seeds from
+	// (PAR-RCL-03). It is one changetrack child, not one per signal.
+	var change workingChange
 	if !explicit {
-		focus = recallChangedFiles(ctx, dataDir, workspaceID)
+		change = recallWorkingChanges(ctx, dataDir, workspaceID)
+		focus = change.files
 	}
 	if req.AsOf != "" {
 		point, err := resolveAsOf(ctx, contextRoot(dataDir, workspaceID), req.AsOf)
@@ -597,9 +603,24 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		req.asOf = &point
 	}
 	var hood seedHood
-	if req.Seed != "" {
-		if hood, err = seedNeighbours(ctx, dataDir, workspaceID, req.Seed); err != nil {
-			return recallRanking{}, fmt.Errorf("seed %q: %w", req.Seed, err)
+	// seed source: an explicit seed symbol, else, when no query or paths are given, the
+	// symbols the working tree changed (PAR-RCL-03: with no query the seed comes from
+	// the changed symbols, so a dirty tree ranks memory near what it just touched).
+	seedName := req.Seed
+	if seedName == "" && !explicit {
+		seedName = change.seed
+	}
+	if seedName != "" {
+		hood, err = seedNeighbours(ctx, dataDir, workspaceID, seedName)
+		if err != nil {
+			if req.Seed != "" {
+				return recallRanking{}, fmt.Errorf("seed %q: %w", req.Seed, err)
+			}
+			// an implicit seed that cannot be walked leaves the ranking as if it named
+			// none: a dirty tree that cannot resolve its changed symbols still yields
+			// recency top-N, it does not fail the recall
+			hood = seedHood{Files: map[string]int{}, Symbols: map[string]int{}}
+			seedName = ""
 		}
 	}
 	var ranking []govstore.RankEntry
@@ -647,9 +668,12 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	sig := newRecallSignals(visible, bm25, focus)
 	sig.anchorBoost, sig.anchorWhy, sig.graph = boosts, boostWhy, distances
 	out := recallRanking{hasSignal: hasSignal, read: read, ranked: make([]scoredEntry, 0, len(visible))}
-	if req.Seed != "" {
-		out.seed = map[string]any{"symbol": req.Seed, "found": hood.Found, "neighbourhood_files": len(hood.Files),
+	if seedName != "" {
+		out.seed = map[string]any{"symbol": seedName, "found": hood.Found, "neighbourhood_files": len(hood.Files),
 			"memories_near": len(distances), "max_hops": seedHops}
+		if req.Seed == "" {
+			out.seed["implicit"] = true // seeded from the changed symbols, not a caller's seed=
+		}
 	}
 	for _, e := range visible {
 		d := sig.score(e)
@@ -661,7 +685,7 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		out.ranked = append(out.ranked, scoredEntry{entry: ContextEntry{ID: e.ID, UpdatedAt: e.UpdatedAt, ContentDigest: e.ContentDigest}, rank: e, details: d})
 	}
 	sortByScore(out.ranked)
-	if req.Seed != "" {
+	if seedName != "" {
 		diversify(out.ranked)
 	}
 	return out, nil
@@ -826,9 +850,102 @@ var stalenessChecks atomic.Int64
 // defaultRecallLimit is the top-N returned when the caller passes no limit.
 const defaultRecallLimit = 8
 
-// recallChangedFiles supplies the implicit focus paths (current working changes) for
-// a recall without query/paths; a variable so tests can fix the working-tree state.
-var recallChangedFiles = currentChangedFiles
+// workingChange is what one working-change read reports that recall uses: the changed
+// paths that focus the ranking, and the first changed symbol a queryless recall seeds
+// from. Both come from ONE `changetrack working-changes` result, so a queryless recall
+// spawns no second core child for the seed.
+type workingChange struct {
+	files []string
+	// seed is the changed symbol a queryless recall walks from: a UID when its kind has
+	// an index label (so impact resolves it unambiguously), else the plain name path.
+	seed string
+}
+
+// recallWorkingChanges reads the working tree's changes for a recall that names no
+// query, paths or seed. A variable so tests can fix the working-tree state without a
+// core.
+var recallWorkingChanges = currentWorkingChanges
+
+// currentWorkingChanges reads the working-change pass once and decodes both signals. A
+// tree with no change, or a list that cannot be read, contributes nothing: the caller
+// then ranks as it did before.
+func currentWorkingChanges(ctx context.Context, dataDir, workspaceID string) workingChange {
+	raw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
+	if err != nil {
+		return workingChange{}
+	}
+	return decodeWorkingChange(raw)
+}
+
+// decodeWorkingChange reads the changed paths and the seed symbol of a `changetrack
+// working-changes` result. The core serialises a dirty symbol as {path, symbol, kind,
+// change, contract_break} (rust-core/src/changetrack.rs, DirtySymbol); there is no
+// `name` key, so the symbol is read from `symbol`. A contract-break symbol is preferred,
+// because a signature change is the change most likely to have moved the memory near it.
+func decodeWorkingChange(raw json.RawMessage) workingChange {
+	var cs struct {
+		ChangedFiles []struct {
+			Path string `json:"path"`
+		} `json:"changed_files"`
+		DirtySymbols []struct {
+			Path          string `json:"path"`
+			Symbol        string `json:"symbol"`
+			Kind          string `json:"kind"`
+			ContractBreak bool   `json:"contract_break"`
+		} `json:"dirty_symbols"`
+	}
+	if json.Unmarshal(raw, &cs) != nil {
+		return workingChange{}
+	}
+	change := workingChange{files: make([]string, 0, len(cs.ChangedFiles))}
+	for _, f := range cs.ChangedFiles {
+		if f.Path != "" {
+			change.files = append(change.files, f.Path)
+		}
+	}
+	var first, broken string
+	for _, s := range cs.DirtySymbols {
+		if s.Path == "" || strings.TrimSpace(s.Symbol) == "" {
+			continue
+		}
+		target := changedSeedTarget(s.Path, s.Symbol, s.Kind)
+		if first == "" {
+			first = target
+		}
+		if s.ContractBreak {
+			broken = target
+			break
+		}
+	}
+	change.seed = broken
+	if change.seed == "" {
+		change.seed = first
+	}
+	return change
+}
+
+// changedSeedTarget qualifies a dirty symbol by its path so impact resolves the exact
+// declaration: the UID form `Label:path:qualifiedName` (impact's uid lookup), when the
+// changed-symbol kind has the index's own label. changetrack reports the legacy kind
+// (function, method, class, type); the first three are also the index labels, while
+// `type` covers several index kinds (Struct, Interface, TypeAlias, ...), so it falls back
+// to the plain name path, which impact resolves by name.
+func changedSeedTarget(path, symbol, kind string) string {
+	name := strings.TrimSpace(symbol)
+	label, ok := seedKindLabels[kind]
+	if !ok {
+		return name
+	}
+	return label + ":" + path + ":" + name
+}
+
+// seedKindLabels maps a changetrack legacy kind to the code index's symbol label, the
+// label impact's UID lookup compares. A kind not here is resolved by name.
+var seedKindLabels = map[string]string{
+	"function": "Function",
+	"method":   "Method",
+	"class":    "Class",
+}
 
 // recallBeforeContentLoad is a test seam that runs between recall's metadata ranking
 // and its content load, so a concurrent update can be interleaved deterministically.
