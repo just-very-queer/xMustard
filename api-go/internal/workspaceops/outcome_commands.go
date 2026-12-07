@@ -88,7 +88,10 @@ func RunFailureCommand(ctx context.Context, dataDir, workspaceID string, req Com
 	if err != nil {
 		return nil, err
 	}
-	auditAllowedCommand(dataDir, workspaceID, req, cmd)
+	if err := auditAllowedCommand(dataDir, workspaceID, req, cmd); err != nil {
+		release()
+		return nil, Unavailable("the command was refused because its audit event could not be recorded; nothing ran").WithCause(err)
+	}
 	res, err := cmd.run(ctx)
 	release()
 	if err != nil {
@@ -500,17 +503,17 @@ func resolveProgram(root, cwdRel, program string) (string, error) {
 
 // auditAllowedCommand records one governance audit event per allowed command, before it
 // runs: who asked, the argv as requested, the working directory relative to the root and
-// the timeout. The write is best-effort for the same reason the run-key refusal is: a
-// failed audit write must not turn into a permitted command, and a permitted command must
-// not fail because the audit could not be written. The argv is the checked one, never an
-// environment value, and a secret in an argument is the caller's own text; the outcome
-// tail is redacted elsewhere.
-func auditAllowedCommand(dataDir, workspaceID string, req CommandRequest, cmd *preparedCommand) {
+// the timeout. It fails closed: a permitted command that cannot be recorded is not run,
+// because the record of every command that executed is one of the controls this mode
+// ships, the audit runs before anything spawns, and nothing has happened yet to undo.
+// The argv is the checked one, never an environment value, and a secret in an argument is
+// the caller's own text; the outcome tail is redacted elsewhere.
+func auditAllowedCommand(dataDir, workspaceID string, req CommandRequest, cmd *preparedCommand) error {
 	actor := strings.TrimSpace(req.Actor.ID)
 	if actor == "" {
 		actor = fallbackStr(req.Permit.Admin, "system")
 	}
-	_ = recordAuditEventNoGuard(dataDir, workspaceID, AuditEvent{
+	return recordAuditEventNoGuard(dataDir, workspaceID, AuditEvent{
 		Actor:      actor,
 		Action:     AuditCommandAllowed,
 		TargetType: "why_failed_command",

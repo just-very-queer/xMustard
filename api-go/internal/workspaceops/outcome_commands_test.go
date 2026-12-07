@@ -294,6 +294,34 @@ func TestAnAllowedCommandIsAuditedAndARefusedOneIsNot(t *testing.T) {
 	}
 }
 
+// The audit fails closed: a permitted command whose audit event cannot be written does
+// not run, and it holds no slot afterwards. The audit is the one enforced record of what
+// executed, and it runs before anything spawns, so refusing here is free.
+func TestAnAllowedCommandWhoseAuditCannotBeWrittenDoesNotRun(t *testing.T) {
+	dataDir, ws, _ := seedOutcomeWorkspace(t)
+	calls := stubRunner(t, &rustcore.ManagedCommandResult{Success: true})
+
+	// Make the audit log unwritable: a directory where the log file's lock goes, so the
+	// write fails after every earlier guard has passed.
+	auditPath := auditLogPath(dataDir, ws)
+	if err := os.MkdirAll(auditPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{
+		Command: "go test ./...", Permit: permitted, Actor: ContextActor{ID: "root"},
+	})
+	if _, ok := AsDomainError(err); !ok {
+		t.Fatalf("an unwritable audit must refuse the command: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("a command ran although its audit failed (%d runner calls)", len(*calls))
+	}
+	if len(commandSlots) != 0 {
+		t.Fatalf("a refused command kept its slot")
+	}
+}
+
 // One command runs at a time: a second answers unavailable at once instead of taking
 // another helper slot, and the slot is free again when the first ends.
 func TestWhyFailedRunsOneCommandAtATime(t *testing.T) {

@@ -965,6 +965,15 @@ func runPlanningCommand(workspacePath string, timeout time.Duration, commandArgs
 	return runManagedCommandWithFallback(workspacePath, timeout, commandArgs)
 }
 
+// runManagedCommandWithFallback starts a planning or probe child through the Rust core's
+// run-managed-command, which is the only place a run-* child's environment is built
+// (rust-core/src/childenv.rs: the daemon's environment minus every XMUSTARD_* variable
+// and every credential-shaped value). There is no Go fallback that execs the child
+// directly: the daemon cannot serve without the core, and a direct exec would inherit the
+// daemon's whole environment, including its tokens, so it would be a path around the one
+// enforced policy this item ships. A core failure (a missing binary, a refused helper
+// slot, an oversized result, a decode error) is reported as the command's failure, never
+// retried past the scrub.
 func runManagedCommandWithFallback(workspacePath string, timeout time.Duration, commandArgs []string) *commandRunResult {
 	ctxTimeout := timeout + planningRustCoreBuffer
 	if ctxTimeout < timeout {
@@ -976,7 +985,7 @@ func runManagedCommandWithFallback(workspacePath string, timeout time.Duration, 
 
 	result, err := runManagedCommand(ctx, workspacePath, durationSeconds(timeout), commandArgs)
 	if err != nil {
-		return runCommandWithTimeout(workspacePath, timeout, commandArgs)
+		return &commandRunResult{Err: fmt.Errorf("the bounded command runner failed; the command did not run: %w", err)}
 	}
 	return managedCommandResultToRunResult(result)
 }
@@ -986,33 +995,6 @@ type commandRunResult struct {
 	ExitCode *int
 	TimedOut bool
 	Err      error
-}
-
-func runCommandWithTimeout(dir string, timeout time.Duration, commandArgs []string) *commandRunResult {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	command := exec.CommandContext(ctx, commandArgs[0], commandArgs[1:]...)
-	command.Dir = dir
-	output, err := command.CombinedOutput()
-	result := &commandRunResult{
-		Output:   strings.TrimSpace(string(output)),
-		TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded),
-		Err:      err,
-	}
-	if !result.TimedOut && command.ProcessState != nil {
-		exitCode := command.ProcessState.ExitCode()
-		result.ExitCode = &exitCode
-	}
-	if !result.TimedOut && result.ExitCode == nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			result.ExitCode = &exitCode
-		} else if err == nil {
-			exitCode := 0
-			result.ExitCode = &exitCode
-		}
-	}
-	return result
 }
 
 func managedCommandResultToRunResult(result *rustcore.ManagedCommandResult) *commandRunResult {

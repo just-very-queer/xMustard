@@ -324,16 +324,13 @@ exit 1
 	}
 }
 
-func TestCallAgentForPlanFallsBackToLocalExecutionWhenRustCoreBridgeFails(t *testing.T) {
+// A core failure is reported as the planning failure; the planner never execs the child
+// itself. Before WS-21B it re-ran the command through a direct exec that inherited the
+// daemon's environment, which is exactly the path around the one scrub this item ships.
+func TestCallAgentForPlanReportsARustCoreFailureWithoutRerunningTheChild(t *testing.T) {
 	dataDir, _, _, repoRoot := writeIssueContextFixture(t, false)
-	opencodeBin := writeExecutableScript(t, "opencode", `#!/bin/sh
-if [ "$1" = "run" ]; then
-  echo "planning failed on stderr" >&2
-  exit 9
-fi
-echo "unknown command" >&2
-exit 1
-`)
+	marker := filepath.Join(t.TempDir(), "the-child-ran")
+	opencodeBin := writeExecutableScript(t, "opencode", "#!/bin/sh\ntouch "+marker+"\nexit 9\n")
 	if err := writeJSON(filepath.Join(dataDir, "settings.json"), appSettings{
 		LocalAgentType: "opencode",
 		OpencodeBin:    &opencodeBin,
@@ -351,10 +348,13 @@ exit 1
 
 	plan, err := callAgentForPlan(dataDir, "opencode", "fake/test-model", repoRoot, "Generate a structured plan")
 	if err != nil {
-		t.Fatalf("call agent for plan with fallback: %v", err)
+		t.Fatalf("call agent for plan: %v", err)
 	}
-	if plan.Summary != "planning failed on stderr" {
-		t.Fatalf("unexpected fallback summary after rustcore failure: %#v", plan)
+	if !strings.Contains(plan.Summary, "the command did not run") {
+		t.Fatalf("the core failure must be the plan's summary: %#v", plan.Summary)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("a core failure re-ran the child directly (%v); it must not", statErr)
 	}
 }
 

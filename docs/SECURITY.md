@@ -630,7 +630,10 @@ defense in depth and is not isolation, the per-deployment allow-list and a netwo
 mode are not built, and the environment scrub below is the one enforced policy. An
 allowed command is recorded as one governance audit event before it runs
 (`why_failed_command_allowed`, in the workspace audit log: actor, argv, working
-directory and timeout), so the operator has a record of every command that executed.
+directory and timeout), so the operator has a record of every command that executed. The
+audit fails closed: if the event cannot be written, the command does not run and the
+caller gets a 503, because the audit is the one enforced record of what executed and it
+runs before anything spawns.
 
 The command checks (`api-go/internal/workspaceops/outcome_commands.go`) run in this
 order and fail closed:
@@ -701,11 +704,37 @@ inherits one, so it applies to every `run-*` subcommand — `why_failed`'s comma
 platform planner's and the runtime probe's `run-managed-command` calls, and every
 `run-verification-*` call — whichever Go caller started it. Go passes no environment and
 cannot widen it; `workspaceops.commandEnv` and `rustcore.RunManagedCommandEnv` are gone.
-A value shorter than 8 bytes is never taken for a credential by its shape (so `CI=1`
-survives), but a variable whose *name* marks a secret is removed whatever its value's
-length. Output is redacted (secret rules plus this process's secret-named environment
-values) before it is analyzed or stored, and only the last MiB is read. The command's
-processes are external to the owned process tree the budget gate measures.
+The platform planner and the runtime probe have no direct-exec fallback either: when the
+core fails (a missing binary, a refused helper slot, an oversized result, a decode error)
+the planner or probe reports that as the command's failure and does not re-run the child
+from Go, because a direct `exec` would inherit the daemon's whole environment and bypass
+the scrub. A value shorter than 8 bytes is never taken for a credential by its shape (so
+`CI=1` survives), but a variable whose *name* marks a secret is removed whatever its
+value's length. The prefixed token formats use the same per-format thresholds and
+character sets as `redact.SecretEnv` (`sk-` needs 20 bytes, `ghp_`/`npm_` 36, a Google key
+exactly 35), so `sk-learn-tutorial-01` under a harmless name survives. Output is
+redacted (secret rules plus this process's secret-named environment values) before it is
+analyzed or stored, and only the last MiB is read. The command's processes are external
+to the owned process tree the budget gate measures.
+
+**Provider credentials and the platform planner.** The same scrub covers the platform
+planner (`callAgentForPlan`) and the runtime probe (`ProbeRuntime`), which start the
+configured agent runtime (`codex exec`, `opencode run`) through `run-managed-command`.
+Those runtimes authenticate with a provider credential, and when that credential is in
+the daemon's environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `GEMINI_API_KEY`, `GITHUB_TOKEN`) its name classifies as a
+secret, so it does not reach the child. An operator running the platform profile with
+environment-provided provider credentials therefore authenticates those runtimes from
+their **on-disk login** instead: Codex stores its login under `~/.codex/auth.json` (the
+`integrations/codex/README.md` operator step relies on that file), and OpenCode stores
+its own credential file under the child's `HOME`, which the scrub keeps. This is the
+intended behaviour — the planner and the probe are not a channel for the daemon's
+provider keys to reach repository code — and the fix for an operator whose runtime
+stops authenticating is to log it in on disk, not to widen the environment. It is
+recorded as a platform-profile gap to confirm by running `codex exec` and `opencode run`
+with on-disk credentials only (the build host has neither binary installed, so that
+check could not be run here); until then an operator who needs an environment-provided
+provider key for the planner has no supported path.
 
 An outcome keeps a redacted tail, error lines and failing test names from its output.
 Revoking an evidence original (`DELETE .../evidence/{handle}`) or the admin purge
