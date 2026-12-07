@@ -2000,6 +2000,16 @@ mod tests {
             !goal.evidence.iter().any(|e| e.kind == GOAL_APPROVAL_KIND),
             "a refused approval records no approval evidence"
         );
+        assert!(
+            goal.approvals.is_empty(),
+            "a refused approval is not recorded"
+        );
+        assert!(
+            serde_json::to_string(&goal)
+                .unwrap()
+                .contains("Approval withheld"),
+            "the refusal is recorded on the goal as Approval withheld"
+        );
     }
 
     // WS-N27: a human approver's approval is the one path from a skipped goal

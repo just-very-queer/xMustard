@@ -53,7 +53,9 @@ type auditThrottleState struct {
 
 // throttledAuditActions are the refusal actions a caller can provoke without a credential,
 // so each is persisted at most once per minDeniedInterval per audit file.
-var throttledAuditActions = map[string]bool{"denied": true, AuthAuditApprovalDenied: true}
+// delegation_refused needs a delegated token, but its holder could otherwise rewrite the
+// file per request as well, so it is throttled too.
+var throttledAuditActions = map[string]bool{"denied": true, AuthAuditApprovalDenied: true, ActionDelegationRefused: true}
 
 // resetAuditThrottle forgets every bucket (tests).
 func resetAuditThrottle() {
@@ -117,6 +119,7 @@ func RecordAuthAudit(dataDir string, ev AuthAuditEvent) {
 		return
 	}
 	// Throttle refusal floods: keep at most one persisted per interval, per file and action.
+	suppressedNote := ""
 	if throttledAuditActions[ev.Action] {
 		key := auditThrottleKey{dataDir: dataDir, action: ev.Action}
 		auditThrottleMu.Lock()
@@ -136,13 +139,14 @@ func RecordAuthAudit(dataDir string, ev AuthAuditEvent) {
 		st.last = now
 		auditThrottleMu.Unlock()
 		if suppressed > 0 {
-			ev.Detail = strings.TrimSpace(ev.Detail + " (+" + itoa(suppressed) + " suppressed since last)")
+			suppressedNote = " (+" + itoa(suppressed) + " suppressed since last)"
 		}
 	}
 
 	ev.Actor = clipField(fallbackStr(strings.TrimSpace(ev.Actor), "anonymous"))
 	ev.TokenID = clipField(ev.TokenID)
-	ev.Detail = clipField(ev.Detail)
+	// the suppressed count is appended after the clip, so a long detail cannot cut it off
+	ev.Detail = strings.TrimSpace(clipField(ev.Detail) + suppressedNote)
 	ev.Method = clipField(ev.Method)
 	ev.Path = clipField(ev.Path)
 	ev.RemoteAddr = clipField(ev.RemoteAddr)

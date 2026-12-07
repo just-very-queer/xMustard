@@ -34,10 +34,9 @@ func errText(out map[string]any) string {
 }
 
 // WS-N27: a withheld approval is a denied transition, so it leaves an audit
-// event like the other human-approval refusals. A goal approval is a discrete
-// decision, not request-flood traffic, so its refusal is recorded under its own
-// non-throttled action: an earlier denial in the same second cannot mask it, and
-// the test needs no wait.
+// event like the other human-approval refusals. Its refusal is recorded under its
+// own action, with its own throttle bucket: an earlier denial in the same second
+// cannot mask it, and the test needs no wait.
 func TestGoalHumanApprovalRefusalIsAudited(t *testing.T) {
 	t.Setenv("XMUSTARD_PLATFORM", "1")
 	srv, dir := newRouteServer(t)

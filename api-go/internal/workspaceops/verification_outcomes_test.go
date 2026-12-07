@@ -187,8 +187,8 @@ func TestReadVerificationOutcomesReturnsObservedAndDeclaredOnlyTruth(t *testing.
 	}
 }
 
-// WS-N27: a timed-out verification execution is unverified, never a pass, and
-// an older record with no outcome is unverified too (OQ-N27 default).
+// WS-N27: a timed-out verification execution is unverified, never a pass; an older
+// record with no outcome derives from its flags (OQ-N27 default).
 func TestVerificationOutcomeTimedOutIsUnverified(t *testing.T) {
 	dataDir, workspaceID, repoRoot := writeSemanticIndexFixture(t)
 	profileID := "backend-pytest"
@@ -248,8 +248,8 @@ func TestVerificationOutcomeTimedOutIsUnverified(t *testing.T) {
 		t.Fatalf("the timed-out flag should be preserved: %#v", item.Observed)
 	}
 
-	// An older record with no outcome field derives unverified from its flags:
-	// never a pass, and a timeout reads unverified even if success was recorded.
+	// An older record with no outcome field derives from its flags: a timeout reads
+	// unverified even if success was recorded, and a failure is a fail.
 	zero := 0
 	if got := rustcore.NormalizeVerificationOutcome("", false, true, nil); got != rustcore.VerificationOutcomeUnverified {
 		t.Fatalf("empty outcome with a timeout should be unverified, got %q", got)

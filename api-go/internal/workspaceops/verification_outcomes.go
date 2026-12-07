@@ -274,9 +274,9 @@ func lastVerificationAttempt(result rustcore.VerificationProfileResult) *rustcor
 }
 
 // lastAttemptExitCode is the decisive attempt's exit code, nil when no attempt
-// recorded one. An older record with success false and no exit code never reported a
-// decisive failure, so NormalizeVerificationOutcome reads it unverified, matching the
-// core's outcome for a step whose program could not start (WS-N27).
+// recorded one. It only forwards the code: NormalizeVerificationOutcome reads an older
+// failed record with no outcome as a fail whatever its exit code, since only the core's
+// own `unverified` says a program could not start (WS-N27).
 func lastAttemptExitCode(result rustcore.VerificationProfileResult) *int {
 	if latest := lastVerificationAttempt(result); latest != nil {
 		return latest.ExitCode

@@ -139,8 +139,8 @@ func TestGoalSelfApprovalIsRefused(t *testing.T) {
 		t.Fatalf("a proposer must not approve its own goal, got %d %v", code, out)
 	}
 	// The caught self-approval is a denied transition: it leaves an auth audit event.
-	// The refusal uses its own non-throttled action, so no other denial in the same
-	// second can mask it and no wait is needed.
+	// The refusal uses its own action with its own throttle bucket, so no other
+	// denial in the same second can mask it and no wait is needed.
 	audited := false
 	for _, ev := range workspaceops.ListAuthAudit(dir, 0) {
 		if ev.Action == workspaceops.AuthAuditApprovalDenied && strings.Contains(ev.Detail, "goal approval refused") {

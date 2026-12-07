@@ -381,6 +381,15 @@ func TestAuthAuditApprovalDeniedThrottle(t *testing.T) {
 	if ev := ListAuthAudit(dir, 0)[0]; !strings.Contains(ev.Detail, "+49 suppressed") {
 		t.Fatalf("the next approval_denied event must count the suppressed burst: %q", ev.Detail)
 	}
+	// a detail at the field cap keeps the count
+	auditThrottleMu.Lock()
+	auditThrottle[auditThrottleKey{dataDir: dir, action: AuthAuditApprovalDenied}].suppressed = 7
+	auditThrottle[auditThrottleKey{dataDir: dir, action: AuthAuditApprovalDenied}].last = time.Now().Add(-2 * minDeniedInterval)
+	auditThrottleMu.Unlock()
+	RecordAuthAudit(dir, AuthAuditEvent{Action: AuthAuditApprovalDenied, Detail: strings.Repeat("x", 3*authFieldMax)})
+	if ev := ListAuthAudit(dir, 0)[0]; !strings.Contains(ev.Detail, "+7 suppressed") {
+		t.Fatalf("a long detail must not cut the suppressed count off: %q", ev.Detail[len(ev.Detail)-40:])
+	}
 }
 
 func TestAuthAuditFieldClip(t *testing.T) {

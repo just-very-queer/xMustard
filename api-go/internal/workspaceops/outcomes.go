@@ -243,10 +243,9 @@ func ListRunOutcomes(ctx context.Context, dataDir, workspaceID string, open bool
 }
 
 // storedOutcome is an outcome row's closed pass|fail|unverified verdict: the analysis
-// it recorded (WS-N27), else derived from its legacy status, exit code and source. A
-// runner execution that failed with no exit code never started and is unverified; a
-// pasted log or retained capture is a failure the caller chose to explain, so it is a
-// decisive fail.
+// it recorded (WS-N27), else derived from its legacy status. A legacy failed row is a
+// fail whatever its exit code: a signal-killed command has none, so a missing code does
+// not show the command never started.
 func storedOutcome(rec govstore.RunOutcome) string {
 	var a outcomeAnalysis
 	if len(rec.Analysis) > 0 && json.Unmarshal(rec.Analysis, &a) == nil {
@@ -364,8 +363,8 @@ func commandStatus(res *rustcore.ManagedCommandResult) string {
 
 // commandOutcome is a managed command's closed pass|fail|unverified verdict. The core
 // already reports `unverified` for a timeout or a program that could not start; an
-// older runner result with no recorded outcome derives the same way, so a step that
-// never produced a decisive result never reads as a failure (WS-N27).
+// older runner result with no recorded outcome derives from its flags, where a timeout
+// is unverified and a failure is a fail (WS-N27).
 func commandOutcome(res *rustcore.ManagedCommandResult) string {
 	return rustcore.NormalizeVerificationOutcome(res.Outcome, res.Success, res.TimedOut, res.ExitCode)
 }

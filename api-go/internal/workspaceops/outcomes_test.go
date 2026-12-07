@@ -638,6 +638,20 @@ func TestSignalKilledWhyFailedCommandIsAFail(t *testing.T) {
 	if got := closedOutcome(govstore.RunFailed); got != rustcore.VerificationOutcomeFail {
 		t.Fatalf("a failed capture or evidence row is a fail, got %q", got)
 	}
+	// An older runner result with no recorded outcome and no exit code is a fail too.
+	stubRunner(t, &rustcore.ManagedCommandResult{Success: false, ExitCode: nil, StderrExcerpt: "Killed"})
+	old, err := RunFailureCommand(context.Background(), dataDir, ws, CommandRequest{Argv: []string{"go", "test", "./y"}, Permit: permitted, Actor: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Outcome != rustcore.VerificationOutcomeFail || !slices.ContainsFunc(old.Signals, func(s string) bool { return strings.Contains(s, "exited abnormally") }) {
+		t.Fatalf("a failed result with no outcome and no exit code is a fail that exited abnormally: %q %v", old.Outcome, old.Signals)
+	}
+	// A legacy stored row (no recorded analysis) that failed with no exit code reads fail.
+	legacy := govstore.RunOutcome{Source: govstore.RunSourceCommand, Status: govstore.RunFailed}
+	if got := storedOutcome(legacy); got != rustcore.VerificationOutcomeFail {
+		t.Fatalf("a legacy failed command row with no exit code is a fail, got %q", got)
+	}
 }
 
 // A pasted log's text classifies an infrastructure fault post-hoc: environment for an

@@ -866,7 +866,8 @@ from the system temp dir and a crash cannot leave it there.
 
 A refused goal approval on `PATCH …/goals/{goal_id}/status` is written to the auth
 audit log as an `approval_denied` event. It has its own throttle bucket beside
-`denied`: each audit file keeps at most one event of each action a second, and the
+`denied`: each audit file keeps at most one event of each action a second per API
+process (an `xmustard-ops` invocation is its own process), and the
 next event counts those suppressed. A flood of plain denials therefore cannot hide a
 refused approval. Because the refusal is reachable without a credential, a flood of
 refused approvals cannot rewrite the file per request or push the human's approvals
