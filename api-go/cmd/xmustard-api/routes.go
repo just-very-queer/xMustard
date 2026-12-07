@@ -221,6 +221,32 @@ func itemBodyCall[B, T any](item string, op func(dataDir, workspaceID, id string
 	}
 }
 
+// callerBodyCall is wsBodyCall for an operation that records who called it, as actorOf
+// derives from the authenticated principal. The actor never comes from the body.
+func callerBodyCall[B, T any](op func(dataDir, workspaceID, actor string, body B) (T, error), fail failure) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body B
+		if !decodeJSONBody(w, r, &body) {
+			return
+		}
+		result, err := op(dataDir(), r.PathValue("workspace_id"), actorOf(r), body)
+		reply(w, result, err, fail)
+	}
+}
+
+// callerItemBodyCall is itemBodyCall for an operation that records its caller, as
+// actorOf derives from the authenticated principal.
+func callerItemBodyCall[B, T any](item string, op func(dataDir, workspaceID, id, actor string, body B) (T, error), fail failure) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body B
+		if !decodeJSONBody(w, r, &body) {
+			return
+		}
+		result, err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue(item), actorOf(r), body)
+		reply(w, result, err, fail)
+	}
+}
+
 // itemDelete deletes the workspace item the path value item names and answers
 // {"ok": true, item: its id}.
 func itemDelete(item string, op func(dataDir, workspaceID, id string) error) http.HandlerFunc {

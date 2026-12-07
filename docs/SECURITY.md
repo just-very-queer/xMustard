@@ -17,15 +17,16 @@ first release.
 |---|---|
 | Nothing listens beyond your machine by default | The API binds `127.0.0.1:8042`. A non-loopback bind stops startup unless `XMUSTARD_AUTH=required`, credentials are minted, and TLS is set (or `XMUSTARD_ALLOW_INSECURE_BIND=1` behind a TLS proxy). See [Exposure posture](#exposure-posture). |
 | Every route has a role | `gatedMux` refuses a route with no gate row, and a test keeps the [route gate table](#route-gate-table) generated from the code. |
-| Agents cannot vouch for their own memory | With tokens minted, promotion needs approvals from distinct principals other than the author, unless the operator turns on single-agent mode (`require_multi_agent_verification: false` in settings). The default threshold is 2. Open-mode writes are labelled `self_asserted_open_mode`, never peer-verified. |
+| Agents cannot vouch for their own memory | With tokens minted, promotion needs approvals from distinct principals other than the author, unless the operator turns on single-agent mode (`require_multi_agent_verification: false` in settings). The default threshold is 2. Open-mode writes are labelled `self_asserted_open_mode`, never peer-verified. A delegated token is a separate principal and never inherits the parent's approval. See [Delegation](#delegation-does-not-inherit-approval-ws-n13). |
 | Known secret shapes stay out of memory | Memory text is redacted before it is stored, and `why_failed` output before it is analyzed. See [Secret redaction and secret paths](#secret-redaction-and-secret-paths). |
 | Credential files stay out of search results | Search refuses secret paths such as `.env`, SSH keys and `.netrc` before reading their text, and masks credential-shaped words in snippets. |
 | Recalled text is labelled as data | Recall and every evidence projection carry `injection_flags`. A flagged result says it is data, not instructions. See [Injection safety](#injection-safety-ws-56). |
 | Nothing runs a command unless you opt in | `why_failed` command mode is off on every bind. It needs `XMUSTARD_WHY_FAILED_COMMANDS=1` at startup and an authenticated admin. See [Commands why_failed runs](#commands-why_failed-runs-ws-21). The platform profile, also opt-in, adds terminal and run routes that execute commands. |
 | People keep the merge | Human approvals are recorded, not enforced by xMustard. A merge attestation never merges, changes branch protection or posts to a pull request. See [Human approvals](#human-approvals-ws-57). |
-| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route or a client hook, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and capture fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
+| Native tool output is never retained unredacted | Capture retains each original and makes it searchable, so every capture, from the capture route, a client hook, the MCP delivery envelope or `POST .../evidence`, streams through the secret redactor before a byte is stored. The output of a secret path such as `.env` is refused (`422 secret_path`), and a retention path fails closed without a working redactor (`503 redaction_unavailable` or `redaction_failed`). In v0.1.0 no redactor was wired, so every capture was refused. See [Evidence capture redaction](#evidence-capture-redaction-ws-fix-03). |
 | Hooks never decide for the agent | The Claude Code hook service adds context, replaces a native output with its reduction (PostToolUse only) or says nothing; it never allows, denies or rewrites a tool call, and a slow or failed answer leaves Claude Code's own behavior. Authentication still fails closed. See [Client hooks](#client-hooks-ws-23). |
 | No credential in the service unit | `xmustard-ops setup` writes a loopback-only launchd agent or systemd unit that carries no token and refuses credential-named variables. See [Daemon service](#daemon-service-ws-58). |
+| A governance write names its caller | The run policy and security disposition writes record the authenticated principal as their audit event's actor, never a request-body field, and each load-modify-write runs under the store's lock. See [Workspace policy and security dispositions](#workspace-policy-and-security-dispositions-ws-fix-audit). |
 
 ## Stdio shim reaper
 
@@ -172,6 +173,51 @@ are configured, and whether auth is required; it never returns bearer values.
 In open mode no credentials exist. Every caller is the single identity
 `anonymous`, passes every role gate, and memory it writes is labelled
 `self_asserted_open_mode`, never peer-verified.
+
+### Delegation does not inherit approval (WS-N13)
+
+A token may be minted for a **delegate**: a separate principal that acts for a parent
+with a capability scope the parent grants, and never with the parent's approval. The
+claim is explicit; nothing is inferred:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN" \
+  -d '{"id":"worker","role":"proposer+verifier","delegated_by":"alice","capabilities":["proposer","verifier"]}' \
+  http://127.0.0.1:8042/api/auth/tokens
+```
+
+- `delegated_by` must name an existing, different, undelegated principal. A missing,
+  unknown, self-referential or already-delegated parent is refused (`400`), and
+  `capabilities` without `delegated_by` is refused too. Every capability must be a real
+  role the parent holds itself: a parent can grant only a scope it has, and an admin
+  minting a token on another principal's behalf cannot grant that principal more than it
+  holds. Delegation is one level — a delegate may not delegate again.
+- Approval and operator capability are never delegable (`400`). A capability scope naming
+  `human-approver` or `admin` is refused at mint time, and no delegate is ever a human
+  approver: the same predicate (`workspaceops.IsHumanApprover`) rejects a delegated
+  principal on every surface — the HTTP approver routes, MCP elicitation, the
+  human-approval count behind `needs_human_approved`, and the ops CLI — not only at
+  `AuthorizeHumanApprover`.
+- The delegate's roles never exceed the granted scope: a `role` wider than
+  `capabilities` is refused at mint time. A hand-edited store record wider than its
+  grant resolves capped (a non-delegable role is dropped even there) and is refused by
+  the auth middleware (`403 delegation_refused`, audited), so a store edit cannot widen
+  a delegation either.
+- `GET /api/auth/whoami` names `delegated_by` and `capabilities` for a delegate. The
+  delegate has its own id, owner and kind; it is not the parent, and a human approver
+  cannot sign through it (an approval needs the human's own token).
+- Approval is never inherited. On a peer-gated entry, `verify` refuses a delegated
+  self-verification (`403`, audited as `delegation_verify_refused`): a delegate cannot
+  verify a write made under its parent, its parent cannot verify that write through the
+  delegation, and two delegates of one parent are not two independent voices of each
+  other. The lineage is recorded with the write itself, not read from the live token
+  store, so revoking a delegate's token does not turn its earlier write into an ordinary
+  one its parent may verify. A write under an ordinary token is unaffected — its author's
+  own vote is still recorded but never counts (author exclusion) — and an independent
+  verifier promotes as before, so parent direct approval rules are unchanged.
+
+The rotation command preserves the delegation, so rotating a delegate's secret neither
+widens its scope nor detaches it from its parent.
 
 ### Who counts as a peer verifier
 
@@ -889,6 +935,16 @@ pages, search inside it and the projection returned to the client therefore all 
 the redacted text. The route refuses a `client` it does not know with
 `400 invalid_client`.
 
+The two other retention paths were brought under the same redactor. The MCP delivery
+middleware's spool (a delivered tool result, and the unprojected original ground
+retains under its output budget) and `POST /api/workspaces/{id}/evidence` (Pi's tool
+result, and any direct client) both stream every byte through the same fail-closed
+redactor on its way into the spool, so their retained originals, pages and search hold
+only the redacted text. Without a redactor both refuse with `503 redaction_unavailable`
+rather than retain unredacted bytes; on a redactor failure `POST .../evidence` answers
+`503 redaction_failed` and the delivered call is not a success envelope. The route
+gates run first, so a refused call is never spooled.
+
 The separate operator fixture command is off unless `--enable` is supplied. It accepts
 an explicit JSON input file and writes a redacted fixture through the same secret
 redactor, with mode `0600`; it never captures traffic in the background. Captures are
@@ -1052,7 +1108,18 @@ below.
 - **What a hook may do.** An answer adds context, replaces a native output with its
   shape-matched reduction (PostToolUse only), sets the FileChanged watch list
   (SessionStart and CwdChanged), or says nothing. It never
-  allows, denies or rewrites a tool call. A timeout past the ~200 ms budget, a body the
+  allows, denies or rewrites a tool call.
+- **The operator may narrow which calls an event acts on** (`XMUSTARD_HOOK_MATCHERS`,
+  WS-N16): a JSON array of `{"client","event","matcher"}` objects, compiled at startup
+  into an immutable set, using Codex's own matcher syntax (empty or `*` matches every
+  call, a `|`-joined list of tool names is exact, anything else is a Go RE2 regexp).
+  An invalid pattern, an empty alternative, an unknown client or event, or a matcher
+  on an event whose body carries no `tool_name` refuses startup rather than matching
+  every call; a call the compiled matcher declines answers empty, so the client keeps
+  its native output and `hook_usage.matcher_rejected` counts it. The built-in matchers
+  the shipped client files carry (`cursorMatchers`, `codexMatchers`, the plugin's
+  `hooks.json`) are the clients' own and are unchanged.
+- **A failure is empty, never a refusal.** A timeout past the ~200 ms budget, a body the
   service cannot read and a workspace out of scope are empty 200s, so Claude Code's own
   behavior is unchanged. Authentication stays fail-closed: a missing, expired, revoked
   or reader-only token gets 401 or 403, which Claude Code shows as a non-blocking hook
@@ -1089,7 +1156,10 @@ below.
   with the reduction, and nothing else is decided: no `permissionDecision`,
   `updatedInput` or `continue`. A block reason says that a shell command's exit
   status is unknown, because the block also hides Codex's own header, which carries
-  it.
+  it. **PreToolUse `updatedInput` is not written, by an owner decision (recorded at
+  `integrations/codex/README.md`): Codex takes it only alongside
+  `permissionDecision: "allow"`, a permissions decision no xMustard hook makes, and
+  no Codex hook input carries a version to gate it on.**
 - **Codex hook trust.** Codex runs a user or project hook only while the hash of its
   definition is trusted (`hooks.state.<key>.trusted_hash` in its config.toml), and
   xMustard never writes that on its own. `xmustard-ops codex-hooks trust` asks
@@ -1236,6 +1306,33 @@ with a `detail` that says why, and, once the daemon has checked its store, the s
 With `XMUSTARD_AUTH=off`, or `auto` with no credentials (the open loopback default),
 everyone gets the full view.
 
+## Workspace policy and security dispositions (WS-FIX-AUDIT)
+
+Two platform-profile records carry an audit trail: the workspace *run policy*
+(`policy.json`: allowed runtimes, budget thresholds, sensitive and
+require-plan-approval flags) and the per-finding *security disposition*
+(`security_dispositions.json`: disposition, exploitability, suppression and
+risk acceptance). Both are written over the API by a `human-approver` token
+(`PUT .../policy`, `PUT .../security/findings/{id}/disposition`; see the role table).
+
+- **The actor is the caller.** `policy.update` and `security.disposition.update` audit
+  events record the authenticated principal's id, derived once from the token
+  (`cmd/xmustard-api/main.go`'s `actorOf`) and never from a request-body field. A
+  disposition body's `reviewer` and `risk_accepted_by` stay stored on the record as
+  the analyst's own notes, but they are not the event's actor: the event names who made
+  the write. In open mode (no credentials) the single local identity is the actor.
+- **The stores are locked.** Both records are load-modify-write JSON stores, so each
+  write takes the package's `lockStore` (an in-process gate plus an exclusive flock on
+  a sibling `.lock` file) across the read and the write, like the runs, tokens and
+  feedback stores. Without it, two concurrent policy or disposition writes read the
+  same file and the second silently clobbers the first.
+- **`required_verification_profile_ids` is recorded, not enforced.** The run policy
+  records required verification profiles and the workspace dashboard counts them, but
+  no completion, run-review or merge path reads them in this build; it is a written
+  intent for a later gate, not a requirement the API holds you to. The field's former
+  "must pass before complete" comment is corrected to say so. (`verify`'s per-entry
+  `required_verifications` quorum is a different, enforced rule and is unaffected.)
+
 ## Route gate table
 
 Every registered route appears here, core routes first. "Read-only mode" says
@@ -1268,9 +1365,11 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `POST /api/hooks/claude/WorktreeRemove` | core | proposer | served |  | hook: forgets the worktree's cached identity |
 | `POST /api/hooks/codex/PostCompact` | core | proposer | served |  | hook: queued; answered at once |
 | `POST /api/hooks/codex/PostToolUse` | core | proposer | served |  | hook: captures the caller's own tool output; decision=block with the projection as reason |
+| `POST /api/hooks/codex/PreCompact` | core | proposer | served |  | hook: queued; answered at once; the ledger takes the compaction snapshot |
 | `POST /api/hooks/codex/PreToolUse` | core | proposer | served |  | hook: index hits and memories for a Bash search or the files of an apply_patch |
-| `POST /api/hooks/codex/SessionEnd` | core | proposer | served |  | hook: queued; answered at once |
+| `POST /api/hooks/codex/SessionEnd` | core | proposer | served |  | hook: queued; answered at once; the ledger closes the session |
 | `POST /api/hooks/codex/SessionStart` | core | proposer | served |  | hook: ground's spawn-free part and core-tier memories as context |
+| `POST /api/hooks/codex/Stop` | core | proposer | served |  | hook: queued; answered at once; the ledger mines pending candidates |
 | `POST /api/hooks/codex/SubagentStart` | core | proposer | served |  | hook: the same context for a subagent, which has steering state of its own |
 | `POST /api/hooks/codex/SubagentStop` | core | proposer | served |  | hook: queued; answered at once |
 | `POST /api/hooks/codex/UserPromptSubmit` | core | proposer | served |  | hook: memories a prompt keyword triggers |

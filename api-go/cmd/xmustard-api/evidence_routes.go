@@ -14,6 +14,7 @@ import (
 
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/evidence"
+	"xmustard/api-go/internal/hooks"
 	"xmustard/api-go/internal/workspaceops"
 )
 
@@ -22,7 +23,9 @@ import (
 // receives an evidence envelope instead: the handler's output is spooled to disk,
 // captured, and replaced by a bounded projection plus a recovery handle when anything
 // was omitted. Pi posts its xMustard tool results to POST .../evidence for the same
-// projection. Both clients expand through GET .../evidence/{handle}.
+// projection. Both clients expand through GET .../evidence/{handle}. Every byte these
+// three retention paths keep streams through the capture redactor (capture_redactor.go)
+// on its way into the spool, as the capture and hook routes do.
 
 const (
 	deliveryHeader = "X-Xmustard-Delivery"
@@ -38,7 +41,21 @@ func newAPIHandlerFor(p exposurePosture) http.Handler {
 	return newAPIHandlerForWithHookDependencies(p, nil)
 }
 
+// newAPIHandlerForWithMatchers builds the table with a set that is already compiled
+// (serverConfig.matchers, WS-N16), so the daemon parses XMUSTARD_HOOK_MATCHERS once at
+// startup rather than again per route table.
+func newAPIHandlerForWithMatchers(p exposurePosture, matchers *hooks.MatcherSet) http.Handler {
+	return newAPIHandlerForMatchers(p, nil, matchers)
+}
+
 func newAPIHandlerForWithHookDependencies(p exposurePosture, deps *hookDependencies) http.Handler {
+	return newAPIHandlerForMatchers(p, deps, nil)
+}
+
+// newAPIHandlerForMatchers is the one builder: deps and matchers are either a handed-down
+// value or nil, and a nil matcher set is compiled from the environment here (a test or an
+// embedding that builds the table without serverConfig).
+func newAPIHandlerForMatchers(p exposurePosture, deps *hookDependencies, matchers *hooks.MatcherSet) http.Handler {
 	mux := newGatedMux()
 	registerRoutes(mux)
 	limits := evidence.LimitsFromEnv()
@@ -53,7 +70,11 @@ func newAPIHandlerForWithHookDependencies(p exposurePosture, deps *hookDependenc
 	registerEvidenceRoutes(mux, store)
 	registerEvidenceCaptureRoutes(mux, store)
 	registerOutcomeRoutes(mux, store)
-	registerHookRoutes(mux, store, deps)
+	if matchers != nil {
+		registerHookRoutesWithMatchers(mux, store, deps, matchers)
+	} else {
+		registerHookRoutes(mux, store, deps)
+	}
 	return routeGateMiddleware(p, mux, evidenceDeliveryMiddleware(store, toolBudgetMiddleware(mux)))
 }
 
@@ -96,7 +117,8 @@ func coreToolFor(method, path string) string {
 }
 
 // spoolWriter is the ResponseWriter a delivered handler writes into: the body goes to
-// the capped on-disk spool, never into a second in-memory copy.
+// the capped on-disk spool, never into a second in-memory copy, and the spool streams
+// it through the capture redactor (SetRedactor) so no unredacted byte is retained.
 type spoolWriter struct {
 	header http.Header
 	status int
@@ -193,6 +215,22 @@ func evidenceDeliveryMiddleware(store *evidence.Store, next http.Handler) http.H
 		}
 		// released even if the handler panics or Capture is never reached (idempotent)
 		defer sp.Discard()
+		// Every byte this delivered result retains streams through the capture redactor
+		// (the same fail-closed wrapper as the capture and hook routes): a tool result
+		// may echo a secret-shaped value, and the original is retained and searchable.
+		// A server without a redactor refuses the delivered call (503 redaction_unavailable)
+		// rather than retaining it unredacted.
+		redact := captureRedactor
+		if redact == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable",
+				"error": "evidence delivery is disabled until a streaming secret redactor is configured: delivered originals are retained and searchable"})
+			return
+		}
+		newRedactor := func(dst io.Writer) evidence.StreamRedactor { return &failClosed{next: redact(dst)} }
+		if err := sp.SetRedactor(newRedactor); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable", "error": err.Error()})
+			return
+		}
 		// Capture work (identity sampling, spooling, reduction) never waits for the heavy
 		// slot; the tool itself runs on r's context as it would without delivery.
 		captureCtx := budget.WithoutHeavyWait(r.Context())
@@ -237,13 +275,17 @@ func evidenceDeliveryMiddleware(store *evidence.Store, next http.Handler) http.H
 		}
 		// A handler that projects its own result (ground's output budget) retains the
 		// unprojected original through this, under the same scope, identity and
-		// digest as the reply, and names the handle in its reply.
+		// digest as the reply, and names the handle in its reply. The retained original
+		// streams through the same redactor as the delivered reply.
 		r = r.WithContext(context.WithValue(r.Context(), retainOriginalKey{}, retainOriginal(func(raw []byte) (*evidence.Delivery, error) {
 			osp, err := store.NewSpool(ws)
 			if err != nil {
 				return nil, err
 			}
 			defer osp.Discard()
+			if err := osp.SetRedactor(newRedactor); err != nil {
+				return nil, err
+			}
 			if _, err := osp.Write(raw); err != nil {
 				return nil, err
 			}
@@ -304,6 +346,14 @@ func retainOriginalFrom(ctx context.Context) retainOriginal {
 
 // writeEvidenceError maps evidence errors to explicit, protocol-correct HTTP answers.
 func writeEvidenceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errRedactionFailed) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "reason": "redaction_failed"})
+		return
+	}
+	if errors.Is(err, evidence.ErrNoRedactor) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable", "error": err.Error()})
+		return
+	}
 	status, reason := evidenceErrorStatus(err)
 	if reason == "corrupt" {
 		log.Printf("evidence: %v", err)
@@ -334,6 +384,8 @@ var evidenceStatuses = []struct {
 	{evidence.ErrInvalidRange, http.StatusRequestedRangeNotSatisfiable, "invalid_range"},
 	{evidence.ErrUnsupported, http.StatusUnsupportedMediaType, "unsupported"},
 	{evidence.ErrUpstreamRef, http.StatusConflict, "upstream_reference"},
+	{evidence.ErrNoRedactor, http.StatusServiceUnavailable, "redaction_unavailable"},
+	{errRedactionFailed, http.StatusServiceUnavailable, "redaction_failed"},
 	{evidence.ErrCorrupt, http.StatusInternalServerError, "corrupt"},
 }
 
@@ -368,11 +420,28 @@ func registerEvidenceRoutes(mux routeRegistrar, store *evidence.Store) {
 			return
 		}
 		defer sp.Discard() // idempotent; covers panics before Capture
+		// The posted result is retained and searchable, so it streams through the same
+		// fail-closed capture redactor as every other capture path; a server without a
+		// redactor refuses (503 redaction_unavailable) instead of retaining it unredacted.
+		redact := captureRedactor
+		if redact == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable",
+				"error": "capture is disabled until a streaming secret redactor is configured: captured originals are retained and searchable"})
+			return
+		}
+		if err := sp.SetRedactor(func(dst io.Writer) evidence.StreamRedactor { return &failClosed{next: redact(dst)} }); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"reason": "redaction_unavailable", "error": err.Error()})
+			return
+		}
 		h := sha256.New()
 		n, err := io.Copy(io.MultiWriter(sp, h), r.Body)
 		budget.NoteHashed(n)
 		if err != nil {
 			sp.Discard()
+			if errors.Is(err, errRedactionFailed) {
+				writeEvidenceError(w, err)
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body: " + err.Error()})
 			return
 		}
