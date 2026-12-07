@@ -1730,6 +1730,55 @@ class Rendering(unittest.TestCase):
             self.assertIn(needle, md)
 
 
+class ToleranceBasisAndReconciliation(unittest.TestCase):
+    """The regression rule's margin was calibrated on ps-RSS tree peaks; the gate median
+    moved to PSS (G5.10). The delta is taken on the ps-RSS basis, and CI must not inherit
+    or discard the base's own verdict."""
+
+    def test_the_regression_delta_is_on_the_ps_rss_basis(self):
+        # gate medians are PSS; the ps-RSS peaks show the growth. Gating on the PSS median
+        # delta here would let +12 MiB of ps-RSS through as "within 10 MiB".
+        base = gate_report(agents_2=[gate_run(80.0, rss=90.0)])
+        head = gate_report(agents_2=[gate_run(97.0, rss=102.0)])  # PSS +17, ps-RSS +12
+        gb = v2.gate_blocking(LEDGER, "WS-14", head, base)
+        row = {r["scenario"]: r for r in gb["rows"]}["agents-2"]
+        self.assertEqual((row["rule"], row["blocking"]), ("regression", True))
+        self.assertIn("rss_peak_mib", row["why"])
+        # a PSS median flip with the ps-RSS peaks flat is not a regression
+        flip_base = gate_report(agents_2=[gate_run(80.0, rss=90.0)])
+        flip_head = gate_report(agents_2=[gate_run(97.0, rss=91.0)])
+        row = {r["scenario"]: r for r in v2.gate_blocking(LEDGER, "WS-14", flip_head, flip_base)["rows"]}["agents-2"]
+        self.assertEqual((row["rule"], row["blocking"]), ("regression", False))
+
+    def test_a_report_from_before_the_ps_rss_series_uses_the_gate_peak(self):
+        # no sampler.rss on either side: the gate peak was ps-RSS before G5.10, so the
+        # tree_peak_key falls back to it and the delta means the same thing
+        base = gate_report(agents_2=[80.0])
+        head = gate_report(agents_2=[97.0])
+        row = {r["scenario"]: r for r in v2.gate_blocking(LEDGER, "WS-14", head, base)["rows"]}["agents-2"]
+        self.assertIn("gate_peak_mib", row["why"])
+        self.assertEqual(row["blocking"], True)
+
+    def test_the_ledger_reconciliation_runs_in_the_bench_unit_job(self):
+        # The reconciliation is the gate the ledger records (rss_v2.sh ledger exits nonzero
+        # while a process is projected over its design line), and CI used to run it
+        # nowhere. `make bench-reconcile` is the target; check.yml's bench-unit job runs
+        # it on every pull request, allowed to fail while `reconciliation.status` is open,
+        # so the number is reported rather than blocking the gate before the owner decides.
+        with open(os.path.join(REPO, "Makefile")) as f:
+            self.assertIn("scripts/bench/rss_v2.sh ledger", f.read())
+        with open(os.path.join(REPO, ".github", "workflows", "check.yml")) as f:
+            workflow = f.read()
+        self.assertIn("make bench-reconcile", workflow)
+        # `continue-on-error` is what keeps the open decision from failing every pull
+        # request; dropping it when the decision lands makes the step the gate.
+        reconcile = workflow.split("name: Reconciliation against the design lines", 1)[1]
+        self.assertIn("continue-on-error: true", reconcile.split("- name:", 1)[0])
+        # the ledger's open reconciliation is why it must keep running: green is what
+        # clearing it looks like
+        self.assertTrue(v2.ledger_reconcile(LEDGER)["over_design"])
+
+
 @unittest.skipUnless(os.environ.get("XMUSTARD_BENCH_LIVE"), "live 3-minute run of the v1 workload (set XMUSTARD_BENCH_LIVE=1)")
 class LiveV1Reproduction(unittest.TestCase):
     def test_v2_reproduces_v1_on_the_501_file_workload(self):

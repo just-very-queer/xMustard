@@ -37,7 +37,7 @@ This repository contains xMustard: shared, verified memory and repository intell
 - `scripts/bench/`: retrieval gate and budget gate v2; `scripts/e2e/`: end-to-end harnesses
 - `eval/tasks/`: the task corpus schema, seed tasks and fixtures for `xmustard-eval`
 - `packaging/homebrew/`: Homebrew formula and its bump helper (`bump.sh`)
-- `.github/workflows/check.yml`: CI for backend checks, the Pi check and both gates; `release.yml`: the tag-triggered release (`make release` per platform, a draft GitHub release)
+- `.github/workflows/check.yml`: CI for backend checks, the Pi and OpenCode checks and both gates; `release.yml`: the tag-triggered release (`make release` per platform, a draft GitHub release)
 - `backend/`: runtime `data/` + `sql/` only (Python retired to `archive/`)
 - `frontend/src/`: React app, queue views, detail panes, and shared client types
 - `docs/`: vision, status, architecture, security, release notes, plans, benchmarks, audits, and indexed history (map: `docs/README.md`)
@@ -46,7 +46,7 @@ This repository contains xMustard: shared, verified memory and repository intell
 
 ## Preferred Checks
 
-Every check below runs on your own machine, macOS or Linux, with no Docker and no remote host. CI (`.github/workflows/check.yml`) runs the backend checks, both gates and the Pi check on Linux for every pull request.
+Every check below runs on your own machine, macOS or Linux, with no Docker and no remote host. CI (`.github/workflows/check.yml`) runs the backend checks, both gates and the Pi and OpenCode checks on Linux for every pull request.
 
 Prerequisites: Go 1.26, stable Rust with clippy, and `python3`. `make check-backend` also needs pytest, because one `xmustard-ops` test runs `python3 -m pytest`. The Pi check needs Node 22.19 or newer, the floor of the pinned Pi runtime.
 
@@ -70,6 +70,7 @@ Gates and adapters:
 - `make bench-retrieval`: retrieval gate, when search or indexing changes
 - `make bench-gate`: budget gate v2 (CI suite), when a change can move memory or add processes
 - `cd integrations/pi && npm ci && npm run check`: when the Pi extension or the tool schemas change
+- `cd integrations/opencode && npm ci && npm run check`: when the OpenCode plugin changes
 
 Frontend work:
 

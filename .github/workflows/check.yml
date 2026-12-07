@@ -70,6 +70,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: make bench-test
+      # The ledger's reconciliation (a process projected over its §7.2 design line) used
+      # to be wired into no pipeline. It is reported on every pull request now; it does
+      # not block until the owner records the decision in budget_ledger.json
+      # (`reconciliation.status` is open), so the step continues on its exit code and a
+      # failure is annotated rather than failing the job.
+      - name: Reconciliation against the design lines
+        continue-on-error: true
+        run: make bench-reconcile
 
   integrations-pi:
     name: pi adapter (node --test)
@@ -83,6 +91,26 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
+      - run: npm ci
+      - run: npm run check
+
+  integrations-opencode:
+    name: opencode plugin (tsc + node --test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: integrations/opencode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          # The unit tests import .ts modules directly (`node --test test/unit.test.ts`),
+          # which needs a Node built with TypeScript support: the plugin's engines field
+          # asks >=22.18.0, but a 22.x build without the TS compiler (the build box's
+          # 22.22.1, for one) fails with ERR_NO_TYPESCRIPT. 26 is the release the suite
+          # was verified on.
+          node-version: "26"
       - run: npm ci
       - run: npm run check
 
@@ -206,6 +234,15 @@ jobs:
               LEDGER="$BASE_LEDGER"
               echo "ledger_unapproved=true" >> "$GITHUB_OUTPUT"
             fi
+          elif [ "$LEDGER_CHANGE_APPROVED" = "true" ]; then
+            echo "::notice::the base revision has no budget_ledger.json; measuring against the head's ledger, approved by the budget-ledger-change label"
+          else
+            # A base with no ledger cannot approve one: the head's file is a new
+            # governance artifact, and judging the pull request by it would let it write
+            # its own budgets. It is measured against its own ledger (there is no other)
+            # and needs the label.
+            echo "::error::The base revision has no scripts/bench/budget_ledger.json and this pull request adds one. It is measured against its own ledger and fails until a maintainer adds the budget-ledger-change label."
+            echo "ledger_unapproved=true" >> "$GITHUB_OUTPUT"
           fi
           echo "ledger=$LEDGER" >> "$GITHUB_OUTPUT"
           scripts/bench/rss_v2.sh ci-plan --branch "$HEAD_REF" --ledger "$LEDGER" | tee -a "$GITHUB_OUTPUT"
@@ -236,9 +273,31 @@ jobs:
         run: |
           relay=()
           if [ -x "$BASE_BIN/xmustard-relay" ]; then relay=(--relay-bin "$BASE_BIN/xmustard-relay"); fi
+          # The base's verdict may legitimately be FAIL (an overrun the pull request
+          # inherits), so its exit status is recorded beside the report rather than ending
+          # the step. A base that produced no measurement at all is not a baseline: the
+          # report is checked for one below, not merely for the file existing.
+          set +e
           scripts/bench/rss_v2.sh run --scenarios "$SCENARIOS" --repeat 3 --ledger "$LEDGER" --source-root "$RUNNER_TEMP/base" \
-            --core-bin "$BASE_BIN/xmustard-core" "${relay[@]}" --out bench-out/base || true
+            --core-bin "$BASE_BIN/xmustard-core" "${relay[@]}" --out bench-out/base
+          base_exit=$?
+          set -e
+          echo "base_exit=$base_exit"
+          echo "base_exit=$base_exit" > bench-out/base-status
+          case "$base_exit" in
+            0|1) ;;  # PASS, or a gate verdict that would block a push (an inherited overrun)
+            *) echo "::error::The base measurement did not run (exit $base_exit): see the step log above."; exit 1 ;;
+          esac
           test -f bench-out/base/report.json
+          python3 - bench-out/base/report.json <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          ran = [n for n, r in (report.get("scenarios") or {}).items() if r.get("status") == "ran"]
+          if not ran:
+              sys.exit("the base measurement ran no scenario: there is no baseline to compare the head with")
+          print(f"base measured {len(ran)} scenario(s): {', '.join(ran)}")
+          PY
+
       - name: Gate v2 on the head (pull request, with the ledger check)
         if: github.event_name == 'pull_request'
         env:

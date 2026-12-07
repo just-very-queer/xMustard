@@ -14,11 +14,11 @@ Configuration reaches the binaries four ways, none of them one operator-editable
    - memory: `XMUSTARD_MEMORY_PENDING_QUOTA` (default 500), `XMUSTARD_MEMORY_ACTIVE_ENVELOPE` (default 100000) (`api-go/internal/workspaceops/memory_propose.go:570`); `XMUSTARD_INDEX_CONTENT_RETENTION` (`rust-core/src/index/config.rs:180`).
    - core: `XMUSTARD_CORE_BIN`, `XMUSTARD_CORE_WORKER` (opt-in; `api-go/internal/rustcore/worker.go:5`).
    - hooks: `XMUSTARD_HOOK_TIMEOUT_MS` (client, default 200; `api-go/cmd/xmustard-hook/main.go:101`), `XMUSTARD_HOOK_BUDGET_MS` (daemon, 20-5000, default 180; `api-go/cmd/xmustard-api/hooks_routes.go:102`), `XMUSTARD_HOOK_SOCKET` (default `$XDG_RUNTIME_DIR/xmustard/hook.sock`, else `$TMPDIR/xmustard-<uid>/hook.sock`; `api-go/internal/hooks/transport/transport.go:45-55`).
-   - search: `XMUSTARD_SEARCH_TEXT_LANES=off`, the text-lane kill switch (`rust-core/src/search.rs:1080`).
+   - search: `XMUSTARD_SEARCH_TEXT_LANES=off`, the text-lane kill switch (`rust-core/src/search.rs:2175`).
    - clients and ops: `XMUSTARD_API_BASE`, `XMUSTARD_API_TOKEN`, `XMUSTARD_APPROVER_TOKEN`, `XMUSTARD_CODEX_BIN`, `XMUSTARD_LOG_FILE`, `XMUSTARD_LOG_MAX_BYTES`, `XMUSTARD_LOG_KEEP`, `XMUSTARD_WHY_FAILED_COMMANDS`.
 2. **`settings.json`** in the data directory, written through the admin API (`api-go/internal/workspaceops/runtime_settings.go`, `AppSettings`): `local_agent_type`, `codex_bin`, `codex_args`, `codex_model`, `opencode_bin`, `opencode_model`, `postgres_dsn`, `postgres_schema`, `require_multi_agent_verification`, `context_verification_threshold`, `principal_distinctness` (`token|owner`), `trusted_run_key_principals`.
 3. **Compiled tables**: the per-client delivery policy `clientPolicies` (`api-go/internal/evidence/shapes.go:71`), the heavy-slot table, the route-gate table, and the `tools_list_budget.json` caps (owner-edited).
-4. **Per-repository files** `.xmustard.yaml`/`.yml`/`.json` (`api-go/internal/workspaceops/project_truth.go:86`): path-specific instructions and filters. The `.json` form also carries an `index` section (`{"index": {...}}`) that the index loader reads with file-then-env-then-flags precedence (`rust-core/src/index/config.rs:263`), under a rule the loader enforces: **a repository file may narrow — a lower retention, fewer files — but cannot raise a bound or widen what is read or kept; a raise is ignored and the compiled default kept** (the loader clamps rather than errors; the `a repo cannot raise bounds` assertion, `config.rs:282`; retention default `symbol`, `config.rs:96`).
+4. **Per-repository files** `.xmustard.yaml`/`.yml`/`.json` (`api-go/internal/workspaceops/repo_config.go:85`): path-specific instructions and filters. The `.json` form also carries an `index` section (`{"index": {...}}`) that the index loader reads with file-then-env-then-flags precedence (`rust-core/src/index/config.rs:131`), under a rule the loader enforces: **a repository file may narrow — a lower retention, fewer files — but cannot raise a bound or widen what is read or kept; a raise is ignored and the compiled default kept** (the loader clamps rather than errors; the `a repo cannot raise bounds` assertion, `config.rs:282`; retention default `symbol`, `config.rs:96`).
 
 Two behaviours the design must respect, both measured:
 
@@ -88,7 +88,7 @@ The two reserved switches exist so the surface is named before their rows land: 
 
 `trusted_run_key_principals` is the same setting `settings.json` holds (WS-29b). The goal row's "trusted run-key agents" switch is this environment variable and the `settings.json` key, both reported by `config check`. The default stays empty: with no principals configured anywhere, run-key scope assertions are refused. The effective value is the value from the highest-precedence source that sets it, never the union of sources — a union would silently re-add a principal an operator removed.
 
-The index eligibility keys (content retention, max files, non-Git, untracked) are not duplicated here: they already live in the `.xmustard.json` `index` section under the same narrowing-only rule (`config.rs:263`), and moving them is a migration the owner would have to ask for (owner question OQ-5).
+The index eligibility keys (content retention, max files, non-Git, untracked) are not duplicated here: they already live in the `.xmustard.json` `index` section under the same narrowing-only rule (`config.rs:282`), and moving them is a migration the owner would have to ask for (owner question OQ-5).
 
 ### Precedence
 

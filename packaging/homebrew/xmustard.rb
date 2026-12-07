@@ -45,14 +45,17 @@ class Xmustard < Formula
   end
 
   def install
-    # A release archive holds the six binaries. A source tree (the tagged tarball or HEAD)
-    # builds them: the Rust core does the semantic work and the Go binaries shell out to it.
+    # A v0.1.1 release archive holds the six binaries below, without xmustard-cursor (it
+    # merged after v0.1.1; a later release archive and make release carry seven). A source
+    # tree (the tagged tarball or HEAD) builds them: the Rust core does the semantic work
+    # and the Go binaries shell out to it.
     unless File.exist?("rust-core/Cargo.toml")
       bin.install %w[xmustard-api xmustard-core xmustard-hook xmustard-mcp xmustard-ops xmustard-relay]
       return
     end
 
-    # cargo install puts both crate binaries in bin: xmustard-core and xmustard-relay.
+    # cargo install puts the crate binaries in bin: xmustard-core, xmustard-relay and
+    # xmustard-cursor.
     system "cargo", "install", *std_cargo_args(path: "rust-core")
     cd "api-go" do
       %w[xmustard-api xmustard-hook xmustard-mcp xmustard-ops].each do |cmd|

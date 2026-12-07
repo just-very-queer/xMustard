@@ -16,7 +16,7 @@ CURSOR_RUSTC_FLAGS := $(if $(filter Linux,$(shell uname -s)),-C target-feature=+
 .PHONY: build install relay backend backend-platform go-api frontend go-api-build rust-core-check \
 	rust-core-scan migration-check dev build-ui scan check check-backend check-frontend \
 	check-rss-lines
-.PHONY: bench-test bench-gate bench-parity bench-retrieval
+.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval
 .PHONY: release release-sums
 
 build:
@@ -171,6 +171,13 @@ BENCH_ARGS ?=
 
 bench-test:
 	python3 -m unittest discover -v -s scripts/bench -p 'test_*.py'
+
+# The ledger's reconciliation: exit 1 while a process is projected over its §7.2 design
+# line. Kept out of bench-test (which is fast and offline) because it reads the static
+# reference measurement and the ledger's open `reconciliation` decision; CI runs it on
+# every pull request and reports the number without blocking until that decision lands.
+bench-reconcile:
+	scripts/bench/rss_v2.sh ledger
 
 bench-gate:
 	scripts/bench/rss_v2.sh run --suite ci --out $(BENCH_OUT)/gate $(BENCH_ARGS) \

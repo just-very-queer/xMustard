@@ -127,7 +127,8 @@ review are listed in [Status](STATUS.md#in-progress).
   configuration and environment ignored and every diff option pinned. An attestation
   made in a repository that set one of the newly pinned options reads stale.
 - The governance store moves to schema version 4 (`dedupe_keys`, `corroborations`),
-  which v0.1.1 cannot open; back it up before upgrading. The code index's graph segment
+  which v0.1.1 cannot open; back it up before upgrading. On this tree migration 5
+  (`collection_members`, WS-29a) follows, so the store ends at version 5. The code index's graph segment
   moves to CSR format 2; a v0.1.1 segment is read through the legacy graph until the
   next `index update` rewrites it.
 - `api-go/internal/anchor` (Apache-2.0) is now linked into every build for memory

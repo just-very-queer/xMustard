@@ -108,8 +108,12 @@ repeat the text and are never posted. The answer's `shape.payload` is
 
 ## Checks
 
-- `node --test test/unit.test.ts` runs the unit tests against a fake daemon.
+- `node --test test/unit.test.ts` runs the unit tests against a fake daemon. It imports
+  the `.ts` sources directly, so it needs a Node built with TypeScript support; Node 22
+  builds without the TS compiler fail with `ERR_NO_TYPESCRIPT` (verified on 22.22.1;
+  green on 26.7.0, which `.github/workflows/check.yml`'s `integrations-opencode` job pins).
 - `npm run typecheck` (after `npm install`) checks the code against `@opencode/plugin` 2.0.1.
+- `npm run check` runs both, and is the CI job's command.
 - `node test/fixtures/record.mjs` re-records `test/fixtures/2.0.1/*.hook.json` and the Go
   capture bodies in `api-go/internal/evidence/testdata/opencode/2.0.1/`. It runs the tool
   result code of the installed OpenCode 2.0.1 binary, found there byte for byte. No

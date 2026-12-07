@@ -15,12 +15,12 @@ are in the [v0.1.0 notes](releases/v0.1.0.md).
 | --- | --- |
 | Release | [v0.1.1 on GitHub](https://github.com/just-very-queer/xMustard/releases/tag/v0.1.1), cut 2026-09-28. The tag-triggered release workflow builds the archives and drafts the release; the owner publishes it |
 | Prebuilt archives | macOS arm64 (built on `macos-15`) and Linux x86_64 (built on `ubuntu-22.04`), each with a `.sha256` file, plus `SHA256SUMS` |
-| Binaries | `xmustard-api`, `xmustard-ops`, `xmustard-core`, `xmustard-relay`, the older Go stdio shim `xmustard-mcp`, and the Claude Code plugin's `xmustard-hook` — all six ship in the release archive |
+| Binaries | `xmustard-api`, `xmustard-ops`, `xmustard-core`, `xmustard-relay`, the older Go stdio shim `xmustard-mcp`, and the Claude Code plugin's `xmustard-hook` — all six ship in the v0.1.1 release archive. A `make release` from the current tree adds a seventh, `xmustard-cursor` (WS-40c, merged after v0.1.1) |
 | MCP surface | Nine tools on protocol 2025-06-18 (2024-11-05 is also negotiated) |
-| Clients | Any MCP client, over Streamable HTTP or the stdio relay. Claude Code has a plugin with hooks, and Pi its own extension. Codex, OpenCode and Cursor connect through MCP configuration only |
+| Clients | Any MCP client, over Streamable HTTP or the stdio relay. Claude Code has a plugin with hooks, Pi its own extension, and Codex, OpenCode and Cursor have their own adapters (Codex hooks, the OpenCode plugin and the Cursor hook client), all merged after v0.1.1; see [In progress](#in-progress) |
 | Default posture | Local, no Docker. The API binds `127.0.0.1:8042` and serves the core profile |
 | License | MIT, except the Apache-2.0 finding-anchoring files (linked only into `review`-tagged builds in v0.1.1; see `NOTICE`). After v0.1.1, memory anchors link them into every build, beside the Apache-2.0 Graphiti dedupe port (`api-go/internal/dedupe/minhash.go`) |
-| Next | Codex, OpenCode and Cursor adapters, and the parity gate. Development continues on `feat/parity-v2`; see [In progress](#in-progress) |
+| Next | The parity gate. Development continues on `feat/parity-v2`; see [In progress](#in-progress) |
 
 ## What ships in v0.1.1
 
@@ -99,7 +99,8 @@ tool results the agent can read, with a hint. Details: [Security](SECURITY.md).
 `xmustard-ops mcp-config` prints the `mcpServers` entry (Codex's `config.toml` table with
 `--client codex`) and never writes the token in literally. The
 [README](../README.md#connect-your-agent) has recipes for Claude Code, its plugin and
-Codex. Pi has its own extension in [`integrations/pi`](../integrations/pi/README.md).
+Codex. Pi has its own extension in [`integrations/pi`](../integrations/pi/README.md),
+and OpenCode and Cursor have their own adapters (above, merged but unreleased).
 
 ## Measured
 
@@ -118,7 +119,7 @@ single-machine results, not universal ceilings.
 | `ground` output budget | 19,544 B unbudgeted, 4,550 B at the default 6,000-character budget | pi-mono clone | [Build plan, WS-54 record](plans/2026-09-25-parity-build-plan.md) |
 | `recall` over 1,000 memories | p50 28.5 ms, p95 31.0 ms; API RSS 31.5 MB after 600 recalls | Linux x86_64 | [Build plan, WS-20 record](plans/2026-09-25-parity-build-plan.md) |
 | Resolver precision (CALLS edges) | Go and TS: 30 of 30 correct, recall 0.938. Python, Java, Rust: 33 of 33 correct, recall 33 of 33 (hand-listed truth on small fixtures; no rust-analyzer, pyright or jdtls run) | Small purpose-written fixtures | [WS-17](benchmarks/2026-09-26-ws17-resolver.md), [WS-39](benchmarks/2026-09-30-ws39-resolvers.md) |
-| `tools/list`, lean, all nine tools | Capped at 8,888 B on protocol 2025-06-18 (119 B more than v0.1.0, for `impact`'s `path`) | Enforced by a test | [`tools_list_budget.json`](../api-go/internal/mcpserver/testdata/tools_list_budget.json) |
+| `tools/list`, lean, all nine tools | Capped at 8,845 B on protocol 2025-06-18 (the measured size at HEAD; the v0.1.1 tag's cap was 8,888 B, 119 B more than v0.1.0, for `impact`'s `path`) | Enforced by a test | [`tools_list_budget.json`](../api-go/internal/mcpserver/testdata/tools_list_budget.json) |
 
 Checks that passed on the v0.1.1 release tree: every cargo test target and all 20 Go
 packages, the `review`-tagged vet and tests, `make bench-test` (76 tests, 3 skipped),
@@ -160,8 +161,9 @@ What these numbers do not show:
   release archive. Index hits and syntax reports in hooks, and the watcher, need
   `XMUSTARD_CORE_WORKER=1`. A static hook client that gives up in the last ~20 ms of
   its budget on a loaded host drops an answer the daemon counted as delivered, so those
-  memories are not pushed again in that context until compaction. Codex, OpenCode and
-  Cursor get MCP configuration only; their adapters are WS-40.
+  memories are not pushed again in that context until compaction. The Codex hooks (WS-40a), the
+  OpenCode plugin (WS-40b) and the Cursor hook client (WS-40c) are merged but unreleased:
+  each needs a source checkout until a release carries it.
 - **Redaction is pattern-based.** A secret no rule knows is kept as written, and a
   secret file read through a shell (`cat .env`) or matched by a directory search is
   checked by content only. A secret split across two output strings of one hook body
@@ -233,7 +235,8 @@ first-parent merge commit on `feat/parity-v2`.
   format 2; a v0.1.1 segment is read through the legacy graph until the next
   `index update` rewrites it.
 - **WS-27** (`9394ee9`): dedupe, code anchors, tiered conflicts and structured claims for memory.
-  The governance store moves to schema version 4, which v0.1.1 cannot open.
+  The governance store moves to schema version 4, which v0.1.1 cannot open; migration 5
+  (`collection_members`, WS-29a) follows it on the tree, so HEAD knows version 5.
 - **WS-28** (`3e5f242`): change-driven memory invalidation. A change (ground's working-tree changes
   and HEAD moves, the watcher's incremental batches) is looked up in the anchor index and
   only the affected path and symbol-body anchors are re-hashed; a mismatch persists
@@ -293,9 +296,9 @@ first-parent merge commit on `feat/parity-v2`.
   says what it did not scan, so a partial answer never reads as a complete one.
 - **WS-RT18** (`582bb797`): the Git index reader. The source identity, change tracking
   and the index scan read `.git/index` in-process and start no Git child that loads it;
-  their answers equal the Git path's. A repository whose `core.ignorecase` is true is
-  refused, which is what a case-insensitive volume (macOS) reports: **WS-RT18b** is the
-  follow-up, and the gitindex tests cannot pass on a Mac until it lands.
+  their answers equal the Git path's. **WS-RT18b** (`a3ba7d2d`) reads a repository whose
+  `core.ignorecase` is true — what a case-insensitive volume (macOS) reports — with Git's
+  own path comparison instead of refusing it, and the gitindex tests pass on a Mac.
 - **WS-FIX-20c** (`fe1d74db`): the run wrapper's signal relay. SIGHUP and SIGTERM are
   relayed whatever their origin. SIGINT and SIGQUIT are relayed when a process sent them
   or when the child is outside the wrapper's process group, so a terminal Ctrl-C, which
@@ -316,8 +319,6 @@ first-parent merge commit on `feat/parity-v2`.
 **Planned**
 
 - WS-21B: hardening for `why_failed` command mode.
-- WS-RT18b: the Git index reader on a case-insensitive volume (`core.ignorecase=true`),
-  which is what keeps the gitindex tests red on macOS.
 - A large-result fixture for the Pi adapter e2e (WS-24 follow-up; WS-41 removed the
   `run --` dependency, the fixture itself is still missing).
 - Wave 3, including WS-50 (the parity evaluation suite and final parity-scale gate).
@@ -327,9 +328,11 @@ first-parent merge commit on `feat/parity-v2`.
 ```bash
 make check-backend      # Go tests and build, cargo test, the release RSS lines, cargo clippy
 make bench-test         # gate v2 unit tests, no binaries needed
+make bench-reconcile    # the ledger's reconciliation (exits 1 while a process is projected over its design line; open)
 make bench-retrieval    # retrieval gate
 make bench-gate         # budget gate v2, CI suite
 cd integrations/pi && npm ci && npm run check
+cd integrations/opencode && npm ci && npm run check
 ```
 
 After a Rust change, rebuild the release core (`make build`) or point
