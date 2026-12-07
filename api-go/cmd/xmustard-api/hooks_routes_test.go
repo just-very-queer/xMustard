@@ -33,7 +33,8 @@ type hookFixture struct {
 	dir, ws, root string
 	agent, reader string // bearer tokens
 	srv           *httptest.Server
-	coreMarker    string // created if anything runs the core binary
+	budget        time.Duration // the budget the mounted stack answers under
+	coreMarker    string        // created if anything runs the core binary
 	searches      atomic.Int64
 	deps          *hookDependencies
 	memories      map[string]string // name -> memory id
@@ -161,10 +162,25 @@ func (f *hookFixture) fakeWorker() {
 // here: the API reads its configuration once.
 func (f *hookFixture) resetServer(t testing.TB) {
 	t.Helper()
+	f.mountStack(t, "")
+}
+
+// mountStack (re)builds the fixture's server from the current environment. When
+// budgetMS is non-empty, the mounted stack answers under that XMUSTARD_HOOK_BUDGET_MS
+// value instead of the environment's, so a test can run one stack under a budget it
+// set and read f.budget to know which one it is. The daemon's budget really is read
+// once, from configOf; this only changes the value a rebuilt stack carries.
+func (f *hookFixture) mountStack(t testing.TB, budgetMS string) {
+	t.Helper()
 	if f.srv != nil {
 		f.srv.Close()
 	}
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandlerForWithHookDependencies(loadConfig(), postureFromEnv(), f.deps))))
+	c := loadConfig()
+	if budgetMS != "" {
+		c.hookBudget = hookBudgetFrom(budgetMS)
+	}
+	f.budget = c.hookBudget
+	f.srv = httptest.NewServer(bodyLimitMiddlewareFor(c, authMiddleware(c, newAPIHandlerForWithHookDependencies(c, postureFromEnv(), f.deps))))
 	t.Cleanup(f.srv.Close)
 }
 
@@ -436,13 +452,18 @@ func TestHookShapeMismatchFallsBackWithinBudget(t *testing.T) {
 }
 
 // Past the budget the answer is an empty 200 at once, and the session hears about
-// it (throttled) on a later hook.
+// it (throttled) on a later hook. One stack serves the whole test: the busy count
+// the timed-out call records lives in the hook server's steering table, and a
+// rebuilt route table would start with an empty one (the reason the budget is
+// mounted once here, relaxed enough that the later calls still answer in time).
 func TestHookTimeoutFailsOpenWithEmptyOutput(t *testing.T) {
 	f := newHookFixture(t)
-	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "60")
-	f.resetServer(t)
 	release := make(chan struct{})
 	defer close(release)
+	f.mountStack(t, "60") // the budget is loaded once, when the stack is built
+	if f.budget != 60*time.Millisecond {
+		t.Fatalf("the stack answers under %v, not the 60 ms this test set", f.budget)
+	}
 	f.deps.setSearch(func(ctx context.Context, _ workspaceops.ResolvedWorkspace, _ string, _ int) (json.RawMessage, error) {
 		select { // a worker that ignores cancellation for a while
 		case <-release:
@@ -464,7 +485,7 @@ func TestHookTimeoutFailsOpenWithEmptyOutput(t *testing.T) {
 	if hookStats.timedOut.Load() == before {
 		t.Fatal("the timeout was not counted")
 	}
-	t.Setenv("XMUSTARD_HOOK_BUDGET_MS", "3000")
+	// a skipped push, answered at once: the session hears about the earlier timeout
 	f.deps.setSearch(func(context.Context, workspaceops.ResolvedWorkspace, string, int) (json.RawMessage, error) {
 		return nil, workspaceops.ErrIndexNotResident
 	})

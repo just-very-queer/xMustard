@@ -1,11 +1,28 @@
 package main
 
-// Configuration surface (WS-48, PAR-RT-07). Every environment input the API server
-// reads is loaded here, once, into one config value. Startup validates it in
-// validateStartup; buildHandler threads it through the middleware stack and into the
-// request context (withConfig), so a handler asks the loaded config (configOf) instead
-// of re-reading the environment on every request. This is what replaces the scattered
+// Configuration surface (WS-48, PAR-RT-07). The environment inputs the API server
+// reads for its own startup and request path are loaded here, once, into one config
+// value: the keys in the table below, plus the evidence-store limits and the
+// exposure posture this file names. Startup validates it in validateStartup;
+// buildHandler threads it through the middleware stack and into the request context
+// (withConfig), so a handler asks the loaded config (configOf) instead of re-reading
+// the environment on every request. This is what replaces the scattered
 // os.Getenv/envDefault reads the server used to make per call.
+//
+// Not every XMUSTARD_* variable the binary encounters is in this struct. These are
+// read outside it today and are the WS-CFG code row's to unify:
+//
+//   - once at startup: XMUSTARD_LOG_FILE/_MAX_BYTES/_KEEP (daemon.LogConfig,
+//     daemon_lifecycle.go) and XMUSTARD_HOOK_SOCKET (transport.SocketPath,
+//     hooks_routes.go);
+//   - per call, in the packages that own them: XMUSTARD_CORE_BIN and
+//     XMUSTARD_CORE_WORKER (internal/rustcore), XMUSTARD_IDENTITY_CACHE_MS and
+//     XMUSTARD_PG_DSN (internal/workspaceops), XMUSTARD_TRANSIENT_BYTE_BUDGET
+//     (internal/budget), XMUSTARD_FEEDBACK_FLUSH_INTERVAL
+//     (internal/workspaceops), and XMUSTARD_AUTH_TOKENS (sampled once per load
+//     through workspaceops.HasAuthConfigured);
+//   - in another binary: XMUSTARD_REGISTER_CWD_WHEN_ROOTS_UNKNOWN (the stdio shim
+//     and mcpserver) and XMUSTARD_GIT_INDEX_READER (the Rust core).
 //
 // Precedence, highest first, and the only layers that exist today:
 //
@@ -26,7 +43,7 @@ package main
 // | bind port                    | XMUSTARD_API_PORT                | 8042               | used verbatim; the bind fails       |
 // | auth mode                    | XMUSTARD_AUTH                    | auto               | startup refuses (validateStartup)   |
 // | TLS cert / key               | XMUSTARD_API_TLS_CERT/_KEY       | empty (no TLS)     | used verbatim; a half pair is no TLS|
-// | insecure-bind override       | XMUSTARD_ALLOW_INSECURE_BIND     | off (only "1")     | anything else is off                |
+// | insecure-bind override       | XMUSTARD_ALLOW_INSECURE_BIND     | off (only "1")     | anything else, including " 1", is off |
 // | request body cap             | XMUSTARD_MAX_BODY_BYTES          | 32 MiB             | kept at the default                 |
 // | in-flight body cap           | XMUSTARD_MAX_INFLIGHT_BODIES     | 12                 | kept at the default                 |
 // | shutdown drain               | XMUSTARD_SHUTDOWN_DRAIN_SECONDS  | 15 s               | kept at the default                 |
@@ -136,20 +153,22 @@ func loadConfig() config { return loadConfigFrom(os.Getenv) }
 // each variable exactly once: the single-shot assertion in config_test.go counts the
 // lookups a load makes.
 func loadConfigFrom(getenv func(string) string) config {
+	// A data directory is used verbatim, as the old dataDir() returned it: only an
+	// empty value is unset. A whitespace-only value is that path, not the default.
 	dir := getenv(envDataDir)
-	if strings.TrimSpace(dir) == "" {
+	if dir == "" {
 		dir = dataDirDefault
 	}
 	posture, postureErr := loadExposurePostureFrom(getenv)
 	c := config{
 		dataDir:           dir,
-		host:              envOr(getenv, envAPIHost, apiHostDefault),
-		port:              envOr(getenv, envAPIPort, apiPortDefault),
-		authMode:          strings.ToLower(strings.TrimSpace(envOr(getenv, envAuth, authModeDefault))),
+		host:              envValue(getenv, envAPIHost, apiHostDefault),
+		port:              envValue(getenv, envAPIPort, apiPortDefault),
+		authMode:          strings.ToLower(strings.TrimSpace(envValue(getenv, envAuth, authModeDefault))),
 		authConfigured:    workspaceops.HasAuthConfigured(dir),
 		tlsCert:           getenv(envTLSCert),
 		tlsKey:            getenv(envTLSKey),
-		allowInsecureBind: strings.TrimSpace(getenv(envAllowInsecureBind)) == "1",
+		allowInsecureBind: getenv(envAllowInsecureBind) == "1",
 		maxBodyBytes:      positiveInt64(getenv(envMaxBodyBytes), maxRequestBodyBytes),
 		maxInFlightBodies: positiveInt(getenv(envMaxInFlightBodies), maxInFlightBodiesDefault),
 		shutdownDrain:     positiveSeconds(getenv(envShutdownDrain), shutdownDrainDefault),
@@ -211,12 +230,10 @@ func (c config) normalized() config {
 		c.limits = newBodyLimit(c, c.evidenceLimits.MaxOriginal)
 	}
 	// The two MCP defaults are true, so a zero-value literal cannot say whether it meant
-	// "off" or "unset". loaded records that a real load filled them; a literal takes the
-	// defaults instead.
-	if !c.loaded {
-		c.mcpAutoRegister = def.mcpAutoRegister
-		c.mcpStandingMemory = def.mcpStandingMemory
-	}
+	// "off" or "unset". A loaded config has already returned above; reaching here means
+	// this is a fixture literal, so it takes the defaults.
+	c.mcpAutoRegister = def.mcpAutoRegister
+	c.mcpStandingMemory = def.mcpStandingMemory
 	return c
 }
 
@@ -318,9 +335,12 @@ func dataDirOf(r *http.Request) string { return configOf(r).dataDir }
 
 // --- small parse helpers: one rule per documented row ---
 
-// envOr returns the trimmed value or the compiled default when it is unset.
-func envOr(getenv func(string) string, name, def string) string {
-	if v := strings.TrimSpace(getenv(name)); v != "" {
+// envValue returns the value unchanged, or the compiled default only when it is
+// unset (empty). It is the old envDefault rule: a value is used as given, never
+// trimmed, so a whitespace-only setting is a value (and, for the bind host and port,
+// one startup or the bind itself refuses), not the default.
+func envValue(getenv func(string) string, name, def string) string {
+	if v := getenv(name); v != "" {
 		return v
 	}
 	return def

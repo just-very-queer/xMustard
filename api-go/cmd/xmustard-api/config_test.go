@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -29,10 +30,18 @@ func (e *countingEnv) get(name string) string {
 	return e.values[name]
 }
 
-// TestConfigLoadsEveryInputExactlyOnce is the WS-48 acceptance: a single load reads
-// each environment variable at most once, and the request path reads none. The
-// environment map names every key the loader knows plus one unused key, so a
-// per-request os.Getenv would show up as a second read.
+// TestConfigLoadsEveryInputExactlyOnce is the WS-48 acceptance for the keys the
+// loader owns: a single load reads each of them at most once. The environment map
+// names every key the loader knows plus one unused key, so a double read would show
+// up as a second lookup of that name.
+//
+// Two groups are outside the count, because they are read through their owning
+// package rather than the injected lookup: the evidence store's limits
+// (XMUSTARD_EVIDENCE_*, read by evidence.LimitsFromEnv) and whether credentials
+// exist (XMUSTARD_AUTH_TOKENS, read by workspaceops.HasAuthConfigured). Those are
+// process-environment reads that happen once per load, not per request; the
+// route-level check in TestRequestPathReadsNoneOfTheConfigEnvironment is what pins
+// the request path for them.
 func TestConfigLoadsEveryInputExactlyOnce(t *testing.T) {
 	clearProfileEnv(t)
 	values := map[string]string{
@@ -79,27 +88,84 @@ func TestConfigLoadsEveryInputExactlyOnce(t *testing.T) {
 	}
 }
 
-// TestRequestPathReadsNoEnvironment proves the handler stack serves a request with no
-// environment lookup after startup: the loaded config is installed on the request and
-// the health handler reads it instead of os.Getenv. The test would fail on the pre-WS-48
-// code, whose health and body-cap handlers re-read XMUSTARD_AUTH/MAX_BODY_BYTES.
-func TestRequestPathReadsNoEnvironment(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv(envDataDir, dir)
-	t.Setenv(envAuth, "auto")
+// TestRequestPathReadsNoneOfTheConfigEnvironment proves the running server serves
+// requests from the config it was built with and not from the environment: the
+// config is loaded, then every key it owns is changed in the environment, and the
+// responses still carry the loaded values. A health or body-cap handler that went
+// back to reading os.Getenv per request (as the pre-WS-48 code did for
+// XMUSTARD_AUTH and XMUSTARD_MAX_BODY_BYTES), or a middleware built without the
+// snapshot, would fail here.
+func TestRequestPathReadsNoneOfTheConfigEnvironment(t *testing.T) {
 	t.Setenv("XMUSTARD_AUTH_TOKENS", "")
+	loadDir := t.TempDir()
+	t.Setenv(envDataDir, loadDir)
+	t.Setenv(envAuth, "auto")
+	t.Setenv(envMaxBodyBytes, "1048576") // a small built cap, so the 413 is cheap to reach
 	c := loadConfig()
+	// Change every input the loader owns after the load.
+	t.Setenv(envDataDir, t.TempDir())
+	t.Setenv(envAuth, "off")
+	t.Setenv(envMaxBodyBytes, "67108864")
+	t.Setenv(envMaxInFlightBodies, "99")
+	t.Setenv(envAPIHost, "0.0.0.0")
+	t.Setenv(envAPIPort, "1")
+	t.Setenv(envHookBudgetMS, "4000")
+	t.Setenv(envShutdownDrain, "1")
+	t.Setenv(envMCPAutoRegister, "0")
+	t.Setenv(envMCPStandingMemory, "0")
+	t.Setenv(envUpstreamRoots, t.TempDir())
+	t.Setenv(envAllowInsecureBind, "1")
+
 	srv := httptest.NewServer(buildHandler(c, newAPIHandlerWithConfig(c)))
 	defer srv.Close()
 
-	// A caller in the full-view path reads auth state and the body caps from the config.
+	// The health view is the loaded snapshot: its auth block, its data directory
+	// fingerprint and its request body cap are c's, not the changed environment's.
 	resp, err := http.Get(srv.URL + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health through the config-carrying stack: %d", resp.StatusCode)
+	}
+	if got := h["data_dir_id"]; got != dataDirID(loadDir) {
+		t.Fatalf("health data_dir_id %v is not the loaded directory's %s", got, dataDirID(loadDir))
+	}
+	auth, _ := h["auth"].(map[string]any)
+	if auth["mode"] != "auto" {
+		t.Fatalf("health auth mode %v is not the loaded auto", auth["mode"])
+	}
+	budgetBlock, _ := h["budget"].(map[string]any)
+	if got, _ := budgetBlock["request_body_cap_bytes"].(float64); int64(got) != c.limits.ordinary {
+		t.Fatalf("request_body_cap_bytes %v is not the loaded %d", budgetBlock["request_body_cap_bytes"], c.limits.ordinary)
+	}
+
+	// The body-limit middleware is the loaded one too: a body just over the built cap
+	// answers 413 even though the environment now allows a much larger one. The
+	// handler never runs for a body refused at the middleware.
+	big := strings.Repeat("x", int(c.maxBodyBytes)+1)
+	resp, err = http.Post(srv.URL+"/api/health", "application/json", strings.NewReader(big))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a body past the built cap answered %d, not 413 (the middleware read the environment)", resp.StatusCode)
+	}
+	// and a body under the built cap is served, so the 413 is the cap and not a
+	// blanket refusal
+	resp, err = http.Post(srv.URL+"/api/health", "application/json", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("health through the config-carrying stack: %d", resp.StatusCode)
+		t.Fatalf("a small body answered %d", resp.StatusCode)
 	}
 }
 
@@ -118,6 +184,39 @@ func TestDataDirPrecedence(t *testing.T) {
 		return ""
 	}).dataDir; got != want {
 		t.Fatalf("XMUSTARD_DATA_DIR: want %q, got %q", want, got)
+	}
+	// a path is used verbatim: a whitespace-only value is a path, not the default
+	padded := " ../backend/data "
+	if got := loadConfigFrom(func(n string) string {
+		if n == envDataDir {
+			return padded
+		}
+		return ""
+	}).dataDir; got != padded {
+		t.Fatalf("a padded data dir must be used verbatim: want %q, got %q", padded, got)
+	}
+}
+
+// TestBindHostAndPortAreUsedVerbatim pins the other two verbatim rows: the old
+// envDefault left the value as given, so a padded host or port is that value (and
+// startup or the bind refuses it), never a trimmed one.
+func TestBindHostAndPortAreUsedVerbatim(t *testing.T) {
+	c := loadConfigFrom(func(n string) string {
+		switch n {
+		case envAPIHost:
+			return " 127.0.0.1 "
+		case envAPIPort:
+			return " 8042 "
+		}
+		return ""
+	})
+	if c.host != " 127.0.0.1 " || c.port != " 8042 " {
+		t.Fatalf("host/port must be used verbatim: %q %q", c.host, c.port)
+	}
+	// an unset host and port take the defaults
+	d := loadConfigFrom(func(string) string { return "" })
+	if d.host != apiHostDefault || d.port != apiPortDefault {
+		t.Fatalf("defaults: %q %q", d.host, d.port)
 	}
 }
 
@@ -144,6 +243,9 @@ func TestConfigDefaultsAndMalformedValues(t *testing.T) {
 		{"hook budget in range", map[string]string{envHookBudgetMS: "2000"}, func(c config) bool { return c.hookBudget == 2*time.Second }, "applied"},
 		{"insecure bind off", nil, func(c config) bool { return !c.allowInsecureBind }, "off"},
 		{"insecure bind non-1", map[string]string{envAllowInsecureBind: "yes"}, func(c config) bool { return !c.allowInsecureBind }, "only 1 turns it on"},
+		// " 1" is not the literal value: the override compares exactly, so a padded
+		// value stays off (it does not widen the security override)
+		{"insecure bind padded", map[string]string{envAllowInsecureBind: " 1"}, func(c config) bool { return !c.allowInsecureBind }, `only the exact "1" turns it on`},
 		{"mcp defaults on", nil, func(c config) bool { return c.mcpAutoRegister && c.mcpStandingMemory }, "on"},
 		{"mcp zero turns off", map[string]string{envMCPAutoRegister: "0", envMCPStandingMemory: "0"}, func(c config) bool { return !c.mcpAutoRegister && !c.mcpStandingMemory }, "off"},
 		{"mcp non-zero stays on", map[string]string{envMCPAutoRegister: "1", envMCPStandingMemory: "true"}, func(c config) bool { return c.mcpAutoRegister && c.mcpStandingMemory }, "on"},

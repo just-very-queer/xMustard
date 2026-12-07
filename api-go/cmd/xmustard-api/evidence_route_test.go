@@ -29,6 +29,10 @@ type evidenceFixture struct {
 	ws      string
 	big     []byte
 	keyFile string
+	// cfg is the config the fixture's server was built from, so a test can compare a
+	// value the server reports with the one it was constructed with rather than with
+	// a fresh environment read.
+	cfg config
 }
 
 // reload rebuilds the fixture's server from the current environment: a test that
@@ -37,7 +41,8 @@ type evidenceFixture struct {
 func (f *evidenceFixture) reload(t *testing.T) {
 	t.Helper()
 	f.srv.Close()
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+	f.cfg = loadConfig()
+	f.srv = httptest.NewServer(bodyLimitMiddlewareFor(f.cfg, authMiddleware(f.cfg, newAPIHandlerWithConfig(f.cfg))))
 	t.Cleanup(f.srv.Close)
 }
 
@@ -72,7 +77,8 @@ changetrack) printf '{"head_sha":"abc","content_hash":"h","dirty":false,"changed
 esac
 `)
 	t.Setenv("XMUSTARD_CORE_BIN", core)
-	f.srv = httptest.NewServer(bodyLimitMiddleware(authMiddleware(loadConfig(), newAPIHandler())))
+	f.cfg = loadConfig()
+	f.srv = httptest.NewServer(bodyLimitMiddlewareFor(f.cfg, authMiddleware(f.cfg, newAPIHandlerWithConfig(f.cfg))))
 	t.Cleanup(f.srv.Close)
 	return f
 }
