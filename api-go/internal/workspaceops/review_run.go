@@ -120,7 +120,9 @@ func partitionReviewDiff(text string, limits review.Limits) ([]review.Chunk, err
 
 // classifySealError keeps the class a seal failure already carries, so invalid input
 // and a cancelled or timed-out seal are never reported or retried as transient, and
-// marks any other failure (a git failure) transient.
+// marks any other failure (a git failure) transient. The cancelled and timed-out class
+// holds because gitdiff.Run reports the context's error when the context ended, not the
+// exit status of the Git it killed; the workspaceops seal tests cover it.
 func classifySealError(err error) error {
 	if errors.Is(err, ErrInvalidInput) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, os.ErrNotExist) {

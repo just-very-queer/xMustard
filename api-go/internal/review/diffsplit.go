@@ -21,7 +21,14 @@ const gitHeader = "diff --git "
 // diff --git line; one whose path cannot be read there is left out, since it has no
 // hunk to anchor in either. SplitDiffReport also names what was left out.
 func SplitDiff(text string) []Section {
-	return SplitDiffReport(text).Sections
+	starts := sectionStarts(text)
+	var out []Section
+	for i, s := range starts {
+		if sec, ok := parseSection(text[s:sectionEnd(starts, i, len(text))]); ok {
+			out = append(out, sec)
+		}
+	}
+	return out
 }
 
 // DiffSplit is a diff's parsed sections and the text no section covers: Preamble is the
@@ -33,9 +40,8 @@ type DiffSplit struct {
 	Unparsed []string
 }
 
-// SplitDiffReport splits a diff like SplitDiff and reports the parts no section covers,
-// so a caller can require that every byte of a change was placed in a section.
-func SplitDiffReport(text string) DiffSplit {
+// sectionStarts lists the offset of every "diff --git" line at the start of a line.
+func sectionStarts(text string) []int {
 	var starts []int
 	for off := 0; off < len(text); {
 		if strings.HasPrefix(text[off:], gitHeader) {
@@ -47,6 +53,21 @@ func SplitDiffReport(text string) DiffSplit {
 		}
 		off += nl + 1
 	}
+	return starts
+}
+
+// sectionEnd is where the section starting at starts[i] ends and the next begins.
+func sectionEnd(starts []int, i, textLen int) int {
+	if i+1 < len(starts) {
+		return starts[i+1]
+	}
+	return textLen
+}
+
+// SplitDiffReport splits a diff like SplitDiff and reports the parts no section covers,
+// so a caller can require that every byte of a change was placed in a section.
+func SplitDiffReport(text string) DiffSplit {
+	starts := sectionStarts(text)
 	var out DiffSplit
 	if len(starts) == 0 {
 		out.Preamble = len(text)
@@ -54,10 +75,7 @@ func SplitDiffReport(text string) DiffSplit {
 	}
 	out.Preamble = starts[0]
 	for i, s := range starts {
-		end := len(text)
-		if i+1 < len(starts) {
-			end = starts[i+1]
-		}
+		end := sectionEnd(starts, i, len(text))
 		if sec, ok := parseSection(text[s:end]); ok {
 			out.Sections = append(out.Sections, sec)
 			continue

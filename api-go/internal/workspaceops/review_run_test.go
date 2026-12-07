@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"xmustard/api-go/internal/review"
 )
@@ -187,6 +188,44 @@ func TestReviewRunKeepsInputAndWorldClassesApart(t *testing.T) {
 	}
 	if err := PlanError(t, dir, ws, "main", "HEAD", limits); !errors.Is(err, review.ErrTransient) || errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("a git failure while sealing: %v", err)
+	}
+}
+
+// A cancelled seal and a timed-out seal each keep the context's class, never the
+// retryable one: a Git killed after the deadline exits non-zero, so the seal must report
+// the context's error rather than an exit status. The timeout case runs a real git
+// read past a deadline lowered to force it.
+func TestReviewRunAMonitoredSealKeepsTheContextsClass(t *testing.T) {
+	limits := ReviewChunkLimits{Bytes: 1, Lines: 1}
+	// A context already cancelled: the seal answers before any Git is started, and its
+	// class is the context's.
+	dir, ws, _, _ := reviewRepo(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := PlanReviewChunks(ctx, dir, ws, "main", "HEAD", limits); !errors.Is(err, context.Canceled) ||
+		errors.Is(err, review.ErrTransient) {
+		t.Fatalf("a cancelled seal: %v", err)
+	}
+
+	// A deadline that has already passed makes every git read inside the seal answer
+	// DeadlineExceeded, which must not be folded into invalid input or transient.
+	dir, ws, _, _ = reviewRepo(t)
+	dctx, dcancel := context.WithDeadline(context.Background(), time.Time{})
+	defer dcancel()
+	if _, _, err := PlanReviewChunks(dctx, dir, ws, "main", "HEAD", limits); !errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, review.ErrTransient) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("a timed-out seal: %v", err)
+	}
+
+	// And a seal that runs real Git past its own timeout keeps the class too: the
+	// timeout the seal passes to gitdiff is lowered below the run, so the Git a
+	// repository this small would finish in a second is instead killed.
+	dir, ws, _, _ = reviewRepo(t)
+	restore := lower(&reviewDiffTimeout, time.Nanosecond)
+	defer restore()
+	if _, _, err := PlanReviewChunks(context.Background(), dir, ws, "main", "HEAD", limits); !errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, review.ErrTransient) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("a seal past its git timeout: %v", err)
 	}
 }
 
