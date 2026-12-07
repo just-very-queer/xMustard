@@ -213,6 +213,9 @@ func New(opts Options) *Server {
 type Session struct {
 	srv    *Server
 	client ClientRequester
+	// connID is the transport's name for this connection (a Streamable HTTP session's
+	// Mcp-Session-Id), "" when the transport gives none (stdio, direct callers).
+	connID string
 
 	mu          sync.Mutex
 	version     string // "" until initialize
@@ -225,6 +228,7 @@ type Session struct {
 	listedAt    time.Time
 	byPath      map[string]Workspace // resolved roots and working directories (bounded)
 	echoed      map[string]bool      // workspace+source pairs already echoed in text
+	bytes       sessionBytes         // delivered/removed output accounting (WS-N1, internal)
 
 	resolving chan struct{} // serializes path-based resolution (it may register)
 }
@@ -232,6 +236,14 @@ type Session struct {
 // NewSession starts a session; client may be nil.
 func (s *Server) NewSession(client ClientRequester) *Session {
 	return &Session{srv: s, client: client, byPath: map[string]Workspace{}, echoed: map[string]bool{}, resolving: make(chan struct{}, 1)}
+}
+
+// namedSession starts a session whose transport has its own connection id (a Streamable
+// HTTP session's Mcp-Session-Id), which SessionID reports ahead of any delivery key.
+func (s *Server) namedSession(client ClientRequester, connID string) *Session {
+	sess := s.NewSession(client)
+	sess.connID = connID
+	return sess
 }
 
 // Version is the negotiated protocol version; before initialize the latest is assumed.
@@ -263,7 +275,16 @@ func (s *Session) Handle(ctx context.Context, method string, params json.RawMess
 		}
 		return map[string]any{"resourceTemplates": []map[string]any{}}, nil
 	case "resources/read":
-		return s.readResource(ctx, params)
+		// The result is final here, so its wire bytes are accounted at this
+		// transport-free boundary, as a tools/call result's are (WS-N1). A protocol or
+		// resource-not-found error delivered no result and is not counted.
+		res, rerr := s.readResource(ctx, params)
+		if rerr == nil {
+			if m, ok := res.(map[string]any); ok {
+				s.recordResult(ctx, m)
+			}
+		}
+		return res, rerr
 	case "prompts/list":
 		return promptsList(), nil
 	case "prompts/get":

@@ -54,6 +54,7 @@ Backend work:
 
 `make check-backend` runs these checks:
 
+- `python3 scripts/test_check_peer_registry.py` and `python3 scripts/check-status-merges.py`
 - `cd api-go && go test ./...`
 - `cd api-go && go build ./...`
 - `cd api-go && go vet -tags review ...` and `go test -tags review -run 'Review|Merge' ...` on `cmd/xmustard-ops` and `internal/workspaceops` (the review build tag, off in the default build)

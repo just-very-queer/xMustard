@@ -243,12 +243,44 @@ impl Files {
     }
 }
 
+/// The file/chunk/symbol counts one generation reports about itself (WS-N20), read
+/// from the coverage meta that generation wrote. They are never combined with a newer
+/// store's rows: a resident snapshot that trails the store reports its own counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusCounts {
+    pub eligible_files: usize,
+    pub indexed_files: usize,
+    pub chunks: usize,
+    pub symbols: usize,
+    pub references: usize,
+    pub edges: usize,
+    pub complete: bool,
+}
+
+impl StatusCounts {
+    pub fn of(c: &meta::Coverage) -> StatusCounts {
+        StatusCounts {
+            eligible_files: c.eligible_files,
+            indexed_files: c.indexed_files,
+            chunks: c.chunks,
+            symbols: c.symbols,
+            references: c.references,
+            edges: c.edges,
+            complete: c.complete,
+        }
+    }
+}
+
 /// One generation of the index, as queries read it.
 pub struct Snapshot {
     pub seg: Segment,
     pub generation: i64,
     pub index_version: String,
     pub coverage: IndexCoverage,
+    /// The generation's own counts for the index-status payload (WS-N20); None when the
+    /// store's meta carried no coverage (a store from before it existed), so a count is
+    /// unknown rather than zero.
+    pub status: Option<StatusCounts>,
     files: Files,
     root: PathBuf,
     clusters: OnceLock<Result<Communities, String>>,
@@ -330,6 +362,8 @@ impl Snapshot {
     ) -> Result<(Snapshot, Arc<StoreMeta>), String> {
         let (seg, mut m) = load_segment(&loc.db, storage)?;
         let coverage = legacy_coverage(&m, seg.counts().global_symbols as usize);
+        // the generation's own counts, before `coverage` is taken off the meta
+        let status = m.coverage.as_ref().map(StatusCounts::of);
         m.coverage = None;
         Ok((
             Snapshot {
@@ -337,6 +371,7 @@ impl Snapshot {
                 generation: m.generation,
                 index_version: format!("schema-{}.csr-{}", m.schema_version, csr::FORMAT_VERSION),
                 coverage,
+                status,
                 root: root.to_path_buf(),
                 seg,
                 clusters: OnceLock::new(),

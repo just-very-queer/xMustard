@@ -73,7 +73,7 @@ case "$1 $2" in
   printf '%s %s\n' "$r" "$cur" > "$3/workspaces/$5/index_baseline.staged.json"
   printf '{"workspace_id":"ignored","head":"%s","branch":"main","indexed_at":"2026-09-28T00:00:00Z","auto":true,"reason":"%s","dirty":false,"from_head":0,"tracked_files":3,"signatures":2,"replaced":%s,"previous_head":%s}' "$cur" "$r" $replaced "$prev" ;;
 "changetrack working-changes") echo '{"has_baseline":true,"changed_files":[],"changed_files_total":0,"dirty_symbols":[],"contract_breaks":0}' ;;
-"symbolgraph coverage") echo '{"complete":true,"languages":{"go":{"supported":1,"unsupported":0,"failed":0}}}' ;;
+"symbolgraph coverage") echo '{"complete":true,"languages":{"go":{"supported":1,"unsupported":0,"failed":0}},"index_status":{"provenance":"live","generation":3,"observed_at":"2026-09-25T00:00:00Z","files":1,"eligible_files":1,"chunks":1,"symbols":1,"references":0,"edges":0,"complete":true}}' ;;
 *) echo '{}' ;;
 esac
 `
