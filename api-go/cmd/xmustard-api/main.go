@@ -291,7 +291,7 @@ func actorOf(r *http.Request) string {
 	if p := principalFromContext(r.Context()); p != nil {
 		return p.ID
 	}
-	if !workspaceops.HasAuthConfigured(dataDir()) {
+	if !workspaceops.HasAuthConfigured(dataDirOf(r)) {
 		return workspaceops.OpenModeIdentity
 	}
 	return ""

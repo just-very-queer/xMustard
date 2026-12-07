@@ -229,7 +229,7 @@ func callerBodyCall[B, T any](op func(dataDir, workspaceID, actor string, body B
 		if !decodeJSONBody(w, r, &body) {
 			return
 		}
-		result, err := op(dataDir(), r.PathValue("workspace_id"), actorOf(r), body)
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), actorOf(r), body)
 		reply(w, result, err, fail)
 	}
 }
@@ -242,7 +242,7 @@ func callerItemBodyCall[B, T any](item string, op func(dataDir, workspaceID, id,
 		if !decodeJSONBody(w, r, &body) {
 			return
 		}
-		result, err := op(dataDir(), r.PathValue("workspace_id"), r.PathValue(item), actorOf(r), body)
+		result, err := op(dataDirOf(r), r.PathValue("workspace_id"), r.PathValue(item), actorOf(r), body)
 		reply(w, result, err, fail)
 	}
 }
