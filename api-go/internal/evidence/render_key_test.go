@@ -156,6 +156,31 @@ func TestRenderKeepsLiveSessionSectionsInASeparatelyKeyedBlock(t *testing.T) {
 	}
 }
 
+// `observed_at` says when the answering index was looked at, not what the answer is:
+// a ground result whose only change is that timestamp renders to the same stable text
+// and digest, so the repeat guard still dedupes two identical calls a second apart. A
+// different generation is a different answer and must move the digest.
+func TestRenderGroundIgnoresIndexStatusObservedAt(t *testing.T) {
+	ground := `{"workspace_id":"ws","changed_files":1,"summary":"1 changed file(s).","generated_at":"t",
+	 "index_status":{"provenance":"snapshot","generation":12,"observed_at":"2026-12-07T00:00:00Z",
+	  "files":9,"eligible_files":10,"chunks":40,"symbols":90,"references":180,"edges":270,"complete":true}}`
+	base := Render("ground", []byte(ground))
+	if base.Meta["index_status.observed_at"] != "2026-12-07T00:00:00Z" {
+		t.Fatalf("observed_at was not stabilised: %v", base.Meta)
+	}
+	later := Render("ground", mutate(t, ground, map[string]any{"index_status.observed_at": "2026-12-07T00:00:01Z"}))
+	if base.StableDigest() != later.StableDigest() || base.ContentDigest() != later.ContentDigest() {
+		t.Fatalf("a later observed_at moved the digest:\n%s\n%s", base.Text, later.Text)
+	}
+	moved := Render("ground", mutate(t, ground, map[string]any{"index_status.generation": 13}))
+	if moved.ContentDigest() == base.ContentDigest() || moved.StableDigest() == base.StableDigest() {
+		t.Fatal("a different generation must change the digest")
+	}
+	if moved.Meta["index_status.observed_at"] == nil {
+		t.Fatalf("observed_at lost from meta: %v", moved.Meta)
+	}
+}
+
 func TestRenderPassesTextResultsThroughWhole(t *testing.T) {
 	body := []byte("generated_at: 12:00\nnot json")
 	r := Render("Bash", body)

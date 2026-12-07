@@ -632,3 +632,61 @@ func projectInfoHasObservedRuntime(items []ProjectObservedRuntimeRecord, runtime
 	}
 	return false
 }
+
+// project-info derived compose services and Vite hints from plain os.ReadFile joins, so
+// a compose file or a Vite config swapped for a symlink was followed out of the
+// workspace. Both now go through the no-follow, bounded, same-fd opener: a symlink is
+// skipped like a missing file, and an in-repo regular file still parses.
+func TestProjectInfoReadsComposeAndViteConfigsWithoutFollowingSymlinks(t *testing.T) {
+	dataDir, workspaceID, repoRoot := writeSemanticIndexFixture(t)
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	composeSecret := "services:\n  leaked:\n    image: " + secret + "\n"
+	if err := os.WriteFile(secret, []byte(composeSecret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "vite.config.ts"), []byte("export default { server: { port: 65123 } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(repoRoot, "docker-compose.yml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "compose.yaml"), []byte("services:\n  db:\n    image: postgres:16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "vite.config.ts"), filepath.Join(repoRoot, "frontend", "vite.config.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "Makefile"), []byte("frontend:\n\tcd frontend && npm run dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	projectInfo, err := ReadProjectInfo(dataDir, workspaceID)
+	if err != nil {
+		t.Fatalf("read project info: %v", err)
+	}
+	// the symlinked compose file is skipped; the regular one beside it is read
+	if projectInfoHasService(projectInfo.StaticTruth.Services, "leaked") {
+		t.Fatalf("a symlinked compose file was followed out of the workspace: %#v", projectInfo.StaticTruth.Services)
+	}
+	if !projectInfoHasService(projectInfo.StaticTruth.Services, "db") {
+		t.Fatalf("the regular compose file was not read: %#v", projectInfo.StaticTruth.Services)
+	}
+	// the symlinked Vite config contributes no port or proxy hint
+	if projectInfoHasManifest(projectInfo.StaticTruth.Manifests, "docker-compose.yml") {
+		t.Fatalf("a symlinked compose file was listed as a manifest: %#v", projectInfo.StaticTruth.Manifests)
+	}
+	for _, target := range append(projectInfo.StaticTruth.RunTargets, projectInfo.StaticTruth.VerifyTargets...) {
+		if slices.Contains(target.Provenance.ConfigFiles, "frontend/vite.config.ts") {
+			t.Fatalf("a symlinked Vite config was accepted as evidence: %#v", target)
+		}
+		for _, hint := range target.Provenance.ConfigHints {
+			if strings.Contains(hint, "65123") {
+				t.Fatalf("a symlinked Vite config's port leaked into a hint: %q", hint)
+			}
+		}
+	}
+}

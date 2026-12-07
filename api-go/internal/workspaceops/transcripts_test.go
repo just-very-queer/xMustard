@@ -16,16 +16,36 @@ import (
 
 const transcriptSecret = "ghp_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
 
+// claudeNow is the wall clock the fixtures count back from: a day before now, so every
+// fixture is inside the 90-day transcript retention horizon whatever the real date is.
+// A fixture dated from a constant would fall out of that horizon once the constant is
+// older than the horizon, and the importer would silently drop it.
+func claudeNow() time.Time { return time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second) }
+
+// claudeMessageAt dates message i of session id from base: back len(id)%9 days and i
+// seconds forward (the spread the fixtures always had), "10:00" at the session's day.
+func claudeMessageAt(base time.Time, id string, i int) time.Time {
+	day := base.AddDate(0, 0, -(len(id) % 9))
+	return time.Date(day.Year(), day.Month(), day.Day(), 10, 0, i, 0, time.UTC)
+}
+
 // claudeStore writes a Claude Code store with one session per (id, prompt) under project.
 func claudeStore(t *testing.T, project string, sessions map[string][]string) string {
+	t.Helper()
+	return claudeStoreFrom(t, project, sessions, claudeNow())
+}
+
+// claudeStoreFrom writes the store dated from base, so a test can derive its date
+// filters from the same clock the fixture used.
+func claudeStoreFrom(t *testing.T, project string, sessions map[string][]string, base time.Time) string {
 	t.Helper()
 	root := t.TempDir()
 	for id, texts := range sessions {
 		var lines []string
 		for i, text := range texts {
 			role := []string{"user", "assistant"}[i%2]
-			lines = append(lines, fmt.Sprintf(`{"type":%q,"sessionId":%q,"cwd":%q,"gitBranch":"feat/x","timestamp":"2026-09-%02dT10:00:%02dZ","message":{"role":%q,"content":%q}}`,
-				role, id, project, 1+len(id)%9, i, role, text))
+			lines = append(lines, fmt.Sprintf(`{"type":%q,"sessionId":%q,"cwd":%q,"gitBranch":"feat/x","timestamp":%q,"message":{"role":%q,"content":%q}}`,
+				role, id, project, claudeMessageAt(base, id, i).Format(time.RFC3339), role, text))
 		}
 		p := filepath.Join(root, "proj", id+".jsonl")
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -89,7 +109,12 @@ func TestImportedSessionsAreSearchableRawAndRedacted(t *testing.T) {
 
 func TestSessionSearchFiltersAndRefusals(t *testing.T) {
 	dir, root := newLedgerFixture(t, true)
-	importClaude(t, dir, root, claudeStore(t, root, map[string][]string{"aaa": {"refactor the scheduler queue"}}))
+	base := claudeNow()
+	importClaude(t, dir, root, claudeStoreFrom(t, root, map[string][]string{"aaa": {"refactor the scheduler queue"}}, base))
+	// the fixture is dated relative to the wall clock, so the date bounds are derived
+	// from the same clock instead of a fixed calendar constant.
+	at := claudeMessageAt(base, "aaa", 0)
+	day := func(offset int) string { return at.AddDate(0, 0, offset).Format(time.DateOnly) }
 	ctx := context.Background()
 	count := func(req SessionSearch) int {
 		t.Helper()
@@ -109,9 +134,9 @@ func TestSessionSearchFiltersAndRefusals(t *testing.T) {
 		"agent mismatch": {SessionSearch{Agent: "codex"}, 0},
 		"conversation":   {SessionSearch{Conversation: "claude-code:aaa"}, 1},
 		"other convo":    {SessionSearch{Conversation: "claude-code:zzz"}, 0},
-		"since after":    {SessionSearch{Since: "2026-10-01"}, 0},
-		"until before":   {SessionSearch{Until: "2026-01-01"}, 0},
-		"since before":   {SessionSearch{Since: "2026-01-01", Until: "2027-01-01"}, 1},
+		"since after":    {SessionSearch{Since: day(1)}, 0},
+		"until before":   {SessionSearch{Until: day(-1)}, 0},
+		"since before":   {SessionSearch{Since: day(-30), Until: day(1)}, 1},
 	} {
 		if got := count(c.req); got != c.want {
 			t.Errorf("%s: %d hits, want %d", name, got, c.want)
@@ -261,7 +286,8 @@ func TestImportsNeverStarveTheLiveSessionHandoff(t *testing.T) {
 	for i := range 25 {
 		many[fmt.Sprintf("imp%02d", i)] = []string{fmt.Sprintf("old question number %d about parsers", i)}
 	}
-	importClaude(t, dir, root, claudeStore(t, root, many))
+	base := claudeNow()
+	importClaude(t, dir, root, claudeStoreFrom(t, root, many, base))
 	var g SessionGrounding
 	g.groundingSession.buildSessions(context.Background(), dir, ledgerWS, "agent-a", "codex:sess-b", "", nil)
 	if g.SessionHandoff == nil || g.SessionHandoff.FromSession != "claude:sess-a" || len(g.LastSessions) != 1 {
@@ -271,14 +297,38 @@ func TestImportsNeverStarveTheLiveSessionHandoff(t *testing.T) {
 		t.Fatalf("recent %+v", g.RecentSessions)
 	}
 	for _, s := range g.RecentSessions[1:] {
-		if !strings.HasPrefix(s.LastSeenAt, "2026-09-0") {
-			t.Fatalf("an imported session is dated by the import, not its transcript: %+v", s)
+		// the imported session keeps its transcript's date, not the import time
+		got, err := time.Parse(time.RFC3339Nano, s.LastSeenAt)
+		if err != nil {
+			t.Fatalf("last seen %q: %v", s.LastSeenAt, err)
+		}
+		id := strings.TrimPrefix(s.ID, "claude-code:")
+		if want := claudeMessageAt(base, id, 0); !got.Equal(want) {
+			t.Fatalf("an imported session is dated %s, want its transcript's %s: %+v", s.LastSeenAt, want.Format(time.RFC3339), s)
 		}
 	}
 }
 
+// A message older than the transcript retention horizon is dropped at import: retention
+// would delete it on its next pass, and its resume point would be gone by then. This is
+// real behaviour, so it stays a test whatever the wall clock is.
+func TestMessagesOlderThanTheTranscriptHorizonAreDropped(t *testing.T) {
+	dir, root := newLedgerFixture(t, true)
+	old := time.Now().UTC().Add(-transcriptHorizon() - 10*24*time.Hour)
+	store := claudeStoreFrom(t, root, map[string][]string{"aaa": {"an old question about parsers"}}, old)
+	if rep := importClaude(t, dir, root, store); rep.Messages != 0 || rep.Sessions != 0 {
+		t.Fatalf("a message past the horizon was imported: %+v", rep)
+	}
+	// a message inside the horizon of the same store shape is kept
+	store = claudeStore(t, root, map[string][]string{"bbb": {"a fresh question about parsers"}})
+	if rep := importClaude(t, dir, root, store); rep.Messages != 1 || rep.Sessions != 1 {
+		t.Fatalf("a message inside the horizon was dropped: %+v", rep)
+	}
+}
+
 // Retention deletes the rows of a transcript past its horizon; a re-import must not
-// write them again for the next pass to delete.
+// write them again for the next pass to delete. The message date here is relative to the
+// wall clock so the first import (inside the horizon) keeps it however old the code is.
 func TestReimportAfterRetentionWritesNothing(t *testing.T) {
 	dir, root := newLedgerFixture(t, true)
 	at := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)

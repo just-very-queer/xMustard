@@ -3,6 +3,7 @@ package workspaceops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"xmustard/api-go/internal/budget"
@@ -35,6 +36,59 @@ type groundingIndex struct {
 	// says which: the snapshot generation, the watcher state and the last index
 	// run's counters (reparsed, reresolved, escalated).
 	Coverage json.RawMessage `json:"coverage"`
+	// IndexStatus is the file/chunk/symbol counts of the generation that answered,
+	// with where they came from (WS-N20): the code index's own generation, read from
+	// the same call as Coverage, so the counts and the generation agree. null, and
+	// listed unknown, when the core does not report it.
+	IndexStatus *IndexStatus `json:"index_status"`
+}
+
+// IndexStatus is the index-status payload (WS-N20, OQ-N20 default): the file, chunk
+// and symbol counts of the generation that answered, `provenance` saying what answered
+// (live: a one-shot store read; snapshot: the resident service's in-memory snapshot;
+// advisory: no readable index), `generation` naming that snapshot and `observed_at`
+// when the answering call read it. `observed_at` is the time of the call for every
+// provenance, not the instant a snapshot was loaded: a snapshot may have been resident
+// for minutes and may trail the store, so `generation`, not the timestamp, says which
+// index state the counts describe. A count is null when unknown — advisory, a store
+// mid-update, or a generation whose counts could not be read — and zero only when a
+// generation that was read holds none, so an absent index is distinguishable from an
+// empty populated one.
+type IndexStatus struct {
+	Provenance    string `json:"provenance"`
+	Generation    *int64 `json:"generation"`
+	ObservedAt    string `json:"observed_at"`
+	Files         *int   `json:"files"`
+	EligibleFiles *int   `json:"eligible_files"`
+	Chunks        *int   `json:"chunks"`
+	Symbols       *int   `json:"symbols"`
+	References    *int   `json:"references"`
+	Edges         *int   `json:"edges"`
+	Complete      *bool  `json:"complete"`
+}
+
+// Index provenance values. Adding one is a contract change, not just a string.
+const (
+	IndexProvenanceLive     = "live"
+	IndexProvenanceSnapshot = "snapshot"
+	IndexProvenanceAdvisory = "advisory"
+)
+
+// trustedIndexStatus reports whether st can be shown: a known provenance, an
+// observed_at, and a generation whenever an index answered. A live or snapshot payload
+// without a generation would claim counts a caller could not tie to any snapshot, and
+// an advisory one must carry none (its counts are null).
+func trustedIndexStatus(st *IndexStatus) bool {
+	if st == nil || st.ObservedAt == "" {
+		return false
+	}
+	switch st.Provenance {
+	case IndexProvenanceLive, IndexProvenanceSnapshot:
+		return st.Generation != nil
+	case IndexProvenanceAdvisory:
+		return st.Generation == nil
+	}
+	return false
 }
 
 // GroundBaseline is ground's view of the index baseline (PAR-FRESH-06): the HEAD it
@@ -52,33 +106,60 @@ type GroundBaseline struct {
 	Held      string  `json:"held,omitempty"`
 }
 
+// build fills the index section. A workspace that does not resolve is an error — ground
+// cannot answer for it, and the route answers 404 — but past that point a failure is
+// the section's, not the call's: a core or git error on the drift or the working
+// changes leaves those members null and listed unknown with the reason, so an agent
+// still gets the runs, memory and session it asked for and can tell that the change
+// picture is missing rather than reading it as "nothing changed". Two failures stay
+// the call's own: the caller going away (the answer reaches nobody) and a refusal by
+// the memory governor (503 overloaded is the backpressure signal, and degrading it to
+// unknown would hide it).
 func (s *groundingIndex) build(ctx context.Context, dataDir, workspaceID string) ([]GroundingUnknown, error) {
+	if _, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID); err != nil {
+		return nil, err
+	}
 	awaitRegistrationBaseline(ctx, dataDir, workspaceID)
-	drift, err := WorkspaceDriftCtx(ctx, dataDir, workspaceID)
-	if err != nil {
-		return nil, err
+	indexFailure := func(err error) bool {
+		return err != nil && !errors.Is(err, budget.ErrOverloaded) && ctx.Err() == nil
 	}
-	// ground never waits for the heavy slot or another build: either holds the rebuild
-	// to a later call
-	drift, held := maintainBaseline(budget.WithoutHeavyWait(ctx), dataDir, workspaceID, drift, groundTrigger)
-	changesRaw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	s.changesRaw = changesRaw
 	var unknown []GroundingUnknown
-	if u := s.buildCoverage(ctx, dataDir, workspaceID); u != nil {
-		unknown = append(unknown, *u)
+	drift, err := WorkspaceDriftCtx(ctx, dataDir, workspaceID)
+	switch {
+	case err == nil:
+		// ground never waits for the heavy slot or another build: either holds the rebuild
+		// to a later call
+		drift, held := maintainBaseline(budget.WithoutHeavyWait(ctx), dataDir, workspaceID, drift, groundTrigger)
+		if json.Valid(drift) {
+			s.Drift = drift
+		} else {
+			unknown = append(unknown, GroundingUnknown{Field: "drift", Reason: "drift result is not valid JSON"})
+		}
+		if u := s.fillBaseline(drift, held); u != nil {
+			unknown = append(unknown, *u)
+		}
+	case indexFailure(err):
+		reason := "drift failed: " + err.Error()
+		unknown = append(unknown, GroundingUnknown{Field: "drift", Reason: reason},
+			GroundingUnknown{Field: "baseline", Reason: reason})
+	default:
+		return nil, err
 	}
-	if json.Valid(drift) {
-		s.Drift = drift
-	} else {
-		unknown = append(unknown, GroundingUnknown{Field: "drift", Reason: "drift result is not valid JSON"})
+	unknown = append(unknown, s.buildCoverage(ctx, dataDir, workspaceID)...)
+	changesRaw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
+	switch {
+	case err == nil:
+		s.changesRaw = changesRaw
+		return append(unknown, s.buildChanges(changesRaw)...), nil
+	case indexFailure(err):
+		reason := "working changes failed: " + err.Error()
+		for _, f := range []string{"changed_files", "dirty_symbols", "contract_breaks"} {
+			unknown = append(unknown, GroundingUnknown{Field: f, Reason: reason})
+		}
+		return unknown, nil
+	default:
+		return nil, err
 	}
-	if u := s.fillBaseline(drift, held); u != nil {
-		unknown = append(unknown, *u)
-	}
-	return append(unknown, s.buildChanges(changesRaw)...), nil
 }
 
 // fillBaseline fills Baseline from drift; without a baseline it stays null and is
@@ -188,26 +269,37 @@ func firstPresent(values ...*int) *int {
 	return nil
 }
 
-// buildCoverage fills Coverage; a failure leaves it null and is reported unknown,
-// never as a complete or empty coverage.
-func (s *groundingIndex) buildCoverage(ctx context.Context, dataDir, workspaceID string) *GroundingUnknown {
+// buildCoverage fills Coverage and IndexStatus; a failure leaves either null and is
+// reported unknown, never as a complete or empty coverage.
+func (s *groundingIndex) buildCoverage(ctx context.Context, dataDir, workspaceID string) []GroundingUnknown {
 	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
 	if err != nil {
-		return &GroundingUnknown{Field: "coverage", Reason: "workspace root unavailable: " + err.Error()}
+		return []GroundingUnknown{{Field: "coverage", Reason: "workspace root unavailable: " + err.Error()}}
 	}
 	// the watcher keeps the index fresh for later reads; the block's freshness says
 	// which generation answered and the watcher's state (WS-15)
 	rustcore.WatchRoot(ctx, canonicalRoot(root))
 	out, err := rustcore.RunSymbolgraph(ctx, "coverage", root, workspaceID)
 	if err != nil {
-		return &GroundingUnknown{Field: "coverage", Reason: "symbol graph coverage failed: " + err.Error()}
+		return []GroundingUnknown{{Field: "coverage", Reason: "symbol graph coverage failed: " + err.Error()}}
 	}
 	var probe struct {
-		Languages map[string]json.RawMessage `json:"languages"`
+		Languages   map[string]json.RawMessage `json:"languages"`
+		IndexStatus *IndexStatus               `json:"index_status"`
 	}
 	if json.Unmarshal(out, &probe) != nil || probe.Languages == nil {
-		return &GroundingUnknown{Field: "coverage", Reason: "symbol graph coverage has no languages"}
+		return []GroundingUnknown{{Field: "coverage", Reason: "symbol graph coverage has no languages"}}
 	}
 	s.Coverage = out
-	return nil
+	// the index-status payload (WS-N20): counts for the generation that answered. A
+	// core that does not report it leaves it null and listed unknown; a payload with an
+	// unknown provenance or no observed_at is not trusted either, since a caller could
+	// not then tell which generation the counts describe.
+	var unknown []GroundingUnknown
+	if st := probe.IndexStatus; trustedIndexStatus(st) {
+		s.IndexStatus = st
+	} else {
+		unknown = append(unknown, GroundingUnknown{Field: "index_status", Reason: "symbol graph coverage has no index_status with a known provenance and observed_at"})
+	}
+	return unknown
 }
