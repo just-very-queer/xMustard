@@ -115,6 +115,130 @@ func retainedOriginals(f *evidenceFixture) int {
 	return n
 }
 
+// secretBytes returns a GitHub-token-shaped value and a secret field, both assembled at
+// run time so the source holds no literal credential.
+func secretBytes(rng *rand.Rand) (token, field, rule string) {
+	const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 36)
+	for i := range b {
+		b[i] = alnum[rng.Intn(len(alnum))]
+	}
+	token = "gh" + "p_" + string(b)
+	field = "hunter2-" + string(b[:8])
+	return token, `{"user":"deploy","password":"` + field + `"}`, "github_token"
+}
+
+// The two retention paths that do not go through the capture route also redact: a
+// delivered tool result (the MCP delivery middleware's spoolWriter) and a result posted
+// to POST .../evidence. Each stores a secret-shaped value only as its marker, in the
+// reply and in the paged original.
+func TestDeliveryAndPostedResultsAreRedacted(t *testing.T) {
+	f := newEvidenceFixture(t, true)
+	rng := rand.New(rand.NewSource(2))
+	token, field, rule := secretBytes(rng)
+	// The fixture's `search` prints f.big; replace it with one oversized JSON result that
+	// carries both secrets in known hit fields (name, reason), so both paths reduce and
+	// retain a handle past the 64 KiB default target.
+	var sb strings.Builder
+	sb.WriteString(`{"query":"x","hits":[`)
+	for i := 0; i < 3000; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"kind":"symbol","name":"%s","path":"src/f%04d.go","line":%d,"score":1,"reason":%q}`, token, i, i+1, field)
+	}
+	sb.WriteString(`]}`)
+	bigFile := filepath.Join(t.TempDir(), "big.json")
+	if err := os.WriteFile(bigFile, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", writeScript(t, `case "$1" in
+search) cat `+bigFile+` ;;
+*) echo '{}' ;;
+esac
+`))
+
+	// delivery path: a delivered call's oversized result is spooled by spoolWriter
+	code, b, h := f.do(t, "GET", "/api/workspaces/"+f.ws+"/search?q=x", "", nil, deliver)
+	if code != 200 || h.Get(deliveryHeader) != evidence.DeliveryVersion {
+		t.Fatalf("delivered search: %d %s", code, b[:min(len(b), 300)])
+	}
+	var d evidence.Delivery
+	_ = json.Unmarshal(b, &d)
+	if d.Handle == "" {
+		t.Fatalf("the oversized delivered result must issue a handle: %+v", d)
+	}
+	orig, _ := f.expandAll(t, d.Handle, "")
+	for _, s := range []string{token, field} {
+		if bytes.Contains(b, []byte(s)) || bytes.Contains(orig, []byte(s)) {
+			t.Fatalf("delivery retained a secret (reply %v, original %v)", bytes.Contains(b, []byte(s)), bytes.Contains(orig, []byte(s)))
+		}
+	}
+	if !bytes.Contains(orig, []byte("[REDACTED:"+rule+"]")) {
+		t.Fatalf("delivery original lacks the %s marker: %s", rule, orig[:min(len(orig), 400)])
+	}
+
+	// posted path: POST .../evidence with an oversized body reduces and retains
+	body := []byte(sb.String())
+	code, b, _ = f.do(t, "POST", "/api/workspaces/"+f.ws+"/evidence?tool=search&client=pi&content_type=text/plain", "", bytes.NewReader(body), nil)
+	if code != 200 {
+		t.Fatalf("posted evidence: %d %s", code, b[:min(len(b), 300)])
+	}
+	var pd evidence.Delivery
+	_ = json.Unmarshal(b, &pd)
+	if pd.Handle == "" {
+		t.Fatalf("the oversized posted result must issue a handle: %+v", pd)
+	}
+	pOrig, _ := f.expandAll(t, pd.Handle, "")
+	for _, s := range []string{token, field} {
+		if bytes.Contains(b, []byte(s)) || bytes.Contains(pOrig, []byte(s)) {
+			t.Fatalf("POST /evidence retained a secret (reply %v, original %v)", bytes.Contains(b, []byte(s)), bytes.Contains(pOrig, []byte(s)))
+		}
+	}
+	if !bytes.Contains(pOrig, []byte("[REDACTED:"+rule+"]")) {
+		t.Fatalf("posted original lacks the %s marker", rule)
+	}
+}
+
+// A server without a redactor refuses both non-capture retention paths, exactly as the
+// capture route does, rather than retaining unredacted bytes.
+func TestDeliveryAndPostRefuseWithoutRedactor(t *testing.T) {
+	prev := captureRedactor
+	captureRedactor = nil
+	t.Cleanup(func() { captureRedactor = prev })
+	f := newEvidenceFixture(t, true)
+	code, b, _ := f.do(t, "GET", "/api/workspaces/"+f.ws+"/search?q=x", "", nil, deliver)
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(b), `"redaction_unavailable"`) {
+		t.Fatalf("delivery without a redactor: %d %s", code, b[:min(len(b), 300)])
+	}
+	code, b, _ = f.do(t, "POST", "/api/workspaces/"+f.ws+"/evidence?tool=search", "", bytes.NewReader(f.big), nil)
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(b), `"redaction_unavailable"`) {
+		t.Fatalf("POST /evidence without a redactor: %d %s", code, b[:min(len(b), 300)])
+	}
+	if n := retainedOriginals(f); n != 0 {
+		t.Fatalf("%d originals retained without a redactor", n)
+	}
+}
+
+// A redactor that fails refuses the posted result (503 redaction_failed), and the
+// delivered call it was refused through is not a 200 envelope either; nothing is
+// retained on either path.
+func TestDeliveryAndPostRefuseWhenTheRedactorFails(t *testing.T) {
+	withCaptureRedactor(t, func(w io.Writer) evidence.StreamRedactor { return panicRedactor{w} })
+	f := newEvidenceFixture(t, true)
+	code, b, h := f.do(t, "GET", "/api/workspaces/"+f.ws+"/search?q=x", "", nil, deliver)
+	if code == http.StatusOK || h.Get(deliveryHeader) != "" || strings.Contains(string(b), `"projection"`) {
+		t.Fatalf("a delivered call whose redactor failed must not deliver: %d %s", code, b[:min(len(b), 300)])
+	}
+	code, b, _ = f.do(t, "POST", "/api/workspaces/"+f.ws+"/evidence?tool=search", "", bytes.NewReader(f.big), nil)
+	if code != http.StatusServiceUnavailable || !strings.Contains(string(b), `"redaction_failed"`) {
+		t.Fatalf("POST /evidence with a failing redactor: %d %s", code, b[:min(len(b), 300)])
+	}
+	if n := retainedOriginals(f); n != 0 {
+		t.Fatalf("%d originals retained after a redactor failure", n)
+	}
+}
+
 // A redactor that fails refuses the capture (503 redaction_failed), answers instead
 // of dropping the connection, and retains nothing.
 func TestCaptureRouteRefusesWhenTheRedactorFails(t *testing.T) {

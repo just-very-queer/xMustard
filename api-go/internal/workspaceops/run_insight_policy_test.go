@@ -36,7 +36,7 @@ func TestRunSessionInsightSurfacesPolicyDecision(t *testing.T) {
 
 	// policy: only "opencode" allowed (codex disallowed) + a $1 ceiling (run cost $5).
 	max := 1.0
-	if _, err := SetWorkspacePolicy(dataDir, workspaceID, WorkspacePolicy{
+	if _, err := SetWorkspacePolicy(dataDir, workspaceID, "policy-test", WorkspacePolicy{
 		AllowedRuntimes: []string{"opencode"},
 		MaxRunCostUSD:   &max,
 	}); err != nil {

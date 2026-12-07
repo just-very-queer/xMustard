@@ -8,14 +8,21 @@ import (
 )
 
 // Workspace policy records (FRONTIER Lane 5): governance over which runtimes are
-// allowed, which verification profiles are required, budget warning thresholds,
-// and whether a workspace is sensitive / requires plan approval. The policy is a
-// durable record; EvaluateRunAgainstPolicy is a pure gate over a proposed run.
+// allowed, which verification profiles are recorded as required, budget warning
+// thresholds, and whether a workspace is sensitive / requires plan approval. The policy
+// is a durable record; EvaluateRunAgainstPolicy is a pure gate over a proposed run.
 
 type WorkspacePolicy struct {
-	WorkspaceID                    string   `json:"workspace_id"`
-	AllowedRuntimes                []string `json:"allowed_runtimes"`                  // empty = all allowed
-	RequiredVerificationProfileIDs []string `json:"required_verification_profile_ids"` // must pass before complete
+	WorkspaceID     string   `json:"workspace_id"`
+	AllowedRuntimes []string `json:"allowed_runtimes"` // empty = all allowed
+	// RequiredVerificationProfileIDs is recorded and reported only: the dashboard
+	// counts it (PolicySummary.RequiredProfiles) and the run gate does not consult it.
+	// No completion, review or merge path in this build reads it, so it is a statement
+	// of intent an operator or a later gate consumes, not an enforced requirement. It
+	// said "must pass before complete" while nothing read it; this comment corrects
+	// that. Enforcing it needs a written rule (which profiles, against which run, and
+	// what a failure does), which no plan or docs section carries yet.
+	RequiredVerificationProfileIDs []string `json:"required_verification_profile_ids"`
 	BudgetWarningUSD               *float64 `json:"budget_warning_usd,omitempty"`
 	MaxRunCostUSD                  *float64 `json:"max_run_cost_usd,omitempty"`
 	Sensitive                      bool     `json:"sensitive"`
@@ -75,8 +82,10 @@ func GetWorkspacePolicy(dataDir, workspaceID string) (*WorkspacePolicy, error) {
 	return &policy, nil
 }
 
-// SetWorkspacePolicy validates and persists a policy.
-func SetWorkspacePolicy(dataDir, workspaceID string, policy WorkspacePolicy) (*WorkspacePolicy, error) {
+// SetWorkspacePolicy validates and persists a policy. actor is the calling principal,
+// recorded as the policy.update audit event's actor; it is never taken from the
+// request body. The load-modify-write runs under the store's lock.
+func SetWorkspacePolicy(dataDir, workspaceID, actor string, policy WorkspacePolicy) (*WorkspacePolicy, error) {
 	if _, err := loadSnapshot(dataDir, workspaceID); err != nil {
 		return nil, err
 	}
@@ -96,10 +105,16 @@ func SetWorkspacePolicy(dataDir, workspaceID string, policy WorkspacePolicy) (*W
 	}
 	policy.Notes = strings.TrimSpace(policy.Notes)
 	policy.UpdatedAt = nowUTC()
+	unlock, err := lockStore(policyPath(dataDir, workspaceID))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := writeJSON(policyPath(dataDir, workspaceID), policy); err != nil {
 		return nil, err
 	}
 	_ = recordAuditEventNoGuard(dataDir, workspaceID, AuditEvent{
+		Actor:      actor,
 		Action:     "policy.update",
 		TargetType: "workspace",
 		TargetID:   workspaceID,

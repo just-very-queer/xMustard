@@ -86,8 +86,11 @@ func GetSecurityDisposition(dataDir, workspaceID, findingID string) (*SecurityDi
 	return &def, nil
 }
 
-// SetSecurityDisposition validates and upserts a disposition, recording an audit event.
-func SetSecurityDisposition(dataDir, workspaceID, findingID string, in SecurityDisposition) (*SecurityDisposition, error) {
+// SetSecurityDisposition validates and upserts a disposition, recording an audit
+// event. actor is the calling principal and is what the event records; the body's
+// reviewer field is stored as given and never becomes the event's actor. The
+// load-modify-write runs under the dispositions store's lock.
+func SetSecurityDisposition(dataDir, workspaceID, findingID, actor string, in SecurityDisposition) (*SecurityDisposition, error) {
 	if _, err := loadSnapshot(dataDir, workspaceID); err != nil {
 		return nil, err
 	}
@@ -119,6 +122,11 @@ func SetSecurityDisposition(dataDir, workspaceID, findingID string, in SecurityD
 	in.LinkedVerificationProfiles = cleanStrings(in.LinkedVerificationProfiles)
 	in.UpdatedAt = nowUTC()
 
+	unlock, err := lockStore(securityDispositionsPath(dataDir, workspaceID))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	dispositions, err := loadSecurityDispositions(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
@@ -138,7 +146,7 @@ func SetSecurityDisposition(dataDir, workspaceID, findingID string, in SecurityD
 		return nil, err
 	}
 	_ = recordAuditEventNoGuard(dataDir, workspaceID, AuditEvent{
-		Actor:      in.Reviewer,
+		Actor:      actor,
 		Action:     "security.disposition.update",
 		TargetType: "vulnerability_finding",
 		TargetID:   findingID,
