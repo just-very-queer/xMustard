@@ -73,12 +73,20 @@ type RunRequest struct {
 	EvalScenarioID    *string `json:"eval_scenario_id"`
 	EvalReplayBatchID *string `json:"eval_replay_batch_id"`
 	Planning          bool    `json:"planning"`
+	// Caller is the principal that started the run. The HTTP layer sets it from
+	// the authenticated token, and it is never decoded from a client: it scopes
+	// the shared context prepended to the prompt, so a run carries only memory
+	// its starter could recall. Empty (a direct call with no principal) is open
+	// mode, which sees workspace-visible memory only.
+	Caller string `json:"-"`
 }
 
 type AgentQueryRequest struct {
 	Runtime string `json:"runtime"`
 	Model   string `json:"model"`
 	Prompt  string `json:"prompt"`
+	// Caller is the starting principal, set by the HTTP layer (see RunRequest).
+	Caller string `json:"-"`
 }
 
 type RuntimeProbeRequest struct {
@@ -312,7 +320,7 @@ func StartIssueRun(dataDir string, workspaceID string, issueID string, request R
 	if request.Instruction != nil && strings.TrimSpace(*request.Instruction) != "" {
 		prompt = prompt + "\n\nAdditional operator instruction:\n" + strings.TrimSpace(*request.Instruction)
 	}
-	prompt = applyActiveContextToPrompt(dataDir, workspaceID, prompt)
+	prompt = applyActiveContextToPrompt(dataDir, workspaceID, prompt, request.Caller)
 	command, err := buildRuntimeCommand(dataDir, request.Runtime, request.Model, packet.Workspace.RootPath, prompt)
 	if err != nil {
 		return nil, err
@@ -584,7 +592,7 @@ func StartAgentQuery(dataDir string, workspaceID string, request AgentQueryReque
 	// A "provider:<name>" or "route" runtime executes the query by calling a model
 	// directly instead of shelling out to a CLI runtime.
 	if provider, ok := isProviderRuntime(request.Runtime); ok {
-		return StartProviderRun(dataDir, workspaceID, provider, request.Model, trimmedPrompt)
+		return StartProviderRunForCaller(dataDir, workspaceID, provider, request.Model, trimmedPrompt, request.Caller)
 	}
 	guidance, err := ListWorkspaceGuidanceRecords(dataDir, workspaceID)
 	if err != nil {
@@ -596,7 +604,7 @@ func StartAgentQuery(dataDir string, workspaceID string, request AgentQueryReque
 	if err := validateRuntimeModel(dataDir, request.Runtime, request.Model); err != nil {
 		return nil, err
 	}
-	prompt := applyActiveContextToPrompt(dataDir, workspaceID, applyGuidanceToPrompt(trimmedPrompt, guidance))
+	prompt := applyActiveContextToPrompt(dataDir, workspaceID, applyGuidanceToPrompt(trimmedPrompt, guidance), request.Caller)
 	command, err := buildRuntimeCommand(dataDir, request.Runtime, request.Model, snapshot.Workspace.RootPath, prompt)
 	if err != nil {
 		return nil, err
@@ -662,10 +670,20 @@ const activeContextLimit = 12
 // applyActiveContextToPrompt prepends the workspace's promoted shared context —
 // entries promoted by context governance, with open-mode self-asserted ones tagged
 // as such — to an agent prompt, so every run grounds on the same trusted facts instead of each
-// agent re-deriving them. Best-effort and bounded: returns the prompt unchanged on
-// error or when nothing has been promoted, and caps both entry count and length.
-func applyActiveContextToPrompt(dataDir, workspaceID, prompt string) string {
-	entries, err := ListContextEntries(dataDir, workspaceID, "promoted")
+// agent re-deriving them. The listing goes through the READER-scoped view (WS-29b):
+// caller is the principal that started the run, so the prompt carries only memory
+// that principal could recall by itself. A caller with no principal ("" — open
+// mode, or a direct call from a non-HTTP path) is read as the open-mode identity,
+// which every scope rule refuses, so only workspace-visible memory is included and
+// no other principal's private memory can leak into a run. Best-effort and bounded:
+// returns the prompt unchanged on error or when nothing has been promoted, and caps
+// both entry count and length.
+func applyActiveContextToPrompt(dataDir, workspaceID, prompt, caller string) string {
+	reader := strings.TrimSpace(caller)
+	if reader == "" {
+		reader = OpenModeIdentity // the fail-closed reader: workspace scope only
+	}
+	entries, err := ListContextEntries(dataDir, workspaceID, "promoted", reader)
 	if err != nil || len(entries) == 0 {
 		return prompt
 	}

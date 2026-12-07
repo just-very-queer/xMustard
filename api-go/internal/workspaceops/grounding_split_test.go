@@ -38,7 +38,7 @@ func TestGroundingSplitKeepsWireShape(t *testing.T) {
 		}
 	}
 	want := []string{"workspace_id", "drift", "baseline", "changed_files", "dirty_symbols", "contract_breaks", "broken_contracts",
-		"coverage", "recent_failed_runs", "blocked_by_dirty_state", "blocked_by_failing_verification", "stale_memory",
+		"coverage", "index_status", "recent_failed_runs", "blocked_by_dirty_state", "blocked_by_failing_verification", "stale_memory",
 		"stale_memory_checked", "stale_memory_total", "stale_memory_complete", "memory_verification_modes",
 		"pending_for_you", "memory_pressure", "memory_revision", "memory_budget",
 		// the consolidation queue (WS-32a): a count when the queue is empty, and the jobs

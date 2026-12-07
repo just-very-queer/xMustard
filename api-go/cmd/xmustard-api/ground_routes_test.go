@@ -39,7 +39,9 @@ func groundAPI(t *testing.T, breaks, runs int) (base, coreLog string) {
 		`"baseline_head":"4f2c9e1","baseline_indexed_at":"2026-09-25T00:00:00Z","baseline_reason":"registration","baseline_dirty":false,` +
 		`"reasons":["tracked file content changed since indexing"]}`
 	fixtures := t.TempDir()
-	coverage := `{"complete":false,"languages":{"python":{"supported":3,"unsupported":0,"failed":1},"kotlin":{"supported":0,"unsupported":2,"failed":0}}}`
+	coverage := `{"complete":false,"languages":{"python":{"supported":3,"unsupported":0,"failed":1},"kotlin":{"supported":0,"unsupported":2,"failed":0}},` +
+		`"index_status":{"provenance":"snapshot","generation":5,"observed_at":"2026-09-25T00:00:00Z","files":3,"eligible_files":4,` +
+		`"chunks":9,"symbols":20,"references":40,"edges":60,"complete":false}}`
 	for name, body := range map[string]string{"changes.json": string(changes), "drift.json": drift, "coverage.json": coverage} {
 		if err := os.WriteFile(filepath.Join(fixtures, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -173,6 +175,30 @@ esac
 	_, body, m := getGround(t, base)
 	if m["coverage"] != nil || !strings.Contains(string(body), `"field":"coverage"`) {
 		t.Fatalf("coverage without languages must be null and listed unknown: %s", body)
+	}
+}
+
+// WS-N20 over HTTP: ground carries the index-status payload of the generation that
+// answered, with provenance, generation, observed_at and the counts, and reports it
+// unknown (null) when the core does not answer with one.
+func TestGroundCarriesIndexStatus(t *testing.T) {
+	base, _ := groundAPI(t, 1, 1)
+	_, body, m := getGround(t, base)
+	st, _ := m["index_status"].(map[string]any)
+	if st["provenance"] != "snapshot" || st["generation"] != 5.0 || st["observed_at"] != "2026-09-25T00:00:00Z" ||
+		st["files"] != 3.0 || st["chunks"] != 9.0 || st["symbols"] != 20.0 || st["complete"] != false {
+		t.Fatalf("index_status = %v (%s)", st, body)
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", writeScript(t, `case "$1 $2" in
+"symbolgraph coverage") echo '{"languages":{},"index_status":{"provenance":"advisory","generation":null,"observed_at":"2026-09-25T00:00:00Z","files":null,"chunks":null,"symbols":null}}' ;;
+"changetrack working-changes") echo '{"changed_files":[],"contract_breaks":0,"dirty_symbols":[]}' ;;
+*) echo '{}' ;;
+esac
+`))
+	_, body, m = getGround(t, base)
+	st, _ = m["index_status"].(map[string]any)
+	if st["provenance"] != "advisory" || st["files"] != nil || st["chunks"] != nil || st["symbols"] != nil {
+		t.Fatalf("advisory index_status = %v (%s)", st, body)
 	}
 }
 
