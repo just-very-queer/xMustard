@@ -99,6 +99,9 @@ func search(w http.ResponseWriter, r *http.Request) {
 			Query: query, Seed: q.Get("seed"), PathGlob: q.Get("path_glob"), Lang: q.Get("lang"),
 			Mode: q.Get("mode"), Cursor: q.Get("cursor"), Limit: limit,
 			ScanLines: maxLines, ScanBytes: maxBytes, ScanTimeoutMS: timeoutMS,
+			// The intent lane's settings ride the ranking key so a cursor cannot continue a
+			// page produced under another fixture, question or switch state (WS-N34).
+			SemanticToken: workspaceops.SemanticRankingToken(dd, q.Get("mode")),
 		})
 	}
 	reply(w, result, err, respondError)

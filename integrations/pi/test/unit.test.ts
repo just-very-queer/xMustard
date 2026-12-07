@@ -409,6 +409,16 @@ describe("config", () => {
 		assert.equal(c.workspaceId, undefined);
 		assert.equal(loadConfig({ XMUSTARD_WORKSPACE_ID: " ws-1 " }).workspaceId, "ws-1");
 	});
+	test("the token comes from XMUSTARD_API_TOKEN, with XMUSTARD_TOKEN as the fallback", () => {
+		// the name every other client reads wins, so one variable serves every adapter
+		assert.equal(loadConfig({ XMUSTARD_API_TOKEN: "api", XMUSTARD_TOKEN: "legacy" }).token, "api");
+		// an existing Pi setup that only sets the old name keeps working
+		assert.equal(loadConfig({ XMUSTARD_TOKEN: "legacy" }).token, "legacy");
+		assert.equal(loadConfig({ XMUSTARD_API_TOKEN: " api " }).token, "api");
+		// a blank API token does not mask a set legacy one
+		assert.equal(loadConfig({ XMUSTARD_API_TOKEN: "  ", XMUSTARD_TOKEN: "legacy" }).token, "legacy");
+		assert.equal(loadConfig({}).token, undefined);
+	});
 });
 
 describe("workspace resolution", () => {

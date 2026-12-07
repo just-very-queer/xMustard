@@ -37,7 +37,7 @@ func TestImpactCursorsAreBoundToTheirTierPage(t *testing.T) {
 		"other summary":    func() (int, error) { return DecodeImpactCursor("ws", with(q, "summary_only", "true"), c) },
 		"other workspace":  func() (int, error) { return DecodeImpactCursor("ws2", q, c) },
 		"search cursor": func() (int, error) {
-			return DecodeImpactCursor("ws", q, SearchCursor("ws", url.Values{"q": {"Serve"}})(4))
+			return DecodeImpactCursor("ws", q, SearchCursor("ws", url.Values{"q": {"Serve"}}, "")(4))
 		},
 		"explain cursor": func() (int, error) {
 			return DecodeImpactCursor("ws", q, ExplainCursor("ws", url.Values{"path": {"svc"}})(4))

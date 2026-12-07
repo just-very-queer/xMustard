@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -25,10 +26,19 @@ type searchAnswer struct {
 		LanesMatched []string `json:"lanes_matched"`
 	} `json:"hits"`
 	Freshness *struct {
-		Source        string   `json:"source"`
-		IndexedCommit string   `json:"indexed_commit"`
-		Status        string   `json:"status"`
-		Dirty         []string `json:"dirty_paths_touching_result"`
+		Source        string `json:"source"`
+		IndexedCommit string `json:"indexed_commit"`
+		Status        string `json:"status"`
+		// StatusV2 is the versioned freshness vocabulary (WS-N2): the same words as
+		// status plus "regressed", which the legacy field folds into "diverged". The
+		// note a hook writes is for an agent to act on, not an exhaustive client, so it
+		// uses this field and falls back to status when the core predates it.
+		StatusV2 string   `json:"status_v2"`
+		Dirty    []string `json:"dirty_paths_touching_result"`
+		// DirtyOmitted counts dirty paths past the named list's bound; Complete is false
+		// when any were dropped, so a short list is never rendered as the whole set.
+		DirtyOmitted int   `json:"dirty_paths_omitted"`
+		Complete     *bool `json:"dirty_paths_complete"`
 	} `json:"freshness"`
 }
 
@@ -54,9 +64,12 @@ func RenderHits(query string, raw []byte, max int) string {
 		fmt.Fprintf(&b, "%s %s %s [%s]\n", loc, h.Kind, h.Name, strings.Join(h.LanesMatched, ","))
 	}
 	if f := a.Freshness; f != nil {
-		fmt.Fprintf(&b, "index %s at %s: %s", f.Source, shortCommit(f.IndexedCommit), f.Status)
+		fmt.Fprintf(&b, "index %s at %s: %s", f.Source, shortCommit(f.IndexedCommit), cmp.Or(f.StatusV2, f.Status))
 		if len(f.Dirty) > 0 {
 			fmt.Fprintf(&b, "; changed since indexing: %s", strings.Join(f.Dirty, ", "))
+		}
+		if f.DirtyOmitted > 0 || (f.Complete != nil && !*f.Complete) {
+			fmt.Fprintf(&b, "; %d more changed path(s) not listed", f.DirtyOmitted)
 		}
 	}
 	text := strings.TrimRight(b.String(), "\n")

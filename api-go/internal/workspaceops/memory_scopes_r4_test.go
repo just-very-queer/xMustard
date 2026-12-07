@@ -472,3 +472,43 @@ func proposeAtRisk(t *testing.T, dir, ws, author, title, content, scope string) 
 	}
 	return id
 }
+
+// pendingForPrincipal filters in place (out := pending[:0]), so it overwrote the
+// ranking slice the caller then handed to continuity under another key: continuity
+// could name one principal's visible entries where the ranking listed another's. The
+// filter copies now, and its input is unchanged.
+func TestPendingForPrincipalDoesNotAliasItsInput(t *testing.T) {
+	pending := []govstore.RankEntry{
+		{ID: "ctx_workspace_1", Scope: ScopeWorkspace, Author: "agent-a"},
+		{ID: "ctx_private_a", Scope: ScopePrivate, ScopeKey: "agent-a", Author: "agent-a"},
+		{ID: "ctx_private_b", Scope: ScopePrivate, ScopeKey: "agent-b", Author: "agent-b"},
+		{ID: "ctx_run_a", Scope: ScopeRun, ScopeKey: "run-1", Author: "agent-a"},
+		{ID: "ctx_shared", Scope: ScopeShared, Author: "agent-a"},
+	}
+	pristine := slices.Clone(pending)
+	got := pendingForPrincipal(pending, "agent-a", ScopeRequest{})
+	var ids []string
+	for _, e := range got {
+		ids = append(ids, e.ID)
+	}
+	if !slices.Equal(ids, []string{"ctx_workspace_1", "ctx_private_a"}) {
+		t.Fatalf("pendingForPrincipal(agent-a) = %v", ids)
+	}
+	for i := range pristine {
+		if pending[i].ID != pristine[i].ID || pending[i].Scope != pristine[i].Scope || pending[i].ScopeKey != pristine[i].ScopeKey ||
+			pending[i].Author != pristine[i].Author {
+			t.Fatalf("pendingForPrincipal modified its input at %d: %+v, want %+v", i, pending[i], pristine[i])
+		}
+	}
+	if cap(got) > len(pristine) || (len(got) > 0 && &got[0] == &pending[0]) {
+		t.Fatal("pendingForPrincipal returned storage that aliases its input")
+	}
+	// the same list filtered for another principal keeps that principal's entries
+	var other []string
+	for _, e := range pendingForPrincipal(pending, "agent-b", ScopeRequest{}) {
+		other = append(other, e.ID)
+	}
+	if !slices.Equal(other, []string{"ctx_workspace_1", "ctx_private_b"}) {
+		t.Fatalf("pendingForPrincipal(agent-b) after agent-a's filter = %v, want the full input's agent-b set", other)
+	}
+}

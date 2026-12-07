@@ -891,6 +891,9 @@ func loadRun(dataDir string, workspaceID string, runID string) (*runRecord, erro
 	if err := readJSON(path, &run); err != nil {
 		return nil, err
 	}
+	// A record persisted by an older provider run stores the legacy success status;
+	// present it as the canonical terminal one so every reader agrees the run finished.
+	run.Status = normalizeRunStatus(run.Status)
 	return &run, nil
 }
 
@@ -912,6 +915,7 @@ func listRuns(dataDir string, workspaceID string) ([]runRecord, error) {
 		if err := readJSON(filepath.Join(runsDir, entry.Name()), &run); err != nil {
 			continue
 		}
+		run.Status = normalizeRunStatus(run.Status)
 		runs = append(runs, run)
 	}
 	slices.SortFunc(runs, func(a, b runRecord) int {
