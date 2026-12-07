@@ -7,8 +7,10 @@ import (
 )
 
 // A concurrent retry must not start two workers against the same origin run. Without
-// the per-run claim, both callers pass the terminal-state check and both save a fresh
-// queued record; with it, exactly one retry claims the origin and the other refuses.
+// the per-origin claim, both callers pass the terminal-state check and both save a
+// fresh queued record; with it, exactly one retry claims the origin while its retry is
+// still in flight and the other refuses. The first retry is deliberately slow so the
+// losers see it non-terminal (the rule is "one live retry", not "one retry ever").
 func TestRetryRunClaimsOriginUnderTheLock(t *testing.T) {
 	dataDir, workspaceID, issueID, repoRoot := writeIssueContextFixture(t, false)
 	opencodeBin := writeFakeOpencode(t)
@@ -26,8 +28,8 @@ func TestRetryRunClaimsOriginUnderTheLock(t *testing.T) {
 		Model:          "fake/test-model",
 		Status:         "completed",
 		Title:          "opencode:" + issueID,
-		Prompt:         "normal retry",
-		Command:        []string{opencodeBin, "run", "--format", "json"},
+		Prompt:         "slow retry",
+		Command:        []string{opencodeBin, "run", "--format", "json", "slow retry"},
 		CommandPreview: "opencode run",
 		LogPath:        filepath.Join(repoRoot, "run-retry-once.log"),
 		OutputPath:     filepath.Join(repoRoot, "run-retry-once.out.json"),
@@ -61,8 +63,8 @@ func TestRetryRunClaimsOriginUnderTheLock(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("expected exactly one retry to claim the origin, got %d (first error: %v)", successes, firstErr)
 	}
-	// The losers are refused with a typed conflict (the run is already being retried),
-	// not a plain 500.
+	// The losers are refused with a typed conflict (the origin already has a retry in
+	// flight), not a plain 500.
 	if de, ok := AsDomainError(firstErr); !ok || de.Class != ClassConflict {
 		t.Fatalf("a losing retry must be a ClassConflict, got %v (%T)", firstErr, firstErr)
 	}
@@ -98,6 +100,58 @@ func TestRetryRunClaimsOriginUnderTheLock(t *testing.T) {
 	if retried != 1 {
 		t.Fatalf("expected exactly one retried run, got %d", retried)
 	}
+}
+
+// A finished retry does not block the next one: RetryOf is lineage, so a run that was
+// retried once can be retried again after that retry reached a terminal state. The
+// earlier rule ("one retry ever per origin") would answer 409 here.
+func TestRetryRunAllowsASecondRetryAfterTheFirstFinishes(t *testing.T) {
+	dataDir, workspaceID, issueID, repoRoot := writeIssueContextFixture(t, false)
+	opencodeBin := writeFakeOpencode(t)
+	if err := writeJSON(filepath.Join(dataDir, "settings.json"), appSettings{
+		LocalAgentType: "opencode",
+		OpencodeBin:    &opencodeBin,
+	}); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	origin := runRecord{
+		RunID:          "run-retry-twice",
+		WorkspaceID:    workspaceID,
+		IssueID:        issueID,
+		Runtime:        "opencode",
+		Model:          "fake/test-model",
+		Status:         "failed",
+		Title:          "opencode:" + issueID,
+		Prompt:         "normal retry",
+		Command:        []string{opencodeBin, "run", "--format", "json"},
+		CommandPreview: "opencode run",
+		LogPath:        filepath.Join(repoRoot, "run-retry-twice.log"),
+		OutputPath:     filepath.Join(repoRoot, "run-retry-twice.out.json"),
+		CreatedAt:      "2026-04-14T10:06:00Z",
+	}
+	if err := saveRunRecord(dataDir, origin); err != nil {
+		t.Fatalf("save origin run: %v", err)
+	}
+
+	first, err := RetryRun(dataDir, workspaceID, origin.RunID)
+	if err != nil {
+		t.Fatalf("first retry: %v", err)
+	}
+	waitForRunStatus(t, dataDir, workspaceID, first.RunID, "completed")
+	waitForRunCleanup(t, first.RunID)
+
+	second, err := RetryRun(dataDir, workspaceID, origin.RunID)
+	if err != nil {
+		t.Fatalf("a retry of a finished retry must be allowed, got %v", err)
+	}
+	if second.RunID == first.RunID {
+		t.Fatalf("the second retry must be a distinct run, got %s twice", first.RunID)
+	}
+	if second.RetryOf == nil || *second.RetryOf != origin.RunID {
+		t.Fatalf("the second retry must still name the origin, got %#v", second.RetryOf)
+	}
+	waitForRunStatus(t, dataDir, workspaceID, second.RunID, "completed")
+	waitForRunCleanup(t, second.RunID)
 }
 
 // A plan generated while the run is cancelled underneath it must not be written back.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -261,7 +262,7 @@ func PlanDiagnosticsWithOptions(dataDir string, workspaceID string, request Diag
 	if runLinkErr != nil {
 		blockers = append(blockers, runLinkErr.Error())
 	}
-	inputPath, inputErr := resolveDiagnosticsInputPath(workspace.RootPath, request.InputPath, options)
+	inputPath, inputRel, inputErr := resolveDiagnosticsInput(workspace.RootPath, request.InputPath, options)
 	if inputErr != nil {
 		blockers = append(blockers, inputErr.Error())
 	}
@@ -272,19 +273,36 @@ func PlanDiagnosticsWithOptions(dataDir string, workspaceID string, request Diag
 	if inputErr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		batch, err = rustcore.NormalizeDiagnostics(ctx, workspaceID, workspace.RootPath, inputPath, sourceKind, sourceName)
-		if err != nil {
-			blockers = append(blockers, err.Error())
-		} else {
-			warnings = append(warnings, batch.Warnings...)
-			value := diagnosticsBatchFingerprint(workspaceID, sourceKind, sourceName, batch.Diagnostics, worktree.HeadSHA)
-			fingerprint = &value
-			archive, err := rustcore.ArchiveDiagnosticsPayload(ctx, workspaceID, inputPath, sourceKind, sourceName, diagnosticServerProvenance(workspace.RootPath, sourceKind, sourceName, inputPath, batch))
+		// Under workspace authority the input is staged through the symlink-refusing fd
+		// walk and the core reads that private copy, so a swap between the check above
+		// and the read cannot redirect it (the check-then-read window is closed). The
+		// local operator CLI reads its own path directly, as it always has.
+		coreInputPath := inputPath
+		if options.InputAuthority != DiagnosticsInputLocalOperator {
+			staged, cleanup, err := stageDiagnosticsInput(workspace.RootPath, inputRel)
+			if err != nil {
+				blockers = append(blockers, err.Error())
+				inputErr = err
+			} else {
+				defer cleanup()
+				coreInputPath = staged
+			}
+		}
+		if inputErr == nil {
+			batch, err = rustcore.NormalizeDiagnostics(ctx, workspaceID, workspace.RootPath, coreInputPath, sourceKind, sourceName)
 			if err != nil {
 				blockers = append(blockers, err.Error())
 			} else {
-				replayArchive = diagnosticsReplayArchiveFromRust(archive)
-				warnings = append(warnings, archive.Warnings...)
+				warnings = append(warnings, batch.Warnings...)
+				value := diagnosticsBatchFingerprint(workspaceID, sourceKind, sourceName, batch.Diagnostics, worktree.HeadSHA)
+				fingerprint = &value
+				archive, err := rustcore.ArchiveDiagnosticsPayload(ctx, workspaceID, coreInputPath, sourceKind, sourceName, diagnosticServerProvenance(workspace.RootPath, sourceKind, sourceName, inputPath, batch))
+				if err != nil {
+					blockers = append(blockers, err.Error())
+				} else {
+					replayArchive = diagnosticsReplayArchiveFromRust(archive)
+					warnings = append(warnings, archive.Warnings...)
+				}
 			}
 		}
 	}
@@ -875,10 +893,14 @@ func readDiagnosticRows(ctx context.Context, dsn string, schema string, workspac
 	return rows, nil
 }
 
-func resolveDiagnosticsInputPath(rootPath string, inputPath string, options DiagnosticsOptions) (string, error) {
+// resolveDiagnosticsInput resolves input_path under the authority options names. It
+// returns the path to display and persist, and — under workspace authority — the
+// confined repo-relative path, so the caller can stage the file through the
+// symlink-refusing fd walk instead of letting the core re-open it by name.
+func resolveDiagnosticsInput(rootPath string, inputPath string, options DiagnosticsOptions) (string, string, error) {
 	trimmed := strings.TrimSpace(inputPath)
 	if trimmed == "" {
-		return "", fmt.Errorf("%w: input_path is required", ErrInvalidDiagnosticsRequest)
+		return "", "", fmt.Errorf("%w: input_path is required", ErrInvalidDiagnosticsRequest)
 	}
 	if options.InputAuthority == DiagnosticsInputLocalOperator {
 		// The local operator CLI reads its own filesystem. A relative path still lands
@@ -889,12 +911,12 @@ func resolveDiagnosticsInputPath(rootPath string, inputPath string, options Diag
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return path, fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, trimmed)
+			return path, "", fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, trimmed)
 		}
 		if info.IsDir() {
-			return path, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, trimmed)
+			return path, "", fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, trimmed)
 		}
-		return path, nil
+		return path, "", nil
 	}
 	// Workspace authority (the HTTP route's only mode): the path is a caller-supplied
 	// relative path and goes through the same confinement every other such path does.
@@ -902,17 +924,49 @@ func resolveDiagnosticsInputPath(rootPath string, inputPath string, options Diag
 	// with path escapes workspace, so the surface is not a host-file read oracle.
 	rel, err := ConfineWorkspacePath(rootPath, trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: diagnostics input_path must stay inside the workspace: %v", ErrInvalidDiagnosticsRequest, err)
+		return "", "", fmt.Errorf("%w: diagnostics input_path must stay inside the workspace: %v", ErrInvalidDiagnosticsRequest, err)
 	}
 	path := filepath.Join(rootPath, filepath.FromSlash(rel))
 	info, err := os.Stat(path)
 	if err != nil {
-		return path, fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, rel)
+		return path, rel, fmt.Errorf("%w: diagnostics input not found: %s", ErrInvalidDiagnosticsRequest, rel)
 	}
 	if !info.Mode().IsRegular() {
-		return path, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, rel)
+		return path, rel, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, rel)
 	}
-	return path, nil
+	return path, rel, nil
+}
+
+// stageDiagnosticsInput copies a confined workspace input to a temp file through the
+// symlink-refusing fd walk (openWorkspaceFileBeneath) and returns the temp path and a
+// cleanup func. The core reads this copy, never the workspace path, so a proposer who
+// swaps the entry for a symlink after the check cannot change what is read: the bytes
+// come from the held fd that was validated, and no symlink component is followed.
+func stageDiagnosticsInput(rootPath, rel string) (string, func(), error) {
+	f, err := openWorkspaceFileBeneath(rootPath, rel)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: diagnostics input_path must not be, or cross, a symlink: %s", ErrInvalidDiagnosticsRequest, rel)
+	}
+	defer f.Close()
+	info, err := f.Stat() // fstat on the held fd, not a re-stat by path
+	if err != nil || !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%w: diagnostics input must be a JSON file: %s", ErrInvalidDiagnosticsRequest, rel)
+	}
+	staged, err := os.CreateTemp("", "xmustard-diagnostics-input-*.json")
+	if err != nil {
+		return "", nil, fmt.Errorf("stage diagnostics input: %w", err)
+	}
+	cleanup := func() { _ = os.Remove(staged.Name()) }
+	if _, err := io.Copy(staged, f); err != nil {
+		_ = staged.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("stage diagnostics input: %w", err)
+	}
+	if err := staged.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("stage diagnostics input: %w", err)
+	}
+	return staged.Name(), cleanup, nil
 }
 
 func normalizeDiagnosticSourceKind(value string) string {

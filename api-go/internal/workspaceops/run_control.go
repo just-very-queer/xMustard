@@ -212,12 +212,15 @@ func CancelRun(dataDir string, workspaceID string, runID string) (*runRecord, er
 
 func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, error) {
 	// The retry's new record is created under the origin run's transaction lock and
-	// carries the origin's run id in Details, so two concurrent retries cannot both
+	// carries the origin's run id in RetryOf, so two concurrent retries cannot both
 	// pass the terminal-state check and both start a worker against the same worktree:
-	// each looks for an existing retry of this origin (a record whose Details name it)
-	// while holding the lock, and the second finds the first's record and refuses. The
-	// marker lives on the new record, so a crash mid-retry leaves the origin terminal
-	// and retryable — nothing has to be put back.
+	// each looks, while holding the lock, for a retry of this origin that is still in
+	// flight (queued, planning or running), and the second caller finds the first's
+	// record and refuses. RetryOf is lineage only: a retry that has itself finished,
+	// failed or been cancelled does not block the next one, so a run can be retried
+	// again over time, as it could before. The origin itself is never rewritten, and a
+	// crash after the new record is saved leaves a queued retry that must be cancelled
+	// before the origin can be retried again — nothing else has to be put back.
 	var retried runRecord
 	rootPath := ""
 	_, err := mutateRun(dataDir, workspaceID, runID, func(current *runRecord) (bool, error) {
@@ -227,10 +230,10 @@ func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, err
 		if !isTerminalRunStatus(current.Status) {
 			return false, fmt.Errorf("cannot retry a run in status %q; cancel it first", current.Status)
 		}
-		if existing, err := existingRetryOf(dataDir, workspaceID, runID); err != nil {
+		if live, err := liveRetryOf(dataDir, workspaceID, runID); err != nil {
 			return false, err
-		} else if existing != nil {
-			return false, Conflict(fmt.Sprintf("run %s already has a retry (%s)", runID, existing.RunID))
+		} else if live != nil {
+			return false, Conflict(fmt.Sprintf("run %s already has a retry in flight (%s, status %s)", runID, live.RunID, live.Status))
 		}
 		snapshot, err := loadSnapshot(dataDir, workspaceID)
 		if err != nil {
@@ -270,7 +273,7 @@ func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, err
 			RetryOf:        &originRunID,
 		}
 		// Save the retried record inside the origin's lock, so the origin cannot be
-		// retried a second time before this record is visible to existingRetryOf.
+		// retried a second time before this record is visible to liveRetryOf.
 		if err := saveRunRecord(dataDir, retried); err != nil {
 			return false, err
 		}
@@ -278,9 +281,6 @@ func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, err
 	})
 	if err != nil {
 		return nil, err
-	}
-	if retried.RunID == "" {
-		return nil, Conflict(fmt.Sprintf("run %s is already being retried", runID))
 	}
 	startManagedRun(dataDir, retried, rootPath)
 	if err := appendRunActivityWithActor(
@@ -305,32 +305,21 @@ func RetryRun(dataDir string, workspaceID string, runID string) (*runRecord, err
 	return &retried, nil
 }
 
-// existingRetryOf returns the run record already created as a retry of originID, or
-// nil. A retry's record carries the origin's run id in RetryOf.
-func existingRetryOf(dataDir, workspaceID, originID string) (*runRecord, error) {
+// liveRetryOf returns the retry of originID that is still in flight (queued, planning
+// or running), or nil. A retry's record carries the origin's run id in RetryOf, as
+// lineage; a retry that has reached a terminal state is not in flight and does not
+// block a later retry of the same origin.
+func liveRetryOf(dataDir, workspaceID, originID string) (*runRecord, error) {
 	runs, err := listRuns(dataDir, workspaceID)
 	if err != nil {
 		return nil, err
 	}
 	for idx := range runs {
-		if runs[idx].RetryOf != nil && *runs[idx].RetryOf == originID {
+		if runs[idx].RetryOf != nil && *runs[idx].RetryOf == originID && !isTerminalRunStatus(runs[idx].Status) {
 			return &runs[idx], nil
 		}
 	}
 	return nil, nil
-}
-
-// restoreRunStatus puts a run record back to a status already decided under its lock
-// (the origin of a retry, once the retry's own record is saved).
-func restoreRunStatus(dataDir, workspaceID, runID, status string) error {
-	_, err := mutateRun(dataDir, workspaceID, runID, func(current *runRecord) (bool, error) {
-		if current.Status == status {
-			return false, nil
-		}
-		current.Status = status
-		return true, nil
-	})
-	return err
 }
 
 // planAgentCall is the agent call GenerateRunPlan makes. It is a var so a test can
@@ -352,9 +341,6 @@ func GenerateRunPlan(dataDir string, workspaceID string, runID string) (*RunPlan
 	})
 	if err != nil {
 		return nil, err
-	}
-	if run == nil {
-		return nil, os.ErrNotExist
 	}
 	runbookID := firstNonEmptyPtr(run.RunbookID)
 	packet, err := BuildIssueWorkPacket(dataDir, workspaceID, run.IssueID, runbookID)

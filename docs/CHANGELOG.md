@@ -145,8 +145,11 @@ review are listed in [Status](STATUS.md#in-progress).
   file the API could. The input path is now confined to the workspace root (an absolute
   path, `..`, or a symlink that leaves the root is refused with `path escapes
   workspace`); the authority is a Go-side option the CLI sets to local operator, never
-  a request field, so the route can never be promoted. The operator's
-  `xmustard-ops diagnostics run --input-path` still reads a host path.
+  a request field, so the route can never be promoted. Under workspace authority the
+  confined input is then staged through the symlink-refusing fd walk and the normalizer
+  reads that private copy, so a swap between the check and the read cannot redirect it;
+  a symlink input is refused. The operator's `xmustard-ops diagnostics run
+  --input-path` still reads a host path directly.
 - `impact` no longer fails the whole read when the second core call that fills
   `unmapped_files` errors: the changed files and symbols still answer and the two
   unmapped fields are withheld with a warning naming the cause.
@@ -156,8 +159,10 @@ review are listed in [Status](STATUS.md#in-progress).
   never landed.
 - Rendering a run plan or retrying a run is serialized through the per-run lock that
   every other run state change uses, so two concurrent retries cannot start two
-  workers against one worktree (a retry is one new record per origin, tagged
-  `retry_of`) and a plan generated across a cancel is not written back over it.
+  workers against one worktree (a retry is one new record tagged `retry_of` for
+  lineage; the origin is refused only while that retry is still in flight) and a plan
+  generated across a cancel is not written back over it. A run whose earlier retry
+  finished, failed or was cancelled can be retried again, as before.
   Accepting a run that has not finished is refused (only a `completed` run has a
   result to accept), where it used to record a fix for a queued, running or failed run.
 

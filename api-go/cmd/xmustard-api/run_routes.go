@@ -48,9 +48,11 @@ var runRoutes = []routeSpec{
 var (
 	runReviewFailure = notFoundElse("Missing resource",
 		invalidOnPhrase(withStatus(http.StatusInternalServerError), "workspace query", "only completed", "invalid disposition"))
-	// Accepting a run that has not finished is a conflict with its state, not missing
-	// input or a server fault; accepting a workspace-query run's result, or one that
-	// already has a fix, is bad input. Both stay 400, as before.
+	// Accepting a run that has not finished is new: it was accepted before, recording
+	// a fix for a queued, running or failed run. The refusal ("only completed") is
+	// answered 400 like the other accept refusals, because it is the same shape of
+	// bad input to this operation — a run that is not a finished issue run. Accepting
+	// a workspace-query run's result, or one that already has a fix, stays 400.
 	runAcceptFailure = notFoundElse("Missing resource",
 		invalidOnPhrase(withStatus(http.StatusBadRequest), "workspace query", "only completed", "already has a recorded fix"))
 )

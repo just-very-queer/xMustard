@@ -25,9 +25,9 @@ const diagnosticsFixturePayload = `{
 
 // The HTTP route (workspace authority) must refuse an input path outside the workspace:
 // an absolute host path, a ".." escape, and a symlink that leaves the root. Before the
-// confinement, resolveDiagnosticsInputPath accepted any absolute path with only os.Stat,
-// so POST .../diagnostics/run was a host-file read oracle.
-func TestResolveDiagnosticsInputPathConfinesToWorkspace(t *testing.T) {
+// confinement, the resolver accepted any absolute path with only os.Stat, so
+// POST .../diagnostics/run was a host-file read oracle.
+func TestResolveDiagnosticsInputConfinesToWorkspace(t *testing.T) {
 	dataDir, workspaceID, _, repoRoot := writeIssueContextFixture(t, false)
 	_ = dataDir
 	_ = workspaceID
@@ -37,6 +37,11 @@ func TestResolveDiagnosticsInputPathConfinesToWorkspace(t *testing.T) {
 	outside := filepath.Join(outsideDir, "outside.json")
 	if err := os.WriteFile(outside, []byte(diagnosticsFixturePayload), 0o644); err != nil {
 		t.Fatalf("write outside file: %v", err)
+	}
+	// A `../` escape that names a file which really exists next to the workspace root,
+	// so the case fails on the confinement, not on a stat miss.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(repoRoot), "outside.json"), []byte(diagnosticsFixturePayload), 0o644); err != nil {
+		t.Fatalf("write sibling file: %v", err)
 	}
 	// A symlink inside the workspace that points outside it.
 	if err := os.Symlink(outside, filepath.Join(repoRoot, "escape.json")); err != nil {
@@ -53,7 +58,7 @@ func TestResolveDiagnosticsInputPathConfinesToWorkspace(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := resolveDiagnosticsInputPath(repoRoot, tc.input, DiagnosticsOptions{}); err == nil {
+			if _, _, err := resolveDiagnosticsInput(repoRoot, tc.input, DiagnosticsOptions{}); err == nil {
 				t.Fatalf("workspace confinement must refuse %q", tc.input)
 			}
 		})
@@ -67,30 +72,113 @@ func TestResolveDiagnosticsInputPathConfinesToWorkspace(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoRoot, insideRel), []byte(diagnosticsFixturePayload), 0o644); err != nil {
 		t.Fatalf("write inside file: %v", err)
 	}
-	got, err := resolveDiagnosticsInputPath(repoRoot, insideRel, DiagnosticsOptions{})
+	got, rel, err := resolveDiagnosticsInput(repoRoot, insideRel, DiagnosticsOptions{})
 	if err != nil {
 		t.Fatalf("an in-workspace path must be accepted: %v", err)
 	}
 	if want := filepath.Join(repoRoot, filepath.FromSlash(insideRel)); got != want {
 		t.Fatalf("resolved path = %q, want %q", got, want)
 	}
+	if rel != insideRel {
+		t.Fatalf("confined relative path = %q, want %q (the staging step needs it)", rel, insideRel)
+	}
+	// The Pi e2e names its fixture the same way (a path under .git, which git status
+	// does not list), so prove that exact case also stages: the route reads a copy.
+	staged, cleanup, err := stageDiagnosticsInput(repoRoot, rel)
+	if err != nil {
+		t.Fatalf("a .git-relative input must stage for the normalizer: %v", err)
+	}
+	defer cleanup()
+	if content, err := os.ReadFile(staged); err != nil || string(content) != diagnosticsFixturePayload {
+		t.Fatalf("staged .git input must carry the fixture bytes, got %v", err)
+	}
 }
 
-// The local operator authority reads its own filesystem (the CLI's contract): an
+// Workspace authority never hands the core a path it will re-open by name: the file
+// is staged through the symlink-refusing fd walk, so a symlink (even one that points
+// back inside the workspace) is refused rather than followed, and the staged copy
+// carries exactly the validated file's bytes.
+func TestStageDiagnosticsInputRefusesSymlinksAndCopiesTheFile(t *testing.T) {
+	_, _, _, repoRoot := writeIssueContextFixture(t, false)
+	target := filepath.Join(repoRoot, "diagnostics-target.json")
+	if err := os.WriteFile(target, []byte(diagnosticsFixturePayload), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(repoRoot, "diagnostics-link.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, _, err := stageDiagnosticsInput(repoRoot, "diagnostics-link.json"); err == nil {
+		t.Fatalf("a symlink input must be refused even when it points inside the workspace")
+	}
+
+	staged, cleanup, err := stageDiagnosticsInput(repoRoot, "diagnostics-target.json")
+	if err != nil {
+		t.Fatalf("stage a regular file: %v", err)
+	}
+	defer cleanup()
+	if staged == target {
+		t.Fatalf("the staged path must be a private copy, not the workspace path")
+	}
+	content, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatalf("read staged copy: %v", err)
+	}
+	if string(content) != diagnosticsFixturePayload {
+		t.Fatalf("staged copy differs from the workspace file")
+	}
+	cleanup()
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("cleanup must remove the staged copy")
+	}
+}
+
+// The plan refuses an in-workspace symlink as a blocker (the staging step fails), so
+// the HTTP route cannot be pointed at a symlink that swaps targets after the check.
+func TestPlanDiagnosticsBlocksASymlinkedInputPath(t *testing.T) {
+	dataDir, workspaceID, _, repoRoot := writeIssueContextFixture(t, false)
+	target := filepath.Join(repoRoot, "diagnostics-target.json")
+	if err := os.WriteFile(target, []byte(diagnosticsFixturePayload), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(repoRoot, "diagnostics-link.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	plan, err := PlanDiagnostics(dataDir, workspaceID, DiagnosticsRequest{
+		InputPath:  "diagnostics-link.json",
+		SourceKind: "lsp",
+		SourceName: "pyright",
+		DSN:        optionalString("postgres://user:secret@example.com/xmustard"),
+	})
+	if err != nil {
+		t.Fatalf("plan diagnostics: %v", err)
+	}
+	if plan.CanRun {
+		t.Fatalf("a symlinked input path must block the plan, got %#v", plan)
+	}
+	if !strings.Contains(strings.Join(plan.Blockers, "\n"), "symlink") {
+		t.Fatalf("expected a symlink blocker, got %#v", plan.Blockers)
+	}
+}
+
+// The local administrator authority reads its own filesystem (the CLI's contract): an
 // absolute host path is accepted there.
-func TestResolveDiagnosticsInputPathLocalOperatorAllowsHostPath(t *testing.T) {
+func TestResolveDiagnosticsInputLocalOperatorAllowsHostPath(t *testing.T) {
 	_, _, _, repoRoot := writeIssueContextFixture(t, false)
 	outsideDir := t.TempDir()
 	outside := filepath.Join(outsideDir, "outside.json")
 	if err := os.WriteFile(outside, []byte(diagnosticsFixturePayload), 0o644); err != nil {
 		t.Fatalf("write outside file: %v", err)
 	}
-	got, err := resolveDiagnosticsInputPath(repoRoot, outside, DiagnosticsOptions{InputAuthority: DiagnosticsInputLocalOperator})
+	got, rel, err := resolveDiagnosticsInput(repoRoot, outside, DiagnosticsOptions{InputAuthority: DiagnosticsInputLocalOperator})
 	if err != nil {
 		t.Fatalf("local operator authority must accept a host path: %v", err)
 	}
 	if got != outside {
 		t.Fatalf("resolved path = %q, want %q", got, outside)
+	}
+	if rel != "" {
+		t.Fatalf("local operator authority stages nothing, got relative path %q", rel)
 	}
 }
 
