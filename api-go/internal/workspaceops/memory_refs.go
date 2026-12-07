@@ -23,13 +23,14 @@ import (
 // and the MinHash bands dedupe keeps per entry), so a candidate is an entry the retired
 // one's text resembles, filtered to what the caller may read. A superseded or merged
 // target offers its replacement first, because remapping the reference is then one
-// choice.
+// choice. The retired targets are read through the store's lean lookup by id
+// (RetiredEntriesOf: id, lifecycle, superseded_by, merged_into), so the pass reads only
+// the ids a page actually references and never walks the retired history, whatever its
+// size.
 
-// Bounds: the entries whose ids left served memory one pass reads, the dangling
-// references reported per entry, the candidates per reference, and the candidate
-// lookups one pass makes.
+// Bounds: the dangling references reported per entry, the candidates per reference, and
+// the candidate lookups one pass makes.
 const (
-	refsTargetScan    = 1000
 	refsMaxPerEntry   = 8
 	refsMaxCandidates = 5
 	// refsMaxLookups bounds the duplicate lookups a pass makes, so a page of memories
@@ -42,9 +43,9 @@ const (
 
 // StaleRef is one dangling reference a memory holds. Kind is `relation` (a typed edge) or
 // `text` (an entry id named in the memory's prose). Reference is the target id. State is
-// the rank state the target ended in (a lifecycle name when recall never ranks it, such
-// as `purged`). Candidates are served entries the caller may have meant, most similar
-// first.
+// the lifecycle the target ended in (a superseded entry is `superseded`, an archived one
+// `archived`, and so on). Candidates are served entries the caller may have meant, most
+// similar first.
 type StaleRef struct {
 	Kind       string         `json:"kind"`
 	Reference  string         `json:"reference"`
@@ -69,7 +70,7 @@ type retiredTarget struct {
 }
 
 // refsIndex is what one recall pass reads to judge the references of the entries it
-// returns: every id whose entry left served memory, keyed by id.
+// returns: the ids whose entry left served memory, keyed by id.
 type refsIndex struct {
 	retired map[string]retiredTarget
 	// profiles are the retired targets profiled so far this pass, keyed by id.
@@ -78,61 +79,36 @@ type refsIndex struct {
 	lookups int
 }
 
-// readRefsIndex reads the head rows of the entries of the workspace that left served
-// memory, keyed by id. A served or pending entry is not retired, so a reference to it is
-// not dangling.
+// readRefsIndex looks up the retired entries among the ids a page actually references —
+// its `references` relation targets and the ctx_ ids its prose names. A served or pending
+// entry is not retired, so a reference to it is not dangling, and the store's
+// RetiredEntriesOf omits it.
 //
-// The index is built from the non-served lifecycles the store can filter on, in bounded
-// pages, so a recall never walks the workspace's history: served rows are the bulk of a
-// large store and none of them can be a dangling target. An expired-but-active entry is
-// not a dangling target either: it still exists and still serves its text under
-// show_expired, so a reference to it resolves. No content is read here: only the targets
-// a memory actually references are profiled, in attachCandidates.
-func readRefsIndex(ctx context.Context, r govstore.Reader, workspaceID string) (refsIndex, error) {
+// It reads only the ids the page names, and only four columns per retired one (id,
+// lifecycle, superseded_by, merged_into), so a recall never walks the workspace's history
+// and loads no full entry rows: a page that cites no retired memory costs one keyed
+// lookup, whatever the size of the retired history, and there is no target cap past which
+// an older reference is silently missed. An expired-but-active entry is not a dangling
+// target: it still exists and still serves its text under show_expired, so a reference to
+// it resolves.
+func readRefsIndex(ctx context.Context, r govstore.Reader, ids []string) (refsIndex, error) {
 	ix := refsIndex{retired: map[string]retiredTarget{}, profiles: map[string]dedupe.Profile{}, lookups: refsMaxLookups}
-	now := time.Now()
-	var retiredIDs []string
-	// read one lifecycle in bounded pages, keeping the retired entries it names, until
-	// the page ends or the pass's target budget (shared across lifecycles) is spent
-	read := func(f govstore.EntryFilter) error {
-		for len(retiredIDs) < refsTargetScan {
-			f.Limit = min(refsTargetScan, refsTargetScan-len(retiredIDs))
-			page, err := r.ListEntries(ctx, f)
-			if err != nil {
-				return err
-			}
-			for _, e := range page {
-				// a superseded or merged entry is retired even though it may still be
-				// promoted; archived, retracted and purged are their own lifecycles
-				ix.retired[e.ID] = retiredTarget{state: fallbackString(e.RankState(now), e.Lifecycle),
-					replacement: replacementOf(e)}
-				retiredIDs = append(retiredIDs, e.ID)
-			}
-			if len(page) < f.Limit {
-				return nil
-			}
-			f.AfterCursor = page[len(page)-1].Cursor
-		}
-		return nil
+	if len(ids) == 0 {
+		return ix, nil
 	}
-	for _, lc := range refsRetiredLifecycles {
-		if err := read(govstore.EntryFilter{WorkspaceID: workspaceID, Lifecycles: []string{lc}}); err != nil {
-			return refsIndex{}, err
-		}
+	found, err := r.RetiredEntriesOf(ctx, ids)
+	if err != nil {
+		return refsIndex{}, err
+	}
+	for id, e := range found {
+		ix.retired[id] = retiredTarget{state: e.Lifecycle, replacement: retiredReplacement(e)}
 	}
 	return ix, nil
 }
 
-// refsRetiredLifecycles are the lifecycles whose entries can be a dangling reference's
-// target: replaced, withdrawn or put away. Purged entries are read here too (their text
-// is gone, but their id still names them); a rejected proposal is not recalled text and
-// is not reported.
-var refsRetiredLifecycles = []string{govstore.LifecycleSuperseded, govstore.LifecycleRetracted,
-	govstore.LifecycleArchived, govstore.LifecycleMerged, govstore.LifecyclePurged}
-
-// replacementOf is the entry e was superseded by or merged into, for a dangling
+// retiredReplacement is the entry e was superseded by or merged into, for a dangling
 // reference to offer as its first candidate.
-func replacementOf(e govstore.Entry) string {
+func retiredReplacement(e govstore.RetiredEntry) string {
 	if e.SupersededBy != "" {
 		return e.SupersededBy
 	}
@@ -298,13 +274,6 @@ func refsByEntry(ctx context.Context, r govstore.Reader, workspaceID, reader str
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	ix, err := readRefsIndex(ctx, r, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	if len(ix.retired) == 0 {
-		return nil, nil
-	}
 	ids := make([]string, 0, len(entries))
 	for _, e := range entries {
 		ids = append(ids, e.ID)
@@ -316,6 +285,31 @@ func refsByEntry(ctx context.Context, r govstore.Reader, workspaceID, reader str
 	byEntry := map[string][]govstore.Relation{}
 	for _, rel := range relations {
 		byEntry[rel.FromID] = append(byEntry[rel.FromID], rel)
+	}
+	// the ids the page actually references: outgoing `references` targets and the ctx_
+	// tokens its prose names
+	referenced := map[string]bool{}
+	want := make([]string, 0, len(entries))
+	for _, e := range entries {
+		for _, rel := range byEntry[e.ID] {
+			if rel.FromID == e.ID && rel.Kind == govstore.RelationReferences && !referenced[rel.ToID] {
+				referenced[rel.ToID] = true
+				want = append(want, rel.ToID)
+			}
+		}
+		for _, id := range namedIDs(e.Content) {
+			if !referenced[id] {
+				referenced[id] = true
+				want = append(want, id)
+			}
+		}
+	}
+	ix, err := readRefsIndex(ctx, r, want)
+	if err != nil {
+		return nil, err
+	}
+	if len(ix.retired) == 0 {
+		return nil, nil
 	}
 	out := map[string][]StaleRef{}
 	for _, e := range entries {

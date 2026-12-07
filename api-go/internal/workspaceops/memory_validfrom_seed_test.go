@@ -2,6 +2,9 @@ package workspaceops
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -87,9 +90,11 @@ func TestValidFromIsSetOnce(t *testing.T) {
 // up. The report names the seed and marks it implicit.
 func TestRecallWithoutAQuerySeedsFromChangedSymbols(t *testing.T) {
 	dir, ws, _, _ := reviewRepo(t)
-	origSeed, origNeighbours := recallChangedSeed, seedNeighbours
-	t.Cleanup(func() { recallChangedSeed, seedNeighbours = origSeed, origNeighbours })
-	recallChangedSeed = func(context.Context, string, string) string { return "Serve" }
+	origChanges, origNeighbours := recallWorkingChanges, seedNeighbours
+	t.Cleanup(func() { recallWorkingChanges, seedNeighbours = origChanges, origNeighbours })
+	recallWorkingChanges = func(context.Context, string, string) workingChange {
+		return workingChange{files: []string{"p/a.go", "p/b.go"}, seed: "Function:p/a.go:Serve"}
+	}
 	var walked []string
 	seedNeighbours = func(_ context.Context, _, _, seed string) (seedHood, error) {
 		walked = append(walked, seed)
@@ -103,18 +108,76 @@ func TestRecallWithoutAQuerySeedsFromChangedSymbols(t *testing.T) {
 		approvedBy(t, dir, ws, "author", "approver", "agent", "unrelated memory "+string(rune('a'+i)))
 	}
 	res := recallWith(t, dir, ws, RecallRequest{Limit: 5})
-	if len(walked) != 1 || walked[0] != "Serve" {
+	if len(walked) != 1 || walked[0] != "Function:p/a.go:Serve" {
 		t.Fatalf("the changed symbol was not the seed: walked %v", walked)
 	}
-	if seed, ok := res["seed"].(map[string]any); !ok || seed["symbol"] != "Serve" || seed["implicit"] != true {
+	if seed, ok := res["seed"].(map[string]any); !ok || seed["symbol"] != "Function:p/a.go:Serve" || seed["implicit"] != true {
 		t.Fatalf("seed report %v", res["seed"])
 	}
-	// the memory near the seed is on the page, and its graph distance is reported
-	first := entriesOf(res)[0]
-	if first.ID != near.ID || first.ScoreDetails != nil {
-		// without explain the distance is not in score_details; ordering is what matters
-		if first.ID != near.ID {
-			t.Fatalf("the memory near the changed symbol did not rank first: %s", first.ID)
+	// the memory near the seed is on the page, and it ranks first
+	if first := entriesOf(res)[0]; first.ID != near.ID {
+		t.Fatalf("the memory near the changed symbol did not rank first: %s", first.ID)
+	}
+}
+
+// currentWorkingChanges decodes BOTH implicit signals from ONE changetrack result, the
+// real shape the core writes: the changed paths that focus the ranking, and the seed
+// symbol, read from `dirty_symbols[].symbol` (the core emits no `name` key). A
+// contract-break symbol is preferred as the seed, and it is qualified by its path so
+// impact resolves the exact declaration. This test drives the decode end to end through
+// a stub core, which the older seam-only test never did — and so could not catch the
+// wrong key.
+func TestCurrentWorkingChangesDecodesPathsAndSeed(t *testing.T) {
+	dir := t.TempDir()
+	ws := "wsChangedSeed"
+	writeSnapshotWithRoot(t, dir, ws, t.TempDir())
+	core := filepath.Join(t.TempDir(), "xmustard-core")
+	script := `#!/bin/sh
+case "$1 $2" in
+"changetrack working-changes") echo '{"changed_files":[{"path":"svc/server.go","change":"modified"}],"dirty_symbols":[{"path":"svc/server.go","symbol":"Serve","kind":"function","change":"modified","contract_break":false},{"path":"svc/config.go","symbol":"Load","kind":"function","change":"modified","contract_break":true,"signature_change":"args"}]}' ;;
+*) echo '{}' ;;
+esac
+`
+	if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XMUSTARD_CORE_BIN", core)
+	change := currentWorkingChanges(context.Background(), dir, ws)
+	if len(change.files) != 1 || change.files[0] != "svc/server.go" {
+		t.Fatalf("changed paths = %v, want the changed_files path", change.files)
+	}
+	// the contract-break symbol wins over the first-listed one, qualified by path
+	if change.seed != "Function:svc/config.go:Load" {
+		t.Fatalf("seed = %q, want the contract-break symbol as a UID", change.seed)
+	}
+}
+
+// A dirty symbol's legacy kind maps to the index label for the UID form, and a kind the
+// index splits several ways (type) falls back to the plain name path impact resolves by
+// name.
+func TestChangedSeedTargetQualifiesByKind(t *testing.T) {
+	for _, tc := range []struct {
+		kind, symbol, path, want string
+	}{
+		{"function", "Serve", "svc/a.go", "Function:svc/a.go:Serve"},
+		{"method", "Store.Get", "svc/b.go", "Method:svc/b.go:Store.Get"},
+		{"class", "Widget", "ui/w.ts", "Class:ui/w.ts:Widget"},
+		{"type", "Config", "svc/c.go", "Config"},
+	} {
+		if got := changedSeedTarget(tc.path, tc.symbol, tc.kind); got != tc.want {
+			t.Errorf("changedSeedTarget(%q, %q, %q) = %q, want %q", tc.path, tc.symbol, tc.kind, got, tc.want)
 		}
+	}
+}
+
+// A working-changes result with no dirty symbol (or an unreadable one) seeds nothing;
+// the changed paths still focus the ranking.
+func TestDecodeWorkingChangeWithoutASymbolSeedsNothing(t *testing.T) {
+	got := decodeWorkingChange(json.RawMessage(`{"changed_files":[{"path":"a.go"}],"dirty_symbols":[]}`))
+	if got.seed != "" || len(got.files) != 1 || got.files[0] != "a.go" {
+		t.Fatalf("decode = %+v", got)
+	}
+	if bad := decodeWorkingChange(json.RawMessage(`not json`)); bad.seed != "" || bad.files != nil {
+		t.Fatalf("an undecodable result = %+v", bad)
 	}
 }

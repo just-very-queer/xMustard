@@ -587,8 +587,13 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	// only boost matching memories so a dirty tree still yields recency top-N.
 	focus := cleanPaths(req.Paths)
 	explicit := req.Query != "" || len(focus) > 0 || req.Seed != ""
+	// One working-change read carries both implicit signals: the changed paths that
+	// boost matching memory and the first changed symbol a queryless recall seeds from
+	// (PAR-RCL-03). It is one changetrack child, not one per signal.
+	var change workingChange
 	if !explicit {
-		focus = recallChangedFiles(ctx, dataDir, workspaceID)
+		change = recallWorkingChanges(ctx, dataDir, workspaceID)
+		focus = change.files
 	}
 	if req.AsOf != "" {
 		point, err := resolveAsOf(ctx, contextRoot(dataDir, workspaceID), req.AsOf)
@@ -603,7 +608,7 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	// the changed symbols, so a dirty tree ranks memory near what it just touched).
 	seedName := req.Seed
 	if seedName == "" && !explicit {
-		seedName = recallChangedSeed(ctx, dataDir, workspaceID)
+		seedName = change.seed
 	}
 	if seedName != "" {
 		hood, err = seedNeighbours(ctx, dataDir, workspaceID, seedName)
@@ -845,39 +850,101 @@ var stalenessChecks atomic.Int64
 // defaultRecallLimit is the top-N returned when the caller passes no limit.
 const defaultRecallLimit = 8
 
-// recallChangedFiles supplies the implicit focus paths (current working changes) for
-// a recall without query/paths; a variable so tests can fix the working-tree state.
-var recallChangedFiles = currentChangedFiles
+// workingChange is what one working-change read reports that recall uses: the changed
+// paths that focus the ranking, and the first changed symbol a queryless recall seeds
+// from. Both come from ONE `changetrack working-changes` result, so a queryless recall
+// spawns no second core child for the seed.
+type workingChange struct {
+	files []string
+	// seed is the changed symbol a queryless recall walks from: a UID when its kind has
+	// an index label (so impact resolves it unambiguously), else the plain name path.
+	seed string
+}
 
-// recallChangedSeed supplies the implicit seed symbol (PAR-RCL-03) for a recall that
-// names no query, paths or seed: the first symbol the working tree changed, so a recall
-// with no question ranks memory near what the tree just touched. A variable so tests can
-// fix it without a core.
-var recallChangedSeed = currentChangedSeed
+// recallWorkingChanges reads the working tree's changes for a recall that names no
+// query, paths or seed. A variable so tests can fix the working-tree state without a
+// core.
+var recallWorkingChanges = currentWorkingChanges
 
-// currentChangedSeed names the symbol a recall with no query seeds from: the first dirty
-// symbol the working-change pass reports, its name path as impact and the code index know
-// it. A tree with no changed symbol, or one whose list cannot be read, seeds nothing; the
-// caller then ranks as it did before.
-func currentChangedSeed(ctx context.Context, dataDir, workspaceID string) string {
+// currentWorkingChanges reads the working-change pass once and decodes both signals. A
+// tree with no change, or a list that cannot be read, contributes nothing: the caller
+// then ranks as it did before.
+func currentWorkingChanges(ctx context.Context, dataDir, workspaceID string) workingChange {
 	raw, err := WorkspaceWorkingChangesCtx(ctx, dataDir, workspaceID)
 	if err != nil {
-		return ""
+		return workingChange{}
 	}
+	return decodeWorkingChange(raw)
+}
+
+// decodeWorkingChange reads the changed paths and the seed symbol of a `changetrack
+// working-changes` result. The core serialises a dirty symbol as {path, symbol, kind,
+// change, contract_break} (rust-core/src/changetrack.rs, DirtySymbol); there is no
+// `name` key, so the symbol is read from `symbol`. A contract-break symbol is preferred,
+// because a signature change is the change most likely to have moved the memory near it.
+func decodeWorkingChange(raw json.RawMessage) workingChange {
 	var cs struct {
+		ChangedFiles []struct {
+			Path string `json:"path"`
+		} `json:"changed_files"`
 		DirtySymbols []struct {
-			Name string `json:"name"`
+			Path          string `json:"path"`
+			Symbol        string `json:"symbol"`
+			Kind          string `json:"kind"`
+			ContractBreak bool   `json:"contract_break"`
 		} `json:"dirty_symbols"`
 	}
 	if json.Unmarshal(raw, &cs) != nil {
-		return ""
+		return workingChange{}
 	}
-	for _, s := range cs.DirtySymbols {
-		if name := strings.TrimSpace(s.Name); name != "" {
-			return name
+	change := workingChange{files: make([]string, 0, len(cs.ChangedFiles))}
+	for _, f := range cs.ChangedFiles {
+		if f.Path != "" {
+			change.files = append(change.files, f.Path)
 		}
 	}
-	return ""
+	var first, broken string
+	for _, s := range cs.DirtySymbols {
+		if s.Path == "" || strings.TrimSpace(s.Symbol) == "" {
+			continue
+		}
+		target := changedSeedTarget(s.Path, s.Symbol, s.Kind)
+		if first == "" {
+			first = target
+		}
+		if s.ContractBreak {
+			broken = target
+			break
+		}
+	}
+	change.seed = broken
+	if change.seed == "" {
+		change.seed = first
+	}
+	return change
+}
+
+// changedSeedTarget qualifies a dirty symbol by its path so impact resolves the exact
+// declaration: the UID form `Label:path:qualifiedName` (impact's uid lookup), when the
+// changed-symbol kind has the index's own label. changetrack reports the legacy kind
+// (function, method, class, type); the first three are also the index labels, while
+// `type` covers several index kinds (Struct, Interface, TypeAlias, ...), so it falls back
+// to the plain name path, which impact resolves by name.
+func changedSeedTarget(path, symbol, kind string) string {
+	name := strings.TrimSpace(symbol)
+	label, ok := seedKindLabels[kind]
+	if !ok {
+		return name
+	}
+	return label + ":" + path + ":" + name
+}
+
+// seedKindLabels maps a changetrack legacy kind to the code index's symbol label, the
+// label impact's UID lookup compares. A kind not here is resolved by name.
+var seedKindLabels = map[string]string{
+	"function": "Function",
+	"method":   "Method",
+	"class":    "Class",
 }
 
 // recallBeforeContentLoad is a test seam that runs between recall's metadata ranking

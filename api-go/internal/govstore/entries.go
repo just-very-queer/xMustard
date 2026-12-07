@@ -192,6 +192,17 @@ type EntryFilter struct {
 	Limit             int
 }
 
+// RetiredEntry is a retired entry in the lean form recall's reference pass reads: the id,
+// its lifecycle, and the entry it was superseded by or merged into (for the replacement
+// candidate). Nothing else, so a page costs a few columns per row rather than the full
+// entry.
+type RetiredEntry struct {
+	ID           string
+	Lifecycle    string
+	SupersededBy string
+	MergedInto   string
+}
+
 // Promotion is the result of the caller's vote reconciliation.
 type Promotion struct {
 	Status           string // pending | verified | rejected
@@ -242,6 +253,14 @@ type Classification struct {
 type EntryReader interface {
 	GetEntry(ctx context.Context, id string) (Entry, error)
 	ListEntries(ctx context.Context, f EntryFilter) ([]Entry, error)
+	// RetiredEntriesOf reads the retired entries among ids: for each id that names an entry
+	// whose lifecycle is not active, its lifecycle and the entry it was superseded by or
+	// merged into. It is the lean read recall's reference pass needs — only the entries a
+	// page actually references are looked up, and only four columns are read per row, so a
+	// workspace with a long retired history costs nothing until a reference resolves to
+	// one. ids are bounded by the caller to a page's worth; an id naming a served or
+	// pending entry, or no entry at all, is absent from the result.
+	RetiredEntriesOf(ctx context.Context, ids []string) (map[string]RetiredEntry, error)
 }
 
 // EntryWriter writes entries. Every method appends its event to the history.
@@ -421,6 +440,39 @@ func (r *reader) ListEntries(ctx context.Context, f EntryFilter) ([]Entry, error
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// RetiredEntriesOf reads the retired entries among ids (those whose lifecycle is not
+// active), with only id, lifecycle, superseded_by and merged_into. A reference pass looks
+// up just the ids a page names, so it reads four columns per referenced id and nothing at
+// all for a workspace with no retired entries. ids are chunked to the store's IN-argument
+// bound; a served, pending or missing id is absent from the result.
+func (r *reader) RetiredEntriesOf(ctx context.Context, ids []string) (map[string]RetiredEntry, error) {
+	out := make(map[string]RetiredEntry, len(ids))
+	for start := 0; start < len(ids); start += maxInArgs {
+		chunk := ids[start:min(start+maxInArgs, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := r.query(ctx, `SELECT e.id, e.lifecycle, e.superseded_by, e.merged_into
+			FROM entries e WHERE e.id IN (`+placeholders(len(chunk))+`) AND e.lifecycle <> '`+LifecycleActive+`'`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var e RetiredEntry
+			if err := rows.Scan(&e.ID, &e.Lifecycle, &e.SupersededBy, &e.MergedInto); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[e.ID] = e
+		}
+		if err := closeRows(rows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // MaxTags bounds an entry's tags: recall and ground decode every ranked entry's tags,

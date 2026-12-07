@@ -100,33 +100,49 @@ func TestRecallReportsDanglingRelationAndItsReplacement(t *testing.T) {
 	}
 }
 
-// An incoming `references` edge (another memory pointing at this one) is not this
-// memory's dangling reference; an unknown ctx_ token in prose is not guessed at.
+// An incoming `references` edge (a memory that this one points AT, so the edge is theirs,
+// not this memory's) is not this memory's dangling reference; an unknown ctx_ token in
+// prose is not guessed at. The setup makes the incoming edge real: the retired entry
+// holds the relation, pointing at `other`, so an implementation that reported by the
+// edge's target would wrongly flag `other`. Both entries the test judges must be ON the
+// page, or the assertion proves nothing.
 func TestRefsStaleIgnoresIncomingEdgesAndUnknownIDs(t *testing.T) {
 	dir, ws := singleAgentDir(t), "wsRefsDirection"
-	target := propose(t, dir, ws, "author", "target", "the deploy target is staging")
-	// points at target via relations on the OTHER side
-	other := propose(t, dir, ws, "author", "other", "see the deploy note for the target",
+	other := propose(t, dir, ws, "author", "other", "the deploy note for the target plan")
+	// the retired entry is the SOURCE of a references edge to `other`: `other` holds an
+	// incoming edge, not an outgoing one
+	target := propose(t, dir, ws, "author", "target", "the deploy plan names the target",
 		func(r *ProposeContextRequest) {
-			r.Relations = []MemoryRelation{{Kind: govstore.RelationReferences, Target: target.ID}}
+			r.Relations = []MemoryRelation{{Kind: govstore.RelationReferences, Target: other.ID}}
 		})
 	// a memory naming a ctx_ token nothing holds is not a reference
-	typo := propose(t, dir, ws, "author", "typo note", "as in ctx_000000000000 the plan says so")
+	typo := propose(t, dir, ws, "author", "typo note", "the deploy plan says ctx_000000000000 holds it")
 	if _, err := Remember(dir, ws, RememberRequest{Op: "retire", EntryID: target.ID, Reason: "gone"}, ContextActor{ID: "admin", Admin: true}); err != nil {
 		t.Fatal(err)
 	}
 	res := recallWith(t, dir, ws, RecallRequest{Query: "deploy plan", Limit: 10})
-	for _, e := range entriesOf(res) {
-		switch e.ID {
-		case other.ID:
-			if len(e.RefsStale) != 0 {
-				t.Fatalf("an incoming edge was reported on the source: %+v", e.RefsStale)
-			}
-		case typo.ID:
-			if len(e.RefsStale) != 0 {
-				t.Fatalf("an unknown ctx_ token was guessed at: %+v", e.RefsStale)
-			}
-		}
+	got := entriesOf(res)
+	byID := map[string]ContextEntry{}
+	for _, e := range got {
+		byID[e.ID] = e
+	}
+	// the retired target is not served; the two entries we judge must be on the page
+	if slicesContains(ids(res), target.ID) {
+		t.Fatalf("the retired target was recalled: %v", ids(res))
+	}
+	incoming, ok := byID[other.ID]
+	if !ok {
+		t.Fatalf("%s was not on the page, so its incoming edge was never judged: %v", other.ID, ids(res))
+	}
+	if len(incoming.RefsStale) != 0 {
+		t.Fatalf("an incoming edge was reported on its target: %+v", incoming.RefsStale)
+	}
+	typoEntry, ok := byID[typo.ID]
+	if !ok {
+		t.Fatalf("%s was not on the page, so its unknown id was never judged: %v", typo.ID, ids(res))
+	}
+	if len(typoEntry.RefsStale) != 0 {
+		t.Fatalf("an unknown ctx_ token was guessed at: %+v", typoEntry.RefsStale)
 	}
 }
 
@@ -176,6 +192,46 @@ func TestRefsByEntryReadsNothingForNoEntries(t *testing.T) {
 	dir, ws := singleAgentDir(t), "wsRefsEmpty"
 	if out, err := recallRefs(context.Background(), dir, ws, "", ScopeRequest{}, nil); err != nil || out != nil {
 		t.Fatalf("recallRefs with no entries = %v, %v", out, err)
+	}
+}
+
+// The reference pass reads only the ids the page references, so a long retired history it
+// never cites costs nothing: a cite of a recently retired id reports that one reference,
+// and a cite of only served memory reports none — no target cap silently drops the older
+// reference, because the pass never walks the history at all.
+func TestRefsStaleReadsOnlyTheReferencedIDs(t *testing.T) {
+	dir, ws := singleAgentDir(t), "wsRefsReferenced"
+	var retired []string
+	for i := 0; i < 500; i++ {
+		e := propose(t, dir, ws, "author", "old", fmt.Sprintf("retired history note %d", i))
+		retired = append(retired, e.ID)
+	}
+	for _, id := range retired {
+		if _, err := Remember(dir, ws, RememberRequest{Op: "retire", EntryID: id, Reason: "old"}, ContextActor{ID: "admin", Admin: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// one cite names a retired id late in the history; another cites only served memory
+	cite := propose(t, dir, ws, "author", "cite one", "as in "+retired[len(retired)-1]+" the note holds")
+	clean := propose(t, dir, ws, "author", "clean cite", "no retired reference here at all")
+	res := recallWith(t, dir, ws, RecallRequest{Query: "cite", Limit: 10})
+	var foundRefresh, foundClean bool
+	for _, e := range entriesOf(res) {
+		switch e.ID {
+		case cite.ID:
+			foundRefresh = true
+			if len(e.RefsStale) != 1 || e.RefsStale[0].Reference != retired[len(retired)-1] || e.RefsStale[0].Kind != "text" {
+				t.Fatalf("the cited retired id was not reported: %+v", e.RefsStale)
+			}
+		case clean.ID:
+			foundClean = true
+			if len(e.RefsStale) != 0 {
+				t.Fatalf("a memory citing only served memory reported refs: %+v", e.RefsStale)
+			}
+		}
+	}
+	if !foundRefresh || !foundClean {
+		t.Fatalf("both citing memories must be on the page: %v", ids(res))
 	}
 }
 
