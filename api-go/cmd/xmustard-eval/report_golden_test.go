@@ -55,6 +55,14 @@ func TestReportWarningsGolden(t *testing.T) {
 		recs = append(recs, r)
 	}
 	rep := buildReport(m, recs)
+	// a manifest from before WS-N31 carries no dataset: the same report stays readable
+	// with the result labelled unversioned, and it is never compared directly.
+	legacy := buildReport(legacySyntheticManifest(), recs)
+	type datasetBlock struct {
+		Freshness        string   `json:"freshness"`
+		DirectComparison bool     `json:"direct_comparison_allowed"`
+		Reasons          []string `json:"not_comparable_reasons"`
+	}
 	got, err := json.MarshalIndent(struct {
 		Warnings     []string          `json:"warnings"`
 		RSSGate      RSSGateSummary    `json:"rss_gate"`
@@ -62,7 +70,8 @@ func TestReportWarningsGolden(t *testing.T) {
 		NotCompleted []NotCompletedRun `json:"not_completed"`
 		Memory       []MemorySummary   `json:"memory"`
 		Driver       string            `json:"driver"`
-	}{rep.Warnings, rep.RSSGate, rep.Counts, rep.NotCompleted, rep.Memory, rep.Driver}, "", " ")
+		Dataset      DatasetAssessment `json:"dataset"`
+	}{rep.Warnings, rep.RSSGate, rep.Counts, rep.NotCompleted, rep.Memory, rep.Driver, rep.Dataset}, "", " ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +81,8 @@ func TestReportWarningsGolden(t *testing.T) {
 		Warnings []string       `json:"warnings"`
 		RSSGate  RSSGateSummary `json:"rss_gate"`
 	}{clean.Warnings, clean.RSSGate}, "", " ")
-	got = append(append(append(got, '\n'), cleanJSON...), '\n')
+	legacyJSON, _ := json.MarshalIndent(datasetBlock{legacy.Dataset.Freshness, legacy.Dataset.DirectComparisonAllowed, legacy.Dataset.NotComparableReasons}, "", " ")
+	got = append(append(append(append(append(got, '\n'), cleanJSON...), '\n'), legacyJSON...), '\n')
 	path := filepath.Join("testdata", "report_warnings.golden")
 	if *updateGolden {
 		if err := os.MkdirAll("testdata", 0o755); err != nil {

@@ -13,6 +13,18 @@
 schema: xmustard.eval/v2
 name: gold-granularities
 description: One task per WS-N30 granularity (file, symbol, span, EditLoc), plus a redaction and memory-lane fixture, on the calc fixture.
+# WS-N31 provenance: a unit-test fixture, not an evaluation corpus (see the note above).
+dataset:
+  name: gold-granularities
+  version: gold-1
+  commit: 1111111111111111111111111111111111111111
+  freshness: current
+  freshness_basis: "hand-authored scoring fixture for unit tests; not an evaluation dataset"
+  decontamination:
+    window_start: 2026-12-07
+    contamination_check: passed
+    checked_at: 2026-12-07
+    method: "hand-calculated gold: no model output is in the corpus"
 defaults:
   timeout_sec: 900
   repeats: 1

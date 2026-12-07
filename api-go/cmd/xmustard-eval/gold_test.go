@@ -330,7 +330,7 @@ func TestEditLocMustFallInsideAReferenceHunk(t *testing.T) {
 	mustWrite(t, filepath.Join(dir, "p.patch"), "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n a\n+b\n")
 	mustWrite(t, filepath.Join(dir, "c.yaml"), `schema: xmustard.eval/v2
 name: x
-tasks:
+`+testDataset+`tasks:
   - id: a
     class: bugfix
     repo: {fixture: fx}

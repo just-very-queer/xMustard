@@ -51,7 +51,7 @@ The output directory must be new. It receives:
 
 | File | Content |
 | --- | --- |
-| `eval.json` | Manifest: corpus sha256, the sha256 of every oracle source and reference patch as loaded, the repository paths hidden alongside them, run config (peer env removed), client version, codex MCP servers, stack binary sha256s, host, the executor's own peak RSS, and `aborted` when the run stopped early |
+| `eval.json` | Manifest: corpus sha256, the sha256 of every oracle source and reference patch as loaded, the repository paths hidden alongside them, run config (peer env removed), client version, codex MCP servers, stack binary sha256s, host, the executor's own peak RSS, and `aborted` when the run stopped early. It also carries the WS-N31 dataset block (`dataset`: name, version, commit, freshness, decontamination window and contamination-check status) and `benchmark_code_version` |
 | `runs.jsonl` | One `xmustard.eval.run/v1` record per (task, arm, repetition), appended and fsynced as each run ends |
 | `runs/<task>/<arm>/r<n>/` | `prompt.txt`, `transcript.jsonl` (client stdout), `client.stderr.log`, `diff.patch`, `setup-*.log`, `verify.log`, `oracle.log`, `rss.jsonl`, and for xMustard arms `stack/` (API logs and the run's data directory) |
 | `report.json`, `report.md` | The paired report (`xmustard.eval.report/v2`). It is a pure function of `eval.json` and `runs.jsonl` |
@@ -67,6 +67,19 @@ comparable with v2 gold.
 schema: xmustard.eval/v2        # required, exact
 name: seed                      # required
 description: free text
+dataset:                        # required in v2: WS-N31 benchmark provenance
+  name: parity-v1               # the dataset's name
+  version: parity-v1.0          # its version: a new result without one is refused
+  commit: <full sha>            # its commit; omitted, the loader records the checkout's HEAD
+                                # (with -dirty when the corpus bytes differ from it)
+  freshness: current            # current | stale; a claim needs freshness_basis
+  freshness_basis: "..."        # how that was determined
+  decontamination:              # optional, but its absence is flagged and blocks comparison
+    window_start: 2026-12-07    # YYYY-MM-DD; a result before it (or after window_end) is outside
+    window_end: 2027-06-01      # optional
+    contamination_check: passed # passed | failed | not_run
+    checked_at: 2026-12-07      # optional
+    method: "..."               # optional
 defaults:
   timeout_sec: 900              # agent wall-clock limit per run (default 900)
   repeats: 1                    # default repetitions when the run config sets none
@@ -116,6 +129,46 @@ run fails as `corpus_changed`, no further run starts, and the report is marked
 Commands are argv lists and run without a shell. Use `[sh, -c, "..."]` when you need
 one. They run in the worktree with the harness environment minus every `XMUSTARD_*`
 variable.
+
+### Benchmark provenance and decontamination (WS-N31)
+
+A stored benchmark result names the data it measured and the harness that measured it.
+Every `run` writes that provenance into `eval.json` and `report.json`:
+
+- **dataset** name, **version** and **commit**;
+- **benchmark_code_version**, the executor's own revision (from the build's VCS stamp:
+  a full sha, `-dirty` when the tree was modified at build time);
+- the **decontamination window** (when a result on this dataset can be trusted) and the
+  **contamination-check status** (`passed`, `failed` or `not_run`).
+
+The rules are fail-closed (OQ-N31: unknown or flagged unless documented, never
+silently compared):
+
+- **A new result without a dataset version is refused.** A v2 corpus must state
+  `dataset.name`, `dataset.version` and `dataset.commit`; `run` (in config validation
+  and again in the executor) refuses before any run starts or any output is written, so
+  an unversioned result cannot be produced. A v1 corpus may omit the block; it then
+  produces an unversioned result that `run` still refuses, because refusal is about the
+  new result, not the old corpus.
+- **An old result stays readable.** `report --out DIR` on an `eval.json` from before
+  this block existed succeeds; its numbers are preserved, and the report labels the
+  result `unversioned` (freshness `unversioned`) and excludes it from direct
+  comparison.
+- **A stale dataset is labelled stale.** `freshness: stale` with a basis is reported as
+  labelled stale (for example a reference implementation that last moved on a dated
+  commit), and its numbers are not compared directly. A dataset that documents no
+  freshness is `unknown`, which is flagged.
+- **An outside-window result is flagged.** A result that started before
+  `window_start`, or after a documented `window_end`, has `outside_window: true` and a
+  warning; it is excluded from direct comparison rather than silently compared. A
+  missing or failed contamination check is flagged the same way.
+
+`report.json` carries the verdict as `dataset_provenance`
+(`direct_comparison_allowed` and `not_comparable_reasons`), and the Markdown report puts
+the dataset, version, commit, freshness, window, check and verdict in its header table.
+A result is comparable only when it is versioned, its freshness is `current`, its check
+passed, and it is inside the window. The byte-level integrity pin remains
+`corpus_sha256`; a declared dataset commit is provenance, not the guard.
 
 ### Memory fixtures (PAR-EVAL-02)
 
@@ -462,6 +515,8 @@ names every run that did not complete, with its reason. It also warns about:
 - unpaired stale-memory harm;
 - kept worktrees;
 - an aborted run;
+- an unversioned result, a stale or unknown freshness, a missing or failed
+  contamination check, and a result outside the decontamination window (WS-N31);
 - fixture-planted secrets delivered verbatim (`REDACTION`);
 - a v1 corpus, whose gold is legacy file/path gold and not comparable.
 

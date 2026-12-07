@@ -74,6 +74,10 @@ type Report struct {
 	GoldHeadlines []GoldHeadline    `json:"gold_headlines,omitempty"`
 	NotCompleted  []NotCompletedRun `json:"not_completed"`
 	RSSGate       RSSGateSummary    `json:"rss_gate"`
+	// WS-N31 provenance. Dataset is the manifest's block with the run placed in its
+	// decontamination window and the comparability verdict computed; a legacy result
+	// (no dataset version) is unversioned/unknown and excluded from direct comparison.
+	Dataset DatasetAssessment `json:"dataset_provenance"`
 }
 
 // GoldHeadline is the retrieval score of one lane (engine or memory) for one engine
@@ -219,6 +223,13 @@ func writeReport(outDir string) (*Report, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("eval.json: %w", err)
 	}
+	// A manifest written before the WS-N31 dataset block existed has no dataset and no
+	// recorded code version. It stays readable; the report labels it unversioned (a
+	// manifest regenerated since the field existed but with an unversioned corpus
+	// carries the "unversioned" freshness itself).
+	if m.Dataset == (DatasetProvenance{}) && m.Schema != "" {
+		m.LegacyManifest = true
+	}
 	recs, err := readRuns(filepath.Join(outDir, "runs.jsonl"))
 	if err != nil {
 		return nil, err
@@ -288,7 +299,9 @@ func buildReport(m *Manifest, recs []RunRecord) *Report {
 	if cfg.Fake {
 		r.Driver = "fake:" + cfg.Driver
 	}
+	r.Dataset = assessDataset(m.Dataset, m.LegacyManifest, m.StartedAt, m.BenchmarkCodeVersion)
 	r.Warnings = manifestWarnings(m)
+	r.Warnings = append(r.Warnings, r.Dataset.notComparableWarnings()...)
 
 	byArm := map[string][]*RunRecord{}
 	for i := range recs {
@@ -988,6 +1001,25 @@ func renderMarkdown(r *Report) string {
 	w("| Driver | %s |\n| Client version | %s |\n| Model | %s |\n| Stack | %s |\n| Containment | %s |\n", r.Driver, mdCell(r.ClientVersion), mdCell(firstNonEmpty(r.Model, "n/a")), r.Stack, r.Containment)
 	w("| Seed / repeats | %d / %d |\n| Reference arm | %s |\n| Corpus sha256 | `%s` |\n", r.Seed, r.Repeats, r.ReferenceArm, r.CorpusSHA256)
 	w("| Corpus schema | %s |\n| Method | %s |\n", mdCell(r.CorpusSchema), mdCell(r.MethodLabel))
+	d := r.Dataset
+	window := "n/a"
+	if w := d.Decontamination; w != nil {
+		window = firstNonEmpty(w.WindowStart, "?") + ".." + firstNonEmpty(w.WindowEnd, "")
+	}
+	check := "unrecorded"
+	if d.Decontamination != nil && d.Decontamination.Check != "" {
+		check = d.Decontamination.Check
+		if d.Decontamination.CheckedAt != "" {
+			check += " (" + d.Decontamination.CheckedAt + ")"
+		}
+	}
+	outside := "n/a"
+	if d.OutsideWindow != nil {
+		outside = strconv.FormatBool(*d.OutsideWindow)
+	}
+	w("| Dataset | %s |\n| Benchmark code version | %s |\n| Dataset version | %s |\n| Dataset commit | %s |\n| Freshness | %s |\n| Decontamination window | %s |\n| Contamination check | %s |\n| Result outside window | %s |\n| Direct comparison allowed | %t |\n",
+		mdCell(firstNonEmpty(d.Name, "unrecorded")), mdCell(firstNonEmpty(d.BenchmarkCodeVersion, "unrecorded")), mdCell(firstNonEmpty(d.Version, "unversioned")),
+		mdCell(firstNonEmpty(d.Commit, "unversioned")), mdCell(firstNonEmpty(d.Freshness, FreshnessUnknown)), mdCell(window), mdCell(check), outside, d.DirectComparisonAllowed)
 	w("| Runs | %s |\n\n", countsLine(r.Counts))
 	if len(r.Warnings) > 0 {
 		w("## Warnings\n\n")

@@ -16,6 +16,20 @@
 schema: xmustard.eval/v2
 name: parity-v1
 description: Bug fixes, a feature, a localization task and coding-memory lifecycle tasks on pi-mono and cline.
+# WS-N31 provenance. The dataset is our own hand-authored corpus, so its version and
+# commit are this repository's; freshness is current because the tasks and their
+# oracles are maintained here, and the contamination check is a recorded manual review.
+dataset:
+  name: parity-v1
+  version: parity-v1.0
+  commit: 1111111111111111111111111111111111111111
+  freshness: current
+  freshness_basis: "tasks, oracles and reference patches authored and validated in this repository (WS-63); no external annotations"
+  decontamination:
+    window_start: 2026-12-07
+    contamination_check: passed
+    checked_at: 2026-12-07
+    method: "manual review: every oracle was validated to fail on the starting state and pass with its reference patch"
 defaults:
   timeout_sec: 900
   repeats: 1

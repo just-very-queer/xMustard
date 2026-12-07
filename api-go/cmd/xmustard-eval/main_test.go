@@ -36,9 +36,24 @@ const fixPatch = `diff --git a/value.txt b/value.txt
 +new
 `
 
+// testDataset is the WS-N31 provenance block a test corpus states, so `run` records a
+// versioned result rather than refusing it. The commit bytes are arbitrary but well
+// formed, as Validate requires; the declared commit only has to format as one.
+const testDataset = `dataset:
+  name: fixture
+  version: test-1
+  commit: 1111111111111111111111111111111111111111
+  freshness: current
+  freshness_basis: "unit fixture"
+  decontamination:
+    window_start: 2020-01-01
+    contamination_check: passed
+`
+
 // writeFixtureCorpus builds a tiny corpus whose commands are POSIX sh, so the
 // harness paths run in milliseconds. The visible verify step passes only when the
-// oracle file is absent, proving it ran before the oracle was staged.
+// oracle file is absent, proving it ran before the oracle was staged. It carries a
+// versioned WS-N31 dataset block, so `run` records a versioned result.
 func writeFixtureCorpus(t *testing.T, extra func(dir string) string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -79,7 +94,7 @@ func writeFixtureCorpus(t *testing.T, extra func(dir string) string) string {
 		tasks += extra(dir)
 	}
 	path := filepath.Join(dir, "corpus.yaml")
-	mustWrite(t, path, "schema: xmustard.eval/v1\nname: fixture\ntasks:"+tasks)
+	mustWrite(t, path, "schema: "+CorpusSchemaV1+"\nname: fixture\n"+testDataset+"tasks:"+tasks)
 	return path
 }
 
@@ -491,7 +506,7 @@ func TestPathRepoHistoryStopsAtRef(t *testing.T) {
 	}
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "o.sh"), "true\n")
-	mustWrite(t, filepath.Join(dir, "c.yaml"), "schema: xmustard.eval/v1\nname: p\ntasks:\n  - id: p\n    class: bugfix\n    repo: {path: "+src+", ref: "+base+"}\n    prompt: x\n    oracle: {cmd: [sh, -c, 'true']}\n")
+	mustWrite(t, filepath.Join(dir, "c.yaml"), "schema: xmustard.eval/v1\nname: p\n"+testDataset+"tasks:\n  - id: p\n    class: bugfix\n    repo: {path: "+src+", ref: "+base+"}\n    prompt: x\n    oracle: {cmd: [sh, -c, 'true']}\n")
 	c := loadTestCorpus(t, filepath.Join(dir, "c.yaml"))
 	repo, sha, err := prepareRepo(c, &c.Tasks[0], t.TempDir())
 	if err != nil || sha != base {

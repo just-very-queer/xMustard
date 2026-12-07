@@ -113,6 +113,13 @@ func (c *RunConfig) client() ClientConfig { return c.Clients[c.Driver] }
 func (c *RunConfig) prepare(corpus *Corpus, outDir string) error {
 	errs := c.prepareDriver()
 	errs = append(errs, c.prepareArms()...)
+	// WS-N31: a new result must name its dataset version, so `run` refuses here, before
+	// doing any work, and not only when Execute starts. `report` reads a legacy
+	// eval.json through writeReport, which never calls prepare, so old results stay
+	// readable.
+	if !corpus.Dataset.Versioned() {
+		errs = append(errs, errors.New("refusing to run: corpus "+corpus.Path+" names no dataset version (WS-N31); state dataset.name, dataset.version and dataset.commit"))
+	}
 	c.fillDefaults(corpus)
 	errs = append(errs, c.checkPeers()...)
 	errs = append(errs, c.checkTaskFilter(corpus)...)
@@ -404,6 +411,13 @@ type Manifest struct {
 	// ExecutorMaxRSS is the executor's own peak RSS, a separate line: it is not part
 	// of the measured xMustard tree.
 	ExecutorMaxRSS int64 `json:"executor_max_rss_bytes,omitempty"`
+	// WS-N31 benchmark provenance. LegacyManifest marks an eval.json written before the
+	// dataset block existed: its result is readable, and is reported unversioned/unknown
+	// and excluded from direct comparison. BenchmarkCodeVersion is the executor
+	// revision; Dataset is the corpus's provenance block as loaded.
+	LegacyManifest       bool              `json:"legacy_manifest,omitempty"`
+	BenchmarkCodeVersion string            `json:"benchmark_code_version"`
+	Dataset              DatasetProvenance `json:"dataset"`
 }
 
 const manifestSchema = "xmustard.eval.manifest/v1"
@@ -443,6 +457,16 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 		workRoot = real
 	}
 	cfg.workRoot = workRoot
+	// WS-N31: a new result must name its dataset. Refuse before any run starts or any
+	// output is written, so an unversioned result cannot be produced at all; a legacy
+	// result (an eval.json from before this field) stays readable through `report`.
+	if !corpus.Dataset.Versioned() {
+		_ = os.RemoveAll(workRoot)
+		q := corpus.Dataset.normalized()
+		return nil, fmt.Errorf("refusing to record an unversioned result: corpus %s names no dataset version (dataset name %q, version %q, commit %q); "+
+			"state dataset.name, dataset.version and dataset.commit (WS-N31); a result without a dataset version is refused",
+			corpus.Path, q.Name, q.Version, q.Commit)
+	}
 	ex := &executor{cfg: cfg, corpus: corpus, driver: d, registry: newWorktreeRegistry()}
 	if err := makeRunAreas(workRoot); err != nil {
 		_ = os.RemoveAll(workRoot)
@@ -471,6 +495,8 @@ func Execute(ctx context.Context, cfg *RunConfig, corpus *Corpus) (*Report, erro
 		CorpusSHA256: corpus.SHA256, CorpusSchema: corpus.Schema, CorpusFiles: corpus.FileSHA256, HiddenRepos: cfg.hiddenRepos,
 		Config: *cfg, Containment: cfg.contain, DryRun: cfg.Fake || cfg.Stack.Kind == StackStub,
 		Host: map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "cpus": runtime.NumCPU(), "go": runtime.Version()}}
+	m.BenchmarkCodeVersion = benchmarkCodeVersion
+	m.Dataset = corpus.Dataset.normalized()
 	m.Config.Peers = nil
 	for _, p := range cfg.Peers {
 		p.Env = nil // may hold credentials

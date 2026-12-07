@@ -75,11 +75,15 @@ var taskIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 // Corpus is one task corpus file.
 type Corpus struct {
-	Schema      string   `yaml:"schema"`
-	Name        string   `yaml:"name"`
-	Description string   `yaml:"description"`
-	Defaults    Defaults `yaml:"defaults"`
-	Tasks       []Task   `yaml:"tasks"`
+	Schema      string `yaml:"schema"`
+	Name        string `yaml:"name"`
+	Description string `yaml:"description"`
+	// Dataset is the WS-N31 provenance block: dataset name, version, commit, freshness
+	// and the decontamination window with its contamination-check status. A v2 corpus
+	// must state it; a v1 corpus may omit it and keeps its tasks' legacy labels.
+	Dataset  DatasetProvenance `yaml:"dataset"`
+	Defaults Defaults          `yaml:"defaults"`
+	Tasks    []Task            `yaml:"tasks"`
 
 	Path   string `yaml:"-"` // absolute path of the corpus file
 	Dir    string `yaml:"-"` // directory relative paths resolve against
@@ -297,6 +301,7 @@ func LoadCorpus(path string) (*Corpus, error) {
 	c.Dir = filepath.Dir(abs)
 	sum := sha256.Sum256(raw)
 	c.SHA256 = hex.EncodeToString(sum[:])
+	c.resolveDatasetCommit(raw)
 	if err := c.applyLegacyDefaults(); err != nil {
 		return nil, err
 	}
@@ -511,6 +516,55 @@ func patchAddedLines(patch []byte) map[string][]patchAddedLine {
 		}
 	}
 	return out
+}
+
+// resolveDatasetCommit fills in the dataset commit the corpus did not declare: the
+// revision of the git checkout the corpus was read from, with a "-dirty" suffix when
+// the corpus file's bytes differ from that revision's version of it. A corpus outside a
+// git checkout that declares no commit stays "unrecorded"; Validate refuses that in a
+// v2 corpus. The byte-level pin the harness enforces is the corpus digest itself, which
+// is re-hashed during the run, so a declared commit is provenance, not the integrity
+// guard.
+func (c *Corpus) resolveDatasetCommit(raw []byte) {
+	if strings.TrimSpace(c.Dataset.Commit) != "" {
+		return
+	}
+	rev, err := git(c.Dir, "rev-parse", "HEAD")
+	if err != nil || !isFullCommitID(rev) {
+		c.Dataset.Commit = commitUnrecorded
+		return
+	}
+	c.Dataset.Commit = rev
+	// the file's bytes at HEAD, compared to what was read; a file that is untracked
+	// there is dirty too
+	rel, err := git(c.Dir, "rev-parse", "--show-prefix")
+	if err != nil {
+		c.Dataset.Commit = rev + commitDirtySuffix
+		return
+	}
+	atHead, err := gitShowRaw(c.Dir, "HEAD:"+rel+filepath.Base(c.Path))
+	if err != nil || !bytes.Equal(atHead, raw) {
+		c.Dataset.Commit = rev + commitDirtySuffix
+	}
+}
+
+// isFullCommitID reports whether s is a full 40-character git commit id.
+func isFullCommitID(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// isDatasetCommit reports whether s is a full commit id, optionally with the dirty
+// suffix resolveDatasetCommit adds.
+func isDatasetCommit(s string) bool {
+	return isFullCommitID(strings.TrimSuffix(s, commitDirtySuffix))
 }
 
 // applyLegacyDefaults labels a v1 corpus's gold with the method that produced it, so a
@@ -772,6 +826,9 @@ func (c *Corpus) Validate() error {
 	}
 	if len(c.Tasks) == 0 {
 		add("at least one task is required")
+	}
+	for _, e := range c.Dataset.validate(c.Schema == CorpusSchemaV2) {
+		add("%v", e)
 	}
 	seen := map[string]bool{}
 	for i := range c.Tasks {

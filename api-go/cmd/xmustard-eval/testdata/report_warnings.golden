@@ -78,7 +78,22 @@
    "harm_unpaired_runs": 1
   }
  ],
- "driver": "claude"
+ "driver": "claude",
+ "dataset": {
+  "name": "c",
+  "version": "v1",
+  "commit": "1111111111111111111111111111111111111111",
+  "freshness": "current",
+  "freshness_basis": "unit fixture",
+  "decontamination": {
+   "window_start": "2026-01-01",
+   "contamination_check": "passed"
+  },
+  "benchmark_code_version": "test-abc",
+  "result_started_at": "2026-12-01T00:00:00Z",
+  "outside_window": false,
+  "direct_comparison_allowed": true
+ }
 }
 {
  "warnings": [
@@ -92,4 +107,11 @@
   "note": "no xMustard process was sampled",
   "real_stack": true
  }
+}
+{
+ "freshness": "unversioned",
+ "direct_comparison_allowed": false,
+ "not_comparable_reasons": [
+  "dataset unrecorded: this result is unversioned/unknown and must not be compared directly with a versioned result (WS-N31, OQ-N31)"
+ ]
 }

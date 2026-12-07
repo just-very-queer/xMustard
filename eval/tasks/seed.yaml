@@ -9,6 +9,19 @@
 schema: xmustard.eval/v2
 name: seed
 description: Harness seed tasks (bugfix, feature, memory lifecycle) on generated Go fixtures.
+# WS-N31 provenance. The seed is a harness fixture, not an evaluation corpus: current
+# is claimed only for harness purposes and the basis says so.
+dataset:
+  name: seed
+  version: seed-1
+  commit: 1111111111111111111111111111111111111111
+  freshness: current
+  freshness_basis: "harness fixtures regenerated from this file; not an evaluation dataset"
+  decontamination:
+    window_start: 2026-12-07
+    contamination_check: passed
+    checked_at: 2026-12-07
+    method: "generated fixtures: no model output is in the corpus, so no contamination channel exists"
 defaults:
   timeout_sec: 900
   repeats: 1

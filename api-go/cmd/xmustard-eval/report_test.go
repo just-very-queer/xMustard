@@ -55,9 +55,23 @@ func syntheticRecords() []RunRecord {
 
 func syntheticManifest() *Manifest {
 	return &Manifest{Schema: manifestSchema, CorpusName: "c", CorpusSHA256: "abc", CorpusSchema: CorpusSchemaV2, Containment: ContainSandbox, ClientVersion: "1.0",
+		BenchmarkCodeVersion: "test-abc", StartedAt: "2026-12-01T00:00:00Z",
+		Dataset: DatasetProvenance{Name: "c", Version: "v1", Commit: "1111111111111111111111111111111111111111", Freshness: FreshnessCurrent,
+			FreshnessBasis: "unit fixture", Decontamination: &DecontaminationWindow{WindowStart: "2026-01-01", Check: ContaminationPassed}},
 		Config: RunConfig{Driver: "claude", Model: "m", Seed: 7, Repeats: 1, ReferenceArm: ArmBaseline,
 			Arms: []string{ArmBaseline, ArmXmustardMCP, ArmXmustardMCPHooks, ArmXmustardMemory}, Stack: StackConfig{Kind: StackReal},
 			Thresholds: ThresholdConfig{MaxP: 0.05, BootstrapIters: 2000, Alpha: 0.05}}}
+}
+
+// legacySyntheticManifest is a manifest written before the WS-N31 dataset block: it has
+// no dataset and no code version, so its result is readable as unversioned/unknown.
+func legacySyntheticManifest() *Manifest {
+	m := syntheticManifest()
+	m.Dataset = DatasetProvenance{}
+	m.BenchmarkCodeVersion = ""
+	m.StartedAt = ""
+	m.LegacyManifest = true
+	return m
 }
 
 func TestReportDeterministic(t *testing.T) {
