@@ -94,6 +94,8 @@ func TestSearchPagesCarryABoundCursor(t *testing.T) {
 		"recall-signed": recallCursors.encode(req.rankingKey(ws), 3, 16),
 		"garbage":       "not-a-cursor",
 		"over-long":     strings.Repeat("A", maxSearchCursorLen+1),
+		// an intent cursor signed under a live fixture does not continue the hybrid
+		"intent-signed": encodeSearchCursor(10, SearchRequest{Query: "retry", PathGlob: "**/*.go", Mode: SearchModeIntent, SemanticToken: "intent:q:0123456789abcdef"}.rankingKey(ws)),
 	} {
 		req.Cursor = c
 		if _, err := WorkspaceSearchPage(ctx, dir, ws, req); !IsInvalidInput(err) {

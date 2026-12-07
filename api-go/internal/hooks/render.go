@@ -35,6 +35,10 @@ type searchAnswer struct {
 		// uses this field and falls back to status when the core predates it.
 		StatusV2 string   `json:"status_v2"`
 		Dirty    []string `json:"dirty_paths_touching_result"`
+		// DirtyOmitted counts dirty paths past the named list's bound; Complete is false
+		// when any were dropped, so a short list is never rendered as the whole set.
+		DirtyOmitted int   `json:"dirty_paths_omitted"`
+		Complete     *bool `json:"dirty_paths_complete"`
 	} `json:"freshness"`
 }
 
@@ -63,6 +67,9 @@ func RenderHits(query string, raw []byte, max int) string {
 		fmt.Fprintf(&b, "index %s at %s: %s", f.Source, shortCommit(f.IndexedCommit), cmp.Or(f.StatusV2, f.Status))
 		if len(f.Dirty) > 0 {
 			fmt.Fprintf(&b, "; changed since indexing: %s", strings.Join(f.Dirty, ", "))
+		}
+		if f.DirtyOmitted > 0 || (f.Complete != nil && !*f.Complete) {
+			fmt.Fprintf(&b, "; %d more changed path(s) not listed", f.DirtyOmitted)
 		}
 	}
 	text := strings.TrimRight(b.String(), "\n")

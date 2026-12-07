@@ -106,6 +106,23 @@ index baseline. Give automation that rebaselines a dedicated `indexer` token. Ke
 `admin` and `human-approver` tokens with people. An approval route never authorizes
 a Git merge; merges stay a human action.
 
+**Run-plan approval and run acceptance are gated by the role alone, not by kind.**
+`POST .../runs/{run_id}/plan/approve`, `POST .../runs/{run_id}/plan/reject` and
+`POST .../runs/{run_id}/accept` need the `human-approver` role and no token kind
+(`api-go/cmd/xmustard-api/route_gates.go:299-304`); they are not checked for kind.
+An `admin` token holds every role, and `xmustard-api mint-token` mints tokens of kind
+`agent` unless the admin API is given `"kind":"human"`
+(`api-go/internal/workspaceops/auth.go:107`), so an **agent-kind admin token can
+approve and reject run plans and accept runs**. This is the owner's decision of
+2026-12-06, recorded here as the behaviour that ships. The stricter kind check is not
+applied to these three routes: only the role is.
+**Memory approval is stricter.** A human approval of memory, and the `xmustard-ops`
+approval commands, need a principal of kind `human` with the `human-approver` role
+(`workspaceops.IsHumanApprover`, `api-go/internal/workspaceops/human_approval.go:69-70`;
+`AuthorizeHumanApprover` refuses a token of any other kind). So an agent-kind admin
+token can approve run plans and accept runs, but it cannot approve memory or use the
+ops approval CLI.
+
 Mint with the CLI or the admin API:
 
 ```bash
@@ -640,9 +657,11 @@ or build runs the repository's own code as the daemon's operating-system user, a
 check-named task runs whatever the repository's build file says it does. The closed
 program table below is defense in depth that narrows what a command looks like; it is
 **not a sandbox**, and an admin token on a server with command mode enabled should be
-treated like shell access to that host. Command-mode trust policy and hardening
-(isolation, and one environment-scrub policy in the Rust core for every `run-*`
-subcommand) are follow-up WS-21B in the parity build plan.
+treated like shell access to that host. Command mode gets **no worktree or container
+sandbox** (owner decision of 2026-12-06): the table is the policy, and there is no
+isolation behind it. The remaining WS-21B work in the parity build plan is one
+environment-scrub policy in the Rust core for every `run-*` subcommand, plus the
+row's per-deployment allow-list, network-off mode and per-command audit event.
 
 The command checks (`api-go/internal/workspaceops/outcome_commands.go`) run in this
 order and fail closed:
@@ -895,6 +914,57 @@ shows their text: the index lists a secret doc with the `secret_path` loss and n
 reads it, and a snippet read refuses a secret path before it opens the file. Snippet
 lines also mask credential-shaped words. Capture refuses the output of a secret path
 (`422 secret_path`, above), and the hook service's syntax check refuses one too.
+
+### The opt-in semantic intent lane (WS-N34)
+
+`search mode=intent` is a typed-decision lane and is **off by default** (OQ-N34). It is
+not an egress path this build ships: the only provider is a recorded fixture an operator
+selects, and no intent search opens a socket. The Go side owns the switch, the notice and
+the credential, so that a repository cannot opt itself in, and the Rust core owns the
+index-backed candidates, the bounded excerpts and the ranking.
+
+- **The switch is operator-only.** `XMUSTARD_ENGINE_SEMANTIC_ENABLED=1` (the reserved
+  `semantic.enabled`, `docs/CONFIG.md`) turns the lane on; the presence of a key or a
+  fixture never does. `XMUSTARD_ENGINE_INTENT_FIXTURE` names an absolute recorded-response
+  file outside the workspace, `XMUSTARD_ENGINE_INTENT_QUESTION_ID` the entry a query is
+  classified against, and `XMUSTARD_ENGINE_INTENT_PROVIDER` the provider (`fixture`, or
+  `typesafe`, whose direct transport this build does not ship). A fixture inside the
+  workspace, a relative path, an unreadable file, a recording that does not answer the
+  question or a probability outside `[0,1]` all *hold* the lane rather than being used.
+- **The egress notice is recorded, not implied.** `xmustard-ops semantic enable` prints
+  the non-bypassable notice and records its version and time under the data directory
+  (`semantic-notice.json`, mode 0600). A new notice version needs a new acknowledgement;
+  before one exists, `mode=intent` answers the deterministic hits. The notice text, which
+  is the text this build prints, is:
+
+  > Enabling the semantic intent lane sends the query and selected, bounded repository
+  > excerpts to the configured provider. xMustard does not control provider retention.
+  > Do not enable it for repositories or content you are not authorized to send.
+
+  `xmustard-ops semantic status` reports the switch, the acknowledgement and why an
+  enabled lane is still held; `semantic disable` clears the acknowledgement.
+- **The credential is environment-only.** `TYPESAFE_API_KEY` is read from the process
+  environment, never from `xmustard.toml`, `.xmustard.*`, `settings.json`, MCP arguments
+  or a URL, and is never logged or included in a cache key.
+- **Every held path is one closed degradation.** A disabled switch, a missing
+  acknowledgement, a stale or invalid fixture, an unknown provider, a missing key (the
+  `typesafe` path), a stale index, a provider timeout, a refused question and an
+  out-of-range probability all answer the deterministic hits unchanged and name
+  `semantic_unavailable` in `degradations`; a candidate or question over a named cap adds
+  `semantic_budget`. A held lane sends no fixture flag and makes no call. The lane fuses
+  at RRF weight 0.5 with a fixed `>= 0.5` probability cutoff; it augments the
+  deterministic lanes and never replaces them.
+- **A page is bound to the lane it ranked under.** The fixture's hash and the question id
+  are part of the ranking key a cursor is signed over, so a cursor signed under one
+  fixture (or with the lane held) is refused by a search resolving another.
+- **Excerpts stay bounded and redacted.** Candidates are the current index's seed files
+  and declarations only (32 files, 64 declarations, 8 KiB per excerpt, two provider
+  requests per query); the source hash must match the indexed identity, secret paths are
+  never read, and excerpts pass the same secret-word mask as snippets. The lane never
+  walks the live tree to discover candidates.
+- **What a typed answer is.** A probability is a relevance signal, not proof a memory is
+  true, code is safe, a test passed or a finding is valid. Nothing here writes memory or
+  changes an approval.
 
 ## Client hooks (WS-23)
 

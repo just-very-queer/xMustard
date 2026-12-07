@@ -1767,8 +1767,13 @@ pub fn flows(
         ..Default::default()
     };
     let result = flows::flows_for(&opened.snapshot, limits)?;
-    // Check the files that form the answer before the rest of the scoring envelope: the
-    // bounded freshness prefix must include the highest-ranked seeds and their listed steps.
+    // EVERY path that shaped the answer, in ranking order so the first named dirty paths
+    // are the ones a reader is likeliest to care about: the seeds, then each flow's listed
+    // steps, then the candidate envelope (every scored candidate and its callers and
+    // callees). The freshness check compares all of them, so a dependency sitting past the
+    // named-list bound still marks the answer stale; the envelope names at most
+    // MAX_DIRTY_PATHS dirty paths, counts the rest and sets dirty_paths_complete=false.
+    // Ordering only decides which dirty paths get NAMED, never which are compared.
     let mut paths = Vec::new();
     let mut seen = BTreeSet::new();
     for seed in &result.entry_points {

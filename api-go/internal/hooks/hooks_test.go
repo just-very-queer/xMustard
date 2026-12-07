@@ -289,6 +289,28 @@ func TestRenderHitsPrefersTheVersionedStatus(t *testing.T) {
 	}
 }
 
+// A dirty list capped by the core names only the first paths; the count and the
+// completeness flag the envelope now carries must reach the rendered line, so a
+// shortened list of changed paths is never read as the whole set.
+func TestRenderHitsStatesHowManyChangedPathsItDidNotPrint(t *testing.T) {
+	raw := `{"hits":[{"kind":"symbol","name":"F","path":"a.go","line":1,"lanes_matched":["bm25"]}],
+		"freshness":{"source":"index","indexed_commit":"0123456789abcdef","status":"current",
+		"dirty_paths_touching_result":["a.go","b.go"],"dirty_paths_omitted":7,"dirty_paths_complete":false}}`
+	out := RenderHits("F", []byte(raw), 5)
+	if !strings.Contains(out, "changed since indexing: a.go, b.go") || !strings.Contains(out, "7 more changed path(s) not listed") {
+		t.Fatalf("rendered hits hid the omitted count:\n%s", out)
+	}
+	if !strings.Contains(out, "index at 0123456789ab: current") {
+		t.Fatalf("rendered hits lost the status line:\n%s", out)
+	}
+	// A complete list renders no omitted note.
+	clean := `{"hits":[{"kind":"symbol","name":"F","path":"a.go","line":1,"lanes_matched":["bm25"]}],
+		"freshness":{"source":"index","indexed_commit":"0123456789abcdef","status":"current","dirty_paths_touching_result":[],"dirty_paths_complete":true}}`
+	if strings.Contains(RenderHits("F", []byte(clean), 5), "not listed") {
+		t.Fatalf("a complete freshness list rendered an omission note:\n%s", RenderHits("F", []byte(clean), 5))
+	}
+}
+
 func TestNotes(t *testing.T) {
 	if n := StaleNote(map[string][]string{"m2": {"b.go"}, "m1": {"a.go", "c.go"}}); !strings.Contains(n, "memory m1 is stale: a.go, c.go") || strings.Index(n, "m1") > strings.Index(n, "m2") {
 		t.Fatalf("stale note %q", n)
