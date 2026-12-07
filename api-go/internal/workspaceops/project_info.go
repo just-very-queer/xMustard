@@ -304,7 +304,9 @@ func discoverProjectManifests(repoRoot string) []ProjectManifestRecord {
 	}
 	for _, candidate := range []string{"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"} {
 		path := filepath.Join(repoRoot, candidate)
-		if _, err := os.Stat(path); err != nil {
+		// the no-follow opener, not os.Stat: a compose file swapped for a symlink is not a
+		// declared manifest of this workspace and is not named as evidence.
+		if _, ok := readWorkspaceRegularFile(repoRoot, candidate); !ok {
 			continue
 		}
 		relative := normalizeRepoPath(repoRoot, path)
@@ -2025,9 +2027,10 @@ func resolveGoTarget(repoRoot string, target RepoTargetRecord, resolution *proje
 		return
 	}
 	resolution.ManifestPaths = append(resolution.ManifestPaths, target.SourcePath)
-	entryAbs := filepath.Join(repoRoot, filepath.FromSlash(*resolution.EntryPath))
-	content, err := os.ReadFile(entryAbs)
-	if err != nil {
+	// the no-follow, bounded, same-fd read: an entrypoint swapped for a symlink between
+	// the target listing and this read cannot redirect it out of the workspace.
+	content, ok := readWorkspaceRegularFile(repoRoot, *resolution.EntryPath)
+	if !ok {
 		return
 	}
 	pattern := regexp.MustCompile(`envDefault\("([A-Z0-9_]+)",\s*"([^"]+)"\)`)
@@ -2255,11 +2258,14 @@ func resolveViteHints(repoRoot string, workingDir string, command string, resolu
 	if configPath == "" {
 		return
 	}
-	resolution.ConfigFiles = append(resolution.ConfigFiles, configPath)
-	content, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(configPath)))
-	if err != nil {
+	// the no-follow, bounded, same-fd read: the config path is discovered by os.Stat and
+	// then read, and a swap between the two must not follow a symlink out of the
+	// workspace. The file is named as evidence only once its content was read.
+	content, ok := readWorkspaceRegularFile(repoRoot, configPath)
+	if !ok {
 		return
 	}
+	resolution.ConfigFiles = append(resolution.ConfigFiles, configPath)
 	if match := regexp.MustCompile(`port:\s*(\d+)`).FindStringSubmatch(string(content)); len(match) >= 2 {
 		resolution.ListenPorts = append(resolution.ListenPorts, match[1])
 		resolution.ConfigHints = append(resolution.ConfigHints, "Vite dev server port is "+match[1]+".")
@@ -2287,9 +2293,11 @@ func readComposeManifestServices(repoRoot string) ([]composeManifestRecord, []st
 	manifests := []composeManifestRecord{}
 	warnings := []string{}
 	for _, candidate := range []string{"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"} {
-		path := filepath.Join(repoRoot, candidate)
-		raw, err := os.ReadFile(path)
-		if err != nil {
+		// the no-follow, bounded, same-fd read (project-info derives from a workspace an
+		// agent can write): a compose file swapped for a symlink is skipped like a missing
+		// one, never read through.
+		raw, ok := readWorkspaceRegularFile(repoRoot, candidate)
+		if !ok {
 			continue
 		}
 		var payload composePayload

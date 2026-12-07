@@ -26,7 +26,7 @@ Release dates below are publication dates. Commit dates are committer timestamps
 
 ## Peer source liveness
 
-The machine-readable peer list is [PEER_REGISTRY.json](PEER_REGISTRY.json). Each source record carries curated `source_present` and `superseded_by` fields, the canonical URL, and a last-commit date. The manual-only `peer-registry` workflow checks curated status and canonical URLs; commit-date drift is reported without failing the check. Refresh and review the registry with `python3 scripts/check_peer_registry.py --write`; check it with `python3 scripts/check_peer_registry.py --check`.
+The machine-readable peer list is [PEER_REGISTRY.json](PEER_REGISTRY.json). Each source record carries curated `source_present` and `superseded_by` fields, the canonical URL, a last-commit date, and its own `verification_method` and `verified_at` date. The manual-only `peer-registry` workflow checks curated status and canonical URLs; commit-date drift is reported without failing the check. Refresh and review the registry with `python3 scripts/check_peer_registry.py --write`; check it with `python3 scripts/check_peer_registry.py --check`.
 
 The `letta-ai/letta` entry is intentionally retained as a curated tombstone with `source_present: false` and `superseded_by: letta-code`; the live repository is listed separately.
 

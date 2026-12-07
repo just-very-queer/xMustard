@@ -39,7 +39,9 @@ func diagnosticsReadFailure(w http.ResponseWriter, err error) {
 
 func readDiagnosticsStatus(w http.ResponseWriter, r *http.Request) {
 	result, err := workspaceops.ReadDiagnosticsStatus(dataDirOf(r), r.PathValue("workspace_id"))
-	reply(w, result, err, notFoundWorkspace)
+	// A malformed settings postgres_schema reaches the SQL builder's validation as an
+	// invalid-input error; answer 400 for it like the run route, not 500.
+	reply(w, result, err, notFound("Workspace not found", workspaceops.ErrInvalidDiagnosticsRequest))
 }
 
 func readLiveDiagnostics(w http.ResponseWriter, r *http.Request) {
