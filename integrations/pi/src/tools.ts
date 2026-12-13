@@ -85,6 +85,17 @@ const query = (path: string, ...kv: string[]): string => {
 	return path;
 };
 
+// repeated appends one k=v pair per separator-split element of an argument that travels as
+// a repeatable query parameter (mcpserver's argQueryRepeated). recall's filter= (WS-N9) is
+// repeatable, and its separator is ';' because each filter's own value list is
+// comma-separated.
+const repeated = (k: string, value: string, sep: string): string[] =>
+	value
+		.split(sep)
+		.map((v) => v.trim())
+		.filter((v) => v !== "")
+		.flatMap((v) => [k, v]);
+
 const workspaceArg: ArgSpec = { name: "workspace_id", type: "string", desc: "workspace id; auto-resolved if omitted" };
 
 // RECALL_DEFAULT_MAX_CHARS is recallDefaultMaxChars in api-go/internal/mcpserver/tool_recall.go.
@@ -103,7 +114,7 @@ const recallQueryArgs: readonly string[] = RECALL_QUERY_ARGS;
 // searchQueryArgs is searchQueryArgs in tool_search.go: the arguments search sends as
 // query parameters under their own names, in Go's order.
 const searchQueryArgs: readonly string[] = [
-	"q", "mode", "lang", "seed", "limit", "cursor", "path_glob", "kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes", "timeout_ms",
+	"q", "mode", "lang", "seed", "limit", "cursor", "path_glob", "kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes", "timeout_ms", "metric",
 	"rev", "pickaxe", "author", "since", "until",
 ];
 // explainQueryArgs is explainQueryArgs in tool_explain.go.
@@ -316,6 +327,14 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "source", type: "string", enum: ["sessions"], desc: "past session transcripts" },
 			{ name: "agent", type: "string", maxLength: 64 },
 			{ name: "conversation", type: "string", maxLength: 256 },
+			// WS-N9 typed filters: repeatable, one query parameter per filter. Sep is ';'
+			// because a filter's own value list is comma-separated (tool_recall.go).
+			{
+				name: "filter",
+				type: "string",
+				maxLength: 16384,
+				desc: "field:operator:value; filters ';'-separated: eq|ne|in|nin on kind, tag, topic, path, by, tier",
+			},
 		],
 		// the MCP tool always budgets recall (max_chars, default 4000; tool_recall.go);
 		// Pi sends the same default so both clients issue the same request. A fetch by
@@ -326,6 +345,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 				ws(a, "/context/active"),
 				"query", str(a, "q"),
 				...recallQueryArgs.flatMap((k) => [k, str(a, k)]),
+				...repeated("filter", str(a, "filter"), ";"),
 				"max_chars",
 				str(a, "entry_id") === "" ? budgetMaxChars(a, RECALL_DEFAULT_MAX_CHARS) : str(a, "max_chars"),
 			),
@@ -433,6 +453,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "max_lines", type: "integer", minimum: 1, maximum: 200, desc: "exact/regex: spans to report" },
 			{ name: "max_bytes", type: "integer", minimum: 1, maximum: 4194304, desc: "exact/regex: bytes to scan" },
 			{ name: "timeout_ms", type: "integer", minimum: 1, maximum: 2000, desc: "exact/regex: time budget" },
+			{ name: "metric", type: "string", enum: ["cosine", "dot", "euclidean"], desc: "cosine|dot|euclidean: fuzzy score mapping" },
 			// WS-52: the history search's filters and a revision read
 			{ name: "pickaxe", type: "string", enum: ["message", "string", "regex"] },
 			{ name: "author", type: "string", maxLength: 256 },

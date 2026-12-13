@@ -173,6 +173,25 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		}
 		writeJSON(w, http.StatusOK, p)
 	})
+	// Cross-workspace sharing (WS-30e, PAR-SHARE-02): the operator's side of a shared
+	// read. It records one memory's standing in a target workspace and, on request, the
+	// grant that lets the caller's global memory cross there. The source is the memory's
+	// OWN workspace, never a request field, so a share cannot move a memory between
+	// stores. The path workspace is the TARGET; the memory is found by id in the one
+	// store this data dir holds, and a memory already in the target is refused.
+	mux.HandleFunc("POST /api/workspaces/{workspace_id}/context/shares", func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := requireMemoryCaller(w, r, workspaceops.RoleAdmin)
+		if !ok {
+			return
+		}
+		var req workspaceops.ShareRequest
+		if !requireWellFormedJSON(w, r, &req) {
+			return
+		}
+		req.TargetWorkspace = r.PathValue("workspace_id")
+		result, err := workspaceops.ShareMemory(r.Context(), dataDirOf(r), req, caller.actor())
+		respondMemoryWrite(w, r, caller, result, err)
+	})
 }
 
 // approverLifecycleWrite runs one reasoned lifecycle change as an admin or human

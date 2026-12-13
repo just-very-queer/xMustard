@@ -202,7 +202,7 @@ describe("tool specs mirror the MCP server", () => {
 			"entry_id", "history", "status", "include_pending", "include_superseded", "show_expired", "include_merged",
 			"subject", "predicate", "as_of", "valid_only", "seed", "kind", "tier", "tags", "topic", "path_prefix",
 			"since", "until", "by", "explain", "names_only", "render", "max_chars", "cursor", "session_id",
-			"source", "agent", "conversation",
+			"source", "agent", "conversation", "filter",
 		]) {
 			assert.ok(name in full.properties, `recall is missing Advanced argument ${name}`);
 		}
@@ -225,6 +225,16 @@ describe("tool specs mirror the MCP server", () => {
 		] as const) {
 			assert.match(p, re, `recall does not send ${why}`);
 		}
+		// WS-N9: a typed filter travels as its own repeated filter= pair, and a filter's
+		// internal commas are preserved (filters are ';'-separated)
+		const fp = spec("recall").build({ workspace_id: "w", filter: "kind:eq:decision;tag:in:a,b" }).path;
+		assert.equal((fp.match(/[?&]filter=/g) ?? []).length, 2, `recall must send one filter= per filter: ${fp}`);
+		assert.match(fp, /[?&]filter=tag%3Ain%3Aa%2Cb(&|$)/, "a filter's value list keeps its commas");
+	});
+	test("search's metric argument is sendable and reaches build", () => {
+		const full = toJsonSchema(spec("search"), "full") as { properties: Record<string, Record<string, unknown>> };
+		assert.deepEqual(full.properties.metric.enum, ["cosine", "dot", "euclidean"]);
+		assert.match(spec("search").build({ workspace_id: "w", q: "x", metric: "dot" }).path, /[?&]metric=dot(&|$)/);
 	});
 	test("explain's Advanced arguments are sendable, with its paging", () => {
 		const full = toJsonSchema(spec("explain"), "full") as { properties: Record<string, Record<string, unknown>> };

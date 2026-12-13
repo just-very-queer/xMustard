@@ -103,6 +103,12 @@ type ContextEntry struct {
 	// is confined to, empty for the workspace and private scopes.
 	Scope    string `json:"scope,omitempty"`
 	ScopeKey string `json:"scope_key,omitempty"`
+	// SourceWorkspace and Applicability are set only on a recall's foreign shared
+	// entries (WS-30e): the workspace the memory is stored in, and its standing in the
+	// queried workspace (verified_here). A memory from the queried workspace's own store
+	// carries neither, so a client can tell a borrowed row from a local one.
+	SourceWorkspace string `json:"source_workspace,omitempty"`
+	Applicability   string `json:"applicability,omitempty"`
 	// SearchTokens is the precomputed, deduplicated relevance token set for
 	// title+content, persisted at write time so recall ranks on it WITHOUT
 	// re-tokenizing every entry's full content on every call (XM-PRO-010). Empty on

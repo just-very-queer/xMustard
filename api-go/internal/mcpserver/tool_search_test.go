@@ -21,3 +21,46 @@ func TestSearchForwardsCursorAndPathGlob(t *testing.T) {
 		t.Fatalf("over-long cursor: %q", msg)
 	}
 }
+
+// The vector metric (WS-N9) is an Advanced search argument: validated against the closed
+// enum on tools/call and forwarded as metric=, so an MCP search can name one at all (the
+// tools/list lean schema pays nothing for it).
+func TestSearchForwardsTheVectorMetric(t *testing.T) {
+	api := &fakeAPI{}
+	s := newSession(t, api, Options{}, nil, LatestProtocolVersion)
+	res, rerr := call(t, s, "search", map[string]any{"workspace_id": "ws", "q": "retry", "metric": "dot"})
+	if rerr != nil || res["isError"] == true {
+		t.Fatalf("search metric=dot refused: %v %v", rerr, res)
+	}
+	if p := api.lastTool(t).Path; !strings.Contains(p, "&metric=dot&") && !strings.HasSuffix(p, "&metric=dot") {
+		t.Fatalf("search forwarded %q, want metric=dot", p)
+	}
+	// a value outside the closed set is refused, naming the accepted ones
+	if msg, _ := argErr(t, s, "search", map[string]any{"workspace_id": "ws", "q": "retry", "metric": "manhattan"}); !strings.Contains(msg, "cosine") {
+		t.Fatalf("an unknown metric must name the closed set: %q", msg)
+	}
+}
+
+// recall's typed filters (WS-N9) are an Advanced argument: they are validated and sent as
+// ONE query parameter per filter, so each keeps its own comma-separated value list.
+func TestRecallForwardsTypedFiltersAsRepeatedParameters(t *testing.T) {
+	api := &fakeAPI{}
+	s := newSession(t, api, Options{}, nil, LatestProtocolVersion)
+	res, rerr := call(t, s, "recall", map[string]any{
+		"workspace_id": "ws",
+		"filter":       "kind:eq:decision;tag:in:security,perf",
+	})
+	if rerr != nil || res["isError"] == true {
+		t.Fatalf("recall with filters refused: %v %v", rerr, res)
+	}
+	p := api.lastTool(t).Path
+	// two repeated filter= pairs, the second's internal comma preserved
+	if strings.Count(p, "filter=") != 2 {
+		t.Fatalf("recall must send one filter= per filter: %q", p)
+	}
+	for _, want := range []string{"filter=kind%3Aeq%3Adecision", "filter=tag%3Ain%3Asecurity%2Cperf"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("recall missing %q in %q", want, p)
+		}
+	}
+}

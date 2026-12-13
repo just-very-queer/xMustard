@@ -26,6 +26,12 @@ import (
 //   - feedback: the helpful, misleading and stale_harm outcomes on the served revision.
 //   - graph: with a seed, graphWeight/(1+hops) for the nearest anchor in the code graph.
 //   - stale_penalty: the entry's files drifted since it was verified (candidate window).
+//
+// echo (WS-N7, opt-in): when a session has asked the same workspace before, the part of
+// the bm25 signal that comes from the session's OWN earlier query terms — and not from
+// the current query — is discounted by echoWeight. An entry matching only fresh terms is
+// not discounted; an identical repeat discounts nothing (its prior terms are all current
+// terms), so a session re-asking a query ranks exactly like a fresh one.
 const (
 	bm25Weight     = 3.0
 	pathWeight     = 1.5
@@ -63,20 +69,24 @@ type ScoreDetails struct {
 	Anchor float64 `json:"anchor"`
 	Graph  float64 `json:"graph,omitempty"`
 	// GraphDistance is the hops from recall's seed to the nearest anchor (PAR-RCL-03).
-	GraphDistance *int     `json:"graph_distance,omitempty"`
-	Trust         float64  `json:"trust"`
-	Recency       float64  `json:"recency"`
-	Feedback      float64  `json:"feedback"`
-	StalePenalty  float64  `json:"stale_penalty"`
-	Total         float64  `json:"total"`
-	Reasons       []string `json:"reasons,omitempty"`
+	GraphDistance *int    `json:"graph_distance,omitempty"`
+	Trust         float64 `json:"trust"`
+	Recency       float64 `json:"recency"`
+	Feedback      float64 `json:"feedback"`
+	StalePenalty  float64 `json:"stale_penalty"`
+	// EchoDiscount is the share of the scaled bm25 subtracted as the session's own query
+	// echo (WS-N7, opt-in): 0 when the discount is off or the entry matched only fresh
+	// terms, up to echoWeight when it matched only earlier query terms.
+	EchoDiscount float64  `json:"echo_discount,omitempty"`
+	Total        float64  `json:"total"`
+	Reasons      []string `json:"reasons,omitempty"`
 }
 
 // relevance is the task-match part of the score: what an explicit signal gates on.
 func (d ScoreDetails) relevance() float64 { return d.BM25 + d.Path + d.Anchor + d.Graph }
 
 func (d *ScoreDetails) sum() {
-	d.Total = round3(d.BM25 + d.Path + d.Anchor + d.Graph + d.Trust + d.Recency + d.Feedback + d.StalePenalty)
+	d.Total = round3(d.BM25 + d.Path + d.Anchor + d.Graph + d.Trust + d.Recency + d.Feedback + d.StalePenalty + d.EchoDiscount)
 }
 
 func (d *ScoreDetails) because(format string, args ...any) {
@@ -107,10 +117,20 @@ type recallSignals struct {
 	anchorWhy   map[string][]string
 	// graph is each memory's hops from recall's seed, for those within its neighbourhood.
 	graph map[string]int
+	// echo is each entry's share of the bm25 signal that comes from the caller session's
+	// own earlier query terms (WS-N7): nil when the discount is off or the session has no
+	// prior query.
+	echo map[string]float64
+	// target is the workspace this recall is served for. A foreign shared entry
+	// (WS-30e) declares paths in ITS OWN repository, so the target's focus paths are not
+	// its focus paths: score withholds the path-overlap and anchor terms from an entry
+	// whose Workspace is set and differs from target. Empty in the tests that build
+	// signals directly, where every entry is local.
+	target string
 }
 
-func newRecallSignals(view []govstore.RankEntry, bm25 map[string]float64, focus []string) recallSignals {
-	s := recallSignals{bm25: bm25, focus: map[string]bool{}}
+func newRecallSignals(view []govstore.RankEntry, bm25 map[string]float64, focus []string, target string) recallSignals {
+	s := recallSignals{bm25: bm25, focus: map[string]bool{}, target: target}
 	for _, p := range focus {
 		s.focus[p] = true
 	}
@@ -121,6 +141,13 @@ func newRecallSignals(view []govstore.RankEntry, bm25 map[string]float64, focus 
 		}
 	}
 	return s
+}
+
+// foreign reports whether e is a shared entry from ANOTHER workspace (WS-30e): a row the
+// target's own ranking would never carry. Its paths name files in its own repository, so
+// the target's focus paths and working changes must not score it.
+func (s recallSignals) foreign(e govstore.RankEntry) bool {
+	return s.target != "" && e.Workspace != "" && e.Workspace != s.target
 }
 
 // nested reports whether p lies under a focus path or holds one.
@@ -139,20 +166,30 @@ func (s recallSignals) score(e govstore.RankEntry) ScoreDetails {
 	if b := s.bm25[e.ID]; b > 0 && s.bestBM25 > 0 {
 		d.BM25 = round3(bm25Weight * b / s.bestBM25)
 		d.because("text match %.0f%% of the best", 100*b/s.bestBM25)
-	}
-	for _, p := range e.Paths {
-		switch {
-		case s.focus[p]:
-			d.Path += pathWeight
-			d.because("path %s", p)
-		case s.nested(p):
-			d.Anchor += anchorWeight
-			d.because("anchor %s nests with a focus path", p)
+		if share := s.echo[e.ID]; share > 0 {
+			d.EchoDiscount = -round3(echoWeight * d.BM25 * share)
+			d.because("echo: %.0f%% of the text match is this session's earlier query", 100*share)
 		}
 	}
-	if b := s.anchorBoost[e.ID]; b > 0 {
-		d.Anchor = round3(d.Anchor + b)
-		d.because("anchors %s", strings.Join(s.anchorWhy[e.ID], ", "))
+	// A foreign shared entry's paths are in its own repository, so the target's focus
+	// paths say nothing about them: no path-overlap, and no anchor boost from the target's
+	// tree (which also resolves anchors in this workspace only). Its own declared anchors
+	// still label it, they just do not score here.
+	if !s.foreign(e) {
+		for _, p := range e.Paths {
+			switch {
+			case s.focus[p]:
+				d.Path += pathWeight
+				d.because("path %s", p)
+			case s.nested(p):
+				d.Anchor += anchorWeight
+				d.because("anchor %s nests with a focus path", p)
+			}
+		}
+		if b := s.anchorBoost[e.ID]; b > 0 {
+			d.Anchor = round3(d.Anchor + b)
+			d.because("anchors %s", strings.Join(s.anchorWhy[e.ID], ", "))
+		}
 	}
 	if hops, ok := s.graph[e.ID]; ok {
 		d.Graph, d.GraphDistance = round3(graphSignal(hops)), &hops

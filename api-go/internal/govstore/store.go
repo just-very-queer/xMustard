@@ -990,6 +990,19 @@ const (
 	timeLayout       = "2006-01-02T15:04:05.000000000Z"
 )
 
+// MaxListLimit is the cap every list call clamps its Limit to. It is exported for a
+// caller that must read a small complete set inside one snapshot — a cross-workspace
+// share re-check that has to see every live grant, not the default first page — so the
+// ask is "the maximum", not a magic number that drifts from clampLimit.
+//
+// It is also the bound on the batched shared reads (SharedGrants, SharedCollectionsOf,
+// SharedApplicability): those return at most this many rows per arm, so a foreign row
+// beyond a pathological row count fails the re-check closed rather than growing the
+// read without limit. A row count past it is a share the Go half declines, which the
+// SQL half would still admit — accepted, because no production path writes that many
+// and WS-29c/d's writer is where an exact-keyed grant lookup belongs.
+const MaxListLimit = maxListLimit
+
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_.:@-]+$`)
 
 // validID rejects ids that could escape a namespace or smuggle delimiters (SEC-05).

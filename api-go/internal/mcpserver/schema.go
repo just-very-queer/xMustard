@@ -36,6 +36,10 @@ type Arg struct {
 	// List marks a comma-separated list (a JSON array of strings is also accepted);
 	// with Enum, every element must be one of it. It travels as one canonical string.
 	List bool
+	// Sep, when set, is the separator a List argument is split on and joined with. It is
+	// "," by default; recall's `filter` uses ";" because each filter's own value list is
+	// comma-separated and a comma would split inside a filter.
+	Sep  string
 	Desc string
 }
 
@@ -348,16 +352,21 @@ func coerce(tool, key string, spec Arg, v any) (string, *ArgError) {
 	}
 }
 
-// coerceList validates a comma-separated list, or a JSON array of strings, and
-// returns its elements trimmed and comma-joined.
+// coerceList validates a list argument, a canonical string of its Sep-separated elements
+// (or a JSON array of strings), and returns its elements trimmed and joined with the same
+// separator.
 func coerceList(tool, key string, spec Arg, v any) (string, *ArgError) {
+	sep := spec.Sep
+	if sep == "" {
+		sep = ","
+	}
 	var elems []string
 	switch x := v.(type) {
 	case string:
 		if spec.MaxLen > 0 && utf8.RuneCountInString(x) > spec.MaxLen {
 			return "", argError(tool, key, fmt.Sprintf("must be at most %d characters", spec.MaxLen), map[string]any{"maxLength": spec.MaxLen})
 		}
-		elems = strings.Split(x, ",")
+		elems = strings.Split(x, sep)
 	case []any:
 		for _, e := range x {
 			s, ok := e.(string)
@@ -380,7 +389,7 @@ func coerceList(tool, key string, spec Arg, v any) (string, *ArgError) {
 		}
 		out = append(out, e)
 	}
-	joined := strings.Join(out, ",")
+	joined := strings.Join(out, sep)
 	if spec.MaxLen > 0 && utf8.RuneCountInString(joined) > spec.MaxLen {
 		return "", argError(tool, key, fmt.Sprintf("must be at most %d characters", spec.MaxLen), map[string]any{"maxLength": spec.MaxLen})
 	}

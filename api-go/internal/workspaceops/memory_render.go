@@ -24,8 +24,17 @@ type recallPage struct {
 	span         recallSpan
 	cursor       recallCursor
 	limit, total int
+	// target is the workspace the recall is served for (WS-30e); a candidate whose rank
+	// entry came from another workspace is a foreign shared entry and is labelled with
+	// its source and standing.
+	target string
 	// claims are the candidates' structured claims, for the T1 conflict tier.
 	claims map[string][]govstore.Claim
+	// dropped are the ids the ranking's relevance gate removed before this page (up to
+	// recallEventMaxIDs of them, the ones closest to the gate), and droppedN counts them
+	// all.
+	dropped  []string
+	droppedN int
 }
 
 // RecallLine is the compact render of an entry: one line of its text; fetch the full
@@ -43,6 +52,12 @@ type RecallLine struct {
 	RefsStale      []StaleRef    `json:"refs_stale,omitempty"`
 	Text           string        `json:"text"`
 	ScoreDetails   *ScoreDetails `json:"score_details,omitempty"`
+	// SourceWorkspace and Applicability label a foreign shared entry (WS-30e) in this
+	// render too: a compact line of a borrowed memory must be distinguishable from a
+	// local one, or a caller could not tell where it came from. A local entry carries
+	// neither.
+	SourceWorkspace string `json:"source_workspace,omitempty"`
+	Applicability   string `json:"applicability,omitempty"`
 }
 
 // RecallName is the names_only render: enough to choose what to fetch.
@@ -55,6 +70,10 @@ type RecallName struct {
 	Paths          []string `json:"paths,omitempty"`
 	Quarantine     string   `json:"quarantine,omitempty"`
 	InjectionFlags []string `json:"injection_flags,omitempty"`
+	// SourceWorkspace and Applicability label a foreign shared entry (WS-30e) here too,
+	// so a names-only page keeps the same distinction the full render makes.
+	SourceWorkspace string `json:"source_workspace,omitempty"`
+	Applicability   string `json:"applicability,omitempty"`
 }
 
 // compactTextChars bounds a compact line's text.
@@ -103,12 +122,14 @@ func mapRows[T any](es []ContextEntry, f func(ContextEntry) T) []T {
 func compactRow(e ContextEntry) RecallLine {
 	return RecallLine{ID: e.ID, Title: e.Title, Trust: e.Trust, State: e.State, Stale: e.Stale, Paths: e.Paths,
 		VotesNeeded: e.VotesNeeded, Quarantine: e.Quarantine, InjectionFlags: e.InjectionFlags,
-		RefsStale: e.RefsStale, Text: oneLine(e.Content, compactTextChars), ScoreDetails: e.ScoreDetails}
+		RefsStale: e.RefsStale, Text: oneLine(e.Content, compactTextChars), ScoreDetails: e.ScoreDetails,
+		SourceWorkspace: e.SourceWorkspace, Applicability: e.Applicability}
 }
 
 func nameRow(e ContextEntry) RecallName {
 	return RecallName{ID: e.ID, Title: e.Title, Topic: e.Topic, State: e.State, Stale: e.Stale, Paths: e.Paths,
-		Quarantine: e.Quarantine, InjectionFlags: e.InjectionFlags}
+		Quarantine: e.Quarantine, InjectionFlags: e.InjectionFlags,
+		SourceWorkspace: e.SourceWorkspace, Applicability: e.Applicability}
 }
 
 // oneLine folds text onto one line of at most n bytes, cut on a rune boundary.
@@ -146,12 +167,25 @@ func (c scoredEntry) label(explain bool) ContextEntry {
 }
 
 // finishRecall pages the candidates, suppresses what the session was shown, renders
-// and budgets the page, and completes the result.
-func finishRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequest, res map[string]any, page recallPage) map[string]any {
+// and budgets the page, and completes the result. It returns the result and the
+// recall's observability event (WS-N24): what was delivered and what was suppressed,
+// with reasons, counted after the final selection and budget.
+func finishRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequest, res map[string]any, page recallPage) (map[string]any, RecallLedger) {
 	seenKey, session := recallSeenKey(workspaceID, req.Caller, req.SessionID)
 	var shown map[string]seenPrint
 	if session {
 		shown = recallSeen.shown(seenKey, page.candidates[page.span.offset-page.span.lo:page.span.end-page.span.lo])
+	}
+	ev := RecallLedger{Considered: page.span.end - page.span.offset, Counts: map[string]int{}}
+	// The ranking's relevance gate ran before this page, and it drops the same entries on
+	// every page of one cursor, so only the FIRST page of a ranking reports them: a later
+	// page that repeated them would count one suppression once per page. The ids are the
+	// capped prefix; the count is complete.
+	if req.Cursor == "" {
+		for _, id := range page.dropped {
+			ev.note(id, RecallSuppressedRelevance)
+		}
+		ev.Counts[RecallSuppressedRelevance] += page.droppedN - len(page.dropped)
 	}
 	var picked []ContextEntry
 	var at []int                     // ranking position of each picked entry
@@ -161,19 +195,30 @@ func finishRecall(ctx context.Context, dataDir, workspaceID string, req RecallRe
 		next = pos + 1
 		c := page.candidates[pos-page.span.lo]
 		if c.withheld {
+			ev.note(c.rank.ID, RecallSuppressedStale)
 			continue
 		}
 		if fp, ok := shown[c.rank.ID]; ok && fp == c.seenPrint() {
 			alreadyShown++
+			ev.note(c.rank.ID, RecallSuppressedAlreadyShown)
 			continue
 		}
-		picked, at = append(picked, c.label(req.Explain)), append(at, pos)
+		// a foreign shared entry (WS-30e) is labelled with the store it came from and its
+		// standing here, so a caller can tell a borrowed memory from a local one; a memory
+		// from the queried workspace's own store carries neither
+		e := c.label(req.Explain)
+		if src := strings.TrimSpace(c.rank.Workspace); src != "" && src != page.target {
+			e.SourceWorkspace, e.Applicability = src, c.rank.Applicability
+		}
+		picked, at = append(picked, e), append(at, pos)
 		prints[c.rank.ID] = c.seenPrint()
 	}
 	// recall names the memory a returned entry references that is retired, replaced or
 	// gone, with candidate entries it may have meant (PAR-RCL-09). The read fails open: a
 	// memory still returns when the pass cannot run, so a broken reference index never
-	// hides served memory; the result says so under refs_stale_unavailable.
+	// hides served memory; the result says so under refs_stale_unavailable. The pass
+	// keeps to the queried workspace's store: a foreign shared entry is not resolved
+	// against its source store (refsByEntry).
 	if refs, err := recallRefs(ctx, dataDir, workspaceID, req.Caller, scopeRequestOf(req), picked); err != nil {
 		res["refs_stale_unavailable"] = err.Error()
 	} else {
@@ -214,9 +259,18 @@ func finishRecall(ctx context.Context, dataDir, workspaceID string, req RecallRe
 		res["output_budget"] = map[string]any{
 			"max_chars": req.MaxChars, "returned": len(kept), "dropped": len(picked) - len(kept), "truncated": truncated,
 		}
+		// what the budget left out is the budget reason; the last one may be returned
+		// content_truncated (it is in kept), which is a delivery, not a suppression.
+		for _, e := range picked[len(kept):] {
+			ev.note(e.ID, RecallSuppressedBudget)
+		}
 	} else {
 		build(kept, len(picked))
 	}
+	for _, e := range kept {
+		ev.deliver(e.ID)
+	}
+	ev.Returned = len(kept)
 	if render.delivers && session {
 		delivered := map[string]seenPrint{}
 		for _, e := range kept {
@@ -226,7 +280,7 @@ func finishRecall(ctx context.Context, dataDir, workspaceID string, req RecallRe
 		}
 		recallSeen.mark(seenKey, delivered)
 	}
-	return res
+	return res, ev
 }
 
 // budgetReportReserve is kept free for the output_budget member, so the final result

@@ -51,7 +51,8 @@ func (s *groundingSession) bootstrap(ctx context.Context, r govstore.Reader, ws,
 	if own != "" {
 		ownRow = sessionRow(ws, own)
 	}
-	sessions, err := r.ListSessions(ctx, govstore.SessionFilter{WorkspaceID: ws, Limit: 4 * bootstrapRecent})
+	sessions, err := r.ListSessions(ctx, govstore.SessionFilter{WorkspaceID: ws, Limit: 4 * bootstrapRecent,
+		ExcludeClients: recallLedgerExcludeClients})
 	if err != nil {
 		return err
 	}

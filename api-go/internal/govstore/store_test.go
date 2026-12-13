@@ -2183,7 +2183,7 @@ func TestRelationsForBatchesEdges(t *testing.T) {
 }
 
 // RetiredEntriesOf reads only the retired entries among the given ids, with just the
-// columns the reference pass needs (id, lifecycle, superseded_by, merged_into): a served
+// columns the reference pass needs (id, workspace, lifecycle, superseded_by, merged_into): a served
 // or missing id is absent, and a superseded target names its replacement.
 func TestRetiredEntriesOfReadsOnlyReferencedRetiredIDs(t *testing.T) {
 	ctx := context.Background()
@@ -2208,7 +2208,7 @@ func TestRetiredEntriesOfReadsOnlyReferencedRetiredIDs(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("RetiredEntriesOf = %+v, want only the archived entry", got)
 	}
-	if e, ok := got[retired.ID]; !ok || e.Lifecycle != LifecycleArchived {
+	if e, ok := got[retired.ID]; !ok || e.Lifecycle != LifecycleArchived || e.WorkspaceID != retired.WorkspaceID || e.WorkspaceID == "" {
 		t.Fatalf("the archived entry was not reported: %+v", got)
 	}
 	// a superseded target carries the entry that replaced it; the replacement must be

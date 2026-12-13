@@ -104,6 +104,11 @@
           "explain": {
             "type": "boolean"
           },
+          "filter": {
+            "description": "field:operator:value; filters ';'-separated: eq|ne|in|nin on kind, tag, topic, path, by, tier",
+            "maxLength": 16384,
+            "type": "string"
+          },
           "history": {
             "description": "with entry_id: revisions, events (verifier)",
             "type": "boolean"
@@ -584,6 +589,15 @@
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
+          },
+          "metric": {
+            "description": "cosine|dot|euclidean: fuzzy score mapping",
+            "enum": [
+              "cosine",
+              "dot",
+              "euclidean"
+            ],
+            "type": "string"
           },
           "mode": {
             "description": "see DocsURI",

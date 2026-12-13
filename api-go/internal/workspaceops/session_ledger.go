@@ -61,6 +61,9 @@ const (
 	// LedgerHandoff is a handoff capsule (handoff_capsule.go): raw when an agent wrote
 	// it, derived when the ledger built it at SessionEnd.
 	LedgerHandoff = "handoff"
+	// LedgerRecall is one recall's observability event (memory_recall_event.go): the
+	// entry ids it delivered and suppressed, with reasons, and never any content.
+	LedgerRecall = "recall"
 )
 
 // Ledger statuses of a tool call.
@@ -70,13 +73,19 @@ const (
 )
 
 // activityKinds are the observation rows a session accumulates; the ledger bound
-// counts them together.
+// counts them together. LedgerRecall is NOT among them: a recall is far more frequent
+// than a tool call and its row is small and metadata only, so it is bounded on its own
+// group rather than crowding out the session's actual work.
 var activityKinds = []string{LedgerSessionStart, LedgerSessionEnd, LedgerSubagentStart, LedgerSubagentStop, LedgerPrompt,
 	LedgerToolCall, LedgerFileRead, LedgerFileModified, LedgerMemoryProposed, LedgerMemoryVerified, LedgerCompaction,
 	LedgerTurnEnd, LedgerTranscript}
 
 // handoffKeep is how many capsules a session keeps.
 const handoffKeep = 8
+
+// recallKeep is how many recall observability rows a session keeps (WS-N24). A
+// full-capped row is about 4.5 KB, so a saturated session holds under 600 KiB of them.
+const recallKeep = 128
 
 // ledgerBounds bound one session's rows by kind: the newest keep of each group stay.
 // Age retention (govstore's retention classes) removes the rest over time.
@@ -87,6 +96,7 @@ var ledgerBounds = []struct {
 	{activityKinds, 2048},
 	{[]string{LedgerSnapshot}, 4},
 	{[]string{LedgerHandoff}, handoffKeep},
+	{[]string{LedgerRecall}, recallKeep},
 }
 
 // LedgerSession is whose session a row belongs to, in client-neutral terms: the hook
@@ -124,6 +134,10 @@ type LedgerEvent struct {
 	Signature string
 	// ExpiresAt is when Handle's original expires.
 	ExpiresAt string
+	// Recall is a recall's observability event (LedgerRecall, memory_recall_event.go):
+	// the delivered and suppressed entry ids with their reasons, and no content. A row
+	// keeps it in Data, never in Text.
+	Recall *RecallLedger
 }
 
 // key is the session's execution key.
@@ -140,9 +154,10 @@ func sessionRow(workspaceID, key string) string {
 
 // ledgerData is the JSON a row keeps besides its columns.
 type ledgerData struct {
-	Text      string `json:"text,omitempty"`
-	Signature string `json:"signature,omitempty"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	Text      string        `json:"text,omitempty"`
+	Signature string        `json:"signature,omitempty"`
+	ExpiresAt string        `json:"expires_at,omitempty"`
+	Recall    *RecallLedger `json:"recall,omitempty"`
 }
 
 // ledgerTextMax bounds the excerpt a row keeps, in bytes.
@@ -447,7 +462,8 @@ func upsertLedgerSession(ctx context.Context, tx govstore.Tx, ev *LedgerEvent, a
 func ledgerRow(ev *LedgerEvent, row string) govstore.SessionEventInput {
 	in := govstore.SessionEventInput{SessionID: row, Kind: ev.Kind, Tool: ev.Tool, ArgsDigest: ev.Args,
 		Handle: ev.Handle, Status: ev.Status, Path: ev.Path, EntryID: ev.EntryID}
-	if d := (ledgerData{Text: LedgerExcerpt(ev.Text), Signature: LedgerExcerpt(ev.Signature), ExpiresAt: ev.ExpiresAt}); d != (ledgerData{}) {
+	d := ledgerData{Text: LedgerExcerpt(ev.Text), Signature: LedgerExcerpt(ev.Signature), ExpiresAt: ev.ExpiresAt, Recall: ev.Recall}
+	if d != (ledgerData{}) {
 		in.Data = d
 	}
 	return in
@@ -536,6 +552,10 @@ func rowText(ev govstore.SessionEvent) ledgerData {
 	}
 	return d
 }
+
+// LedgerRecallOf is a recall row's observability event (nil when the row is not one):
+// the operator's answer to which ids a recall delivered or suppressed.
+func LedgerRecallOf(ev govstore.SessionEvent) *RecallLedger { return rowText(ev).Recall }
 
 // --- boundaries ---
 

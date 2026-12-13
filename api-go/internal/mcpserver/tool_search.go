@@ -12,7 +12,7 @@ const maxRevArg = 256
 // their own names.
 var searchQueryArgs = []string{"q", "mode", "lang", "seed", "limit", "cursor", "path_glob",
 	"kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes",
-	"timeout_ms", "rev", "pickaxe", "author", "since", "until"}
+	"timeout_ms", "metric", "rev", "pickaxe", "author", "since", "until"}
 
 var searchTool = &Tool{
 	Name: "search",
@@ -54,6 +54,10 @@ var searchTool = &Tool{
 		{Name: "max_lines", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanMaxLines, Desc: "exact/regex: spans to report"},
 		{Name: "max_bytes", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanMaxBytes, Desc: "exact/regex: bytes to scan"},
 		{Name: "timeout_ms", Type: typeInteger, Min: 1, Max: workspaceops.SearchScanTimeoutMS, Desc: "exact/regex: time budget"},
+		// The vector metric the fuzzy lane reports and ranks by (WS-N9): the closed
+		// cosine|dot|euclidean, cosine by default. Advanced like the rest, so the lean
+		// schema costs nothing and the full profile grows by exactly its measured size.
+		{Name: "metric", Type: typeString, Enum: workspaceops.DistanceMetrics, Desc: "cosine|dot|euclidean: fuzzy score mapping"},
 		// History search (WS-52): mode=commits|diff answers one bounded git log, and
 		// rev= reads a committed tree. Both are Advanced (documented at DocsURI), so the
 		// lean schema's byte cap does not move.
@@ -63,7 +67,7 @@ var searchTool = &Tool{
 		{Name: "until", Type: typeString, MaxLen: workspaceops.HistoryMaxDateLen},
 		{Name: "rev", Type: typeString, MaxLen: maxRevArg},
 	}, budgetArgs("search")...),
-	Doc: modesDoc + "\n" + symbolSearchDoc + "\n" + scanSearchDoc + "\n" + historySearchDoc + "\n" + taskSearchDoc + "\n" + budgetSpec("search").Markdown(),
+	Doc: modesDoc + "\n" + symbolSearchDoc + "\n" + scanSearchDoc + "\n" + metricSearchDoc + "\n" + historySearchDoc + "\n" + taskSearchDoc + "\n" + budgetSpec("search").Markdown(),
 	// Claude Code drops a tool argument named exactly "query" (see recall).
 	Aliases:     map[string]string{"query": "q"},
 	Annotations: Annotations{Title: "Search code", ReadOnly: true},
@@ -149,6 +153,14 @@ const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes determi
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean
 // tools/list has zero byte headroom, and `Doc` is printed at xmustard://docs/tools instead,
 // which is where §5.1 rule 9 says an Advanced argument's documentation lives.
+const metricSearchDoc = "### metric\n\n`metric` (Advanced; `cosine`, `dot` or `euclidean`, cosine by default) selects how the " +
+	"fuzzy lane's score is MAPPED and REPORTED: the cosine default reports the raw cosine exactly as before, and a " +
+	"named metric reports its own [0,1] monotone score in `scores.fuzzy` and names itself in the hit's reason. Because " +
+	"all three are strictly monotone readings of the one cosine the lane computes, the ORDER is the same under every " +
+	"metric. The metric applies only where the fuzzy lane runs (`hybrid` and `intent`); `text`, `symbol`, `pattern`, `exact` " +
+	"and `regex` have no fuzzy lane and REFUSE a non-default `metric=` with a 400, never ignore it. An unknown metric is " +
+	"also a 400 naming `cosine`, `dot`, `euclidean`."
+
 const modesDoc = "### modes\n\n`hybrid` (default) fuses seven lanes. `text` is the body lane alone: a chunk's own text, " +
 	"not its path or its declared names. `exact` and `regex` do not rank at all — they match " +
 	"`q` against the working tree's bytes and report one `spans` entry per occurrence " +

@@ -348,3 +348,17 @@ func TestMCPHTTPToolcompatAndUsage(t *testing.T) {
 		t.Fatalf("usage leaked to a reader-only token: %v", reader["mcp_usage"])
 	}
 }
+
+// The MCP search tool forwards rev= and metric= to the same route, so a non-default
+// metric on a revision read is refused over MCP too (a revision read has no fuzzy lane),
+// with the route's own reason rather than a core failure: the refusal comes before the
+// core, which this server does not even have.
+func TestMCPHTTPSearchRefusesAMetricWithRev(t *testing.T) {
+	srv, _, tokens := mcpServer(t, exposurePosture{}, map[string]string{"alice": "agent"})
+	c := &mcpHTTPClient{t: t, url: srv.URL + "/mcp?workspace=ws", token: tokens["alice"]}
+	c.initialize()
+	res := c.call(2, "search", map[string]any{"q": "retry", "rev": "HEAD", "metric": "dot"})
+	if msg := resultText(res); res["isError"] != true || !strings.Contains(msg, "rev= cannot be combined with metric=") {
+		t.Fatalf("MCP search rev=HEAD metric=dot was not refused for its metric: %v", res)
+	}
+}

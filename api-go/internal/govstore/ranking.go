@@ -51,6 +51,10 @@ type RankEntry struct {
 	VerificationMode string
 	UpdatedAt        string
 	ContentDigest    string
+	// Revision is the served revision the row was ranked at. A cross-workspace read
+	// binds a foreign row's verified_here applicability to it without loading the entry
+	// (WS-30e): a recheck of another revision is not authority for this text.
+	Revision int64
 	// State is the rank state (RankServed, RankPending, ...).
 	State  string
 	Status string
@@ -64,6 +68,14 @@ type RankEntry struct {
 	// key, so the filter needs both without loading the entry.
 	Scope    string
 	ScopeKey string
+	// Workspace is the workspace the entry is stored in. It is the queried workspace
+	// for an ordinary row and a foreign one only for a cross-workspace read (WS-30e),
+	// which is how a caller labels a borrowed memory with its source.
+	Workspace string
+	// Applicability is the entry's standing in the QUERIED workspace when it is a
+	// foreign shared entry (WS-30e): verified_here, foreign_unchecked or stale. It is
+	// "" for the queried workspace's own entries, whose standing is their own.
+	Applicability string
 	// AuthorOwner is the owner recorded for the author at write time ("" for writes
 	// that recorded none).
 	AuthorOwner           string
@@ -103,15 +115,25 @@ type RankQuery struct {
 	// named none, so no confined entry is served. The filter is in SQL rather than
 	// in each caller, so a surface that ranks cannot forget it.
 	ScopeDir, ScopeRunID, ScopeSessionID string
+	// IncludeShared adds the caller's user-level (global) memories stored under OTHER
+	// workspaces (WS-30e). It is off by default, so an unset query is the workspace-only
+	// view it always was. A foreign entry is read only when all of: its scope is global
+	// and keyed by the caller; a live grant names its scope from its workspace to the
+	// queried one; and its applicability here is verified_here bound to its served
+	// revision. There is deliberately NO argument naming a source workspace: the only
+	// stores a read can bind are the queried one and the ones a grant names, so no
+	// request field can point the query at another store.
+	IncludeShared bool
 }
 
 // scopeWhere is the SQL predicate that keeps a scoped entry out of a ranking the caller's
 // scope does not admit (WS-29b). It mirrors ScopesVisible: workspace (and an empty
 // scope, for rows written before scopes existed) is always admitted; private, run,
 // session and dir are the author's own and need the matching key; global is the
-// author's in whatever workspace this read reaches, which until WS-30e's
-// cross-workspace read means this workspace only; shared is never admitted, because
-// nothing derives or grants it yet.
+// author's in the workspace this read is bound to, and a global memory stored under
+// ANOTHER workspace is not admitted here at all — it is sharedWhere's row, behind an
+// explicit cross-workspace read (WS-30e); shared is never admitted, because nothing
+// derives it.
 //
 // Every confined branch also carries the AUTHOR condition. A key alone is not authority:
 // run, session and dir keys are shared vocabulary, so two principals can legitimately
@@ -133,6 +155,49 @@ const scopeWhere = `(
 	OR (e.scope = 'session' AND ?3 <> '' AND e.source_key = ?3 AND e.scope_key = ?6)
 	OR (e.scope = 'dir' AND ?3 <> '' AND e.source_key = ?3
 		AND (?7 <> '' AND (?7 = e.scope_key OR ?7 GLOB e.scope_key || '/*')))
+)`
+
+// sharedWhere admits a FOREIGN, user-level memory only to a cross-workspace read that
+// asked for one (WS-30e, PAR-SHARE-01/02). It is a separate disjunct from scopeWhere
+// and deliberately narrower, because crossing a workspace boundary is the one thing
+// the ordinary predicate never does. The rank-state filter is NOT part of this disjunct:
+// Ranking wraps the whole admission in the requested states, so a foreign row is subject
+// to them exactly as a local one is.
+//
+//   - only scope=global, keyed by the caller. A private, dir, run or session memory is
+//     never shared; a global memory is user-level by construction, and its key is the
+//     principal, so this can only ever serve the caller its own memory.
+//   - a LIVE grant from the entry's workspace to this one, of the entry's own scope,
+//     with a permission that admits a read. A revoked grant admits nothing, and a grant
+//     names either a target workspace directly or a collection holding the entry. A
+//     collection grant is addressed the way the store's own collection rule addresses one
+//     (grantReachesCollection, ListCollectionMembers): the collection must be owned by
+//     the queried workspace, and the grant must be addressed to it or to nobody. A row
+//     that carries BOTH a target_workspace and a collection_id is a collection grant and
+//     is judged by that rule alone, in this predicate and in the Go half alike — the two
+//     halves must not disagree about which arm a row falls in.
+//   - applicability verified_here in THIS workspace, bound to the entry's served
+//     revision. A fact verified in one repo has no authority in another until it is
+//     rechecked there, so foreign_unchecked and stale rows are not served even when a
+//     grant names them, and a recheck of an older revision does not authorize the
+//     current one.
+//
+// Nothing here writes: an admitted entry is a read the target workspace's ranking
+// carries, and the entry stays in its own workspace's store.
+const sharedWhere = `(
+	e.workspace_id <> ?2
+	AND e.scope = 'global' AND ?3 <> '' AND lower(e.scope_key) = ?3
+	AND EXISTS (SELECT 1 FROM grants g
+		WHERE g.source_workspace = e.workspace_id AND g.revoked_at IS NULL AND g.scope = e.scope
+		AND g.permission IN ('ro', 'rw')
+		AND (
+			(g.collection_id IS NULL AND g.target_workspace = ?2)
+			OR (g.collection_id IS NOT NULL AND (g.target_workspace = '' OR g.target_workspace = ?2) AND EXISTS (
+				SELECT 1 FROM collections c JOIN collection_members m ON m.collection_id = c.id
+				WHERE c.id = g.collection_id AND c.owner_workspace = ?2 AND m.entry_id = e.id))))
+	AND EXISTS (SELECT 1 FROM applicability ap
+		WHERE ap.entry_id = e.id AND ap.target_workspace = ?2
+		AND ap.state = 'verified_here' AND ap.revision = e.revision)
 )`
 
 // RankingReader reads the ranking view of a workspace.
@@ -169,17 +234,34 @@ func (r *reader) Ranking(ctx context.Context, q RankQuery) ([]RankEntry, error) 
 		whens[i] = "(" + when + ")"
 	}
 	// ?1 now, ?2 workspace, ?3 caller key, ?4 open-mode identity, ?5 run, ?6 session,
-	// ?7 dir. SQLite counts the parameters up to the highest index a statement uses, so
-	// each query passes a prefix: where uses ?1..?7, the outcome and anchor queries use
-	// ?1 and ?2 only.
-	where := `e.workspace_id = ?2 AND (` + strings.Join(whens, " OR ") + `) AND ` + scopeWhere
+	// ?7 dir. SQLite counts parameters up to the highest index a statement uses, so
+	// every one of the four queries passes the same seven arguments: the shared branch
+	// names none of them, and the outcome and anchor queries reuse the same where.
+	admit := "e.workspace_id = ?2 AND " + scopeWhere
 	args := []any{r.nowText(), q.WorkspaceID, principalKey(q.Caller), OpenModeIdentity,
 		q.ScopeRunID, q.ScopeSessionID, q.ScopeDir}
-	rows, err := r.query(ctx, `SELECT e.id, e.title, e.verification_mode, e.updated_at, e.content_digest,
+	if q.IncludeShared {
+		// A cross-workspace read is an opt-in mode (WS-30e): its disjunct is added here and
+		// nowhere else, so a query that does not set IncludeShared is byte-for-byte the
+		// workspace-only view it was, and a shared entry can never arrive in one.
+		//
+		// The whole OR is parenthesised. Without it the predicate reads
+		// `(states) AND (local) OR (shared)`, and SQL binds AND before OR, so a foreign
+		// row would escape the rank-state filter: a retracted, rejected, archived,
+		// expired or still-pending shared entry would be served under the default
+		// status=promoted. The rank-state filter applies to BOTH branches, so the shared
+		// arm is one operand of the admission decision, never a sibling of it.
+		admit = "((" + admit + ") OR " + sharedWhere + ")"
+	}
+	where := `(` + strings.Join(whens, " OR ") + `) AND ` + admit
+	rows, err := r.query(ctx, `SELECT e.id, e.title, e.verification_mode, e.updated_at, e.content_digest, e.revision,
 		`+rankStateExpr+`, e.status, e.kind, e.topic, e.tier, e.tags, e.source, e.source_owner, e.required_verifications,
 		coalesce(e.superseded_by, ''), e.source_key = ?3 AND ?3 <> '',
 		coalesce(e.valid_from, ''), e.valid_from_commit, coalesce(e.invalidated_at, ''), e.invalidated_commit,
-		e.needs_reverify, coalesce(e.stale_since, ''), coalesce(e.expires_at, ''), e.scope, coalesce(e.scope_key, '')
+		e.needs_reverify, coalesce(e.stale_since, ''), coalesce(e.expires_at, ''), e.scope, coalesce(e.scope_key, ''),
+		e.workspace_id, CASE WHEN e.workspace_id = ?2 THEN '' ELSE coalesce((SELECT ap.state FROM applicability ap
+			WHERE ap.entry_id = e.id AND ap.target_workspace = ?2
+			AND ap.state = 'verified_here' AND ap.revision = e.revision), '') END
 		FROM entries e WHERE `+where+` ORDER BY e.pk`, args...)
 	if err != nil {
 		return nil, err
@@ -193,10 +275,10 @@ func (r *reader) Ranking(ctx context.Context, q RankQuery) ([]RankEntry, error) 
 		out = append(out, e)
 	}, func() error {
 		e = RankEntry{}
-		if err := rows.Scan(&e.ID, &e.Title, &e.VerificationMode, &e.UpdatedAt, &e.ContentDigest, &e.State,
+		if err := rows.Scan(&e.ID, &e.Title, &e.VerificationMode, &e.UpdatedAt, &e.ContentDigest, &e.Revision, &e.State,
 			&e.Status, &e.Kind, &e.Topic, &e.Tier, &tags, &e.Author, &e.AuthorOwner, &e.RequiredVerifications, &e.SupersededBy, &e.ByCaller,
 			&e.ValidFrom, &e.ValidFromCommit, &e.InvalidatedAt, &e.InvalidatedCommit, &e.NeedsReverify, &e.StaleSince, &e.ExpiresAt,
-			&e.Scope, &e.ScopeKey); err != nil {
+			&e.Scope, &e.ScopeKey, &e.Workspace, &e.Applicability); err != nil {
 			return err
 		}
 		return decodeJSONColumn(tags, &e.Tags)

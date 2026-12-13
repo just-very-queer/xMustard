@@ -562,6 +562,11 @@ pub struct SearchOptions<'a> {
     /// file; a name no file carries matches nothing.
     pub lang: Option<&'a str>,
     pub mode: SearchMode,
+    /// Which metric the fuzzy lane's raw value means (WS-N9). The lane computes a
+    /// cosine, so the default is [DistanceMetric::Cosine]; a caller may name another
+    /// metric, and its own monotone mapping then scores the lane, still in [0, 1] with
+    /// larger meaning nearer.
+    pub metric: DistanceMetric,
     /// The scan modes' three caps (WS-59c). Zero takes each default; a value past its
     /// ceiling is refused by `exactscan::limits`, never clamped.
     pub scan_lines: usize,
@@ -846,6 +851,7 @@ fn discover_declarations(
                         name_score: 0.0,
                         matched: 0,
                         fuzzy: 0.0,
+                        fuzzy_score: 0.0,
                         structural,
                         proximity,
                         code: None,
@@ -875,6 +881,10 @@ struct Cand {
     /// Bit i set: name-lane token i matched the name.
     matched: u128,
     fuzzy: f32,
+    /// The fuzzy lane's raw value (`fuzzy`) mapped by the caller's metric (WS-N9) to a
+    /// [0, 1] score, larger meaning nearer. This is what the lane ranks and reports, so
+    /// the order is the metric's own monotone mapping rather than one assumed bound.
+    fuzzy_score: f64,
     structural: usize,
     /// 1/(graph distance + 1) to the seed; 0 when no seed or unreachable.
     proximity: f64,
@@ -894,20 +904,32 @@ impl Cand {
             Lane::Bm25 => self.code.map(|i| -f64::from(i)),
             Lane::Docs => self.doc.map(|i| -f64::from(i)),
             Lane::Name => positive(self.name_score),
-            Lane::Fuzzy => (self.fuzzy >= FUZZY_GATE).then_some(f64::from(self.fuzzy)),
+            // the gate is on the raw cosine, as it always was, so membership is
+            // unchanged; the metric maps only the score the lane ranks by.
+            Lane::Fuzzy => (self.fuzzy >= FUZZY_GATE).then_some(self.fuzzy_score),
             Lane::Structural => positive(self.structural as f64),
             Lane::Proximity => positive(self.proximity),
             Lane::Intent => intent_score,
         }
     }
 
-    /// The raw lane score reported in `scores`.
-    fn lane_score(&self, lane: Lane, text: &TextLanes, intent_score: Option<f64>) -> f64 {
+    /// The raw lane score reported in `scores`. Only the fuzzy lane depends on the
+    /// caller's metric (WS-N9): with the default cosine it reports the raw cosine exactly
+    /// as it always has, and a caller who names another metric gets that metric's own
+    /// [0,1] score, so the default answer is byte-for-byte unchanged.
+    fn lane_score(
+        &self,
+        lane: Lane,
+        text: &TextLanes,
+        intent_score: Option<f64>,
+        metric: DistanceMetric,
+    ) -> f64 {
         match lane {
             Lane::Bm25 => self.code.map_or(0.0, |i| text.code[i as usize].bm25),
             Lane::Docs => self.doc.map_or(0.0, |i| text.docs[i as usize].bm25),
             Lane::Name => self.name_score,
-            Lane::Fuzzy => f64::from(self.fuzzy),
+            Lane::Fuzzy if metric == DistanceMetric::Cosine => f64::from(self.fuzzy),
+            Lane::Fuzzy => self.fuzzy_score,
             Lane::Structural => self.structural as f64,
             Lane::Proximity => self.proximity,
             Lane::Intent => intent_score.unwrap_or(0.0),
@@ -1059,6 +1081,92 @@ pub fn hybrid_search_for(
             ..Default::default()
         },
     )
+}
+
+/// Which vector metric one lane's raw score means (WS-N9). The fuzzy lane computes a
+/// cosine, so that is the default; the enum exists so a typed metric argument is parsed
+/// exhaustively and never assumed, and so a raw metric value maps to a comparable score
+/// ONLY through its own metric's mapping. mem0's shipped bug was exactly the opposite: a
+/// single `1 - distance` mapping applied to an unbounded euclidean distance, which went
+/// negative and inverted the ranking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DistanceMetric {
+    /// Cosine similarity in [-1, 1]. The default, and what the fuzzy lane computes.
+    #[default]
+    Cosine,
+    /// The raw inner product, unbounded in both directions.
+    Dot,
+    /// The L2 (euclidean) distance, unbounded above.
+    Euclidean,
+}
+
+impl DistanceMetric {
+    /// The closed set, in documentation order.
+    pub const ALL: [DistanceMetric; 3] = [
+        DistanceMetric::Cosine,
+        DistanceMetric::Dot,
+        DistanceMetric::Euclidean,
+    ];
+
+    /// The metric's argument spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            DistanceMetric::Cosine => "cosine",
+            DistanceMetric::Dot => "dot",
+            DistanceMetric::Euclidean => "euclidean",
+        }
+    }
+
+    /// Parse a metric argument exhaustively. `None` (the argument was not given) is the
+    /// default cosine; `Some` outside the closed set is an `Err`, never a silent
+    /// fallback to cosine, because a caller that asked for a metric the lane does not
+    /// have must be refused, not answered differently.
+    pub fn parse(raw: Option<&str>) -> Result<DistanceMetric, String> {
+        let Some(text) = raw else {
+            return Ok(DistanceMetric::default());
+        };
+        let text = text.trim().to_ascii_lowercase();
+        if text.is_empty() {
+            return Ok(DistanceMetric::default());
+        }
+        DistanceMetric::ALL
+            .into_iter()
+            .find(|m| m.name() == text)
+            .ok_or_else(|| {
+                let names: Vec<&str> = DistanceMetric::ALL.iter().map(|m| m.name()).collect();
+                format!("metric {text:?} is not one of: {}", names.join(", "))
+            })
+    }
+
+    /// The metric's own raw value, derived from the cosine of two L2-normalized vectors
+    /// (which is what every lane here computes). For normalized vectors the inner product
+    /// IS the cosine, and the euclidean distance is `sqrt(2 - 2*cos)`, so the three
+    /// metrics are three readings of ONE computed similarity rather than three lanes.
+    /// Clamping keeps floating-point noise from leaving a metric's domain.
+    pub fn value_from_cosine(self, cos: f64) -> f64 {
+        let cos = cos.clamp(-1.0, 1.0);
+        match self {
+            DistanceMetric::Cosine | DistanceMetric::Dot => cos,
+            DistanceMetric::Euclidean => (2.0 - 2.0 * cos).max(0.0).sqrt(),
+        }
+    }
+
+    /// Map a raw value of THIS metric to a score in [0, 1], larger meaning nearer. Each
+    /// mapping is strictly monotone and folds the metric's own sign and range:
+    ///
+    /// * cosine (a similarity): `(sim + 1) / 2`, increasing;
+    /// * dot (unbounded): `1/2 + x/(2(1+|x|))`, increasing, symmetric about 0;
+    /// * euclidean (an unbounded distance): `1/(1+d)`, decreasing.
+    ///
+    /// One ranking can therefore order hits from any metric, and no lane can assume a
+    /// bound its metric does not have (WS-N9).
+    pub fn score(self, raw: f64) -> f64 {
+        match self {
+            DistanceMetric::Cosine => ((raw.clamp(-1.0, 1.0)) + 1.0) / 2.0,
+            DistanceMetric::Dot => 0.5 + 0.5 * (raw / (1.0 + raw.abs())),
+            DistanceMetric::Euclidean => 1.0 / (1.0 + raw.abs()),
+        }
+    }
 }
 
 fn scan_paths(
@@ -1546,6 +1654,9 @@ pub fn search(
                 name_score,
                 matched,
                 fuzzy,
+                fuzzy_score: opts
+                    .metric
+                    .score(opts.metric.value_from_cosine(f64::from(fuzzy))),
                 structural: sym.file_inbound,
                 proximity: 0.0,
                 code,
@@ -1594,6 +1705,9 @@ pub fn search(
                 name_score,
                 matched: 0,
                 fuzzy,
+                fuzzy_score: opts
+                    .metric
+                    .score(opts.metric.value_from_cosine(f64::from(fuzzy))),
                 structural: f.inbound,
                 proximity: 0.0,
                 code: None,
@@ -1625,6 +1739,7 @@ pub fn search(
             name_score: 0.0,
             matched: 0,
             fuzzy: 0.0,
+            fuzzy_score: 0.0,
             structural: inbound.get(&h.loc.path).copied().unwrap_or(0),
             proximity: 0.0,
             code: Some(i),
@@ -1641,6 +1756,7 @@ pub fn search(
             name_score: 0.0,
             matched: 0,
             fuzzy: 0.0,
+            fuzzy_score: 0.0,
             structural: 0,
             proximity: 0.0,
             code: None,
@@ -1799,6 +1915,7 @@ pub fn search(
                                 name_score: 0.0,
                                 matched: 0,
                                 fuzzy: 0.0,
+                                fuzzy_score: 0.0,
                                 structural: cands
                                     .iter()
                                     .filter(|candidate| candidate.path.as_ref() == path)
@@ -2108,6 +2225,7 @@ pub fn search(
         seed: effective_seed.as_deref().unwrap_or(""),
         body_only,
         intent_scores: &intent_scores,
+        metric: opts.metric,
     };
     let hits: Vec<SearchHit> = order
         .get(opts.offset..page_end)
@@ -2205,6 +2323,9 @@ struct Render<'a> {
     /// so, rather than claiming the whole-chunk bm25 it did not run.
     body_only: bool,
     intent_scores: &'a HashMap<usize, f64>,
+    /// The caller's vector metric (WS-N9): the fuzzy lane reports its own score, and this
+    /// names which raw metric that score was mapped from.
+    metric: DistanceMetric,
 }
 
 impl Render<'_> {
@@ -2269,7 +2390,7 @@ impl Render<'_> {
                 // the fuzzy lane ranks most candidates; it is a reason only when it alone
                 // brought the hit in
                 Lane::Fuzzy => (c.name_score <= 0.0 && c.code.is_none() && c.doc.is_none())
-                    .then(|| format!("{}: name similarity {:.2}", lane.name(), c.fuzzy)),
+                    .then(|| self.fuzzy_reason(lane.name(), c.fuzzy)),
                 Lane::Structural => Some(format!(
                     "structural: file inbound reference weight {}",
                     c.structural
@@ -2296,7 +2417,12 @@ impl Render<'_> {
             .map(|l| {
                 (
                     score_key(l, self.lane_name(l)),
-                    round6(c.lane_score(l, text, self.intent_scores.get(&index).copied())),
+                    round6(c.lane_score(
+                        l,
+                        text,
+                        self.intent_scores.get(&index).copied(),
+                        self.metric,
+                    )),
                 )
             })
             .collect();
@@ -2322,6 +2448,23 @@ impl Render<'_> {
             reason: reasons.join(" · "),
             reasons,
             snippet: cx.snippet,
+        }
+    }
+
+    /// The fuzzy lane's reason. Under the default cosine it is the raw similarity it has
+    /// always reported; under a named metric it says which metric's raw value that is and
+    /// the [0,1] score the hit was ranked by (WS-N9).
+    fn fuzzy_reason(&self, lane: &str, cosine: f32) -> String {
+        match self.metric {
+            DistanceMetric::Cosine => format!("{lane}: name similarity {cosine:.2}"),
+            other => {
+                let raw = other.value_from_cosine(f64::from(cosine));
+                format!(
+                    "{lane}: name {} {raw:.2} (score {:.2})",
+                    other.name(),
+                    other.score(raw)
+                )
+            }
         }
     }
 
@@ -4342,6 +4485,210 @@ mod tests {
                 filtered.hits
             );
         }
+    }
+
+    // ---- WS-N9: exhaustive metric enum and metric-specific monotone scores ----
+
+    /// Every metric the lanes know parses, and every other spelling is refused — never
+    /// silently folded onto the cosine default. An absent argument IS the default.
+    #[test]
+    fn a_distance_metric_parses_exhaustively() {
+        assert_eq!(DistanceMetric::parse(None).unwrap(), DistanceMetric::Cosine);
+        assert_eq!(
+            DistanceMetric::parse(Some("")).unwrap(),
+            DistanceMetric::Cosine
+        );
+        for metric in DistanceMetric::ALL {
+            assert_eq!(
+                DistanceMetric::parse(Some(metric.name())).unwrap(),
+                metric,
+                "{metric:?}"
+            );
+            assert_eq!(
+                DistanceMetric::parse(Some(&metric.name().to_uppercase())).unwrap(),
+                metric,
+                "case is folded: {metric:?}"
+            );
+        }
+        let err = DistanceMetric::parse(Some("manhattan")).unwrap_err();
+        assert!(err.contains("manhattan"), "{err}");
+        assert!(err.contains("cosine, dot, euclidean"), "{err}");
+    }
+
+    /// A sample of raw metric values from each metric's own domain, ordered.
+    fn metric_raws(metric: DistanceMetric) -> Vec<f64> {
+        match metric {
+            // a similarity: -1 == opposite, 1 == identical
+            DistanceMetric::Cosine => vec![-1.0, -0.5, 0.0, 0.25, 0.5, 1.0],
+            // an unbounded inner product, negative and positive
+            DistanceMetric::Dot => vec![-100.0, -1.0, 0.0, 1.0, 100.0],
+            // an unbounded distance: 0 == identical
+            DistanceMetric::Euclidean => vec![0.0, 0.5, 1.0, 4.0, 1000.0],
+        }
+    }
+
+    /// Every score is in [0, 1], and each metric's mapping is strictly monotone in ITS
+    /// OWN direction over values it can produce: cosine and dot increase with the raw
+    /// value, euclidean (a distance) decreases with it. This is the property mem0's
+    /// single `1 - distance` mapping broke when it met an unbounded euclidean.
+    #[test]
+    fn every_metric_score_is_monotone_in_its_own_direction() {
+        for metric in DistanceMetric::ALL {
+            let raw = metric_raws(metric);
+            let scores: Vec<f64> = raw.iter().map(|v| metric.score(*v)).collect();
+            for s in &scores {
+                assert!(
+                    (0.0..=1.0).contains(s),
+                    "{metric:?} scored {s} outside [0,1]"
+                );
+            }
+            for pair in scores.windows(2) {
+                let (lo, hi) = (pair[0], pair[1]);
+                match metric {
+                    DistanceMetric::Cosine | DistanceMetric::Dot => assert!(
+                        hi > lo,
+                        "{metric:?} must increase with its raw value: {lo} -> {hi}"
+                    ),
+                    // a distance: the score must fall as the distance grows
+                    DistanceMetric::Euclidean => assert!(
+                        hi < lo,
+                        "{metric:?} must decrease with its distance: {lo} -> {hi}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The metric's own range is folded onto [0, 1], so the cosine endpoints are exact and
+    /// dot never leaves the scale however large a product is.
+    #[test]
+    fn score_endpoints_are_metric_specific() {
+        assert_eq!(DistanceMetric::Cosine.score(-1.0), 0.0);
+        assert_eq!(DistanceMetric::Cosine.score(0.0), 0.5);
+        assert_eq!(DistanceMetric::Cosine.score(1.0), 1.0);
+        assert_eq!(DistanceMetric::Euclidean.score(0.0), 1.0);
+        assert!(DistanceMetric::Euclidean.score(1e300) < 1e-100);
+        assert!(DistanceMetric::Dot.score(1e300) <= 1.0);
+        assert!(DistanceMetric::Dot.score(-1e300) >= 0.0);
+        // dot is symmetric about the origin: a zero inner product is the midpoint
+        assert_eq!(DistanceMetric::Dot.score(0.0), 0.5);
+    }
+
+    /// The three metrics read ONE computed cosine: a normalized pair's dot is the cosine
+    /// and `sqrt(2 - 2cos)` is its euclidean distance, so a lane need not compute three
+    /// similarities to honour a metric argument. The order must agree with the cosine's.
+    #[test]
+    fn metrics_derive_from_one_cosine_and_keep_its_order() {
+        let a = trigram_sketch("dashboard");
+        let near = trigram_sketch("dashbord");
+        let far = trigram_sketch("invoice");
+        let cos_near = f64::from(cosine(&a, &near));
+        let cos_far = f64::from(cosine(&a, &far));
+        for metric in DistanceMetric::ALL {
+            let near_score = metric.score(metric.value_from_cosine(cos_near));
+            let far_score = metric.score(metric.value_from_cosine(cos_far));
+            assert!(
+                near_score > far_score,
+                "{metric:?}: a nearer name must score above a farther one ({near_score} vs {far_score})"
+            );
+        }
+        // euclidean's raw value is the distance between the normalized sketches
+        let d: f64 = DistanceMetric::Euclidean.value_from_cosine(cos_near);
+        let want = (2.0 - 2.0 * cos_near).max(0.0).sqrt();
+        assert!((d - want).abs() < 1e-12, "{d} vs {want}");
+    }
+
+    /// A search that names a metric reports that metric's own mapped score and reason for
+    /// the fuzzy lane, and the default cosine keeps reporting the raw cosine. The fixture
+    /// is the one `fuzzy_lane_recovers_a_misspelled_name` uses, because it is the one that
+    /// actually clears FUZZY_GATE: a query and a name that share no trigram score ~0, carry
+    /// no fuzzy entry, and would let this test pass without exercising the mapping at all.
+    #[test]
+    fn search_honours_a_metric_argument_and_reports_mapped_scores() {
+        let repo = git_repo(&[
+            (
+                "ui.rs",
+                "pub fn render_dashboard() {}\npub fn save_invoice() {}\n",
+            ),
+            ("b.rs", "pub fn unrelated_widget() {}\n"),
+        ]);
+        // the raw cosine the fuzzy lane computes for the hit it recovers
+        let cos = cosine(&name_vector("dashbord"), &name_vector("render_dashboard"));
+        assert!(
+            cos >= FUZZY_GATE,
+            "fixture: the recovered name must clear the fuzzy gate, got {cos}"
+        );
+        for metric in DistanceMetric::ALL {
+            let res = search(
+                repo.path(),
+                "ws",
+                None,
+                "dashbord",
+                &SearchOptions {
+                    limit: 10,
+                    metric,
+                    ..Default::default()
+                },
+            );
+            let h = res
+                .hits
+                .iter()
+                .find(|h| h.name == "render_dashboard")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{metric:?}: the fuzzy lane must recover the hit: {:?}",
+                        res.hits
+                    )
+                });
+            let score = *h.scores.get("fuzzy").unwrap_or_else(|| {
+                panic!("{metric:?}: the hit carries a fuzzy score: {:?}", h.scores)
+            });
+            match metric {
+                // the default cosine reports the raw cosine, unchanged, and its reason
+                // still says "name similarity"
+                DistanceMetric::Cosine => {
+                    assert_eq!(
+                        score,
+                        round6(f64::from(cos)),
+                        "cosine must report the raw cosine"
+                    );
+                    assert!(
+                        h.reason.contains("fuzzy: name similarity"),
+                        "cosine reason: {}",
+                        h.reason
+                    );
+                }
+                // a named metric reports its own [0,1] mapping of that same cosine, and
+                // the reason names the metric. If fuzzy_score were not wired into
+                // lane_score, the raw cosine (here below 0.5) would surface instead.
+                other => {
+                    let want = round6(other.score(other.value_from_cosine(f64::from(cos))));
+                    assert_eq!(score, want, "{other:?} must report its own mapped score");
+                    assert!(
+                        (0.0..=1.0).contains(&score),
+                        "{other:?}: a reported fuzzy score {score} must be in [0,1]"
+                    );
+                    assert_ne!(
+                        score,
+                        round6(f64::from(cos)),
+                        "{other:?} must not report the raw cosine"
+                    );
+                    assert!(
+                        h.reason.contains(other.name()),
+                        "{other:?}: the reason must name the metric: {}",
+                        h.reason
+                    );
+                }
+            }
+        }
+    }
+
+    /// An unknown metric is a refusal naming every accepted value, never a silent cosine.
+    #[test]
+    fn an_unknown_metric_is_refused_with_the_closed_set() {
+        let err = DistanceMetric::parse(Some("manhattan")).unwrap_err();
+        assert!(err.contains("is not one of"), "{err}");
+        assert_eq!(DistanceMetric::ALL.len(), 3);
     }
 }
 

@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -13,9 +12,9 @@ import (
 // recallRequest reads a ranked recall from GET context/active (WS-20). Lists are
 // comma-separated; booleans are "true"; max_chars out of range is rejected by
 // RecallWith, never clamped. The caller is the authenticated principal, never an
-// argument.
-func recallRequest(r *http.Request) (workspaceops.RecallRequest, error) {
-	q := r.URL.Query()
+// argument. q is the query the route already parsed, so a `filter=` pair the strict
+// parser refused never reaches here as an absent filter (recallQuery).
+func recallRequest(q url.Values, caller string) (workspaceops.RecallRequest, error) {
 	req := workspaceops.RecallRequest{
 		Query: q.Get("query"), Paths: csvList(q, "paths"), Kinds: csvList(q, "kind"), Tags: csvList(q, "tags"),
 		Topic: q.Get("topic"), PathPrefix: q.Get("path_prefix"), Since: q.Get("since"), Until: q.Get("until"),
@@ -29,7 +28,19 @@ func recallRequest(r *http.Request) (workspaceops.RecallRequest, error) {
 		// directory key, because it filters by declared path anchors and a
 		// dir-scoped memory need not declare one.
 		Dir: q.Get("dir"), RunID: q.Get("run_id"),
-		Caller: callerOf(r).ID,
+		// include_shared makes this a cross-workspace read (WS-30e): the caller's own
+		// global memories stored under another workspace join the ranking when a live
+		// grant names them and their applicability HERE is verified_here on the served
+		// revision. Like the scope keys it is HTTP-only, and no argument names a source
+		// workspace: only a grant can widen the read.
+		IncludeShared: q.Get("include_shared") == "true",
+		// Typed filters (WS-N9): repeatable `filter=field:operator:value[,value...]`.
+		// Parsed and validated by RecallWith before any storage work, so an unsupported
+		// field or operator is a 400, never an unfiltered answer. Over MCP the recall tool
+		// exposes this as its Advanced `filter` argument, sent as one repeated filter= per
+		// filter (';'-separated at the tool, so each keeps its own comma list).
+		Filter: q["filter"],
+		Caller: caller,
 	}
 	for name, dst := range map[string]*bool{
 		"explain": &req.Explain, "names_only": &req.NamesOnly, "include_pending": &req.IncludePending,

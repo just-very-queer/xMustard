@@ -105,6 +105,7 @@ var routeGateTable = map[string]routeGate{
 	"PUT /api/workspaces/{workspace_id}/context/{entry_id}":          coreGate(roleProposer, "", "memory edit; author or admin only"),
 	"DELETE /api/workspaces/{workspace_id}/context/{entry_id}":       coreGate(roleApprover, "", "retract; purge=true deletes the text and keeps a digest tombstone"),
 	"POST /api/workspaces/{workspace_id}/context/{entry_id}/restore": coreGate(roleApprover, "", "restore a retired, retracted, superseded or expired entry"),
+	"POST /api/workspaces/{workspace_id}/context/shares":             coreGate(roleAdmin, "remember", "cross-workspace share (WS-30e): records a global memory's standing in the target and, on request, the grant that lets it cross; the memory's own workspace is the source and is never a request field"),
 	"GET /api/workspaces/{workspace_id}/context":                     coreGate(roleAdmin, "", "full memory history"),
 
 	// --- core: run-independent outcomes (outcome_routes.go, WS-21) ---

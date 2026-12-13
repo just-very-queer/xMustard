@@ -1,6 +1,7 @@
 package workspaceops
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -292,6 +293,25 @@ type RecallRequest struct {
 	// served none of the confined ones. SessionID above doubles as the session key.
 	Dir   string
 	RunID string
+	// IncludeShared makes this a cross-workspace read (WS-30e): the caller's own global
+	// memories stored under another workspace join the ranking when a live grant names
+	// them and their applicability HERE is verified_here on the served revision. It is
+	// off by default, and the source workspaces are never caller-named: only a grant can
+	// widen the read, so no request field can bind another store.
+	IncludeShared bool
+	// Filter holds the raw typed filters (WS-N9), `field:operator:value[,value...]`,
+	// exactly as a caller sent them. validate parses them into Filters before any
+	// storage work: an unknown field, an unknown operator or a malformed shape is
+	// ErrInvalidInput, never a silently dropped predicate. Traffic is HTTP-only (the
+	// lean tools/list schema has no room for another argument), and a filter names only
+	// fields recall already matches without loading an entry.
+	Filter []string
+	// Filters is the parsed form validate sets from Filter; callers never set it.
+	Filters []MemoryFilter
+	// workspaceID is the workspace the request is served for, set once at the entry
+	// point. It is the target of a shared read and the key of a cross-workspace entry,
+	// and it is never decoded from a payload.
+	workspaceID string
 	// scopeSessionKey is the SESSION SCOPE key after the run-key trust check, which is
 	// not the same value as SessionID: SessionID also drives seen-suppression and must
 	// survive an untrusted-key refusal, while this field is what ScopesVisible reads.
@@ -301,6 +321,10 @@ type RecallRequest struct {
 	scopeSessionChecked bool
 	// asOf is AsOf resolved against the repository, set while ranking.
 	asOf *asOfPoint
+	// Ledger is the authenticated session this recall is bound to for its
+	// observability row (WS-N24). It is never decoded from a client payload; an empty
+	// session records no row.
+	Ledger LedgerSession `json:"-"`
 }
 
 // sessionScopeKey is the session key the scope rule reads: the checked one when the
@@ -384,12 +408,30 @@ func (r *RecallRequest) validate() error {
 	if r.AsOf = strings.TrimSpace(r.AsOf); len(r.AsOf) > gitdiff.MaxRefLen {
 		return fmt.Errorf("as_of is longer than %d bytes: %w", gitdiff.MaxRefLen, ErrInvalidInput)
 	}
+	// Cross-workspace reads are opt-in and need a named principal: a shared read's only
+	// reach is the caller's OWN global memory, so an anonymous or open-mode request has
+	// nothing to reach and asking for one is a refusal, not a silent fallback to the
+	// default workspace store.
+	if r.IncludeShared {
+		if strings.TrimSpace(r.Caller) == "" || IsOpenModeIdentity(r.Caller) {
+			return fmt.Errorf("include_shared needs a named principal: %w", ErrInvalidInput)
+		}
+		if strings.TrimSpace(r.workspaceID) == "" {
+			return fmt.Errorf("include_shared needs the workspace the request is served for: %w", ErrInvalidInput)
+		}
+	}
 	r.Topic = normalizeTopic(r.Topic)
 	tier, err := normalizeTier(r.Tier)
 	if err != nil {
 		return err
 	}
 	r.Tier = tier
+	// Typed filters are parsed and validated HERE, before ranking reads anything: an
+	// unknown field/operator or a malformed filter is a refusal, never an unfiltered
+	// answer (WS-N9).
+	if r.Filters, err = ParseMemoryFilters(r.Filter); err != nil {
+		return err
+	}
 	if !slices.Contains(recallRenderArgs, r.Render) {
 		return fmt.Errorf("render %q is not full or compact: %w", r.Render, ErrInvalidInput)
 	}
@@ -457,9 +499,17 @@ func (r RecallRequest) filters(awaits func(govstore.RankEntry) bool, claimed map
 	add(r.ValidOnly, func(e govstore.RankEntry) bool { return e.InvalidatedAt == "" && e.State == govstore.RankServed })
 	add(r.Status == "awaiting_me", awaits)
 	add(r.Subject != "", func(e govstore.RankEntry) bool { return claimed[e.ID] })
+	// Typed filters (WS-N9) were parsed and validated in validate; each is a predicate
+	// ANDed onto the rest, and its own in/nin list is an OR. A filter is never dropped:
+	// an unsupported one already refused the call.
+	for _, f := range r.Filters {
+		add(true, f.Match)
+	}
 	// Always, and FIRST among the always-on predicates: a memory's scope decides who
 	// may read it, and a private memory must not be counted in the rank signals of a
-	// call it is not served in (WS-29b).
+	// call it is not served in (WS-29b). A foreign shared entry was already re-checked
+	// by sharedVisible inside the same view, so the scope rule is its own (global) and
+	// the cross-workspace justification is the grant and applicability it passed.
 	keys := scopeRequestOf(r)
 	add(true, func(e govstore.RankEntry) bool {
 		return ScopesVisible(e.Scope, e.ScopeKey, e.Author, r.Caller, keys)
@@ -501,6 +551,7 @@ func RecallWith(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	if err := validateSafeID("workspace", workspaceID); err != nil {
 		return nil, err
 	}
+	req.workspaceID = workspaceID
 	if err := req.validate(); err != nil {
 		return nil, err
 	}
@@ -532,7 +583,14 @@ func RecallWith(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		}
 		res["consistency_withheld"] = mismatched
 	}
-	return finishRecall(ctx, dataDir, workspaceID, req, res, page), nil
+	out, ev := finishRecall(ctx, dataDir, workspaceID, req, res, page)
+	// one metadata-only ledger row per recall, after the final selection and budget:
+	// a failed recall returned above and writes none, and a request without a session
+	// (a direct caller, read-only mode) writes none either.
+	if req.Ledger.Session != "" {
+		recordRecallEvent(dataDir, req.Ledger, workspaceID, ev)
+	}
+	return out, nil
 }
 
 // recallConsistencyAttempts bounds how often recall re-reads when content changed
@@ -570,6 +628,11 @@ type recallRanking struct {
 	hasSignal bool
 	// read counts the entries read in the request's states, before filters and gating.
 	read int
+	// dropped are the ids an explicit query/path signal put below the relevance gate, so
+	// they were never candidates (the observability event's relevance reason), in the
+	// order the event lists them (closest to the gate first); droppedN counts them all.
+	dropped  []string
+	droppedN int
 	// seed reports the graph walk of recall(seed=), nil without one.
 	seed map[string]any
 }
@@ -625,18 +688,69 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	}
 	var ranking []govstore.RankEntry
 	var distances map[string]int
-	var bm25, boosts map[string]float64
+	var bm25, boosts, echoBM25 map[string]float64
 	var boostWhy map[string][]string
 	var claimed map[string]bool
+	// Echo-proof recall (WS-N7, opt-in): when the data dir enables it and the caller
+	// names a session, discount the part of the bm25 that comes from that session's OWN
+	// earlier query terms. echoArgs is the term set the discount may subtract; it is
+	// empty for an identical repeat, so that repeat ranks like a fresh session. It holds
+	// the original scored terms (recallQueryTerms, what MemoryScores is given) and compares
+	// them by govstore.Stem, so a stemming variant of a repeat is a repeat and no term is
+	// beyond ftsQuery's limit.
+	echoKey, hasEchoKey := recallEchoKey(workspaceID, req.Caller, req.sessionScopeKey())
+	echoOn := len(qtokens) > 0 && hasEchoKey && echoDiscountEnabled(dataDir)
+	qterms := recallQueryTerms(req.Query)
+	var echoArgs []string
+	if echoOn {
+		echoArgs = recallEcho.echoTokens(echoKey, hasEchoKey, qterms)
+	}
 	err = memoryView(ctx, dataDir, workspaceID, func(r govstore.Reader) error {
 		var err error
 		if ranking, err = r.Ranking(ctx, govstore.RankQuery{WorkspaceID: workspaceID, States: states, Caller: req.Caller,
-			ScopeDir: req.Dir, ScopeRunID: req.RunID, ScopeSessionID: req.sessionScopeKey()}); err != nil {
+			ScopeDir: req.Dir, ScopeRunID: req.RunID, ScopeSessionID: req.sessionScopeKey(),
+			IncludeShared: req.IncludeShared}); err != nil {
 			return err
 		}
-		if len(qtokens) > 0 {
-			if bm25, err = r.MemoryScores(ctx, workspaceID, strings.Join(slices.Sorted(maps.Keys(qtokens)), " ")); err != nil {
+		if req.IncludeShared {
+			// the store admitted only the foreign rows a grant and a fresh recheck can
+			// justify; re-check them here, inside the same view, before any of them is
+			// scored or rendered (WS-30e's second half of the same rule). The states are
+			// the ones the request reads, so the Go half refuses a foreign row outside
+			// them for the same reason the SQL filter does.
+			if ranking, err = sharedVisible(ctx, r, sharedRead{target: workspaceID, caller: req.Caller, states: states}, ranking); err != nil {
 				return err
+			}
+		}
+		if len(qtokens) > 0 {
+			if bm25, err = r.MemoryScores(ctx, workspaceID, strings.Join(qterms, " ")); err != nil {
+				return err
+			}
+			if req.IncludeShared {
+				// a foreign entry is NOT in this workspace's FTS index, so its text score
+				// must be read under the shared predicate and merged in (WS-30e); the two
+				// keys are disjoint because a row belongs to one workspace
+				shared, err := r.MemoryScoresShared(ctx, workspaceID, req.Caller, strings.Join(qterms, " "))
+				if err != nil {
+					return err
+				}
+				for id, v := range shared {
+					bm25[id] = v
+				}
+			}
+		}
+		if len(echoArgs) > 0 {
+			// score every echo key: MemoryScores keeps only its first 32 terms, so a
+			// larger set is summed one batch at a time
+			echoBM25 = map[string]float64{}
+			for _, batch := range echoBatches(echoArgs) {
+				part, err := r.MemoryScores(ctx, workspaceID, strings.Join(batch, " "))
+				if err != nil {
+					return err
+				}
+				for id, v := range part {
+					echoBM25[id] += v
+				}
 			}
 		}
 		if boosts, boostWhy, err = queryAnchorBoosts(ctx, r, readableAnchors(workspaceID, req.ReadsUnverified()), req.Query, focus); err != nil {
@@ -665,8 +779,11 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	visible := slices.DeleteFunc(ranking, func(e govstore.RankEntry) bool {
 		return slices.ContainsFunc(filters, func(keep func(govstore.RankEntry) bool) bool { return !keep(e) })
 	})
-	sig := newRecallSignals(visible, bm25, focus)
+	sig := newRecallSignals(visible, bm25, focus, workspaceID)
 	sig.anchorBoost, sig.anchorWhy, sig.graph = boosts, boostWhy, distances
+	sig.echo = echoShares(bm25, echoBM25)
+	var dropped []droppedID
+	var droppedN int
 	out := recallRanking{hasSignal: hasSignal, read: read, ranked: make([]scoredEntry, 0, len(visible))}
 	if seedName != "" {
 		out.seed = map[string]any{"symbol": seedName, "found": hood.Found, "neighbourhood_files": len(hood.Files),
@@ -678,8 +795,17 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	for _, e := range visible {
 		d := sig.score(e)
 		// explicit query/paths gate relevance: irrelevant memory is dropped.
-		// Implicit working-change focus only adds to the score.
+		// Implicit working-change focus only adds to the score. The echo discount is not
+		// part of relevance: it lowers a match's weight, it does not unmatch it, and the
+		// same gate on a fresh session must admit the same entries.
 		if hasSignal && d.relevance() < minRelevance {
+			// the ids are collected only for a bound session's observability row, each with
+			// its relevance so the cap keeps the entries that came CLOSEST to the gate (an
+			// operator asking "what nearly matched" wants those, not an arbitrary prefix)
+			if req.Ledger.Session != "" {
+				dropped = append(dropped, droppedID{id: e.ID, relevance: d.relevance()})
+				droppedN++
+			}
 			continue
 		}
 		out.ranked = append(out.ranked, scoredEntry{entry: ContextEntry{ID: e.ID, UpdatedAt: e.UpdatedAt, ContentDigest: e.ContentDigest}, rank: e, details: d})
@@ -688,7 +814,38 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	if seedName != "" {
 		diversify(out.ranked)
 	}
+	// only a passed ranking remembers the query: a refused or empty-term recall is not a
+	// query this session asked, and recording it after ranking keeps this call's own
+	// echoes out of its discount.
+	if echoOn {
+		recallEcho.record(echoKey, hasEchoKey, qterms)
+	}
+	out.dropped, out.droppedN = recallDroppedIDs(dropped, droppedN), droppedN
 	return out, nil
+}
+
+// droppedID is one entry the relevance gate removed, with the relevance that failed it.
+type droppedID struct {
+	id        string
+	relevance float64
+}
+
+// recallDroppedIDs returns the ids to list for the observability event: the first
+// recallEventMaxIDs of the drops ordered by relevance, closest to the gate first, so a
+// capped list names the entries that nearly matched rather than an arbitrary prefix of
+// the ranking view. Ties keep ranking order (slices.SortStableFunc), so the list is
+// deterministic across calls.
+func recallDroppedIDs(dropped []droppedID, total int) []string {
+	if total == 0 {
+		return nil
+	}
+	sorted := slices.Clone(dropped)
+	slices.SortStableFunc(sorted, func(a, b droppedID) int { return cmp.Compare(b.relevance, a.relevance) })
+	out := make([]string, 0, min(len(sorted), recallEventMaxIDs))
+	for _, d := range sorted[:min(len(sorted), recallEventMaxIDs)] {
+		out = append(out, d.id)
+	}
+	return out
 }
 
 // recallOnce is one ranked-recall pass. It reports how many candidates changed between
@@ -728,11 +885,20 @@ func recallOnce(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	if err != nil {
 		return nil, recallPage{}, 0, err
 	}
-	// drift-check ONLY the window; apply the stale penalty, then re-rank each block.
+	// drift-check ONLY the window; apply the stale penalty, then re-rank each block. A
+	// FOREIGN shared entry's path anchors name files in ITS OWN repository, so hashing
+	// them against this workspace's root would flag every one of them stale; it keeps
+	// the drift its own store already recorded (markPersistedStale) and nothing more.
 	root := contextRoot(dataDir, workspaceID)
+	driftChecked := 0
 	for i := range candidates {
 		c := &candidates[i]
-		computeStaleness(root, &c.entry)
+		if c.rank.Workspace == "" || c.rank.Workspace == workspaceID {
+			computeStaleness(root, &c.entry)
+			// a foreign shared entry was never hashed here, so it is not a check that
+			// happened and must not be counted as one
+			driftChecked++
+		}
 		markPersistedStale(&c.entry)
 		c.details.stale(c.entry.StalePaths)
 	}
@@ -753,7 +919,7 @@ func recallOnce(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 		"total_active":           rk.read,
 		"active_count":           rk.read,
 		"total_matches":          len(rk.ranked),
-		"drift_checked":          len(candidates), // every returned entry is in this set (checked)
+		"drift_checked":          driftChecked, // the candidates whose tree was actually hashed (a foreign shared row is not)
 		"generated_at":           nowUTC(),
 	}
 	if len(rk.seed) > 0 {
@@ -762,7 +928,8 @@ func recallOnce(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	if req.AsOf != "" {
 		res["as_of"] = req.AsOf
 	}
-	return res, recallPage{candidates: candidates, span: span, cursor: cur, limit: limit, total: len(rk.ranked), claims: claims}, mismatched, nil
+	return res, recallPage{candidates: candidates, span: span, cursor: cur, limit: limit, total: len(rk.ranked),
+		claims: claims, dropped: rk.dropped, droppedN: rk.droppedN, target: workspaceID}, mismatched, nil
 }
 
 // recallSpan is the part of a ranking one page reads: it loads [lo, hi) and scans

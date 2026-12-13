@@ -24,9 +24,20 @@ import (
 // one's text resembles, filtered to what the caller may read. A superseded or merged
 // target offers its replacement first, because remapping the reference is then one
 // choice. The retired targets are read through the store's lean lookup by id
-// (RetiredEntriesOf: id, lifecycle, superseded_by, merged_into), so the pass reads only
-// the ids a page actually references and never walks the retired history, whatever its
-// size.
+// (RetiredEntriesOf: id, workspace, lifecycle, superseded_by, merged_into), so the pass
+// reads only the ids a page actually references and never walks the retired history,
+// whatever its size.
+//
+// The pass stays inside the queried workspace's store. Entry ids are global, so every
+// lookup by id (RetiredEntriesOf, RelationsFor, GetEntry) can reach another workspace's
+// entry, and ScopesVisible admits any workspace-scoped entry without asking which
+// workspace holds it. So: a foreign shared entry (WS-30e, SourceWorkspace set) gets no
+// refs pass at all — its references name its source store, whose retired entries,
+// replacements and duplicates are not memory the grant shared, and even the lifecycle a
+// target ended in is source-store state; a grant reaches only the memory it names (N8).
+// A local entry's reference resolves only to a retired entry of the queried workspace
+// (an id of another workspace is treated like any id the store does not hold), and a
+// candidate is offered only when it belongs to the queried workspace.
 
 // Bounds: the dangling references reported per entry, the candidates per reference, and
 // the candidate lookups one pass makes.
@@ -84,14 +95,18 @@ type refsIndex struct {
 // entry is not retired, so a reference to it is not dangling, and the store's
 // RetiredEntriesOf omits it.
 //
-// It reads only the ids the page names, and only four columns per retired one (id,
+// It reads only the ids the page names, and only five columns per retired one (id, workspace_id,
 // lifecycle, superseded_by, merged_into), so a recall never walks the workspace's history
 // and loads no full entry rows: a page that cites no retired memory costs one keyed
 // lookup, whatever the size of the retired history, and there is no target cap past which
 // an older reference is silently missed. An expired-but-active entry is not a dangling
 // target: it still exists and still serves its text under show_expired, so a reference to
 // it resolves.
-func readRefsIndex(ctx context.Context, r govstore.Reader, ids []string) (refsIndex, error) {
+//
+// Only entries of workspaceID are kept: an id is global, so the lookup alone could name a
+// retired entry of another workspace, whose lifecycle and replacement are not this
+// store's to report.
+func readRefsIndex(ctx context.Context, r govstore.Reader, workspaceID string, ids []string) (refsIndex, error) {
 	ix := refsIndex{retired: map[string]retiredTarget{}, profiles: map[string]dedupe.Profile{}, lookups: refsMaxLookups}
 	if len(ids) == 0 {
 		return ix, nil
@@ -101,6 +116,9 @@ func readRefsIndex(ctx context.Context, r govstore.Reader, ids []string) (refsIn
 		return refsIndex{}, err
 	}
 	for id, e := range found {
+		if e.WorkspaceID != workspaceID {
+			continue
+		}
 		ix.retired[id] = retiredTarget{state: e.Lifecycle, replacement: retiredReplacement(e)}
 	}
 	return ix, nil
@@ -195,9 +213,13 @@ func (ix *refsIndex) attachCandidates(ctx context.Context, r govstore.Reader, wo
 		ix.lookups--
 		var cands []RefCandidate
 		seen := map[string]bool{}
+		// a candidate must be an entry of the queried workspace: ScopesVisible admits any
+		// workspace-scoped entry without asking which store holds it, and GetEntry reads
+		// by global id, so without this check a replacement from another workspace
+		// would be offered by id and title
 		add := func(e govstore.Entry, sim float64) {
-			if len(cands) >= refsMaxCandidates || seen[e.ID] || e.ID == id || !ScopesVisible(e.Scope, e.ScopeKey, e.Source, reader, keys) ||
-				!e.Served(now) {
+			if len(cands) >= refsMaxCandidates || seen[e.ID] || e.ID == id || e.WorkspaceID != workspaceID ||
+				!ScopesVisible(e.Scope, e.ScopeKey, e.Source, reader, keys) || !e.Served(now) {
 				return
 			}
 			seen[e.ID] = true
@@ -269,8 +291,23 @@ func postingSimilarity(h govstore.DedupeHit, profile dedupe.Profile) float64 {
 // refsByEntry computes the dangling references of the entries a recall is about to return,
 // in one pass. It returns the references per entry and keeps the candidates on them; an
 // empty map means no entry holds a dangling reference.
+//
+// Only the queried workspace's own entries are judged. A foreign shared entry (WS-30e) is
+// skipped outright, with no refs_stale at all rather than a reference without candidates:
+// the reference itself is named in its text, but whether it dangles, the state its target
+// ended in, and every candidate are facts of the source store, and the grant that let the
+// entry cross shared that one memory, nothing it points at. The entry keeps serving as
+// shared; only the source-store resolution is withheld. This is the safest reading, and
+// it costs a caller nothing it may read: the source workspace's own recall reports it.
 func refsByEntry(ctx context.Context, r govstore.Reader, workspaceID, reader string, keys ScopeRequest,
 	entries []ContextEntry) (map[string][]StaleRef, error) {
+	local := make([]ContextEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.SourceWorkspace == "" && e.WorkspaceID == workspaceID {
+			local = append(local, e)
+		}
+	}
+	entries = local
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -304,7 +341,7 @@ func refsByEntry(ctx context.Context, r govstore.Reader, workspaceID, reader str
 			}
 		}
 	}
-	ix, err := readRefsIndex(ctx, r, want)
+	ix, err := readRefsIndex(ctx, r, workspaceID, want)
 	if err != nil {
 		return nil, err
 	}

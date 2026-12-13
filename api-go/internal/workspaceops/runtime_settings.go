@@ -42,6 +42,9 @@ type AppSettings struct {
 	// TrustedRunKeyPrincipals mirrors the internal setting: the principals that may assert
 	// a run or session scope key. Unset trusts nobody (WS-29b).
 	TrustedRunKeyPrincipals []string `json:"trusted_run_key_principals,omitempty"`
+	// RecallEchoDiscount opts a data dir into the echo-proof recall discount (WS-N7).
+	// Omitted means off, so the ranking is unchanged until the retrieval gate clears it.
+	RecallEchoDiscount *bool `json:"recall_echo_discount,omitempty"`
 }
 
 type LocalAgentCapabilities struct {
@@ -115,6 +118,7 @@ func GetSettings(dataDir string) (*AppSettings, error) {
 		ContextVerificationThreshold:  settings.ContextVerificationThreshold,
 		PrincipalDistinctness:         settings.PrincipalDistinctness,
 		TrustedRunKeyPrincipals:       settings.TrustedRunKeyPrincipals,
+		RecallEchoDiscount:            settings.RecallEchoDiscount,
 	}, nil
 }
 
@@ -144,6 +148,7 @@ func UpdateSettings(dataDir string, settings AppSettings) (*AppSettings, error) 
 		ContextVerificationThreshold:  settings.ContextVerificationThreshold,
 		PrincipalDistinctness:         distinct,
 		TrustedRunKeyPrincipals:       runKeys,
+		RecallEchoDiscount:            settings.RecallEchoDiscount,
 	}
 	if err := writeJSON(filepath.Join(dataDir, "settings.json"), next); err != nil {
 		return nil, err
