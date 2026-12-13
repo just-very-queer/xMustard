@@ -61,6 +61,33 @@ func TestSettingsAndCapabilitiesUsePersistedConfig(t *testing.T) {
 	}
 }
 
+func TestRecallEchoDiscountSettingRoundTrips(t *testing.T) {
+	dir := t.TempDir()
+	settings, err := GetSettings(dir)
+	if err != nil {
+		t.Fatalf("get default settings: %v", err)
+	}
+	if settings.RecallEchoDiscount != nil {
+		t.Fatalf("the echo discount must be off by default: %#v", settings)
+	}
+	on := true
+	updated, err := UpdateSettings(dir, AppSettings{LocalAgentType: "codex", RecallEchoDiscount: &on})
+	if err != nil {
+		t.Fatalf("enable the echo discount: %v", err)
+	}
+	if updated.RecallEchoDiscount == nil || !*updated.RecallEchoDiscount {
+		t.Fatalf("the enabled setting did not round-trip: %#v", updated)
+	}
+	// a second update that omits the key clears it (off again), so an operator can revert
+	off, err := UpdateSettings(dir, AppSettings{LocalAgentType: "codex"})
+	if err != nil {
+		t.Fatalf("clear the echo discount: %v", err)
+	}
+	if off.RecallEchoDiscount != nil {
+		t.Fatalf("an omitted key did not clear the setting: %#v", off)
+	}
+}
+
 func TestProbeRuntimeReturnsExitCodeAndFallbackOutputOnFailure(t *testing.T) {
 	dataDir, workspaceID, _, _ := writeIssueContextFixture(t, false)
 	opencodeBin := writeExecutableScript(t, "opencode", `#!/bin/sh

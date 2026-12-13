@@ -17,7 +17,11 @@ import (
 // an anchor hit twice.
 const memoryBM25 = "bm25(memory_fts, 3.0, 1.0, 2.0)"
 
-const maxQueryTerms = 32
+// QueryTermLimit is the most terms ftsQuery keeps from one text: the ranking scores at
+// most this many, so a history that models the ranking (WS-N7) caps at it too.
+const QueryTermLimit = 32
+
+const maxQueryTerms = QueryTermLimit
 
 var ftsTermPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
@@ -104,7 +108,20 @@ type SearchReader interface {
 	// MemoryScores returns the negated BM25 of every workspace entry matching text,
 	// keyed by entry id, whatever its state: the lexical signal recall fuses.
 	MemoryScores(ctx context.Context, workspaceID, text string) (map[string]float64, error)
+	// MemoryScoresShared is MemoryScores for the foreign entries a cross-workspace read
+	// may serve (WS-30e): only the caller's own global memories a live grant and a
+	// verified_here applicability admit, keyed for the same fusion.
+	MemoryScoresShared(ctx context.Context, workspaceID, caller, text string) (map[string]float64, error)
 	SearchTranscripts(ctx context.Context, q TranscriptQuery) ([]TranscriptHit, error)
+}
+
+// QueryTerms is the term list ftsQuery keeps from text: lowercased words of letters and
+// digits, de-duplicated, in order, cut at maxQueryTerms. Callers that must reason about
+// the terms a query actually scores (recall's echo discount, WS-N7) read it here rather
+// than re-tokenizing, so they can never disagree with the search.
+func QueryTerms(text string) []string {
+	_, terms := ftsQuery(text)
+	return terms
 }
 
 func (t *txn) ftsPut(ctx context.Context, pk int64, title, body, anchors string) error {
@@ -203,12 +220,32 @@ func (r *reader) MemoryScores(ctx context.Context, workspaceID, text string) (ma
 	if err := validID("workspace", workspaceID); err != nil {
 		return nil, err
 	}
+	return r.memoryScores(ctx, workspaceID, text, "e.workspace_id = ?", nil)
+}
+
+// MemoryScoresShared scores the FOREIGN entries a cross-workspace read may serve (WS-30e):
+// the same BM25 over title, body and anchors, restricted to the caller's own global
+// memories that a live grant and a verified_here applicability admit. Recall fuses these
+// scores with the target workspace's own, so a borrowed memory ranks on its text rather
+// than on trust alone. A workspace-only read never calls it.
+func (r *reader) MemoryScoresShared(ctx context.Context, workspaceID, caller, text string) (map[string]float64, error) {
+	if err := validID("workspace", workspaceID); err != nil {
+		return nil, err
+	}
+	return r.memoryScores(ctx, workspaceID, text, sharedWhere, []any{principalKey(caller)})
+}
+
+// memoryScores runs the BM25 query under an admission predicate. extra, when given, is
+// the caller key bound to the shared predicate's ?3.
+func (r *reader) memoryScores(ctx context.Context, workspaceID, text, admit string, extra []any) (map[string]float64, error) {
 	match, _ := ftsQuery(text)
 	if match == "" {
 		return nil, nil
 	}
+	args := []any{match, workspaceID}
+	args = append(args, extra...)
 	rows, err := r.query(ctx, `SELECT e.id, -`+memoryBM25+` FROM memory_fts JOIN entries e ON e.pk = memory_fts.rowid
-		WHERE memory_fts MATCH ? AND e.workspace_id = ? ORDER BY `+memoryBM25+`, e.pk LIMIT ?`, match, workspaceID, maxScoredMatches)
+		WHERE memory_fts MATCH ? AND `+admit+` ORDER BY `+memoryBM25+`, e.pk LIMIT ?`, append(args, maxScoredMatches)...)
 	if err != nil {
 		return nil, err
 	}

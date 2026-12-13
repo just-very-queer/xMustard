@@ -35,7 +35,7 @@ func TestArgumentErrorsAreToolResultsTheAgentCanRead(t *testing.T) {
 		// readable tool result naming every accepted value.
 		{"search", map[string]any{"workspace_id": "ws", "q": "x", "mode": "fuzzy"}, "must be one of: hybrid, text, exact, regex, pattern, symbol, intent, commits, diff, task",
 			[]string{"Arguments of search: workspace_id, q (required), mode (hybrid|text|exact|regex|pattern|symbol|intent|commits|diff|task), lang, seed, limit (1-50).",
-				"Also accepted (see " + DocsURI + "): cursor, path_glob, kinds, depth, include_body, include_info, substring, max_lines, max_bytes, timeout_ms, pickaxe, author, since, until, rev, max_chars."}},
+				"Also accepted (see " + DocsURI + "): cursor, path_glob, kinds, depth, include_body, include_info, substring, max_lines, max_bytes, timeout_ms, metric, pickaxe, author, since, until, rev, max_chars."}},
 		{"recall", map[string]any{"workspace_id": "ws", "limit": 0}, "must be between", []string{"must be between 1 and 50 (got 0)"}},
 		{"search", map[string]any{"workspace_id": "ws"}, "required", []string{`missing required argument "q" for search.`, "q (required)"}},
 		{"explain", map[string]any{"workspace_id": "ws", "name": "Add"}, "unknown",

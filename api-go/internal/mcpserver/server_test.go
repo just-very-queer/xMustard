@@ -375,8 +375,9 @@ func TestToolsListFullSnapshot(t *testing.T) {
 	// recall and explain are the two the row names; each full profile must actually add
 	// the Advanced arguments it is required to.
 	wantAdvanced := map[string][]string{
-		"recall":  {"entry_id", "status", "include_pending", "max_chars", "cursor", "source", "agent", "conversation", "explain", "names_only", "render", "as_of", "valid_only", "seed"},
+		"recall":  {"entry_id", "status", "include_pending", "max_chars", "cursor", "source", "agent", "conversation", "explain", "names_only", "render", "as_of", "valid_only", "seed", "filter"},
 		"explain": {"symbol", "uid", "depth", "chain_depth", "include_content", "max_chars", "limit", "cursor"},
+		"search":  {"cursor", "path_glob", "kinds", "depth", "include_body", "include_info", "substring", "max_lines", "max_bytes", "timeout_ms", "metric", "max_chars"},
 	}
 	for _, tl := range doc.Tools {
 		props := tl.InputSchema["properties"].(map[string]any)

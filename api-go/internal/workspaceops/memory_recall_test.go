@@ -99,7 +99,7 @@ func TestRecallRankingStemsWeighsRareTermsAndExplains(t *testing.T) {
 		if d == nil {
 			t.Fatalf("%s: explain=true returned no score_details", e.ID)
 		}
-		sum := d.BM25 + d.Path + d.Anchor + d.Trust + d.Recency + d.Feedback + d.StalePenalty
+		sum := d.BM25 + d.Path + d.Anchor + d.Trust + d.Recency + d.Feedback + d.StalePenalty + d.EchoDiscount
 		if math.Abs(sum-d.Total) > 0.002 || len(d.Reasons) == 0 {
 			t.Fatalf("%s: score_details %+v do not sum to the total", e.ID, d)
 		}
@@ -293,6 +293,42 @@ func TestRecallFilters(t *testing.T) {
 		_, err := Remember(dir, ws, RememberRequest{ProposeContextRequest: ProposeContextRequest{Content: "tagged", Tags: tags[:n]}}, ContextActor{ID: "a"})
 		if (err == nil) != ok || (!ok && !IsInvalidInput(err)) {
 			t.Fatalf("%d tags: %v", n, err)
+		}
+	}
+}
+
+// WS-N9: a typed filter narrows a real ranked recall, and the recall refuses an
+// unsupported operator before it ranks anything rather than answering unfiltered.
+func TestRecallAppliesTypedFilters(t *testing.T) {
+	dir, ws := singleAgentDir(t), "wsTyped"
+	a := propose(t, dir, ws, "alice", "a", "alpha fact", func(r *ProposeContextRequest) {
+		r.Kind, r.Topic, r.Tags, r.Paths = "decision", "api/auth", []string{"security"}, []string{"api-go/auth.go"}
+	})
+	b := propose(t, dir, ws, "bob", "b", "beta fact", func(r *ProposeContextRequest) {
+		r.Kind, r.Topic, r.Tags, r.Paths = "gotcha", "api", []string{"perf"}, []string{"rust-core/src/lib.rs"}
+	})
+	for _, tc := range []struct {
+		filter []string
+		want   []string
+	}{
+		{[]string{"kind:eq:decision"}, []string{a.ID}},
+		{[]string{"kind:ne:decision"}, []string{b.ID}},
+		{[]string{"kind:in:decision,gotcha"}, []string{b.ID, a.ID}},
+		{[]string{"kind:nin:decision"}, []string{b.ID}},
+		{[]string{"tag:eq:security"}, []string{a.ID}},
+		{[]string{"tag:nin:perf"}, []string{a.ID}},
+		{[]string{"path:in:api-go/auth.go,rust-core/src/lib.rs"}, []string{b.ID, a.ID}},
+		{[]string{"by:eq:alice"}, []string{a.ID}},
+		{[]string{"topic:eq:api"}, []string{b.ID}},
+	} {
+		if got := ids(recallWith(t, dir, ws, RecallRequest{Filter: tc.filter})); !equalIDs(got, tc.want) {
+			t.Errorf("%v: got %v, want %v", tc.filter, got, tc.want)
+		}
+	}
+	// an unsupported operator or field refuses the call; it never drops the filter.
+	for _, raw := range []string{"kind:gt:decision", "mood:eq:happy", "kind:in"} {
+		if _, err := RecallWith(context.Background(), dir, ws, RecallRequest{Filter: []string{raw}}); !IsInvalidInput(err) {
+			t.Fatalf("%q: want invalid input, got %v", raw, err)
 		}
 	}
 }

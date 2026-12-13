@@ -85,6 +85,20 @@ func IsSearchMode(mode string) bool {
 	return searchModes[mode]
 }
 
+// metricModes applies to the modes that fuse the hybrid's lanes, which is where the fuzzy
+// lane runs: `hybrid` and `intent`. `text` fuses only the bm25 body lane, and the scan
+// modes and `symbol`/`pattern` read other surfaces, each with no fuzzy score to map
+// (WS-N9). Listing the ranked-with-fuzzy modes, not the modes to refuse, means a mode
+// added later is refused by default until its lane is decided.
+var metricModes = map[string]bool{SearchModeHybrid: true, SearchModeIntent: true}
+
+// MetricAppliesToMode reports whether a metric argument is meaningful under mode. An
+// absent mode is the hybrid, which the fuzzy lane runs in, so it applies. A mode that has
+// no fuzzy lane is a refusal on the route, not a silently dropped metric.
+func MetricAppliesToMode(mode string) bool {
+	return mode == "" || metricModes[mode]
+}
+
 // SearchRequest is one hybrid search call.
 type SearchRequest struct {
 	Query string
@@ -114,6 +128,12 @@ type SearchRequest struct {
 	ScanLines     int
 	ScanBytes     int
 	ScanTimeoutMS int
+	// Metric is the vector metric the fuzzy lane's score means (WS-N9): "" is the
+	// default cosine, `cosine`, `dot` or `euclidean`; any other value is refused before
+	// the core runs, never folded onto the default. It re-ranks the fuzzy lane through
+	// that metric's own monotone [0,1] mapping, so the order follows the metric rather
+	// than one assumed bound.
+	Metric string
 	// SemanticToken binds a cursor to the intent lane's settings (WS-N34): the
 	// question, the recorded fixture's hash and whether the lane is enabled at all. Empty
 	// for every mode but intent and for an intent call with no provider.
@@ -123,7 +143,7 @@ type SearchRequest struct {
 // rankingKey names the ranking a cursor pages: the workspace and every argument that
 // orders or filters it. The page size may change between pages.
 func (r SearchRequest) rankingKey(workspaceID string) []byte {
-	b, _ := json.Marshal([]string{workspaceID, r.Query, r.Seed, r.PathGlob, r.Lang, r.Mode, r.Rev,
+	b, _ := json.Marshal([]string{workspaceID, r.Query, r.Seed, r.PathGlob, r.Lang, r.Mode, r.Metric, r.Rev,
 		strconv.Itoa(r.ScanLines), strconv.Itoa(r.ScanBytes), strconv.Itoa(r.ScanTimeoutMS), r.SemanticToken})
 	return b
 }
@@ -177,6 +197,13 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	if req.Mode != "" && !IsSearchMode(req.Mode) {
 		return nil, fmt.Errorf("mode %q is not a search mode: %w", req.Mode, ErrInvalidInput)
 	}
+	// A metric is validated exhaustively here, before the core runs: an unknown value is
+	// a refusal, never the cosine default (WS-N9). "" is the default and is not sent. It
+	// is parsed before the revision block, which refuses a metric it cannot apply.
+	metric, err := ParseDistanceMetric(req.Metric)
+	if err != nil {
+		return nil, err
+	}
 	if req.Rev != "" {
 		if len(req.Rev) > maxSearchRevLen {
 			return nil, fmt.Errorf("rev is longer than %d bytes: %w", maxSearchRevLen, ErrInvalidInput)
@@ -189,6 +216,14 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 		// cannot apply. Refuse rather than drop it silently (the rerank rule).
 		if req.Seed != "" {
 			return nil, fmt.Errorf("rev= cannot be combined with seed=: a revision read does not rank the graph: %w", ErrInvalidInput)
+		}
+		// A metric maps the fuzzy lane's score, and the core answers a revision read from
+		// its revision search and scan, which run no fuzzy lane and never read --metric.
+		// So a non-default metric is refused rather than forwarded and dropped (WS-N9's
+		// rule, as for a mode with no fuzzy lane); the cosine default is a no-op and
+		// composes.
+		if metric != MetricCosine {
+			return nil, fmt.Errorf("rev= cannot be combined with metric=%s: a revision read has no fuzzy lane: %w", metric, ErrInvalidInput)
 		}
 	}
 	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
@@ -245,6 +280,10 @@ func workspaceSearch(ctx context.Context, dataDir, workspaceID string, req Searc
 	// `hybrid` is the core's default, so only the other four are sent.
 	if req.Mode != "" && req.Mode != SearchModeHybrid {
 		coreArgs = append(coreArgs, "--mode="+req.Mode)
+	}
+	// `cosine` is the core's default metric, so only another metric is sent.
+	if metric != MetricCosine {
+		coreArgs = append(coreArgs, "--metric="+string(metric))
 	}
 	// The scan modes' three caps ride the same flag loop. Only a cap the caller actually
 	// set is sent, so an unset cap is the core's own default rather than a zero the core
@@ -405,7 +444,14 @@ type searchResult struct {
 // endpoint) and re-ranks with Reciprocal Rank Fusion of the lexical/structural rank
 // and the embedding-cosine rank. This is the opt-in neural upgrade to the model-free
 // in-process search; default search stays fast and provider-free.
-func WorkspaceSearchReranked(dataDir, workspaceID, query, provider, model string, limit int) (json.RawMessage, error) {
+func WorkspaceSearchReranked(dataDir, workspaceID, query, provider, model, metricName string, limit int) (json.RawMessage, error) {
+	// The metric is validated first: an unknown one must refuse the call, not fall back to
+	// the lexical ranking (WS-N9). The live search below is provider-free and cheap, but a
+	// refusal before it also keeps the embeddings from ever being called.
+	metric, err := ParseDistanceMetric(metricName)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := WorkspaceSearch(dataDir, workspaceID, query, limit*2, "")
 	if err != nil {
 		return nil, err
@@ -427,13 +473,16 @@ func WorkspaceSearchReranked(dataDir, workspaceID, query, provider, model string
 	}
 	qv := vecs[0]
 
-	// rank by the original (lexical/structural) score and by neural cosine, then RRF.
-	cos := make([]float64, len(res.Hits))
+	// Rank by the original (lexical/structural) score and by the neural lane under the
+	// caller's vector metric, then RRF. The neural rank is the metric's own monotone
+	// [0,1] score (WS-N9), so `euclidean` ranks by distance and `dot` by inner product
+	// without the lane assuming the cosine's bounds.
+	neu := make([]float64, len(res.Hits))
 	for i := range res.Hits {
-		cos[i] = cosineFloat(qv, vecs[i+1])
+		neu[i] = metric.ScoreRaw(metric.ValueFromCosine(cosineFloat(qv, vecs[i+1])))
 	}
 	lexRank := rankIndices(len(res.Hits), func(i int) float64 { return res.Hits[i].Score })
-	neuRank := rankIndices(len(res.Hits), func(i int) float64 { return cos[i] })
+	neuRank := rankIndices(len(res.Hits), func(i int) float64 { return neu[i] })
 
 	const k = 60.0
 	fused := make([]float64, len(res.Hits))

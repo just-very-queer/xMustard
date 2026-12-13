@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use xmustard_core::dispatch::{
     self, Args, CmdError, CmdResult, Command, Output, Residency, json, need,
 };
-use xmustard_core::search::SearchMode;
+use xmustard_core::search::{DistanceMetric, SearchMode};
 
 /// Every subcommand. The one-shot CLI and `xmustard-core serve` dispatch through this
 /// table, so a new subcommand is one entry here plus its handler. `residency` says
@@ -698,7 +698,7 @@ fn identity_flag(args: Args) -> (Option<String>, Args) {
 
 fn search(args: Args) -> CmdResult {
     let usage = "xmustard-core search [--identity-key=K] [--offset=N] [--path-glob=GLOB] \
-                 [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--rev=R] \
+                 [--lang=LANG] [--mode=hybrid|text|exact|regex|intent] [--metric=cosine|dot|euclidean] [--rev=R] \
                  [--max-lines=N] [--max-bytes=N] [--timeout-ms=N] [--intent-fixture=PATH] [--intent-question=ID] \
                  <root> <workspace_id> <query> [limit] [seed]";
     let (key, args) = identity_flag(args);
@@ -709,6 +709,7 @@ fn search(args: Args) -> CmdResult {
     let mut args = flags.split_off(lead).into_iter();
     let (mut offset, mut path_glob) = (0usize, None::<String>);
     let (mut lang, mut mode) = (None::<String>, None::<String>);
+    let mut metric = None::<String>;
     let (mut max_lines, mut max_bytes, mut timeout_ms) = (0usize, 0u64, 0u64);
     let mut rev = None::<String>;
     let (mut intent_fixture, mut intent_question) = (None::<String>, None::<String>);
@@ -722,6 +723,7 @@ fn search(args: Args) -> CmdResult {
             Some(("--path-glob", g)) => path_glob = Some(g.to_string()),
             Some(("--lang", l)) => lang = Some(l.to_string()),
             Some(("--mode", m)) => mode = Some(m.to_string()),
+            Some(("--metric", m)) => metric = Some(m.to_string()),
             Some(("--rev", r)) => rev = Some(r.to_string()),
             Some(("--intent-fixture", p)) => intent_fixture = Some(p.to_string()),
             Some(("--intent-question", q)) => intent_question = Some(q.to_string()),
@@ -761,6 +763,9 @@ fn search(args: Args) -> CmdResult {
             ));
         }
     };
+    // A metric outside the closed set is a usage refusal (exit 2), never a silent cosine.
+    let metric = DistanceMetric::parse(metric.as_deref())
+        .map_err(|e| CmdError::new(2, format!("search: {e}\n{usage}")))?;
     let root = need(&mut args, usage)?;
     let ws = need(&mut args, usage)?;
     let query = need(&mut args, usage)?;
@@ -850,6 +855,7 @@ fn search(args: Args) -> CmdResult {
             path_glob: path_glob.as_deref(),
             lang: lang.as_deref(),
             mode,
+            metric,
             scan_lines: max_lines,
             scan_bytes: max_bytes,
             scan_timeout_ms: timeout_ms,

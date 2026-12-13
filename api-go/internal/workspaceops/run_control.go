@@ -92,6 +92,10 @@ type appSettings struct {
 	// 2026-10-03): an unlisted principal is refused and the refusal is audited. Unset
 	// trusts nobody, so the default fails closed.
 	TrustedRunKeyPrincipals []string `json:"trusted_run_key_principals,omitempty"`
+	// RecallEchoDiscount turns on the echo-proof recall discount (WS-N7). Unset, nil or
+	// false keeps today's ranking: the discount is opt-in until the offline retrieval
+	// gate proves it does not regress (owner decision OQ-N7).
+	RecallEchoDiscount *bool `json:"recall_echo_discount,omitempty"`
 }
 
 // AuditRunKeyRefused is the audit action recorded when a principal the operator did not

@@ -40,6 +40,11 @@ const (
 // conflictSide is one memory as conflict detection reads it.
 type conflictSide struct {
 	id, title string
+	// workspace is the store the memory lives in. Two memories in different stores
+	// declare paths in different repositories, so their anchors, claims and paths are
+	// not comparable and they are never paired (WS-30e): a foreign shared entry is
+	// compared only with other entries from its own store.
+	workspace string
 	claims    []govstore.Claim
 	paths     []string // declared paths
 	anchors   map[govstore.AnchorRef]bool
@@ -47,7 +52,7 @@ type conflictSide struct {
 }
 
 func newConflictSide(e ContextEntry, claims []govstore.Claim, anchors []govstore.AnchorRef) *conflictSide {
-	s := &conflictSide{id: e.ID, title: fallbackString(e.Title, e.ID), claims: claims, paths: e.Paths,
+	s := &conflictSide{id: e.ID, title: fallbackString(e.Title, e.ID), workspace: e.WorkspaceID, claims: claims, paths: e.Paths,
 		anchors: map[govstore.AnchorRef]bool{}, facts: readFacts(e.Title + "\n" + e.Content)}
 	for _, p := range e.Paths {
 		s.anchors[govstore.AnchorRef{Kind: govstore.AnchorPath, Value: p}] = true
@@ -333,7 +338,12 @@ func stem(w string) string {
 }
 
 // pairConflicts labels the T1 and T2 conflicts among recalled entries, pairwise;
-// claims holds the entries' claims.
+// claims holds the entries' claims. Two entries are pair only when they live in the
+// SAME store: a foreign shared entry's claims and anchors are about its own repository,
+// so pairing it with a local entry would report contradictions and path overlaps across
+// two unrelated trees (WS-30e). A workspace id of "" (a hand-built fixture) compares as
+// one store with every other, which keeps the pre-WS-30e behaviour for callers that set
+// none.
 func pairConflicts(entries []ContextEntry, claims map[string][]govstore.Claim) []MemoryConflict {
 	sides := make([]*conflictSide, len(entries))
 	for i, e := range entries {
@@ -342,12 +352,22 @@ func pairConflicts(entries []ContextEntry, claims map[string][]govstore.Claim) [
 	var out []MemoryConflict
 	for i := range sides {
 		for j := i + 1; j < len(sides); j++ {
+			if !sameStore(sides[i].workspace, sides[j].workspace) {
+				continue
+			}
 			if c, ok := pairConflict(sides[i], sides[j], conflictTiers[:2]); ok {
 				out = append(out, c)
 			}
 		}
 	}
 	return out
+}
+
+// sameStore reports whether two conflict sides are comparable. A memory with no
+// recorded workspace is treated as belonging to the one being compared against, so a
+// caller that never set one (a unit fixture) keeps the old pairing.
+func sameStore(a, b string) bool {
+	return a == "" || b == "" || a == b
 }
 
 // keptConflicts is recall's conflicts block for the entries it returns: the pairs both
@@ -366,21 +386,33 @@ func keptConflicts(pairs []MemoryConflict, kept []ContextEntry) []MemoryConflict
 	return append(out, overlappingMemory(kept)...)
 }
 
-// overlappingMemory is T3: each file two or more of entries reference.
+// overlappingMemory is T3: each file two or more of entries reference. Only entries in
+// the SAME store can share a declared path in a meaningful way — a foreign entry's
+// path names a file in its own repository — so the paths are keyed by store as well
+// (WS-30e).
 func overlappingMemory(entries []ContextEntry) []MemoryConflict {
-	byPath := map[string][]ContextEntry{}
+	type pathKey struct{ workspace, path string }
+	byPath := map[pathKey][]ContextEntry{}
 	for _, e := range entries {
 		for _, p := range e.Paths {
-			byPath[p] = append(byPath[p], e)
+			key := pathKey{workspace: e.WorkspaceID, path: p}
+			byPath[key] = append(byPath[key], e)
 		}
 	}
+	keys := slices.Collect(maps.Keys(byPath))
+	slices.SortFunc(keys, func(a, b pathKey) int {
+		if a.workspace != b.workspace {
+			return strings.Compare(a.workspace, b.workspace)
+		}
+		return strings.Compare(a.path, b.path)
+	})
 	out := []MemoryConflict{}
-	for _, p := range slices.Sorted(maps.Keys(byPath)) {
-		es := byPath[p]
+	for _, k := range keys {
+		es := byPath[k]
 		if len(es) < 2 {
 			continue
 		}
-		c := MemoryConflict{Tier: 3, Kind: ConflictPathOverlap, Path: p, Reason: "each references " + p}
+		c := MemoryConflict{Tier: 3, Kind: ConflictPathOverlap, Path: k.path, Reason: "each references " + k.path}
 		for _, e := range es {
 			c.EntryIDs = append(c.EntryIDs, e.ID)
 			c.Titles = append(c.Titles, fallbackString(e.Title, e.ID))

@@ -376,7 +376,7 @@ func sessionCapsule(ctx context.Context, r govstore.Reader, workspaceID, key str
 // sessions), each with the paths that changed since it was stored.
 func latestHandoffs(ctx context.Context, r govstore.Reader, root, workspaceID string, limit int) ([]HandoffRecord, error) {
 	rows, err := r.RecentSessionEvents(ctx, govstore.RecentEventFilter{WorkspaceID: workspaceID, Kinds: []string{LedgerHandoff}, Limit: limit,
-		ExcludeRetention: RetentionTranscript})
+		ExcludeRetention: RetentionTranscript, ExcludeClients: recallLedgerExcludeClients})
 	if err != nil {
 		return nil, err
 	}

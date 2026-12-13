@@ -174,6 +174,135 @@ func TestSearchRerankDoesNotBypassTheLexicalFilters(t *testing.T) {
 	}
 }
 
+// WS-N9: a named vector metric reaches the core as its own flag only when it is not the
+// default, and an unknown one is a 400 before the core runs — never a silent cosine.
+func TestSearchMetricIsValidatedAndForwarded(t *testing.T) {
+	dir := t.TempDir()
+	seedCoreWorkspace(t, dir, "ws")
+	argsFile := dir + "/metric-args"
+	hits := `{"workspace_id":"ws","query":"retry","total":0,"hits":[]}`
+	core := writeScript(t, "if [ \"$1\" = search ]; then printf '%s\\n' \"$@\" > "+argsFile+"; fi\ncat <<'EOF'\n"+hits+"\nEOF\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	for _, metric := range []string{"dot", "euclidean"} {
+		resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?q=retry&metric=" + metric)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("metric=%s: status %d: %s", metric, resp.StatusCode, body)
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "--metric="+metric+"\n") {
+			t.Fatalf("metric=%s did not reach the core: %q", metric, raw)
+		}
+	}
+	// the default metric is not sent: the core's own default is the cosine
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?q=retry&metric=cosine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if raw, err := os.ReadFile(argsFile); err == nil && strings.Contains(string(raw), "--metric=") {
+		t.Fatalf("the default metric must not be sent: %q", raw)
+	}
+	// an unknown metric is a 400, and the core never ran for it
+	_ = os.Remove(argsFile)
+	resp, err = testClient.Get(p.base + "/api/workspaces/ws/search?q=retry&metric=manhattan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("metric=manhattan: status %d, want 400: %s", resp.StatusCode, body)
+	}
+	if _, err := os.Stat(argsFile); err == nil {
+		t.Fatalf("an unknown metric still reached the core")
+	}
+	// A metric names how the FUZZY lane maps its score, so a mode with no fuzzy lane
+	// (symbol, pattern, exact, regex) refuses it rather than accepting and ignoring it
+	// (WS-N9). The core must never run for such a call.
+	for _, mode := range []string{"text", "symbol", "pattern", "exact", "regex"} {
+		_ = os.Remove(argsFile)
+		resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?q=retry&mode=" + mode + "&metric=dot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("mode=%s with metric=dot: status %d, want 400: %s", mode, resp.StatusCode, body)
+		}
+	}
+	// the default cosine is a no-op under any mode and composes, including the ranked
+	// ones the metric applies to
+	resp, err = testClient.Get(p.base + "/api/workspaces/ws/search?q=retry&mode=exact&metric=cosine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode=exact with metric=cosine: status %d, want 200", resp.StatusCode)
+	}
+}
+
+// A revision read has no fuzzy lane: the core answers rev= from its revision search and
+// scan, which never read a metric. So a non-default metric with rev= is a 400 and the core
+// never runs, under the default mode and under hybrid alike, rather than accepted and
+// silently dropped. The default cosine is a no-op and still composes with rev=.
+func TestSearchRefusesAMetricWithRev(t *testing.T) {
+	dir := t.TempDir()
+	revWorkspace(t, dir, "ws")
+	argsFile := dir + "/rev-metric-args"
+	hits := `{"workspace_id":"ws","rev":"HEAD","commit":"abc","total":0,"hits":[]}`
+	core := writeScript(t, "if [ \"$1\" = search ]; then printf '%s\\n' \"$@\" > "+argsFile+"; fi\ncat <<'EOF'\n"+hits+"\nEOF\n")
+	p := startAPIProc(t, map[string]string{"XMUSTARD_DATA_DIR": dir, "XMUSTARD_CORE_BIN": core})
+
+	for _, q := range []url.Values{
+		{"q": {"retry"}, "rev": {"HEAD"}, "metric": {"dot"}},
+		{"q": {"retry"}, "rev": {"HEAD"}, "metric": {"euclidean"}, "mode": {"hybrid"}},
+		{"q": {"retry"}, "rev": {"HEAD"}, "metric": {"Dot"}},
+	} {
+		_ = os.Remove(argsFile)
+		resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?" + q.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "rev= cannot be combined with metric=") {
+			t.Fatalf("%v: status %d, want 400 naming the rev/metric refusal: %s", q, resp.StatusCode, body)
+		}
+		if _, err := os.Stat(argsFile); err == nil {
+			t.Fatalf("%v: the core ran for a refused metric", q)
+		}
+	}
+	// the default metric composes with rev=: the revision read runs and no metric is sent
+	_ = os.Remove(argsFile)
+	resp, err := testClient.Get(p.base + "/api/workspaces/ws/search?q=retry&rev=HEAD&metric=cosine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rev=HEAD with metric=cosine: status %d, want 200: %s", resp.StatusCode, body)
+	}
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("rev=HEAD with metric=cosine never reached the core: %v", err)
+	}
+	if !strings.Contains(string(raw), "--rev=HEAD\n") || strings.Contains(string(raw), "--metric=") {
+		t.Fatalf("rev=HEAD with metric=cosine forwarded %q, want --rev=HEAD and no --metric", raw)
+	}
+}
+
 // An unknown mode is refused: the tool advertises six, and a seventh is a 400, not the
 // hybrid by default.
 func TestSearchRefusesAnUnknownMode(t *testing.T) {

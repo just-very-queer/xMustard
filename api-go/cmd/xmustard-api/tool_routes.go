@@ -53,6 +53,29 @@ func search(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// `metric=` selects how the fuzzy lane maps and reports its score (WS-N9), so it only
+	// applies where that lane runs: `hybrid` and `intent`. `text` runs the bm25 body lane
+	// alone, and symbol, pattern, exact and regex read another surface, so a metric there
+	// would be accepted and change nothing. Refuse it, as the rerank branch refuses a mode
+	// or language it cannot apply, rather than drop it. `metric=cosine` is the default and
+	// is a no-op under any mode, so it composes everywhere a caller might repeat it.
+	if metric := q.Get("metric"); metric != "" && metric != string(workspaceops.MetricCosine) {
+		if name, err := workspaceops.ParseDistanceMetric(metric); err != nil {
+			respondError(w, err)
+			return
+		} else if !workspaceops.MetricAppliesToMode(q.Get("mode")) {
+			respondError(w, fmt.Errorf("metric=%s cannot be combined with mode=%q: that mode has no fuzzy lane to map: %w",
+				name, q.Get("mode"), workspaceops.ErrInvalidInput))
+			return
+		} else if name != workspaceops.MetricCosine && q.Get("rev") != "" {
+			// a revision read answers from the core's revision search and scan, which run
+			// no fuzzy lane, so the metric would be forwarded and ignored; workspaceSearch
+			// refuses it too, for its other callers
+			respondError(w, fmt.Errorf("rev= cannot be combined with metric=%s: a revision read has no fuzzy lane: %w",
+				name, workspaceops.ErrInvalidInput))
+			return
+		}
+	}
 	var result json.RawMessage
 	// `pattern` and `symbol` answer from their own surfaces, and `commits`/`diff` and
 	// `task` from their own, so they are dispatched first. The lexical modes share one
@@ -105,8 +128,10 @@ func search(w http.ResponseWriter, r *http.Request) {
 				workspaceops.ErrInvalidInput))
 			return
 		}
-		// optional neural lane: ?rerank=<provider>&embed_model=<model>
-		result, err = workspaceops.WorkspaceSearchReranked(dd, ws, query, q.Get("rerank"), q.Get("embed_model"), limit)
+		// optional neural lane: ?rerank=<provider>&embed_model=<model>&metric=<cosine|dot|euclidean>
+		// The metric (WS-N9) is validated inside WorkspaceSearchReranked before its live
+		// search: an unknown one is a 400, never a silent cosine.
+		result, err = workspaceops.WorkspaceSearchReranked(dd, ws, query, q.Get("rerank"), q.Get("embed_model"), q.Get("metric"), limit)
 	default:
 		// the default search fuses the agent-feedback boost and records retrieval.
 		// ?seed=<symbol> activates the graph-proximity lane, ?lang= and ?path_glob=
@@ -129,7 +154,8 @@ func search(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err = workspaceops.WorkspaceSearchPage(r.Context(), dd, ws, workspaceops.SearchRequest{
 			Query: query, Seed: q.Get("seed"), PathGlob: q.Get("path_glob"), Lang: q.Get("lang"),
-			Mode: q.Get("mode"), Rev: q.Get("rev"), Cursor: q.Get("cursor"), Limit: limit,
+			Mode: q.Get("mode"), Metric: q.Get("metric"), Rev: q.Get("rev"),
+			Cursor: q.Get("cursor"), Limit: limit,
 			ScanLines: maxLines, ScanBytes: maxBytes, ScanTimeoutMS: timeoutMS,
 			// The intent lane's settings ride the ranking key so a cursor cannot continue a
 			// page produced under another fixture, question or switch state (WS-N34).
@@ -209,6 +235,31 @@ func strictQuery(r *http.Request) (url.Values, error) {
 		return nil, fmt.Errorf("the query string does not parse (%v): %w", err, workspaceops.ErrInvalidInput)
 	}
 	return q, nil
+}
+
+// recallQuery is the query of a ranked recall: strict when the raw string names a
+// `filter=` pair, tolerant otherwise. A filter the parser could not read must not be
+// dropped into an unfiltered answer (WS-N9), while a legacy request that sends none keeps
+// today's lenient parsing (the OQ-N9 default). rawPairs names a pair by its raw key, so a
+// bare `filter` or a `filter=...` the parser rejects both count as naming one.
+func recallQuery(r *http.Request) (url.Values, error) {
+	if namesRawPair(r.URL.RawQuery, "filter") {
+		return strictQuery(r)
+	}
+	return r.URL.Query(), nil
+}
+
+// namesRawPair reports whether rawQuery holds a pair whose key is name, whether or not its
+// value is empty or unparseable. It splits on '&' only: a ';' is the separator the strict
+// parser refuses, so a pair broken there is not accidentally read as the name.
+func namesRawPair(rawQuery, name string) bool {
+	for _, part := range strings.Split(rawQuery, "&") {
+		key, _, _ := strings.Cut(part, "=")
+		if decoded, err := url.QueryUnescape(key); err == nil && decoded == name {
+			return true
+		}
+	}
+	return false
 }
 
 func scanCap(q url.Values, name string) (int, error) {
@@ -377,8 +428,21 @@ func recallEntry(w http.ResponseWriter, r *http.Request, id string) {
 	reply(w, result, err, respondError)
 }
 
+// recallRanked answers the bounded ranked recall. Its `filter=` pairs (WS-N9) are a
+// fail-closed surface, so the query string is parsed strictly whenever the raw query
+// names a filter: url.Values drops a pair carrying a bad %-escape or split by ';' and
+// discards the error, so `filter=kind:eq:decision%` or `filter=tag:in:x;y` would reach
+// RecallRequest.validate with Filter == nil, pass it, and answer the whole workspace
+// unfiltered — the exact failure the filter layer exists to prevent. A query that does
+// not parse and names no filter keeps today's tolerant behaviour, which is the OQ-N9
+// compatibility default for a legacy caller that sends none.
 func recallRanked(w http.ResponseWriter, r *http.Request) {
-	req, err := recallRequest(r)
+	q, err := recallQuery(r)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	req, err := recallRequest(q, callerOf(r).ID)
 	if err != nil {
 		respondError(w, err)
 		return
@@ -386,6 +450,16 @@ func recallRanked(w http.ResponseWriter, r *http.Request) {
 	// the verification queue is unverified text: a reviewer's read, like history
 	if req.ReadsUnverified() && !requireReviewer(w, r) {
 		return
+	}
+	// bind the recall to the transport's authenticated session, for its one
+	// observability row (WS-N24). A transport that names no session (a direct HTTP
+	// read) records none; read-only mode records nothing either. The caller's
+	// session_id is the seen-set key, not a transport session, so it does not name the
+	// row.
+	if !postureFrom(r).readOnly() {
+		if sess, ok := workspaceops.RecallLedgerSession(r.Header.Get("X-Xmustard-Session-Id"), callerOf(r).ID); ok {
+			req.Ledger = sess
+		}
 	}
 	result, err := workspaceops.RecallWith(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), req)
 	reply(w, result, err, respondError)

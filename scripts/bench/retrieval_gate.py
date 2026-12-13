@@ -143,8 +143,12 @@ def main():
                               "tracked_files": len(run(["git", "ls-files"], cwd=repo).stdout.split())}
         data = os.path.join(tmp, "data")
         os.makedirs(data)
+        # the echo discount stays OFF (OQ-N7): its default ranking must not move, so the
+        # gold queries measure it unchanged. trusted_run_key_principals and a session_id
+        # on the queries are what a repeat scenario would need; neither is sent here, so
+        # turning recall_echo_discount on alone would still not exercise the discount.
         with open(os.path.join(data, "settings.json"), "w") as f:
-            json.dump({"require_multi_agent_verification": False}, f)
+            json.dump({"require_multi_agent_verification": False, "recall_echo_discount": False}, f)
         api = Api(api_bin, data, {"XMUSTARD_CORE_BIN": core}).start()
         st, snap, _ = api.request("POST", "/api/workspaces/load", {"root_path": repo, "auto_scan": True})
         ws = snap["workspace"]["workspace_id"]

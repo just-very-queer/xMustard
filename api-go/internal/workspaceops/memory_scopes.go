@@ -102,9 +102,10 @@ func DeriveScoped(req ScopeRequest, actor ContextActor) (Scoped, error) {
 	}
 	if visibility == ScopeGlobal {
 		// User-level and derived from the principal, exactly like private: the key is
-		// who wrote it, so no caller can widen a global memory to another user. It is
-		// served to nobody until a cross-workspace read path can scope a query to one
-		// principal's key across workspaces (PAR-SHARE-01's merge step, and WS-30e).
+		// who wrote it, so no caller can widen a global memory to another user. A plain
+		// read serves it only inside the workspace it was written in; recall with
+		// include_shared=true (WS-30e) can also serve it in another workspace the
+		// caller's grant and applicability reach.
 		who := strings.TrimSpace(actor.ID)
 		if who == "" || IsOpenModeIdentity(who) {
 			return Scoped{}, fmt.Errorf("%w: scope %q needs a named principal", ErrInvalidInput, visibility)
@@ -159,8 +160,11 @@ func validScopeDir(dir string) error {
 //   - private: the author only, whatever roles the reader holds (admin included)
 //   - run, session: the author inside the matching key, and nobody else
 //   - dir: the author, inside the directory or one below it
-//   - global: the author, in whichever workspace the read reaches (WS-30e merges
-//     them; nothing here reaches across workspaces yet)
+//   - global: the author, in any workspace this read reaches. This is the AUTHOR check
+//     only; which workspaces a read reaches is not decided here. A plain read is bound
+//     to the queried workspace (govstore's scopeWhere), and only an opt-in
+//     include_shared read crosses a boundary, where govstore's sharedWhere and
+//     memory_shared.go's re-check decide from grants and applicability (WS-30e)
 //   - shared: WS-29c decides from grants; this sub-task never serves it
 func ScopesVisible(scope, key, author, reader string, req ScopeRequest) bool {
 	if scope == ScopeShared {
@@ -178,9 +182,10 @@ func ScopesVisible(scope, key, author, reader string, req ScopeRequest) bool {
 	case ScopePrivate:
 		return true
 	case ScopeGlobal:
-		// User-level: the author, in any workspace this read reaches. Merging it across
-		// workspaces is WS-30e's job; until a cross-workspace read exists this rule
-		// simply never fires for another workspace, which is the fail-closed direction.
+		// User-level: the author, and only the author. Whether the read reaches ANOTHER
+		// workspace's store is not this rule's decision — a plain read is confined to the
+		// queried workspace (scopeWhere), and only recall(include_shared=true) crosses,
+		// through govstore's sharedWhere and memory_shared.go's re-check (WS-30e).
 		return samePrincipal(author, reader)
 	case ScopeRun:
 		return strings.TrimSpace(req.RunID) != "" && req.RunID == key

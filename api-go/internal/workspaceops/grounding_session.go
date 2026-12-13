@@ -150,7 +150,7 @@ func (s *groundingSession) buildSessions(ctx context.Context, dataDir, workspace
 	root := contextRoot(dataDir, workspaceID)
 	err := memoryView(ctx, dataDir, workspaceID, func(r govstore.Reader) error {
 		sessions, err := r.ListSessions(ctx, govstore.SessionFilter{WorkspaceID: workspaceID, Limit: 4 * groundLastSessions,
-			ExcludeRetention: RetentionTranscript})
+			ExcludeRetention: RetentionTranscript, ExcludeClients: recallLedgerExcludeClients})
 		if err != nil {
 			return err
 		}
@@ -216,7 +216,7 @@ func HookSessionHandoff(ctx context.Context, dataDir, workspaceID, principal, ke
 	var h *SessionHandoff
 	err := memoryView(ctx, dataDir, workspaceID, func(r govstore.Reader) error {
 		sessions, err := r.ListSessions(ctx, govstore.SessionFilter{WorkspaceID: workspaceID, Limit: 4 * groundLastSessions,
-			ExcludeRetention: RetentionTranscript})
+			ExcludeRetention: RetentionTranscript, ExcludeClients: recallLedgerExcludeClients})
 		if err != nil {
 			return err
 		}

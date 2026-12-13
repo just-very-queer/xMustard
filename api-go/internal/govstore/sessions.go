@@ -77,7 +77,11 @@ type SessionFilter struct {
 	// ExcludeRetention leaves out the sessions of one retention class, in SQL, so a
 	// LIMIT counts only the rest (imported transcripts must not crowd out live sessions).
 	ExcludeRetention string
-	Limit            int
+	// ExcludeClients leaves out the sessions written by these clients, in SQL too, so a
+	// LIMIT counts only the rest. A recall's observability session (WS-N24) is a ledger
+	// anchor, not a client session: it must never displace a real one from a list.
+	ExcludeClients []string
+	Limit          int
 }
 
 // SessionEvent is one immutable ledger row.
@@ -150,6 +154,10 @@ type RecentEventFilter struct {
 	// ExcludeRetention leaves out the sessions of one retention class before the
 	// Sessions window is cut (a workspace-wide read only).
 	ExcludeRetention string
+	// ExcludeClients leaves out the sessions written by these clients before the
+	// Sessions window is cut (a workspace-wide read only), so a ledger anchor such as a
+	// recall observability session (WS-N24) never takes a slot from a client session.
+	ExcludeClients []string
 	// Kinds selects the kinds; nil selects every kind.
 	Kinds []string
 	Limit int
@@ -214,6 +222,12 @@ func (r *reader) ListSessions(ctx context.Context, f SessionFilter) ([]Session, 
 	if f.ExcludeRetention != "" {
 		where = append(where, "retention_class <> ?")
 		args = append(args, f.ExcludeRetention)
+	}
+	if len(f.ExcludeClients) > 0 {
+		where = append(where, "client NOT IN ("+placeholders(len(f.ExcludeClients))+")")
+		for _, c := range f.ExcludeClients {
+			args = append(args, c)
+		}
 	}
 	args = append(args, clampLimit(f.Limit))
 	rows, err := r.query(ctx, "SELECT "+sessionCols+" FROM sessions WHERE "+strings.Join(where, " AND ")+
@@ -314,8 +328,16 @@ func (r *reader) RecentSessionEvents(ctx context.Context, f RecentEventFilter) (
 			n = defaultRecentSessions
 		}
 		where = `session_id IN (SELECT id FROM sessions WHERE workspace_id = ? AND id <> ? AND retention_class <> ?
-			ORDER BY last_seen_at DESC, pk DESC LIMIT ?)`
-		args = append(args, f.WorkspaceID, f.ExcludeSession, f.ExcludeRetention, clampLimit(n))
+			`
+		args = append(args, f.WorkspaceID, f.ExcludeSession, f.ExcludeRetention)
+		if len(f.ExcludeClients) > 0 {
+			where += "AND client NOT IN (" + placeholders(len(f.ExcludeClients)) + ") "
+			for _, c := range f.ExcludeClients {
+				args = append(args, c)
+			}
+		}
+		where += `ORDER BY last_seen_at DESC, pk DESC LIMIT ?)`
+		args = append(args, clampLimit(n))
 	}
 	if len(f.Kinds) > 0 {
 		where += " AND kind IN (" + placeholders(len(f.Kinds)) + ")"

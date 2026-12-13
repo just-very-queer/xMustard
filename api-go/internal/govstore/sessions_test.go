@@ -76,3 +76,51 @@ func TestRecentSessionEventsTrimAndEnd(t *testing.T) {
 		return err
 	})
 }
+
+// A recall's observability session (WS-N24) is excluded from the session lists the
+// caller asks for, like an imported transcript, so it never takes a slot from a real
+// session: the exclusion is applied in SQL, before the LIMIT, on both the list and the
+// workspace-wide ledger read.
+func TestSessionListsExcludeReservedClients(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, newClock())
+	a := Actor{Principal: "agent-a"}
+	mustUpdate(t, s, func(tx Tx) error {
+		for _, ses := range []struct{ id, client string }{
+			{"c:real", "claude"}, {"recall:one", "recall"}, {"recall:two", "recall"},
+		} {
+			if _, err := tx.UpsertSession(ctx, SessionInput{ID: ses.id, WorkspaceID: "ws1", Client: ses.client,
+				ExecutionKey: ses.client + ":" + ses.id[2:]}, a); err != nil {
+				return err
+			}
+			// only the anchor sessions write a recall row; the real one writes work
+			kind := "tool_call"
+			if ses.client == "recall" {
+				kind = "recall"
+			}
+			if _, err := tx.AppendSessionEvent(ctx, SessionEventInput{SessionID: ses.id, Kind: kind}, a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	list, err := s.ListSessions(ctx, SessionFilter{WorkspaceID: "ws1", Limit: 1, ExcludeClients: []string{"recall"}})
+	if err != nil || len(list) != 1 || list[0].ID != "c:real" {
+		t.Fatalf("limited list with the exclusion: %+v %v", list, err)
+	}
+	unfiltered, err := s.ListSessions(ctx, SessionFilter{WorkspaceID: "ws1", Limit: 10})
+	if err != nil || len(unfiltered) != 3 {
+		t.Fatalf("the exclusion leaked into the unfiltered read: %+v %v", unfiltered, err)
+	}
+	rows, err := s.RecentSessionEvents(ctx, RecentEventFilter{WorkspaceID: "ws1", Kinds: []string{"recall"}, Limit: 10,
+		Sessions: 1, ExcludeClients: []string{"recall"}})
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("a recall session was counted in the workspace ledger window: %+v %v", rows, err)
+	}
+	// without the exclusion the newest anchor session is in the window, so the test
+	// above proves the exclusion rather than an empty store
+	all, err := s.RecentSessionEvents(ctx, RecentEventFilter{WorkspaceID: "ws1", Kinds: []string{"recall"}, Limit: 10, Sessions: 1})
+	if err != nil || len(all) != 1 {
+		t.Fatalf("the unfiltered window: %+v %v", all, err)
+	}
+}

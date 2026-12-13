@@ -132,6 +132,12 @@ type GrantReader interface {
 	ListCollectionMembers(ctx context.Context, f CollectionMemberFilter) ([]CollectionMember, error)
 	ListEntryCollections(ctx context.Context, entryID string, f CollectionFilter) ([]string, error)
 	ListApplicability(ctx context.Context, entryID string) ([]Applicability, error)
+	// SharedGrants, SharedCollectionsOf and SharedApplicability are the batched reads a
+	// cross-workspace recall uses (WS-30e): one query each for a whole ranking, instead
+	// of a grant, collection and applicability read per foreign row.
+	SharedGrants(ctx context.Context, target string) ([]SharedGrant, error)
+	SharedCollectionsOf(ctx context.Context, owner string, entryIDs []string) (map[string][]string, error)
+	SharedApplicability(ctx context.Context, target string, entryIDs []string) (map[string]int64, error)
 }
 
 // GrantWriter writes collections, grants, membership and applicability.
@@ -232,6 +238,119 @@ func (r *reader) ListApplicability(ctx context.Context, entryID string) ([]Appli
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// SharedGrant is one live grant a cross-workspace read consults, reduced to the columns
+// the read decides on. It is the batched form of ListGrants for one target workspace:
+// the source, the scope, the permission and the row's one addressing arm.
+type SharedGrant struct {
+	SourceWorkspace string
+	TargetWorkspace string
+	CollectionID    string
+	Scope           string
+	Permission      string
+}
+
+// SharedGrants returns every LIVE grant addressed to target, directly or through a
+// collection, in one query. It is the whole grant set a cross-workspace read needs: a
+// direct grant names target, and a collection grant either names target or names
+// nobody, so a grant to another workspace never matters here. Revoked grants are
+// excluded, exactly as ListGrants excludes them by default.
+func (r *reader) SharedGrants(ctx context.Context, target string) ([]SharedGrant, error) {
+	if err := validID("workspace", target); err != nil {
+		return nil, err
+	}
+	rows, err := r.query(ctx, `SELECT source_workspace, target_workspace, coalesce(collection_id, ''), scope, permission
+		FROM grants WHERE revoked_at IS NULL AND permission IN (?, ?) AND (target_workspace = ? OR target_workspace = '')
+		ORDER BY pk LIMIT ?`, PermissionRead, PermissionReadWrite, target, maxListLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SharedGrant
+	for rows.Next() {
+		var g SharedGrant
+		if err := rows.Scan(&g.SourceWorkspace, &g.TargetWorkspace, &g.CollectionID, &g.Scope, &g.Permission); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// SharedCollectionsOf returns, for each entry id, the collections held by owner that
+// hold it, in one query bounded by maxInArgs ids per statement. It is the batched form
+// of ListEntryCollections restricted to the reading workspace's own collections, which
+// is the only arm a collection grant can reach.
+func (r *reader) SharedCollectionsOf(ctx context.Context, owner string, entryIDs []string) (map[string][]string, error) {
+	if err := validID("workspace", owner); err != nil {
+		return nil, err
+	}
+	out := map[string][]string{}
+	for start := 0; start < len(entryIDs); start += maxInArgs {
+		chunk := entryIDs[start:min(start+maxInArgs, len(entryIDs))]
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, owner)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		args = append(args, LifecyclePurged)
+		rows, err := r.query(ctx, `SELECT m.entry_id, m.collection_id FROM collection_members m
+			JOIN entries e ON e.id = m.entry_id JOIN collections c ON c.id = m.collection_id
+			WHERE c.owner_workspace = ? AND m.entry_id IN (`+placeholders(len(chunk))+`) AND e.lifecycle <> ?
+			ORDER BY m.entry_id, m.collection_id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var entryID, collectionID string
+			if err := rows.Scan(&entryID, &collectionID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[entryID] = append(out[entryID], collectionID)
+		}
+		if err := closeRows(rows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// SharedApplicability returns, for each entry id, the revision its verified_here
+// applicability in target authorizes, in one query bounded by maxInArgs ids per
+// statement. An entry absent from the map has no verified_here row in target.
+func (r *reader) SharedApplicability(ctx context.Context, target string, entryIDs []string) (map[string]int64, error) {
+	if err := validID("workspace", target); err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for start := 0; start < len(entryIDs); start += maxInArgs {
+		chunk := entryIDs[start:min(start+maxInArgs, len(entryIDs))]
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, target, ApplicabilityVerifiedHere)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := r.query(ctx, `SELECT entry_id, revision FROM applicability
+			WHERE target_workspace = ? AND state = ? AND entry_id IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var entryID string
+			var rev int64
+			if err := rows.Scan(&entryID, &rev); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[entryID] = rev
+		}
+		if err := closeRows(rows); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // CreateCollection creates a shared collection owned by a workspace.

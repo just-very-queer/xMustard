@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"xmustard/api-go/internal/toolbudget"
 )
@@ -55,6 +56,21 @@ func argQuery(a map[string]string, names []string) []string {
 	kv := make([]string, 0, 2*len(names))
 	for _, n := range names {
 		kv = append(kv, n, a[n])
+	}
+	return kv
+}
+
+// argQueryRepeated is argQuery for an argument that travels as a repeatable query
+// parameter: the canonical list value is split on sep and each element becomes its own
+// pair. recall's `filter=` (WS-N9) is repeatable, and its Arg.Sep is ";" because a
+// filter's own value list is comma-separated; sending one comma-joined `filter=` would
+// be misread by the route.
+func argQueryRepeated(a map[string]string, name, sep string) []string {
+	kv := make([]string, 0, 2)
+	for _, v := range strings.Split(a[name], sep) {
+		if v = strings.TrimSpace(v); v != "" {
+			kv = append(kv, name, v)
+		}
 	}
 	return kv
 }

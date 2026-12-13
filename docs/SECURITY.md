@@ -1446,6 +1446,7 @@ whether `XMUSTARD_READ_ONLY=1` still serves the route.
 | `GET /api/workspaces/{workspace_id}/context` | core | admin | served |  | full memory history |
 | `POST /api/workspaces/{workspace_id}/context` | core | proposer | refused | remember | author is the principal; kind=handoff appends a capsule to the principal's own session |
 | `GET /api/workspaces/{workspace_id}/context/active` | core | reader | served | recall | scope=all needs admin; unverified text and history need verifier or human-approver |
+| `POST /api/workspaces/{workspace_id}/context/shares` | core | admin | refused | remember | cross-workspace share (WS-30e): records a global memory's standing in the target and, on request, the grant that lets it cross; the memory's own workspace is the source and is never a request field |
 | `DELETE /api/workspaces/{workspace_id}/context/{entry_id}` | core | human-approver | refused |  | retract; purge=true deletes the text and keeps a digest tombstone |
 | `PUT /api/workspaces/{workspace_id}/context/{entry_id}` | core | proposer | refused |  | memory edit; author or admin only |
 | `POST /api/workspaces/{workspace_id}/context/{entry_id}/restore` | core | human-approver | refused |  | restore a retired, retracted, superseded or expired entry |
