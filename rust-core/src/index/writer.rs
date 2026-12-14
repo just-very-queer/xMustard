@@ -387,7 +387,7 @@ pub fn relative_target_key(from_path: &str, spec: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-const RESOLVE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+pub(crate) const RESOLVE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
 /// The tracked files a relative target key may name, in resolution order: the exact
 /// path, `.ts`-family and `.js`-family extensions, an ESM `.js` specifier naming a `.ts`

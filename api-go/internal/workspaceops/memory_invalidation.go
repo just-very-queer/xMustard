@@ -31,6 +31,13 @@ import (
 // check stays as the backstop). A distinct verifier's approval re-baselines the memory
 // and clears the flag. What cannot be decided (the code index is unavailable) is never
 // marked: unknown is not stale.
+//
+// The symbol_body baseline hashes the declaration's raw lines (SHA-256), so any byte edit
+// to them, a comment, docstring or re-indent included, is drift: a memory may quote that
+// text. The diff-to-symbol changeset (rust-core/src/index/changeset.rs, C-CLASSES) differs
+// on purpose: its body hash (extract::body_hashes, FNV-1a-64 over the syntax tokens)
+// skips comments, docstrings without a doctest, Rust doc attributes and layout, and calls
+// such an edit cosmetic, which seeds no impact walk.
 
 // Bounds: paths and anchors one invalidation reads, the file a symbol body is read
 // from, the memories ground lists, and the time one invalidation may take.

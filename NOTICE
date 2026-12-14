@@ -25,6 +25,9 @@ file.
   SPDX-License-Identifier and copyright lines and states the changes xMustard
   contributors made to it.
 
+  Ideas only, no further code: RelocateAcrossFiles' exactly-one-candidate guard also
+  informs unique-only symbol move matching in rust-core/src/index/changeset.rs.
+
 This product includes software translated from Graphiti
 (https://github.com/getzep/graphiti), licensed under the Apache License, Version 2.0
 (third_party/graphiti/LICENSE). Graphiti ships no NOTICE file.
@@ -89,6 +92,8 @@ Design references (ideas only; no code, text or tests are copied from them):
   `symbolgraph edit-location` design: a candidate is a file, an owning symbol when the
   index has one, and a line span. No Agentless code, prompts, fixtures or data are
   copied, and Agentless is not an xMustard runtime dependency.
+  It also informed, as ideas only, comparing comment- and docstring-stripped forms so
+  cosmetic edits do not count as changes.
 
   pr-agent (https://github.com/qodo-ai/pr-agent), licensed under the MIT License.
   Its FallbackEligibleError — a model-specific fit or output failure that another

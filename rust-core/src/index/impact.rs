@@ -409,6 +409,26 @@ pub trait Graph {
     fn import_cycles(&self) -> Option<&super::cycles::CycleReport> {
         None
     }
+    /// The indexed files whose import rows name the module at `path` (a file the index
+    /// may no longer hold), read from the store's import table by module path: the
+    /// changeset's fallback for a moved symbol whose old file is gone from a fresh index
+    /// (C-CLASSES). An over-approximation for module-path languages. None when this
+    /// graph has no import table, or the path's language has no module-path rule.
+    fn importers_of_path(&self, _path: &str) -> Result<Option<Vec<String>>, String> {
+        Ok(None)
+    }
+    /// Visit each import row of an indexed TS/JS file whose non-relative specifier (a
+    /// package, or a path alias the resolver does not map) names no file, with the
+    /// importing path. Such an import resolves to nothing, so no edge and no target key
+    /// records what it reaches: the changeset's check that a moved export has no
+    /// importer hidden behind an alias (C-CLASSES). False when this graph has no import
+    /// table.
+    fn visit_unresolved_imports(
+        &self,
+        _visit: &mut dyn FnMut(&str, &super::facts::ImportFact),
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// The layer a node's own edges are walked on.

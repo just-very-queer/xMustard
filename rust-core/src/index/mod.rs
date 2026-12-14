@@ -39,6 +39,7 @@
 //! --paths ...` runs (WS-15, PAR-FRESH-03).
 
 pub mod areas;
+pub mod changeset;
 pub mod chunks;
 pub mod config;
 pub mod context;

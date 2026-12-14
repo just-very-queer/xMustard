@@ -1011,6 +1011,92 @@ impl impact::Graph for Snapshot {
             .inspect_err(|e| eprintln!("index: import cycles: {e}"))
             .ok()
     }
+
+    /// JS/TS: the rows whose relative target key resolves to `path`; Rust, Python and
+    /// Java: the rows naming its module stem (`resolve::importers_of`); Go: the rows
+    /// importing its directory's package. Other languages have no module-path rule.
+    fn importers_of_path(&self, path: &str) -> Result<Option<Vec<String>>, String> {
+        use super::lang::Lang;
+        let Some(lang) = Lang::for_path(path) else {
+            return Ok(None);
+        };
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        if lang == Lang::Go && dir.is_empty() {
+            return Ok(None); // the module root's package: its import path is not the path
+        }
+        if !(lang.is_js_family()
+            || matches!(lang, Lang::Rust | Lang::Python | Lang::Java | Lang::Go))
+        {
+            return Ok(None);
+        }
+        self.with_text(|conn| {
+            let mut ids: BTreeSet<i64> = BTreeSet::new();
+            if lang.is_js_family() {
+                let mut st = conn
+                    .prepare_cached("SELECT DISTINCT file_id FROM imports WHERE target_key = ?1")?;
+                for key in super::writer::keys_resolving_to(path) {
+                    for id in st.query_map([&key], |r| r.get::<_, i64>(0))? {
+                        ids.insert(id?);
+                    }
+                }
+            } else if lang == Lang::Go {
+                // the import path is the directory or ends in `/` and the directory, compared
+                // exactly (LIKE would fold case and read `_` and `%` as wildcards)
+                let mut st = conn.prepare_cached(
+                    "SELECT DISTINCT i.file_id FROM imports i JOIN files f ON f.id = i.file_id
+                     WHERE f.lang = 'go' AND (i.module = ?1
+                       OR (length(i.module) > length(?1)
+                           AND substr(i.module, -length(?1) - 1) = '/' || ?1))",
+                )?;
+                for id in st.query_map([dir], |r| r.get::<_, i64>(0))? {
+                    ids.insert(id?);
+                }
+            } else {
+                ids = super::resolve::importers_of(conn, path)?;
+            }
+            let mut name = conn.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
+            let mut paths = Vec::new();
+            for id in ids {
+                let p: String = name.query_row([id], |r| r.get(0))?;
+                if p != path {
+                    paths.push(p);
+                }
+            }
+            paths.sort();
+            Ok(Some(paths))
+        })
+    }
+
+    fn visit_unresolved_imports(
+        &self,
+        visit: &mut dyn FnMut(&str, &super::facts::ImportFact),
+    ) -> Result<bool, String> {
+        use super::lang::Lang;
+        self.with_text(|conn| {
+            // a relative specifier has a target key; the rest name no file
+            let mut st = conn.prepare_cached(
+                "SELECT f.path, i.line, i.kind, i.module, i.name, i.alias
+                 FROM imports i JOIN files f ON f.id = i.file_id
+                 WHERE i.target_key IS NULL",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let path: String = r.get(0)?;
+                if !Lang::for_path(&path).is_some_and(Lang::is_js_family) {
+                    continue;
+                }
+                let imp = super::facts::ImportFact {
+                    line: r.get(1)?,
+                    kind: r.get(2)?,
+                    module: r.get(3)?,
+                    name: r.get(4)?,
+                    alias: r.get(5)?,
+                };
+                visit(&path, &imp);
+            }
+            Ok(true)
+        })
+    }
 }
 
 /// The index's coverage in the shape search has always reported, plus the envelope.
