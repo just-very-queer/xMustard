@@ -203,7 +203,7 @@ esac
 		t.Fatalf("the staged copy does not carry the .git fixture bytes")
 	}
 	// The staged temp path is an implementation detail: the plan reports the workspace
-	// path the caller named, so nothing downstream (a baseline row, a UI) records /tmp.
+	// path the caller named, so nothing downstream (a baseline row, a client) records /tmp.
 	if got, _ := plan["input_path"].(string); got != filepath.Join(root, ".git", "xm-e2e-diagnostics.json") {
 		t.Fatalf("plan input_path must be the workspace path, got %q", got)
 	}

@@ -10,7 +10,7 @@ import (
 	"xmustard/api-go/internal/workspaceops"
 )
 
-func TestIntegrationRouteSpecsMatchFrontendContract(t *testing.T) {
+func TestIntegrationRouteSpecsMatchContract(t *testing.T) {
 	want := []integrationRouteSpec{
 		configureIntegrationRoute,
 		listIntegrationConfigsRoute,

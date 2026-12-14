@@ -13,9 +13,8 @@ BINDIR := $(PREFIX)/bin
 # binary, so the core and the relay build as before; macOS keeps the default.
 CURSOR_RUSTC_FLAGS := $(if $(filter Linux,$(shell uname -s)),-C target-feature=+crt-static)
 
-.PHONY: build install relay backend backend-platform go-api frontend go-api-build rust-core-check \
-	rust-core-scan migration-check dev build-ui scan check check-backend check-frontend \
-	check-rss-lines
+.PHONY: build install relay backend backend-platform go-api go-api-build rust-core-check \
+	rust-core-scan migration-check dev scan check check-backend check-rss-lines
 .PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval bench-editloc
 .PHONY: release release-sums
 
@@ -92,7 +91,8 @@ release-sums:
 	cat "$(DIST)/SHA256SUMS"
 
 # The API defaults to the core profile (the nine tools, memory, evidence, auth).
-# The UI calls platform routes, so the UI targets start it with XMUSTARD_PROFILE=platform.
+# backend-platform starts it with XMUSTARD_PROFILE=platform, which adds the platform
+# routes (the HTTP client contract alongside MCP).
 backend:
 	cd api-go && XMUSTARD_API_PORT=8042 go run ./cmd/xmustard-api
 
@@ -100,11 +100,6 @@ backend-platform:
 	cd api-go && XMUSTARD_PROFILE=platform XMUSTARD_API_PORT=8042 go run ./cmd/xmustard-api
 
 go-api: backend
-
-# The UI dev server alone; it proxies /api to :8042, which must run the platform
-# profile (make backend-platform, or make dev for both).
-frontend:
-	cd frontend && npm run dev
 
 go-api-build:
 	cd api-go && go build ./cmd/xmustard-api
@@ -119,23 +114,15 @@ migration-check:
 	cd api-go && go build ./cmd/xmustard-api
 	cd rust-core && cargo check
 
-# UI development: the API in the platform profile plus the UI dev server; Ctrl-C
-# stops both.
-dev:
-	@trap 'kill $$(jobs -p) 2>/dev/null' INT TERM EXIT; \
-		(cd api-go && XMUSTARD_PROFILE=platform XMUSTARD_API_PORT=8042 go run ./cmd/xmustard-api) & \
-		(cd frontend && npm run dev) & \
-		wait
-
-build-ui:
-	cd frontend && npm run build
+# Local development: the API alone, in the platform profile.
+dev: backend-platform
 
 scan:
 	@test -n "$(ROOT)" || (echo "usage: make scan ROOT=/absolute/path/to/repo" >&2; exit 2)
 	@scan_root=$$(cd "$(ROOT)" && pwd) && \
 		cd api-go && go run ./cmd/xmustard-ops workspace load --root-path "$$scan_root"
 
-check: check-backend check-frontend
+check: check-backend
 
 check-backend:
 	python3 scripts/test_check_peer_registry.py
@@ -163,10 +150,6 @@ check-rss-lines:
 	cd rust-core && cargo test --release --test index_build --test index_query -- \
 		build_of_5000_files_has_no_file_cap_and_peaks_under_25_mib \
 		resident_rss_on_a_100k_symbol_resolved_graph_stays_within_the_line
-
-check-frontend:
-	cd frontend && npm run lint
-	cd frontend && npm run build
 
 # Budget gate v2 and the retrieval gate (scripts/bench). BENCH_OUT holds report.json and
 # report.md per gate. WORKSTREAM + BASELINE add the ledger delta check (see budget_ledger.json).

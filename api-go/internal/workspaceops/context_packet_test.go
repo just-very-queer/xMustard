@@ -10,7 +10,7 @@ import (
 	"xmustard/api-go/internal/rustcore"
 )
 
-func TestBuildIssueContextPacketBuildsFrontendShapeFromArtifacts(t *testing.T) {
+func TestBuildIssueContextPacketBuildsWireShapeFromArtifacts(t *testing.T) {
 	dataDir, workspaceID, issueID, repoRoot := writeIssueContextFixture(t, false)
 	installFakeAstGrep(t, repoRoot)
 

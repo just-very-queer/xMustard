@@ -18,7 +18,7 @@ import (
 // toolBudgetMiddleware fits the search, explain and impact results to the output-budget
 // contract (toolbudget, WS-36) when the caller asks for it with max_chars (and, for
 // explain, pages them with limit and cursor). Like ground's, the budget is opt-in over
-// HTTP: a caller that sends none of these arguments (the Pi adapter, the UI) gets the
+// HTTP: a caller that sends none of these arguments (the Pi adapter) gets the
 // tool's result as before. The MCP tools always send max_chars. It sits inside the
 // evidence delivery, so a delivered call retains the unbudgeted result as evidence and
 // its reply names the recovery handle; the route handlers never see the arguments it

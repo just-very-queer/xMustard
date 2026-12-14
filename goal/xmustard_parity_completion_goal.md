@@ -35,7 +35,7 @@ WIP rule: at most two rows in flight per executor, four in total; finish or park
 
 ## 0. Orientation
 
-**What xMustard is.** One small local MCP server giving coding agents: what changed (`ground`), the right code (`search`, `explain`, `impact`, `diagnostics`, `why_failed`), and memory another agent has checked (`remember`, `recall`, `verify`). Nine tools, no tenth. Go API (`api-go`, HTTP `127.0.0.1:8042` by default, MCP over Streamable HTTP at `/mcp`, stdio via `xmustard-relay` and `xmustard-mcp`) calls a Rust core (`rust-core`, `xmustard-core`). Governance in SQLite (`govstore`, schema 4), code index in `index.db` plus CSR graph segments (format 2). Frontend out of scope; Python backend retired.
+**What xMustard is.** One small local MCP server giving coding agents: what changed (`ground`), the right code (`search`, `explain`, `impact`, `diagnostics`, `why_failed`), and memory another agent has checked (`remember`, `recall`, `verify`). Nine tools, no tenth. Go API (`api-go`, HTTP `127.0.0.1:8042` by default, MCP over Streamable HTTP at `/mcp`, stdio via `xmustard-relay` and `xmustard-mcp`) calls a Rust core (`rust-core`, `xmustard-core`). Governance in SQLite (`govstore`, schema 4), code index in `index.db` plus CSR graph segments (format 2). Web UI removed (2026-12-08); Python backend retired.
 
 **Read in this order.**
 

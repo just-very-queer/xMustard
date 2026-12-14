@@ -7,7 +7,6 @@ import (
 )
 
 // GuidanceStarterResult is the response to POST /api/workspaces/{id}/guidance/starters.
-// Matches the frontend GuidanceStarterResult contract.
 type GuidanceStarterResult struct {
 	WorkspaceID string `json:"workspace_id"`
 	TemplateID  string `json:"template_id"`
@@ -54,8 +53,7 @@ func guidanceStarterTemplate(templateID string) (string, bool) {
 // GenerateGuidanceStarter writes a deterministic starter guidance file into the workspace
 // repo, confined by the no-follow create opener (a symlink planted at the target path is
 // refused, never followed — so this can't become an arbitrary host-file write). With
-// overwrite=false an existing file is left untouched (created=false). Replaces the dead
-// frontend path that previously 404'd.
+// overwrite=false an existing file is left untouched (created=false).
 func GenerateGuidanceStarter(dataDir, workspaceID, templateID string, overwrite bool) (*GuidanceStarterResult, error) {
 	if err := validateSafeID("workspace", workspaceID); err != nil {
 		return nil, err

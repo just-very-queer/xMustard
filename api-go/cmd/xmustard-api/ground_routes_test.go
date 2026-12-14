@@ -125,7 +125,7 @@ func TestGroundRejectsBadBudgetBeforeWork(t *testing.T) {
 }
 
 // Over plain HTTP the budget is opt-in: a caller that sends neither sections nor
-// max_chars (the Pi adapter, whose closed mirror cannot send them, and the UI) gets
+// max_chars (the Pi adapter, whose closed mirror cannot send them) gets
 // every failed run and broken contract and no output_budget, as before the budget.
 func TestGroundPlainCallIsUnbudgeted(t *testing.T) {
 	base, _ := groundAPI(t, 150, 120)
