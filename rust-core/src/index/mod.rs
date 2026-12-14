@@ -91,6 +91,7 @@ use sha2::{Digest, Sha256};
 use config::{ContentRetention, IndexConfig};
 use facts::{FileFacts, file_flag};
 use paths_scope::{Listing, ListingReason};
+use resolve::ts_config::{self, TsModules};
 use scan::{Candidate, Layout, Scan};
 use writer::{FileRecord, Writer};
 
@@ -140,6 +141,10 @@ pub struct Counters {
     pub reresolved: usize,
     /// The update's write set crossed the escalation gate and ran as a full rebuild.
     pub escalated: bool,
+    /// The update read the TS/JS module configs again (G-TSMOD): it listed the tree,
+    /// or its batch named a config file (a usual config name, or an `extends` target
+    /// the last run followed).
+    pub module_configs_reread: bool,
     pub bytes_read: u64,
     pub edges_written: usize,
     /// Scope resolver totals: symbol edges by tier and drops by cause.
@@ -809,7 +814,13 @@ fn full_build(
         schema::create_indexes(&conn).map_err(sql_err)?;
         let te = Instant::now();
         conn.execute_batch("BEGIN").map_err(sql_err)?;
-        writer::resolve_imports(&conn, None).map_err(sql_err)?;
+        // TS/JS module configs: read once for the run, their fingerprint kept so an
+        // update can tell when an edit moved an alias (G-TSMOD).
+        let mut ts = TsModules::new(&scan.root);
+        let ts_fingerprint = ts.fingerprint(&conn).map_err(sql_err)?;
+        ts_config::save(&conn, &ts_fingerprint, &ts.triggers()).map_err(sql_err)?;
+        writer::resolve_imports(&conn, None, &mut ts).map_err(sql_err)?;
+        drop(ts);
         let defs = edges::Definers::load(&conn).map_err(sql_err)?;
         let files = indexed_files(&conn).map_err(sql_err)?;
         let mut resolver = resolve::Resolver::new(&conn, &scan.root);
@@ -1335,7 +1346,42 @@ fn incremental(
         .collect();
     deleted.sort();
 
-    if changed.is_empty() && deleted.is_empty() {
+    // ---- TS/JS module configs (G-TSMOD): a listed tree, or a batch naming a config
+    // file (a usual config name, or an `extends` target the last run stored), re-reads
+    // them. When what they say moved, every import whose alias key moves re-resolves;
+    // that set is sized here, against the file table before anything is written, so
+    // the escalation gate sees it. These configs serve only the sizing: which
+    // workspace packages exist follows the indexed files, so the keys are computed
+    // again after the writes. ----
+    let stored_ts = meta::get(conn, ts_config::META_KEY).map_err(sql_err)?;
+    let stored_triggers = meta::get(conn, ts_config::TRIGGERS_KEY).map_err(sql_err)?;
+    let mut config_moved: Vec<i64> = Vec::new();
+    let config_named = filter.as_ref().is_none_or(|f| {
+        f.iter()
+            .any(|p| ts_config::is_config_path(p, stored_triggers.as_deref()))
+    });
+    let mut sized_fingerprint: Option<(String, String)> = None;
+    counters.module_configs_reread = config_named;
+    if config_named {
+        let mut sizing = TsModules::new(&scan.root);
+        let fp = sizing.fingerprint(conn).map_err(sql_err)?;
+        if stored_ts.as_deref() != Some(fp.as_str()) {
+            // the files whose keys move, and the files binding through their moved
+            // re-exports (read from the resolution before the update)
+            let moved = writer::alias_keys(conn, None, &mut sizing, false).map_err(sql_err)?;
+            let mut sized: BTreeSet<i64> = moved.files.iter().copied().collect();
+            sized.extend(resolve::forwarding_importers(conn, &moved.forwarding).map_err(sql_err)?);
+            config_moved = sized.into_iter().collect();
+            sized_fingerprint = Some((fp, sizing.triggers()));
+        }
+    }
+
+    if changed.is_empty() && deleted.is_empty() && config_moved.is_empty() {
+        // a config edit that moved no key (a comment, a version) needs no generation;
+        // nothing was written, so the fingerprint read above is the tree's
+        if let Some((fp, triggers)) = &sized_fingerprint {
+            ts_config::save(conn, fp, triggers).map_err(sql_err)?;
+        }
         set_scan_meta(conn, scan).map_err(sql_err)?;
         let segment_ms = ensure_segment_locked(conn, dir)?;
         let coverage = meta::coverage(conn, cfg).map_err(sql_err)?;
@@ -1474,7 +1520,7 @@ fn incremental(
     }
 
     // ---- escalation gate ----
-    let write_set = changed.len() + rebudget.len() + deleted.len();
+    let write_set = changed.len() + rebudget.len() + deleted.len() + config_moved.len();
     let total = db_total.max(scan.candidates.len());
     if write_set * 2 > total && write_set >= ESCALATE_MIN_FILES {
         let c = Counters {
@@ -1582,8 +1628,57 @@ fn incremental(
     for p in &touched_paths {
         affected.extend(resolve::importers_of(conn, p).map_err(sql_err)?);
     }
+    // alias keys move with the configs, and, where a key depends on which files exist
+    // (`baseUrl`, several or fall-through `paths` targets, workspace packages), with an
+    // added or removed file. The configs are read afresh against the written file
+    // table, as a full build reads them: an added or removed module can add or drop a
+    // workspace package or a directory's config. When the fingerprint moved, every key
+    // is recomputed (a config edit can move any of them); when only which files exist
+    // changed, the keys that test an added or removed path are. The files whose keys
+    // moved re-resolve, and so, once the imports are resolved, do the files binding
+    // through a moved re-export; the fingerprint stored is this one.
+    let mut ts = TsModules::new(&scan.root);
+    let mut ts_fingerprint: Option<(String, String)> = None;
+    let mut forwards_moved: Vec<i64> = Vec::new();
+    let module_touched = touched_paths.iter().any(|p| writer::is_module_path(p));
+    let existence_fp = if config_named || module_touched {
+        let fp = ts.fingerprint(conn).map_err(sql_err)?;
+        if stored_ts.as_deref() != Some(fp.as_str()) {
+            let moved = writer::alias_keys(conn, None, &mut ts, true).map_err(sql_err)?;
+            affected.extend(&moved.files);
+            forwards_moved.extend(moved.forwarding);
+            ts_fingerprint = Some((fp, ts.triggers()));
+            None
+        } else {
+            Some(fp)
+        }
+    } else {
+        // the configs are as stored; a run that met more of them than the bound reads
+        // them in a full build's order, so it drops the same ones
+        if stored_ts
+            .as_deref()
+            .is_some_and(ts_config::fingerprint_is_capped)
+        {
+            ts.prime(conn).map_err(sql_err)?;
+        }
+        stored_ts.clone()
+    };
+    if !touched_paths.is_empty()
+        && existence_fp
+            .as_deref()
+            .is_some_and(ts_config::fingerprint_is_existence_dependent)
+    {
+        let moved = writer::alias_keys_touching(conn, &mut ts, &touched_paths).map_err(sql_err)?;
+        affected.extend(&moved.files);
+        forwards_moved.extend(moved.forwarding);
+    }
     let resolve_ids: Vec<i64> = affected.iter().copied().collect();
-    writer::resolve_imports(conn, Some(&resolve_ids)).map_err(sql_err)?;
+    writer::resolve_imports(conn, Some(&resolve_ids), &mut ts).map_err(sql_err)?;
+    drop(ts);
+    // walked over the resolution this update leaves, where every barrel the batch
+    // rewrote is resolved again
+    affected.extend(resolve::forwarding_importers(conn, &forwards_moved).map_err(sql_err)?);
+    deps.after_resolve(conn).map_err(sql_err)?;
     affected.extend(edges::files_referencing(conn, &deps.names).map_err(sql_err)?);
     affected.extend(&deps.files);
     affected.extend(&orphaned);
@@ -1616,6 +1711,9 @@ fn incremental(
     let edges_ms = te.elapsed().as_millis() as u64;
 
     set_meta_common(conn, scan, cfg, generation).map_err(sql_err)?;
+    if let Some((fp, triggers)) = &ts_fingerprint {
+        ts_config::save(conn, fp, triggers).map_err(sql_err)?;
+    }
     let coverage = meta::coverage(conn, cfg).map_err(sql_err)?;
     meta::set(
         conn,

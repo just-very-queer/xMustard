@@ -1573,10 +1573,12 @@ fn greet_cause(v: &Value) -> String {
         .to_string()
 }
 
-// A TS/JS import through a path alias (tsconfig `paths`) or a workspace package resolves
-// to no file, so no import edge and no target key records which file it reaches. A
-// moved export whose old module may be imported that way is an unknown break, never a
-// silent false: by its name, or whole by a specifier ending in the old module's name.
+// A TS/JS import through a path alias no module config maps, or a package outside the
+// workspace, resolves to no file, so no import edge and no target key records which file
+// it reaches. A moved export whose old module may be imported that way is an unknown
+// break, never a silent false: by its name, or whole by a specifier ending in the old
+// module's name. (An alias a tsconfig maps resolves since G-TSMOD: see
+// a_move_whose_old_module_is_imported_through_a_mapped_alias_is_a_break.)
 #[test]
 fn a_move_whose_old_module_is_imported_through_a_path_alias_is_an_unknown_break() {
     let alias_app =
@@ -1585,10 +1587,6 @@ fn a_move_whose_old_module_is_imported_through_a_path_alias_is_an_unknown_break(
         ("src/svc.ts", SVC_TWO),
         ("src/util.ts", UTIL),
         ("src/app.ts", alias_app),
-        (
-            "tsconfig.json",
-            "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"src/*\"]}}}\n",
-        ),
     ]));
     build(r.path());
     write(r.path(), "src/svc.ts", SVC_LEFT);
@@ -1648,6 +1646,43 @@ fn a_move_whose_old_module_is_imported_through_a_path_alias_is_an_unknown_break(
         "{v:#}"
     );
     assert!(greet_cause(&v).contains("src/app.ts"), "{v:#}");
+}
+
+// An alias a tsconfig maps (G-TSMOD) resolves to the old file, so the import table
+// names its importer: a moved export is a definite break, the importer listed, and
+// nothing is left unknown.
+#[test]
+fn a_move_whose_old_module_is_imported_through_a_mapped_alias_is_a_break() {
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        (
+            "src/app.ts",
+            "import { greet } from '@/svc';\nexport function main(): string { return greet('x'); }\n",
+        ),
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"src/*\"]}}}\n",
+        ),
+    ]));
+    build(r.path());
+    write(r.path(), "src/svc.ts", SVC_LEFT);
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(move_verdict(greet), (Some("moved"), "true", false), "{v:#}");
+    assert!(old_importer_paths(greet).contains("src/app.ts"), "{v:#}");
+    assert!(
+        greet
+            .get("contract_break_unknown")
+            .is_none_or(Value::is_null),
+        "{v:#}"
+    );
+    assert_eq!(
+        v["contract_breaks_unknown"].as_u64().unwrap_or(0),
+        0,
+        "{v:#}"
+    );
 }
 
 // The old file still re-exports the moved symbol from its new place, so its importers

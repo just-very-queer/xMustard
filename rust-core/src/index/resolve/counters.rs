@@ -17,9 +17,11 @@ pub enum Cause {
     /// Bound outside the index: the standard library, a builtin, a Go package outside
     /// the repository. Counted, never kept.
     External,
-    /// Bound through a TS/JS import whose non-relative specifier the resolver maps to no
-    /// file: a package, or a path alias (tsconfig `paths`, which it does not read). Kept,
-    /// since an alias hides in-repo dependents (WS-35).
+    /// Bound through a TS/JS import whose non-relative specifier no module config maps
+    /// (tsconfig/jsconfig `paths` and `baseUrl`, workspace packages, see
+    /// `ts_config`): a package, or an alias the resolver cannot read. Kept, since an
+    /// alias hides in-repo dependents (WS-35). A mapped specifier naming no indexed file
+    /// is `Unresolved`.
     UnresolvedModule,
     /// A name-only (global tier) match with several definers, or too common to bind.
     Ambiguous,

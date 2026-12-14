@@ -30,7 +30,7 @@ pub fn binding<'i>(imports: &'i [Import], local: &str) -> Option<(Binding<'i>, &
 }
 
 /// Re-export chains followed at most this deep (cycles stop earlier).
-const MAX_REEXPORT_DEPTH: usize = 6;
+pub const MAX_REEXPORT_DEPTH: usize = 6;
 
 /// The symbol file `fid` exports as `name`, following re-exports; the flag says a
 /// re-export was crossed.
@@ -71,7 +71,9 @@ fn find(
         let next = match (imp.kind.as_str(), imp.alias.as_deref(), imp.name.as_deref()) {
             ("reexport", Some(alias), Some(orig)) if alias == name => orig,
             ("reexport", None, Some(orig)) if orig == name => orig,
-            ("reexport_all", None, _) => name,
+            // `export * from` forwards every name but `default` (ECMAScript): a barrel's
+            // default is its own, or one `export { default } from` names
+            ("reexport_all", None, _) if name != "default" => name,
             _ => continue,
         };
         if let Some((s, _)) = find(db, target, next, depth + 1, seen)? {

@@ -81,7 +81,10 @@ This product includes software translated from code-review-graph
 
   This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
   states the changes xMustard contributors made to it. Ideas only, no code, from the
-  same upstream: bounded cached history reads.
+  same upstream: bounded cached history reads, and its TS/JS specifier resolution
+  rules (tsconfig `paths` and `baseUrl`, relative and non-relative specifiers), which
+  informed the tsconfig and workspace mapping in rust-core/src/index/resolve/ts_config.rs
+  (G-TSMOD); no code, text or fixtures are copied for that mapping.
 
 Design references (ideas only; no code, text or tests are copied from them):
 
@@ -138,3 +141,14 @@ Design references (ideas only; no code, text or tests are copied from them):
     Documentation/technical/racy-git.txt (https://git-scm.com/docs/racy-git):
       the racy-timestamp rule
     git-status(1) (porcelain format) and gitignore(5) (pattern rules and precedence)
+
+  grok-cli (https://github.com/superagent-ai/grok-cli), licensed under the MIT License.
+  Its language-server root discovery (the nearest-marker walk) informed selecting the
+  governing tsconfig/jsconfig (rust-core/src/index/resolve/ts_config.rs, G-TSMOD). No
+  code is copied, and it is not an xMustard runtime dependency.
+
+  fallow (https://github.com/fallow-rs/fallow), licensed under the MIT License. Its
+  propagation of `default` through barrels informed binding a default import by the
+  export named `default`, forwarded by `export { default } from` but never by
+  `export * from` (rust-core/src/index/resolve/imports_ts.rs, G-TSMOD). No code, text
+  or fixtures are copied, and it is not an xMustard runtime dependency.
