@@ -811,3 +811,123 @@ fn a_client_noted_path_joins_the_next_batch() {
             .is_err()
     );
 }
+
+/// (caller file, callee file) pairs of the resolver's CALLS edges.
+fn call_pairs(index_path: &str) -> BTreeSet<(String, String)> {
+    let conn = rusqlite::Connection::open(index_path).unwrap();
+    let mut st = conn
+        .prepare(
+            "SELECT a.path, b.path FROM edges e JOIN files a ON a.id = e.src_file
+             JOIN files b ON b.id = e.dst_file WHERE e.layer = 'symbol' AND e.kind = 'CALLS'",
+        )
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+// G-TSMOD: a tsconfig is no indexed file, yet its edit reaches the index through the
+// watcher's batch: the importer whose `paths` alias moved re-resolves, nothing else
+// does, and the refreshed index equals a full build.
+#[test]
+fn a_tsconfig_edit_re_resolves_its_alias_importers() {
+    let _g = serial();
+    let tsconfig = |dir: &str| {
+        format!(
+            "{{\n  // aliases\n  \"compilerOptions\": {{ \"paths\": {{ \"@s/*\": [\"{dir}/*\"], }} }},\n}}\n"
+        )
+    };
+    let mut files = ts_files(8);
+    files.extend([
+        ("tsconfig.json".to_string(), tsconfig("pkg")),
+        (
+            "alt/shared.ts".to_string(),
+            "export function shared(): number { return 2; }\n".to_string(),
+        ),
+        (
+            "app/main.ts".to_string(),
+            "import { shared } from '@s/shared';\nexport function run(): number { return shared(); }\n"
+                .to_string(),
+        ),
+    ]);
+    let r = repo(&files);
+    let built = index::build(r.path(), &cfg()).unwrap();
+    let main_to = |target: &str| ("app/main.ts".to_string(), target.to_string());
+    assert!(call_pairs(&built.index_path).contains(&main_to("pkg/shared.ts")));
+    let _u = Unwatch(r.path());
+    watched(r.path());
+
+    write(r.path(), "tsconfig.json", &tsconfig("alt"));
+    wait_due(r.path(), Duration::from_secs(5));
+    let (taken, report) = refresh(r.path(), false);
+    assert!(batch_paths(&taken).contains("tsconfig.json"), "{taken}");
+    assert_eq!(report["mode"], "incremental", "{report}");
+    assert_eq!(report["counters"]["reresolved"], 1, "{report}");
+    let pairs = call_pairs(&built.index_path);
+    assert!(pairs.contains(&main_to("alt/shared.ts")), "{pairs:?}");
+    assert!(!pairs.contains(&main_to("pkg/shared.ts")), "{pairs:?}");
+    assert_eq!(digest(r.path()), digest_of_full_build(r.path()));
+}
+
+// G-TSMOD: a workspace package added or removed reaches the index through the
+// watcher's batch (its `package.json` and module), as the resident worker refreshes it:
+// `@acme/new` binds once the package exists and is a package import again once it is
+// gone, and each refreshed index equals a full build.
+#[test]
+fn a_workspace_package_added_or_removed_refreshes_through_the_batch() {
+    let _g = serial();
+    let mut files = ts_files(8);
+    files.extend([
+        (
+            "package.json".to_string(),
+            r#"{ "name": "acme", "private": true, "workspaces": ["packages/*"] }"#.to_string(),
+        ),
+        (
+            "app/main.ts".to_string(),
+            "import { newThing } from '@acme/new';\nexport function start(): number { return newThing(); }\n"
+                .to_string(),
+        ),
+    ]);
+    let r = repo(&files);
+    let built = index::build(r.path(), &cfg()).unwrap();
+    let start_to = (
+        "app/main.ts".to_string(),
+        "packages/new/src/index.ts".to_string(),
+    );
+    assert!(!call_pairs(&built.index_path).contains(&start_to));
+    let _u = Unwatch(r.path());
+    watched(r.path());
+
+    write(
+        r.path(),
+        "packages/new/package.json",
+        r#"{ "name": "@acme/new", "exports": "./src/index.ts" }"#,
+    );
+    write(
+        r.path(),
+        "packages/new/src/index.ts",
+        "export function newThing(): number { return 2; }\n",
+    );
+    git(r.path(), &["add", "-A"]);
+    wait_due(r.path(), Duration::from_secs(5));
+    let (taken, report) = refresh(r.path(), false);
+    let paths = batch_paths(&taken);
+    assert!(paths.contains("packages/new/src/index.ts"), "{taken}");
+    assert_eq!(taken["synced"], true, "{taken}");
+    assert_eq!(report["mode"], "incremental", "{report}");
+    assert!(call_pairs(&built.index_path).contains(&start_to));
+    assert_eq!(digest(r.path()), digest_of_full_build(r.path()));
+
+    fs::remove_dir_all(r.path().join("packages/new")).unwrap();
+    git(r.path(), &["add", "-A"]);
+    wait_due(r.path(), Duration::from_secs(5));
+    let (taken, report) = refresh(r.path(), false);
+    assert!(
+        batch_paths(&taken).contains("packages/new/src/index.ts"),
+        "{taken}"
+    );
+    assert_eq!(report["mode"], "incremental", "{report}");
+    assert!(!call_pairs(&built.index_path).contains(&start_to));
+    assert_eq!(digest(r.path()), digest_of_full_build(r.path()));
+}

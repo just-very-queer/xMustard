@@ -13,6 +13,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::chunks;
 use super::config::ContentRetention;
 use super::facts::FileFacts;
+use super::resolve::scope::Family;
+use super::resolve::ts_config::TsModules;
 use super::uid;
 
 /// Name-id lookups kept in memory before the map is cleared (bounded, ~200 KiB); the
@@ -389,6 +391,17 @@ pub fn relative_target_key(from_path: &str, spec: &str) -> Option<String> {
 
 pub(crate) const RESOLVE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
+/// Whether an import row of this kind forwards its target's exports (a re-export).
+pub fn is_forwarding_kind(kind: &str) -> bool {
+    matches!(kind, "reexport" | "reexport_type" | "reexport_all")
+}
+
+/// Whether `path` is a file a JS/TS target key can resolve to (a module source).
+pub fn is_module_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.ends_with('/') && RESOLVE_EXTS.contains(&ext))
+}
+
 /// The tracked files a relative target key may name, in resolution order: the exact
 /// path, `.ts`-family and `.js`-family extensions, an ESM `.js` specifier naming a `.ts`
 /// source, then `index.*` inside a directory.
@@ -433,9 +446,116 @@ pub fn keys_resolving_to(path: &str) -> Vec<String> {
     out
 }
 
-/// Resolve every relative import with a target key against the file table.
+/// The files whose alias keys `alias_keys` moved.
+#[derive(Debug, Default)]
+pub struct MovedKeys {
+    /// Every file with a moved key: its own imports re-resolve.
+    pub files: Vec<i64>,
+    /// Those of them with a moved re-export (`export { a } from`, `export * from`):
+    /// files binding through them without naming the export (a default import, a
+    /// namespace, a further barrel) re-resolve too (`resolve::forwarding_importers`).
+    pub forwarding: Vec<i64>,
+}
+
+/// Give the non-relative TS/JS imports of these files (None = all) the target key their
+/// module configs map them to (`resolve::ts_config`), and return the files whose keys
+/// differ from the stored ones. With `write`, the new keys are stored and a changed
+/// row's resolution is cleared for `resolve_imports`; without it nothing is written
+/// (an update sizing a config change for the escalation gate).
+pub fn alias_keys(
+    conn: &Connection,
+    only_files: Option<&[i64]>,
+    ts: &mut TsModules,
+    write: bool,
+) -> rusqlite::Result<MovedKeys> {
+    ts.clear_lookups();
+    let langs = Family::Ts.rules().langs;
+    let mut rows_of = conn
+        .prepare_cached("SELECT ord, module, target_key, kind FROM imports WHERE file_id = ?1")?;
+    let mut upd = conn.prepare_cached(
+        "UPDATE imports SET target_key = ?3, resolved_file_id = NULL WHERE file_id = ?1 AND ord = ?2",
+    )?;
+    let mut changed = MovedKeys::default();
+    let mut one_file = |fid: i64, path: &str, ts: &mut TsModules| -> rusqlite::Result<()> {
+        let rows: Vec<(i64, String, Option<String>, String)> = rows_of
+            .query_map([fid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (mut moved, mut forwards) = (false, false);
+        for (ord, module, stored, kind) in rows {
+            if module.starts_with('.') {
+                continue; // relative: its key comes from the importing path alone
+            }
+            let key = ts.target_key(conn, path, &module)?;
+            if key != stored {
+                moved = true;
+                forwards |= is_forwarding_kind(&kind);
+                if write {
+                    upd.execute(params![fid, ord, key])?;
+                }
+            }
+        }
+        if moved {
+            changed.files.push(fid);
+        }
+        if forwards {
+            changed.forwarding.push(fid);
+        }
+        Ok(())
+    };
+    match only_files {
+        None => {
+            let mut st = conn.prepare(&format!(
+                "SELECT id, path FROM files WHERE lang IN ({langs}) ORDER BY id"
+            ))?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let path: String = r.get(1)?;
+                one_file(r.get(0)?, &path, ts)?;
+            }
+        }
+        Some(ids) => {
+            let mut st = conn.prepare_cached(&format!(
+                "SELECT path FROM files WHERE id = ?1 AND lang IN ({langs})"
+            ))?;
+            for id in ids {
+                let path: Option<String> = st.query_row([id], |r| r.get(0)).optional()?;
+                if let Some(path) = path {
+                    one_file(*id, &path, ts)?;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// `alias_keys` for the files whose non-relative imports may test whether one of
+/// `touched_paths` (files added or removed) exists: an existence-dependent key moves
+/// only when a key it tests resolves to such a path, so the rest keep theirs.
+pub fn alias_keys_touching(
+    conn: &Connection,
+    ts: &mut TsModules,
+    touched_paths: &[String],
+) -> rusqlite::Result<MovedKeys> {
+    let touched: std::collections::HashSet<String> = touched_paths
+        .iter()
+        .flat_map(|p| keys_resolving_to(p))
+        .collect();
+    let files = ts.files_testing(conn, &touched)?;
+    if files.is_empty() {
+        return Ok(MovedKeys::default());
+    }
+    alias_keys(conn, Some(&files), ts, true)
+}
+
+/// Resolve every import with a target key against the file table: relative specifiers
+/// and, after `alias_keys` gives them theirs, config-mapped ones.
 /// `only_files`: restrict to imports of these files (None = all).
-pub fn resolve_imports(conn: &Connection, only_files: Option<&[i64]>) -> rusqlite::Result<usize> {
+pub fn resolve_imports(
+    conn: &Connection,
+    only_files: Option<&[i64]>,
+    ts: &mut TsModules,
+) -> rusqlite::Result<usize> {
+    alias_keys(conn, only_files, ts, true)?;
     let mut find = conn.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
     let mut rows: Vec<(i64, i64, String)> = Vec::new();
     {

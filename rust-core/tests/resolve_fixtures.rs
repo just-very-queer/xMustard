@@ -1108,3 +1108,1063 @@ fn find_export_follows_a_real_re_export_and_stops_at_an_es_module_boundary() {
         "an unexported declaration resolved through a barrel: {e3:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// G-TSMOD: TS/JS module resolution through tsconfig `paths`/`baseUrl`, pnpm workspaces
+// and package `exports`, and default imports bound by the export named `default`.
+// ---------------------------------------------------------------------------
+
+const PNPM_WORKSPACE: &str = "# the workspace\npackages:\n  - 'packages/*'\n  - \"apps/*\"\n";
+const ROOT_PACKAGE: &str = r#"{ "name": "acme", "private": true }"#;
+const CORE_PACKAGE: &str = r#"{
+  "name": "@acme/core",
+  "main": "./dist/index.cjs",
+  "exports": {
+    ".": {
+      "require": "./dist/index.cjs",
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    },
+    "./utils/*": { "import": "./dist/utils/*.js" }
+  }
+}"#;
+// JSONC: comments and trailing commas, and an `extends` chain
+const WEB_TSCONFIG: &str = r#"{
+  // the web app's config
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "~/*": ["src/*"], },
+  },
+}"#;
+const BASE_TSCONFIG: &str = "{ \"compilerOptions\": { \"strict\": true } }\n";
+const WEB_MAIN: &str = r#"import { coreRun, makeId } from '@acme/core';
+import { upper } from '@acme/core/utils/strings';
+import fmt from '~/lib/format';
+import doubled from '~/lib/twice';
+
+export function start(): string {
+  return upper(fmt(doubled(coreRun())) + makeId('x'));
+}
+"#;
+
+fn pnpm_fixture() -> TempDir {
+    repo(&[
+        ("pnpm-workspace.yaml", PNPM_WORKSPACE),
+        ("package.json", ROOT_PACKAGE),
+        ("tsconfig.base.json", BASE_TSCONFIG),
+        ("packages/core/package.json", CORE_PACKAGE),
+        (
+            "packages/core/src/index.ts",
+            "export function coreRun(): number { return 1; }\nexport { default as makeId } from './make';\n",
+        ),
+        (
+            "packages/core/src/make.ts",
+            "export default function (prefix: string): string { return prefix + '1'; }\n",
+        ),
+        (
+            "packages/core/src/utils/strings.ts",
+            "export function upper(s: string): string { return s.toUpperCase(); }\n",
+        ),
+        ("apps/web/package.json", r#"{ "name": "@acme/web" }"#),
+        ("apps/web/tsconfig.json", WEB_TSCONFIG),
+        (
+            "apps/web/src/lib/format.ts",
+            "export default function (n: number): string { return String(n); }\n",
+        ),
+        (
+            "apps/web/src/lib/twice.ts",
+            "export default (n: number): number => n * 2;\n",
+        ),
+        ("apps/web/src/main.ts", WEB_MAIN),
+    ])
+}
+
+fn target_keys(
+    conn: &Connection,
+    path: &str,
+) -> BTreeMap<String, (Option<String>, Option<String>)> {
+    let mut st = conn
+        .prepare(
+            "SELECT i.module, i.target_key, t.path FROM imports i JOIN files f ON f.id = i.file_id
+             LEFT JOIN files t ON t.id = i.resolved_file_id WHERE f.path = ?1",
+        )
+        .unwrap();
+    st.query_map([path], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+// The pnpm fixture: `@acme/core` with conditional `exports` mapped from `dist/` to its
+// `src/` twin, a subpath pattern, a `~/*` paths alias in a JSONC tsconfig reached through
+// `extends`, anonymous default function and arrow exports, a renamed default import and
+// a default forwarded through a barrel. Every import binds; no `unresolved_module` is left.
+#[test]
+fn workspace_packages_tsconfig_paths_and_default_exports_resolve() {
+    let r = pnpm_fixture();
+    let rep = index("build", r.path(), &[]);
+    let conn = db(&rep);
+
+    let keys = target_keys(&conn, "apps/web/src/main.ts");
+    let want = |k: &str, t: &str| (Some(k.to_string()), Some(t.to_string()));
+    assert_eq!(
+        keys["@acme/core"],
+        want("packages/core/src/index", "packages/core/src/index.ts")
+    );
+    assert_eq!(
+        keys["@acme/core/utils/strings"],
+        want(
+            "packages/core/src/utils/strings.js",
+            "packages/core/src/utils/strings.ts"
+        )
+    );
+    assert_eq!(
+        keys["~/lib/format"],
+        want("apps/web/src/lib/format", "apps/web/src/lib/format.ts")
+    );
+
+    let e = symbol_edges(&conn);
+    let main = ("apps/web/src/main.ts", "start");
+    for (to, reason) in [
+        (("packages/core/src/index.ts", "coreRun"), "import"),
+        (("packages/core/src/utils/strings.ts", "upper"), "import"),
+        // anonymous defaults, imported under other names
+        (("apps/web/src/lib/format.ts", "default"), "import"),
+        (("apps/web/src/lib/twice.ts", "default"), "import"),
+        // `export { default as makeId } from './make'`
+        (("packages/core/src/make.ts", "default"), "re-export"),
+    ] {
+        let hit = edge(&e, main, "CALLS", "", to);
+        assert_eq!((hit.0, hit.2.as_str()), (0.9, reason), "{to:?}");
+    }
+    // the agent surface reads these edges: `index impact` (the impact tool's graph)
+    // reaches the workspace importer through the package mapping
+    let imp = index("impact", r.path(), &["--symbol", "coreRun"]);
+    assert_eq!(imp["graph"], "resolved", "{imp:#}");
+    assert!(
+        impact_items(&imp)
+            .iter()
+            .any(|(d, i)| *d == 1 && i["name"] == "start" && i["path"] == "apps/web/src/main.ts"),
+        "{imp:#}"
+    );
+
+    let d = drops(&conn);
+    assert!(
+        !d.keys().any(|(_, _, cause)| cause == "unresolved_module"),
+        "unresolved_module left: {d:#?}"
+    );
+    assert!(
+        !d.keys().any(|(p, _, _)| p == "apps/web/src/main.ts"),
+        "main.ts drops: {d:#?}"
+    );
+    assert_eq!(
+        rep["counters"]["resolve"]["drops"]["unresolved_module"],
+        Value::Null
+    );
+
+    // a bare package next to `baseUrl: "."` stays a package: no in-repo file is there
+    write(
+        r.path(),
+        "apps/web/src/view.ts",
+        "import React from 'react';\nexport function view(): number { return React.createElement(); }\n",
+    );
+    git(r.path(), &["add", "-A"]);
+    let rep = index("update", r.path(), &[]);
+    let d = drops(&db(&rep));
+    let view: BTreeSet<&str> = d
+        .keys()
+        .filter(|(p, _, _)| p == "apps/web/src/view.ts")
+        .map(|(_, _, cause)| cause.as_str())
+        .collect();
+    assert_eq!(view, BTreeSet::from(["unresolved_module"]), "{d:#?}");
+    let incremental = digest(r.path());
+    index("build", r.path(), &[]);
+    assert_eq!(
+        incremental,
+        digest(r.path()),
+        "update drifted from a full build"
+    );
+}
+
+// A config edit re-resolves the files whose alias keys it moves, and the update equals a
+// full build; a module file appearing under `baseUrl` binds the bare import that names it.
+#[test]
+fn a_tsconfig_edit_or_a_new_base_url_module_re_resolves_the_importers() {
+    let tsconfig = |target: &str| {
+        format!(
+            "{{ \"compilerOptions\": {{ \"baseUrl\": \"src\", \"paths\": {{ \"@lib/*\": [\"{target}/*\"] }} }} }}\n"
+        )
+    };
+    let r = repo(&[
+        ("tsconfig.json", &tsconfig("lib")),
+        (
+            "src/lib/a.ts",
+            "export function alpha(): number { return 1; }\n",
+        ),
+        (
+            "src/next/a.ts",
+            "export function alpha(): number { return 2; }\n",
+        ),
+        (
+            "src/main.ts",
+            "import { alpha } from '@lib/a';\nimport { later } from 'shared/later';\nexport function run(): number { return alpha() + later(); }\n",
+        ),
+        (
+            "src/other.ts",
+            "export function other(): number { return 3; }\n",
+        ),
+    ]);
+    let conn = db(&index("build", r.path(), &[]));
+    let run = ("src/main.ts", "run");
+    edge(
+        &symbol_edges(&conn),
+        run,
+        "CALLS",
+        "",
+        ("src/lib/a.ts", "alpha"),
+    );
+    // `shared/later` names no file under baseUrl yet: a package, as far as anyone knows
+    assert_eq!(
+        drops(&conn).get(&(
+            "src/main.ts".to_string(),
+            "later".to_string(),
+            "unresolved_module".to_string()
+        )),
+        Some(&1)
+    );
+    drop(conn);
+
+    write(r.path(), "tsconfig.json", &tsconfig("next"));
+    let rep = index("update", r.path(), &[]);
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    // only the importer re-resolves, not the unrelated file
+    assert_eq!(rep["counters"]["reresolved"], 1, "{:#}", rep["counters"]);
+    let e = symbol_edges(&db(&rep));
+    edge(&e, run, "CALLS", "", ("src/next/a.ts", "alpha"));
+    assert!(
+        !e.contains_key(&(
+            "src/main.ts".into(),
+            "run".into(),
+            "CALLS".into(),
+            "".into(),
+            "src/lib/a.ts".into(),
+            "alpha".into()
+        )),
+        "stale alias edge: {e:#?}"
+    );
+    let incremental = digest(r.path());
+    index("build", r.path(), &[]);
+    assert_eq!(
+        incremental,
+        digest(r.path()),
+        "config edit drifted from a full build"
+    );
+
+    // a comment in the config moves no key: nothing re-resolves
+    write(
+        r.path(),
+        "tsconfig.json",
+        &format!("// unchanged meaning\n{}", tsconfig("next")),
+    );
+    let rep = index("update", r.path(), &[]);
+    // the config is no indexed file and no key moved: no generation at all, and the
+    // counter says so
+    assert_eq!(rep["mode"], "noop", "{rep:#}");
+    assert_eq!(
+        rep["counters"].get("reresolved"),
+        Some(&Value::from(0)),
+        "{rep:#}"
+    );
+
+    // the module appears under baseUrl: the bare import binds to it
+    write(
+        r.path(),
+        "src/shared/later.ts",
+        "export function later(): number { return 4; }\n",
+    );
+    git(r.path(), &["add", "-A"]);
+    let rep = index("update", r.path(), &[]);
+    edge(
+        &symbol_edges(&db(&rep)),
+        run,
+        "CALLS",
+        "",
+        ("src/shared/later.ts", "later"),
+    );
+    let incremental = digest(r.path());
+    index("build", r.path(), &[]);
+    assert_eq!(
+        incremental,
+        digest(r.path()),
+        "a new baseUrl module drifted"
+    );
+}
+
+// A config edit that moves most files' alias keys is a full rebuild: the escalation
+// gate counts the files it re-resolves.
+#[test]
+fn a_config_edit_that_moves_most_alias_keys_escalates() {
+    let tsconfig = |dir: &str| {
+        format!("{{ \"compilerOptions\": {{ \"paths\": {{ \"@s/*\": [\"{dir}/*\"] }} }} }}\n")
+    };
+    let mut files: Vec<(String, String)> = (0..60)
+        .map(|i| {
+            (
+                format!("app/m{i:02}.ts"),
+                format!("import {{ shared }} from '@s/shared';\nexport function f{i:02}(): number {{ return shared(); }}\n"),
+            )
+        })
+        .collect();
+    files.push(("tsconfig.json".into(), tsconfig("one")));
+    files.push((
+        "one/shared.ts".into(),
+        "export function shared(): number { return 1; }\n".into(),
+    ));
+    files.push((
+        "two/shared.ts".into(),
+        "export function shared(): number { return 2; }\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let r = repo(&refs);
+    index("build", r.path(), &[]);
+    write(r.path(), "tsconfig.json", &tsconfig("two"));
+    let rep = index("update", r.path(), &[]);
+    assert_eq!(rep["reason"], "escalated", "{rep:#}");
+    assert_eq!(rep["counters"]["escalated"], true);
+    let e = symbol_edges(&db(&rep));
+    edge(
+        &e,
+        ("app/m07.ts", "f07"),
+        "CALLS",
+        "",
+        ("two/shared.ts", "shared"),
+    );
+}
+
+/// The update's digest, then the full build's.
+fn update_and_build_digests(root: &Path) -> (Value, String, String) {
+    let rep = index("update", root, &[]);
+    let incremental = digest(root);
+    index("build", root, &[]);
+    (rep, incremental, digest(root))
+}
+
+// A workspace package appearing or going away moves the keys of the imports naming it:
+// the update reads the package set from the written file table, as a full build does,
+// so `@acme/new` binds once its package and source exist and is a package again once
+// its last module is gone.
+#[test]
+fn adding_or_removing_a_workspace_package_updates_like_a_full_build() {
+    let r = repo(&[
+        (
+            "package.json",
+            r#"{ "name": "acme", "private": true, "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "packages/old/package.json",
+            r#"{ "name": "@acme/old", "types": "./src/index.ts" }"#,
+        ),
+        (
+            "packages/old/src/index.ts",
+            "export function oldThing(): number { return 1; }\n",
+        ),
+        (
+            "apps/web/src/main.ts",
+            "import { oldThing } from '@acme/old';\nimport { newThing } from '@acme/new';\nexport function start(): number { return oldThing() + newThing(); }\n",
+        ),
+        (
+            "apps/web/src/other.ts",
+            "export function other(): number { return 3; }\n",
+        ),
+        (
+            "apps/web/src/more.ts",
+            "export function more(): number { return 4; }\n",
+        ),
+    ]);
+    let conn = db(&index("build", r.path(), &[]));
+    let start = ("apps/web/src/main.ts", "start");
+    edge(
+        &symbol_edges(&conn),
+        start,
+        "CALLS",
+        "",
+        ("packages/old/src/index.ts", "oldThing"),
+    );
+    let new_drop = (
+        "apps/web/src/main.ts".to_string(),
+        "newThing".to_string(),
+        "unresolved_module".to_string(),
+    );
+    assert_eq!(drops(&conn).get(&new_drop), Some(&1));
+    drop(conn);
+
+    write(
+        r.path(),
+        "packages/new/package.json",
+        r#"{ "name": "@acme/new", "exports": "./src/index.ts" }"#,
+    );
+    write(
+        r.path(),
+        "packages/new/src/index.ts",
+        "export function newThing(): number { return 2; }\n",
+    );
+    git(r.path(), &["add", "-A"]);
+    let (rep, incremental, full) = update_and_build_digests(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(
+        incremental, full,
+        "an added package drifted from a full build"
+    );
+    let conn = db(&rep);
+    edge(
+        &symbol_edges(&conn),
+        start,
+        "CALLS",
+        "",
+        ("packages/new/src/index.ts", "newThing"),
+    );
+    assert_eq!(drops(&conn).get(&new_drop), None);
+    drop(conn);
+
+    // its only module goes: the directory holds no indexed source, so it is no
+    // workspace package and `@acme/new` is a package import again
+    fs::remove_file(r.path().join("packages/new/src/index.ts")).unwrap();
+    git(r.path(), &["add", "-A"]);
+    let (rep, incremental, full) = update_and_build_digests(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(
+        incremental, full,
+        "a removed package drifted from a full build"
+    );
+    assert_eq!(drops(&db(&rep)).get(&new_drop), Some(&1));
+}
+
+// `"*": ["node_modules/*", ...]` matches every bare specifier. TypeScript tries each
+// target and, when none resolves, goes on to the packages: `react` stays a package
+// (`unresolved_module`), not a broken in-repo import; a later target naming an indexed
+// file binds, and a prefixed alias naming no file is still `unresolved`.
+#[test]
+fn a_catch_all_paths_pattern_leaves_packages_unresolved_modules() {
+    let r = repo(&[
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "*": ["node_modules/*", "src/types/*"], "@app/*": ["src/*"] } } }"#,
+        ),
+        (
+            "src/types/shim.ts",
+            "export function shimmed(): number { return 1; }\n",
+        ),
+        (
+            "src/main.ts",
+            "import React from 'react';\nimport { shimmed } from 'shim';\nimport { gone } from '@app/missing';\nimport { later } from 'later';\nexport function run(): number { return React.createElement() + shimmed() + gone() + later(); }\n",
+        ),
+        ("src/a.ts", "export function a1(): number { return 1; }\n"),
+        ("src/b.ts", "export function b1(): number { return 1; }\n"),
+    ]);
+    let rep = index("build", r.path(), &[]);
+    let conn = db(&rep);
+    let keys = target_keys(&conn, "src/main.ts");
+    assert_eq!(keys["react"], (None, None));
+    assert_eq!(keys["later"], (None, None));
+    assert_eq!(
+        keys["shim"],
+        (
+            Some("src/types/shim".to_string()),
+            Some("src/types/shim.ts".to_string())
+        )
+    );
+    assert_eq!(
+        keys["@app/missing"],
+        (Some("src/missing".to_string()), None)
+    );
+    let run = ("src/main.ts", "run");
+    edge(
+        &symbol_edges(&conn),
+        run,
+        "CALLS",
+        "",
+        ("src/types/shim.ts", "shimmed"),
+    );
+    let d = drops(&conn);
+    let main_drop = |name: &str, cause: &str| {
+        d.get(&(
+            "src/main.ts".to_string(),
+            name.to_string(),
+            cause.to_string(),
+        ))
+        .copied()
+    };
+    assert!(main_drop("gone", "unresolved").is_some(), "{d:#?}");
+    assert!(main_drop("later", "unresolved_module").is_some(), "{d:#?}");
+    assert!(
+        !d.keys()
+            .any(|(p, n, c)| p == "src/main.ts" && n != "gone" && c == "unresolved"),
+        "a package read as a broken in-repo import: {d:#?}"
+    );
+    drop(conn);
+
+    // the second target appears: the catch-all's key depends on which files exist, so
+    // the update re-keys `later` and binds it, as a full build does
+    write(
+        r.path(),
+        "src/types/later.ts",
+        "export function later(): number { return 2; }\n",
+    );
+    git(r.path(), &["add", "-A"]);
+    let (rep, incremental, full) = update_and_build_digests(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(incremental, full, "a new catch-all target drifted");
+    edge(
+        &symbol_edges(&db(&rep)),
+        run,
+        "CALLS",
+        "",
+        ("src/types/later.ts", "later"),
+    );
+}
+
+// `export * from` forwards every name but `default`: a default import of a barrel binds
+// the barrel's own default declaration, never an anonymous default of a module it
+// star-exports, and a barrel with no default of its own gives none.
+#[test]
+fn export_star_never_forwards_a_default() {
+    let r = repo(&[
+        (
+            "src/index.ts",
+            "export * from './hooks';\nexport default function App(): number { return 1; }\n",
+        ),
+        ("src/bare.ts", "export * from './hooks';\n"),
+        (
+            "src/hooks.ts",
+            "export default (): number => 2;\nexport function useThing(): number { return 3; }\n",
+        ),
+        (
+            "src/main.ts",
+            "import App, { useThing } from './index';\nimport Bare from './bare';\nexport function run(): number { return App() + useThing() + Bare(); }\n",
+        ),
+    ]);
+    let e = symbol_edges(&db(&index("build", r.path(), &[])));
+    let run = ("src/main.ts", "run");
+    let app = edge(&e, run, "CALLS", "", ("src/index.ts", "App"));
+    assert_eq!((app.0, app.2.as_str()), (0.9, "import"));
+    let used = edge(&e, run, "CALLS", "", ("src/hooks.ts", "useThing"));
+    assert_eq!(used.2, "re-export");
+    assert!(
+        !e.keys()
+            .any(|k| k.0 == "src/main.ts" && k.4 == "src/hooks.ts" && k.5 == "default"),
+        "a default forwarded through `export *`: {e:#?}"
+    );
+}
+
+// A module gaining an export named `default` changes what `import x from` binds, though
+// no importer names `default`: its importers, and the importers of a barrel forwarding
+// its default by name, re-resolve, and the update equals a full build.
+#[test]
+fn gaining_a_default_export_re_resolves_its_default_importers() {
+    let r = repo(&[
+        (
+            "src/a.ts",
+            "export function fmt(n: number): string { return String(n); }\n",
+        ),
+        ("src/barrel.ts", "export { default } from './a';\n"),
+        (
+            "src/use.ts",
+            "import fmt from './a';\nexport function show(): string { return fmt(1); }\n",
+        ),
+        (
+            "src/via.ts",
+            "import shown from './barrel';\nexport function via(): string { return shown(2); }\n",
+        ),
+        ("src/x.ts", "export function x1(): number { return 1; }\n"),
+        ("src/y.ts", "export function y1(): number { return 1; }\n"),
+    ]);
+    let e = symbol_edges(&db(&index("build", r.path(), &[])));
+    // no default yet: the local alias binds the named export
+    edge(&e, ("src/use.ts", "show"), "CALLS", "", ("src/a.ts", "fmt"));
+
+    write(
+        r.path(),
+        "src/a.ts",
+        "export function fmt(n: number): string { return String(n); }\nexport default (n: number): string => String(n * 2);\n",
+    );
+    let (rep, incremental, full) = update_and_build_digests(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(incremental, full, "a new default export drifted");
+    let e = symbol_edges(&db(&rep));
+    edge(
+        &e,
+        ("src/use.ts", "show"),
+        "CALLS",
+        "",
+        ("src/a.ts", "default"),
+    );
+    let via = edge(
+        &e,
+        ("src/via.ts", "via"),
+        "CALLS",
+        "",
+        ("src/a.ts", "default"),
+    );
+    assert_eq!(via.2, "re-export");
+}
+
+// A workspace package with no `exports`, `types`, `typings` or `main` maps to its
+// directory, as Node falls back to `index.*` there: a root `index.ts` binds; a package
+// whose only source is `src/index.ts` is mapped but missing (`unresolved`).
+#[test]
+fn a_package_without_exports_or_entries_maps_to_its_directory() {
+    let r = repo(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "workspaces": ["packages/*"] }"#,
+        ),
+        ("packages/plain/package.json", r#"{ "name": "plain" }"#),
+        (
+            "packages/plain/index.ts",
+            "export function plainThing(): number { return 1; }\n",
+        ),
+        ("packages/srconly/package.json", r#"{ "name": "srconly" }"#),
+        (
+            "packages/srconly/src/index.ts",
+            "export function srcThing(): number { return 2; }\n",
+        ),
+        (
+            "app/main.ts",
+            "import { plainThing } from 'plain';\nimport { srcThing } from 'srconly';\nexport function run(): number { return plainThing() + srcThing(); }\n",
+        ),
+    ]);
+    let conn = db(&index("build", r.path(), &[]));
+    let keys = target_keys(&conn, "app/main.ts");
+    assert_eq!(
+        keys["plain"],
+        (
+            Some("packages/plain".to_string()),
+            Some("packages/plain/index.ts".to_string())
+        )
+    );
+    assert_eq!(
+        keys["srconly"],
+        (Some("packages/srconly".to_string()), None)
+    );
+    edge(
+        &symbol_edges(&conn),
+        ("app/main.ts", "run"),
+        "CALLS",
+        "",
+        ("packages/plain/index.ts", "plainThing"),
+    );
+    let d = drops(&conn);
+    assert!(
+        d.contains_key(&(
+            "app/main.ts".to_string(),
+            "srcThing".to_string(),
+            "unresolved".to_string()
+        )),
+        "{d:#?}"
+    );
+}
+
+/// `repo` over owned pairs.
+fn repo_owned(files: &[(String, String)]) -> TempDir {
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    repo(&refs)
+}
+
+const ZZ_TSCONFIG: &str = r#"{ "compilerOptions": { "paths": { "@z/*": ["lib/*"] } } }"#;
+
+/// `count` directories of one TS file each (with a `{}` tsconfig when `configs`), then
+/// `zz/`, sorting last, whose tsconfig maps `@z/*` for `zz/src/a.ts`.
+fn many_dirs_then_zz(count: usize, configs: bool) -> TempDir {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..count {
+        files.push((
+            format!("d{i:04}/m.ts"),
+            format!("export function f{i:04}(): number {{ return {i}; }}\n"),
+        ));
+        if configs {
+            files.push((format!("d{i:04}/tsconfig.json"), "{}\n".to_string()));
+        }
+    }
+    files.push(("zz/tsconfig.json".into(), ZZ_TSCONFIG.into()));
+    files.push((
+        "zz/lib/b.ts".into(),
+        "export function bee(): number { return 1; }\n".into(),
+    ));
+    files.push((
+        "zz/src/a.ts".into(),
+        "import { bee } from '@z/b';\nexport function run(): number { return bee(); }\n".into(),
+    ));
+    repo_owned(&files)
+}
+
+/// A content-only edit of `zz/src/a.ts` as a watcher batch names it: the update's
+/// report, and whether its digest equals a full build's.
+fn batch_edit_of_zz(root: &Path) -> (Value, String, String) {
+    write(
+        root,
+        "zz/src/a.ts",
+        "import { bee } from '@z/b';\nexport function run(): number { return bee() + 1; }\n",
+    );
+    let rep = index("update", root, &["--paths", "zz/src/a.ts"]);
+    let incremental = digest(root);
+    index("build", root, &[]);
+    (rep, incremental, digest(root))
+}
+
+// Probes for configs that do not exist cost nothing against the config bound: past 600
+// config-less directories, the one tsconfig sorting last still governs its files, in a
+// build and in a content-only batch update alike.
+#[test]
+fn a_nested_config_past_many_config_less_directories_governs() {
+    let r = many_dirs_then_zz(600, false);
+    let conn = db(&index("build", r.path(), &[]));
+    assert_eq!(
+        target_keys(&conn, "zz/src/a.ts")["@z/b"],
+        (
+            Some("zz/lib/b".to_string()),
+            Some("zz/lib/b.ts".to_string())
+        )
+    );
+    edge(
+        &symbol_edges(&conn),
+        ("zz/src/a.ts", "run"),
+        "CALLS",
+        "",
+        ("zz/lib/b.ts", "bee"),
+    );
+    drop(conn);
+    let (rep, incremental, full) = batch_edit_of_zz(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(incremental, full, "a batch edit drifted from a full build");
+}
+
+// Past the config bound a config reads as absent, and which ones are past it follows
+// the order they are read in: a content-only batch update reads them in a full build's
+// order, so it drops the same ones and equals a full build.
+#[test]
+fn configs_past_the_bound_drop_alike_in_a_build_and_a_batch_update() {
+    let r = many_dirs_then_zz(1030, true);
+    let conn = db(&index("build", r.path(), &[]));
+    // zz's tsconfig sorts past the bound: `@z/b` is unmapped
+    assert_eq!(target_keys(&conn, "zz/src/a.ts")["@z/b"], (None, None));
+    drop(conn);
+    let (rep, incremental, full) = batch_edit_of_zz(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(
+        incremental, full,
+        "a capped batch edit drifted from a full build"
+    );
+}
+
+// A barrel can forward an export under another name. `export { foo as default } from`
+// binds a default import of the barrel to `foo`, and `export { default as makeId } from`
+// then `export { makeId } from` hands a default on by name: when the module gains `foo`
+// and a default, the importers of those barrels re-resolve though none names `foo` or
+// `default`, and the update equals a full build.
+#[test]
+fn an_export_forwarded_under_another_name_re_resolves_its_importers() {
+    let r = repo(&[
+        (
+            "src/a.ts",
+            "export function other(): number { return 0; }\n",
+        ),
+        ("src/barrel.ts", "export { foo as default } from './a';\n"),
+        (
+            "src/use.ts",
+            "import X from './barrel';\nexport function run(): number { return X(); }\n",
+        ),
+        ("src/b.ts", "export { default as makeId } from './a';\n"),
+        ("src/c.ts", "export { makeId } from './b';\n"),
+        (
+            "src/d.ts",
+            "import { makeId } from './c';\nexport function mk(): number { return makeId(); }\n",
+        ),
+        ("src/x.ts", "export function x1(): number { return 1; }\n"),
+    ]);
+    index("build", r.path(), &[]);
+    write(
+        r.path(),
+        "src/a.ts",
+        "export function other(): number { return 0; }\nexport function foo(): number { return 1; }\nexport default (): number => 2;\n",
+    );
+    let (rep, incremental, full) = update_and_build_digests(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(
+        incremental, full,
+        "a renamed forward drifted from a full build"
+    );
+    let e = symbol_edges(&db(&rep));
+    edge(&e, ("src/use.ts", "run"), "CALLS", "", ("src/a.ts", "foo"));
+    edge(&e, ("src/d.ts", "mk"), "CALLS", "", ("src/a.ts", "default"));
+}
+
+// An in-repo package whose `exports` blocks a subpath (`null`) or does not list it is
+// still an in-repo package: the import is a broken in-repo one (`unresolved`), keyed by
+// the path it names, never a package (`unresolved_module`).
+#[test]
+fn a_subpath_a_workspace_package_does_not_export_is_unresolved() {
+    let r = repo(&[
+        (
+            "package.json",
+            r#"{ "name": "root", "workspaces": ["packages/*"] }"#,
+        ),
+        (
+            "packages/core/package.json",
+            r#"{ "name": "@acme/core", "exports": { ".": "./src/index.ts", "./internal/*": null } }"#,
+        ),
+        (
+            "packages/core/src/index.ts",
+            "export function coreRun(): number { return 1; }\n",
+        ),
+        (
+            "app/main.ts",
+            "import { hidden } from '@acme/core/internal/x';\nimport { other } from '@acme/core/unlisted';\nexport function run(): number { return hidden() + other(); }\n",
+        ),
+    ]);
+    let conn = db(&index("build", r.path(), &[]));
+    let keys = target_keys(&conn, "app/main.ts");
+    assert_eq!(
+        keys["@acme/core/internal/x"],
+        (Some("packages/core/internal/x".to_string()), None)
+    );
+    assert_eq!(
+        keys["@acme/core/unlisted"],
+        (Some("packages/core/unlisted".to_string()), None)
+    );
+    let d = drops(&conn);
+    for name in ["hidden", "other"] {
+        assert!(
+            d.contains_key(&(
+                "app/main.ts".to_string(),
+                name.to_string(),
+                "unresolved".to_string()
+            )),
+            "{name}: {d:#?}"
+        );
+    }
+    assert!(
+        !d.keys().any(|(_, _, c)| c == "unresolved_module"),
+        "{d:#?}"
+    );
+}
+
+// A batch naming a JSON file is a config change only when the file is a config's usual
+// name or an `extends` target the last run followed: an unrelated JSON edit takes the
+// noop path, an edit of `configs/base.json` (extended under its own name) re-keys the
+// alias it moves, and the update equals a full build.
+#[test]
+fn only_config_json_files_trigger_a_config_reread() {
+    // `paths` without `baseUrl` are relative to the config declaring them
+    let base = |dir: &str| {
+        format!("{{ \"compilerOptions\": {{ \"paths\": {{ \"@s/*\": [\"../{dir}/*\"] }} }} }}\n")
+    };
+    let r = repo(&[
+        ("tsconfig.json", r#"{ "extends": "./configs/base" }"#),
+        ("configs/base.json", &base("one")),
+        ("data/fixture.json", "{ \"a\": 1 }\n"),
+        (
+            "one/shared.ts",
+            "export function shared(): number { return 1; }\n",
+        ),
+        (
+            "two/shared.ts",
+            "export function shared(): number { return 2; }\n",
+        ),
+        (
+            "app/main.ts",
+            "import { shared } from '@s/shared';\nexport function run(): number { return shared(); }\n",
+        ),
+    ]);
+    let conn = db(&index("build", r.path(), &[]));
+    let stored: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'ts_module_triggers'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "configs/base.json");
+    edge(
+        &symbol_edges(&conn),
+        ("app/main.ts", "run"),
+        "CALLS",
+        "",
+        ("one/shared.ts", "shared"),
+    );
+    drop(conn);
+
+    write(r.path(), "data/fixture.json", "{ \"a\": 2 }\n");
+    let rep = index("update", r.path(), &["--paths", "data/fixture.json"]);
+    assert_eq!(rep["mode"], "noop", "{rep:#}");
+    assert_eq!(
+        rep["counters"]["module_configs_reread"], false,
+        "an unrelated JSON file re-read the configs: {:#}",
+        rep["counters"]
+    );
+
+    write(r.path(), "configs/base.json", &base("two"));
+    let rep = index("update", r.path(), &["--paths", "configs/base.json"]);
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(
+        rep["counters"]["module_configs_reread"], true,
+        "{:#}",
+        rep["counters"]
+    );
+    assert_eq!(rep["counters"]["reresolved"], 1, "{:#}", rep["counters"]);
+    edge(
+        &symbol_edges(&db(&rep)),
+        ("app/main.ts", "run"),
+        "CALLS",
+        "",
+        ("two/shared.ts", "shared"),
+    );
+    let incremental = digest(r.path());
+    index("build", r.path(), &[]);
+    assert_eq!(incremental, digest(r.path()), "an extends edit drifted");
+}
+
+// A config edit that moves a barrel's `export ... from '@alias'` rebinds the files bound
+// through that barrel, though none of them is written and none names what moved: a
+// named import through a further `export *` barrel, an `export *` forward, and a
+// default forwarded by `export { default } from`. A batch naming the tsconfig and a
+// listed update re-resolve them, and each equals a full build.
+#[test]
+fn a_config_edit_re_resolves_the_files_bound_through_a_moved_barrel() {
+    let tsconfig = |dir: &str| {
+        format!("{{ \"compilerOptions\": {{ \"paths\": {{ \"@s/*\": [\"{dir}/*\"] }} }} }}\n")
+    };
+    let r = repo(&[
+        ("tsconfig.json", &tsconfig("pkg")),
+        (
+            "pkg/shared.ts",
+            "export function shared(): number { return 1; }\n",
+        ),
+        (
+            "alt/shared.ts",
+            "export function shared(): number { return 2; }\n",
+        ),
+        (
+            "pkg/stars.ts",
+            "export function starred(): number { return 1; }\n",
+        ),
+        (
+            "alt/stars.ts",
+            "export function starred(): number { return 2; }\n",
+        ),
+        (
+            "pkg/def.ts",
+            "export default function (): number { return 1; }\n",
+        ),
+        (
+            "alt/def.ts",
+            "export default function (): number { return 2; }\n",
+        ),
+        (
+            "app/barrel.ts",
+            "export { shared } from '@s/shared';\nexport * from '@s/stars';\nexport { default } from '@s/def';\n",
+        ),
+        ("app/outer.ts", "export * from './barrel';\n"),
+        (
+            "app/use.ts",
+            "import { shared, starred } from './outer';\nimport D from './barrel';\nexport function run(): number { return shared() + starred() + D(); }\n",
+        ),
+    ]);
+    let check = |rep: &Value, dir: &str| {
+        let e = symbol_edges(&db(rep));
+        for (file, name) in [
+            ("shared", "shared"),
+            ("stars", "starred"),
+            ("def", "default"),
+        ] {
+            edge(
+                &e,
+                ("app/use.ts", "run"),
+                "CALLS",
+                "",
+                (&format!("{dir}/{file}.ts"), name),
+            );
+        }
+    };
+    check(&index("build", r.path(), &[]), "pkg");
+
+    write(r.path(), "tsconfig.json", &tsconfig("alt"));
+    let rep = index("update", r.path(), &["--paths", "tsconfig.json"]);
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    check(&rep, "alt");
+    let incremental = digest(r.path());
+    index("build", r.path(), &[]);
+    assert_eq!(
+        incremental,
+        digest(r.path()),
+        "a batch config edit under a barrel drifted from a full build"
+    );
+
+    write(r.path(), "tsconfig.json", &tsconfig("pkg"));
+    let (rep, incremental, full) = update_and_build_digests(r.path());
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    assert_eq!(
+        incremental, full,
+        "a listed config edit under a barrel drifted from a full build"
+    );
+    check(&index("build", r.path(), &[]), "pkg");
+}
+
+// A barrel the batch rewrites before the module it forwards (paths sort `src/index.ts`
+// before `src/make.ts`) has its import rows unresolved while the batch writes; the
+// renamed-forward walk for the module's new default runs again once the imports are
+// resolved, so the importer of `makeId` binds to the new default as a full build does.
+#[test]
+fn a_forward_through_a_barrel_rewritten_in_the_same_batch_re_resolves_its_importers() {
+    let r = repo(&[
+        (
+            "src/index.ts",
+            "export { default as makeId } from './make';\nexport function helper(): number { return 1; }\n",
+        ),
+        (
+            "src/make.ts",
+            "export function other(): number { return 0; }\n",
+        ),
+        (
+            "app/use.ts",
+            "import { makeId } from '../src/index';\nexport function run(): number { return makeId(); }\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    write(
+        r.path(),
+        "src/index.ts",
+        "export { default as makeId } from './make';\nexport function helper(): number { return 2; }\n",
+    );
+    write(
+        r.path(),
+        "src/make.ts",
+        "export function other(): number { return 0; }\nexport default (): number => 2;\n",
+    );
+    let rep = index(
+        "update",
+        r.path(),
+        &["--paths", "src/index.ts", "src/make.ts"],
+    );
+    assert_eq!(rep["mode"], "incremental", "{rep:#}");
+    edge(
+        &symbol_edges(&db(&rep)),
+        ("app/use.ts", "run"),
+        "CALLS",
+        "",
+        ("src/make.ts", "default"),
+    );
+    let incremental = digest(r.path());
+    index("build", r.path(), &[]);
+    assert_eq!(
+        incremental,
+        digest(r.path()),
+        "a forward through a rewritten barrel drifted from a full build"
+    );
+}

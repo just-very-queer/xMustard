@@ -10,7 +10,9 @@
 //! language.
 //!
 //! Binding order for a plain name: local binding (no edge), same file, then the
-//! language's import scope (TS named/default imports and re-export chains; the Go
+//! language's import scope (TS named/default imports, a default one by the export
+//! named `default` first, and re-export chains, with non-relative specifiers mapped by
+//! tsconfig `paths`/`baseUrl` and workspace packages in `ts_config`; the Go
 //! package's other files and dot imports; for Rust, Python and Java the names their
 //! `use`/`import` rows bind, wildcard imports, re-exports and Java's own package), then
 //! a unique top-level definition anywhere in the family (global tier, every family but
@@ -42,6 +44,7 @@ pub mod imports_rust;
 pub mod imports_ts;
 pub mod mro;
 pub mod scope;
+pub mod ts_config;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -61,7 +64,7 @@ use super::meta;
 
 /// Bump when resolution output changes for the same facts. Part of the analyzer
 /// version, so a change forces a full rebuild.
-pub const RESOLVER_REVISION: u32 = 3;
+pub const RESOLVER_REVISION: u32 = 4;
 
 /// Global-tier names shorter than this are too common to bind by name alone.
 const MIN_GLOBAL_NAME: usize = 4;
@@ -298,7 +301,12 @@ impl<'c> Resolver<'c> {
 
     fn ts_import(&mut self, f: &mut FileRun, imp: &scope::Import) -> rusqlite::Result<()> {
         // the export this row names: `import { a }`, `export { a } from`, a default
-        // import by its local name; None for namespace, side-effect and `export *`.
+        // import (the export named `default`, else one named like the local alias);
+        // None for namespace, side-effect and `export *`.
+        let default = matches!(
+            (imp.kind.as_str(), imp.name.as_deref()),
+            ("import", Some("default"))
+        );
         let named = match (imp.kind.as_str(), imp.name.as_deref()) {
             ("import", Some("default")) => imp.alias.as_deref(),
             ("import" | "reexport", Some(n)) if n != "*" => Some(n),
@@ -313,9 +321,16 @@ impl<'c> Resolver<'c> {
             }
             return Ok(());
         };
-        let found = match named {
-            Some(n) => imports_ts::find_export(&self.db, target, n)?,
-            None => None,
+        let found = match (default, named) {
+            (true, n) => match imports_ts::find_export(&self.db, target, "default")? {
+                Some(hit) => Some(hit),
+                None => match n {
+                    Some(n) => imports_ts::find_export(&self.db, target, n)?,
+                    None => None,
+                },
+            },
+            (false, Some(n)) => imports_ts::find_export(&self.db, target, n)?,
+            (false, None) => None,
         };
         if found.is_none()
             && let Some(n) = named
@@ -1077,20 +1092,28 @@ impl<'c> Resolver<'c> {
         local: &str,
     ) -> rusqlite::Result<Found> {
         let Some(target) = imp.resolved else {
-            // a relative specifier naming no indexed file is a broken in-repo binding; a
-            // non-relative one is a package or a path alias the resolver does not map
+            // a specifier with a target key (relative, or mapped by a tsconfig `paths`
+            // alias, `baseUrl` or a workspace package) naming no indexed file is a broken
+            // in-repo binding; one no config maps is a package or an unmapped alias
             let cause = match imp.target_key {
                 Some(_) => Cause::Unresolved,
                 None => Cause::UnresolvedModule,
             };
             return Ok(Found::Drop(cause));
         };
-        let wanted = match b {
+        let found = match b {
             Binding::Namespace => return Ok(Found::Module),
-            Binding::Named(n) => n,
-            Binding::Default => local,
+            Binding::Named(n) => imports_ts::find_export(&self.db, target, n)?,
+            // the export named `default` (an anonymous default declaration, or one
+            // forwarded by `export { default } from` or `export { x as default } from`)
+            // first; the local alias is the fallback, for `export default function
+            // name()` imported under its own name
+            Binding::Default => match imports_ts::find_export(&self.db, target, "default")? {
+                Some(hit) => Some(hit),
+                None => imports_ts::find_export(&self.db, target, local)?,
+            },
         };
-        Ok(match imports_ts::find_export(&self.db, target, wanted)? {
+        Ok(match found {
             Some((s, crossed)) => {
                 let reason = if crossed { "re-export" } else { "import" };
                 Found::Hit(s, Tier::ImportScoped, reason)
@@ -1233,6 +1256,10 @@ pub struct Dependents {
     pub names: BTreeSet<i64>,
     /// Files that depend on a changed export without naming it.
     pub files: BTreeSet<i64>,
+    /// (file, export) pairs of JS/TS modules whose export changed: their importers
+    /// through renaming barrels are walked again once the batch's imports are resolved
+    /// ([`Dependents::after_resolve`]).
+    renamed: BTreeSet<(i64, String)>,
 }
 
 impl Dependents {
@@ -1257,6 +1284,14 @@ impl Dependents {
                     ..
                 } => {
                     self.names.insert(*name_id);
+                    // importers that bind this export without naming it: a default
+                    // import binds the export named `default` before its local alias,
+                    // and a barrel can forward the export under another name
+                    // (`export { foo as default } from`, `export { default as x } from`)
+                    if super::writer::is_module_path(path) {
+                        self.files.extend(renamed_importers(conn, fid, qname)?);
+                        self.renamed.insert((fid, qname.clone()));
+                    }
                     // a Go method declared away from its type: the type's file owns
                     // the HAS_METHOD edge.
                     if kind == "Method"
@@ -1295,6 +1330,107 @@ impl Dependents {
         }
         Ok(())
     }
+
+    /// The renaming-barrel walk of every changed JS/TS export again, now that the
+    /// batch's imports are resolved. `note_change` runs inside the write loop, where a
+    /// barrel the batch rewrote before this file has its import rows unresolved, so
+    /// the walk there cannot see through it; this one can. Call it after
+    /// `writer::resolve_imports` and before the dependents are read.
+    pub fn after_resolve(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        for (fid, name) in std::mem::take(&mut self.renamed) {
+            self.files.extend(renamed_importers(conn, fid, &name)?);
+        }
+        Ok(())
+    }
+}
+
+/// The files that bind through these barrels' re-exports: each one's importers, and,
+/// through further barrels that re-export from it, theirs,
+/// [`imports_ts::MAX_REEXPORT_DEPTH`] levels deep. When a barrel's `export ... from`
+/// row comes to name another module (a config edit moved its alias key), any of them
+/// can rebind without naming what moved: a default or namespace import, a renamed
+/// forward, or `export *`.
+pub fn forwarding_importers(conn: &Connection, barrels: &[i64]) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut importers = conn.prepare_cached(
+        "SELECT file_id, MAX(kind IN ('reexport', 'reexport_type', 'reexport_all'))
+         FROM imports WHERE resolved_file_id = ?1 GROUP BY file_id",
+    )?;
+    let mut out = BTreeSet::new();
+    let mut seen: BTreeSet<i64> = barrels.iter().copied().collect();
+    let mut level: Vec<i64> = barrels.to_vec();
+    for _ in 0..=imports_ts::MAX_REEXPORT_DEPTH {
+        let mut next = Vec::new();
+        for b in &level {
+            let rows: Vec<(i64, bool)> = importers
+                .query_map([b], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (f, forwards) in rows {
+                out.insert(f);
+                if forwards && seen.insert(f) {
+                    next.push(f);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    Ok(out)
+}
+
+/// The files that may bind `fid`'s export `name` without naming it: for `default`, the
+/// files importing `fid`; and, through barrels forwarding it (`export { name } from`,
+/// `export { name as alias } from`, `export * from` for any name but `default`), the
+/// importers of every barrel that exports it under a name other than `name`, or as
+/// `default`, [`imports_ts::MAX_REEXPORT_DEPTH`] levels deep. Importers naming `name`
+/// itself are found by that name.
+fn renamed_importers(conn: &Connection, fid: i64, name: &str) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut importers =
+        conn.prepare_cached("SELECT DISTINCT file_id FROM imports WHERE resolved_file_id = ?1")?;
+    let mut forwards = conn.prepare_cached(
+        "SELECT DISTINCT file_id, kind, alias FROM imports
+         WHERE resolved_file_id = ?1
+           AND ((kind = 'reexport' AND name = ?2)
+                OR (kind = 'reexport_all' AND alias IS NULL AND ?2 != 'default'))",
+    )?;
+    let mut out = BTreeSet::new();
+    if name == "default" {
+        for i in importers.query_map([fid], |r| r.get::<_, i64>(0))? {
+            out.insert(i?);
+        }
+    }
+    let mut seen: BTreeSet<(i64, String)> = BTreeSet::from([(fid, name.to_string())]);
+    let mut level = vec![(fid, name.to_string())];
+    for _ in 0..=imports_ts::MAX_REEXPORT_DEPTH {
+        let mut next = Vec::new();
+        for (f, n) in &level {
+            let rows: Vec<(i64, String, Option<String>)> = forwards
+                .query_map(params![f, n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (barrel, kind, alias) in rows {
+                let exported = match (kind.as_str(), alias) {
+                    ("reexport", Some(a)) => a,
+                    _ => n.clone(),
+                };
+                if !seen.insert((barrel, exported.clone())) {
+                    continue;
+                }
+                if exported != name || exported == "default" {
+                    for i in importers.query_map([barrel], |r| r.get::<_, i64>(0))? {
+                        out.insert(i?);
+                    }
+                }
+                next.push((barrel, exported));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    out.remove(&fid);
+    Ok(out)
 }
 
 /// Name ids of the members of the types named `bases` and of their own bases, up to

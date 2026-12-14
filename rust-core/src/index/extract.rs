@@ -35,7 +35,7 @@ pub const MAX_SYMBOLS_PER_FILE: usize = crate::treesitter::MAX_SYMBOLS_PER_FILE;
 pub const MAX_REFS_PER_FILE: usize = 100_000;
 
 /// Bump when extraction output changes for the same bytes. Part of the analyzer version.
-pub const EXTRACTOR_REVISION: u32 = 6;
+pub const EXTRACTOR_REVISION: u32 = 7;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded
@@ -1646,6 +1646,32 @@ impl<'a> Walker<'a> {
                     sig,
                     exported,
                     kind != "function_signature",
+                    None,
+                );
+            }
+            // anonymous `export default function () {}` and `export default () => ...`:
+            // the module's default export, named `default` like an anonymous default
+            // class (a named one is a `function_declaration`).
+            "function_expression" | "function" | "generator_function" | "arrow_function"
+                if self.parent().map(|p| p.kind) == Some("export_statement")
+                    && node.child_by_field_name("name").is_none() =>
+            {
+                let params = node
+                    .child_by_field_name("parameters")
+                    .or_else(|| node.child_by_field_name("parameter"));
+                let sig = self.signature_hash(&[params, node.child_by_field_name("return_type")]);
+                let arity = self.arity_of(params);
+                let doc = self.js_outer_doc(node);
+                self.add_symbol(
+                    node,
+                    doc,
+                    None,
+                    "default".into(),
+                    "Function",
+                    Some(arity),
+                    sig,
+                    true,
+                    true,
                     None,
                 );
             }
