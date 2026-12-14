@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"xmustard/api-go/internal/dedupe"
 	"xmustard/api-go/internal/govstore"
 	"xmustard/api-go/internal/injection"
 	"xmustard/api-go/internal/redact"
@@ -186,13 +187,30 @@ type ContextEntry struct {
 	// entry or corroborated a served one (DuplicateOf, with the count of principals that
 	// restated it), the active entries it may duplicate or conflict with, the anchors
 	// read from it, and the served entries it may be meant to supersede.
-	Outcome             string              `json:"outcome,omitempty"`
+	Outcome string `json:"outcome,omitempty"`
+	// OutcomeV2 is the typed mutation outcome (WS-N23): exactly one arm of the closed
+	// union MutationOutcomes, on every governed-memory write result, including the ones
+	// whose legacy Outcome is absent (an edit, a tier change, a vote that settled an
+	// entry). It is additive: Outcome keeps its WS-27 meaning, and a client that does not
+	// know the new member is unaffected. An unknown future arm is never success
+	// (MutationOutcomeSucceeded).
+	OutcomeV2 string `json:"outcome_v2,omitempty"`
+	// RePropose reports a promotion refused because the evidence its approvals rested
+	// on changed (WS-N21): the current fingerprint, the approvals to re-cast and, for
+	// the entry's author, the paths and anchors that moved. Set only on that refusal.
+	RePropose           *EvidenceDrift      `json:"re_propose,omitempty"`
 	DuplicateOf         string              `json:"duplicate_of,omitempty"`
 	Corroborations      int                 `json:"corroborations,omitempty"`
 	PossibleDuplicates  []PossibleDuplicate `json:"possible_duplicates,omitempty"`
 	PossibleConflicts   []MemoryConflict    `json:"possible_conflicts,omitempty"`
 	Anchors             []MemoryAnchor      `json:"anchors,omitempty"`
 	SuggestedSupersedes []string            `json:"suggested_supersedes,omitempty"`
+	// Repeats counts how often the same principal restated this pending proposal (WS-N22),
+	// 1 for the proposal itself. Set only on a propose result when the caller opted into
+	// idempotency (the request's `idempotent`); a repeat returns the existing proposal
+	// with the incremented count instead of writing a second entry. It contributes
+	// nothing to quorum and never promotes.
+	Repeats int `json:"repeats,omitempty"`
 }
 
 type ProposeContextRequest struct {
@@ -257,6 +275,12 @@ type ProposeContextRequest struct {
 	// Caller carries the writer's owner, kind and provenance (Remember sets it); Source
 	// and OpenMode still decide the author.
 	Caller ContextActor `json:"-"`
+	// Idempotent opts a proposal into same-principal idempotency (WS-N22, OQ-N22's opt-in
+	// default). A repeat of the same normalized content by the same principal in the same
+	// workspace and scope returns the pending proposal already held, its repeats counter
+	// incremented, instead of writing a second entry; nothing else changes. It defaults
+	// off, so an existing client's remember call writes exactly what it did before.
+	Idempotent bool `json:"idempotent,omitempty"`
 }
 
 // ContextActor is who writes to an entry. ID is recorded as its author or verifier.
@@ -342,6 +366,16 @@ func cleanPaths(paths []string) []string {
 // entries it may be meant to supersede. A created entry must fit the principal's
 // pending quota and the workspace's active-memory envelope.
 func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*ContextEntry, error) {
+	return ProposeContextWithContext(context.Background(), dataDir, workspaceID, req)
+}
+
+// ProposeContextWithContext is ProposeContext for a caller that has a request context:
+// reqCtx bounds the wait for the workspace's governance write lease (a disconnected
+// client stops waiting), never the write itself once the lease is granted.
+func ProposeContextWithContext(reqCtx context.Context, dataDir, workspaceID string, req ProposeContextRequest) (*ContextEntry, error) {
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
 	if err := validateSafeID("workspace", workspaceID); err != nil {
 		return nil, err
 	}
@@ -448,7 +482,10 @@ func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*Co
 	quota := currentMemoryQuota()
 	var out ContextEntry
 	var promoted bool
-	err = memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	// repeated is set on the idempotent repeat path (WS-N22): it wrote no new entry, so
+	// the report's propose event and supersession baseline work below must not run.
+	var repeated bool
+	err = governanceUpdate(reqCtx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		// A replacement removes what it supersedes, so it passes the strictest gate
 		// among them: an entry that needs peers is never superseded on one word.
 		supersededGate := 0
@@ -472,6 +509,32 @@ func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*Co
 			out, err = corroborateEntry(ctx, tx, workspaceID, rv.corroborate, actor)
 			out.PossibleDuplicates = rv.duplicates
 			return err
+		}
+		// Same-principal idempotency (WS-N22, OQ-N22's opt-in default): when the caller
+		// opted in and this is a bare restatement (no supersedes, claims or relations to
+		// state intent), a pending proposal this principal already holds of the same
+		// normalized content in the same workspace and scope is returned with its repeats
+		// counter incremented instead of writing a second entry. It runs after the
+		// corroboration check, so an exact restatement of SERVED memory still corroborates
+		// it; only a repeat of the principal's own PENDING proposal folds. Nothing here
+		// adds a vote or reaches quorum.
+		if req.Idempotent && len(supersedes)+len(claims)+len(relations) == 0 {
+			existing, _, ok, err := tx.PendingProposalByKey(ctx, govstore.ProposalKeyQuery{
+				WorkspaceID: workspaceID, Principal: source, Scope: scoped.Scope, ScopeKey: scoped.Key,
+				ExactKey: proposalExactKey(workspaceID, req.Content),
+			})
+			if err != nil {
+				return err
+			}
+			if ok {
+				out, err = repeatProposal(ctx, tx, workspaceID, existing, source)
+				if err != nil {
+					return err
+				}
+				out.PossibleDuplicates = rv.duplicates
+				repeated = true
+				return nil
+			}
 		}
 		if tier == govstore.TierCore {
 			if err := checkCoreBudget(ctx, tx, policy, workspaceID, "", memoryChars(title, req.Content)); err != nil {
@@ -508,8 +571,13 @@ func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*Co
 			return err
 		}
 		if selfNote != "" {
-			// single-agent or open mode: the proposer's own assertion promotes it.
-			if _, err := tx.RecordVote(ctx, govstore.VoteInput{EntryID: e.ID, Verdict: govstore.VerdictApprove, Note: selfNote}, actor); err != nil {
+			// single-agent or open mode: the proposer's own assertion promotes it. The
+			// assertion binds to the evidence it rests on like any approval (WS-N21).
+			assertion := govstore.VoteInput{EntryID: e.ID, Verdict: govstore.VerdictApprove, Note: selfNote}
+			if err := stampApprovalEvidence(ctx, tx, root, e.ID, e.Revision, &assertion); err != nil {
+				return err
+			}
+			if _, err := tx.RecordVote(ctx, assertion, actor); err != nil {
 				return err
 			}
 		}
@@ -521,12 +589,23 @@ func ProposeContext(dataDir, workspaceID string, req ProposeContextRequest) (*Co
 	if err != nil {
 		return nil, err
 	}
-	if out.Outcome == OutcomeCreated {
+	// A created proposal that opted into idempotency reports its starting count of 1, so a
+	// client can tell "one proposal, no repeats" from "not counted"; a non-idempotent
+	// proposal reports no repeats field at all, as it did before this option existed.
+	if req.Idempotent && !repeated && out.Outcome == OutcomeCreated {
+		out.Repeats = 1
+	}
+	if out.Outcome == OutcomeCreated && !repeated {
 		out.Content = req.Content
 	}
-	out.Warnings = append(out.Warnings, warnings...)
-	if !expiresOK {
-		out.Warnings = append(out.Warnings, fmt.Sprintf("expires %q is not a date or RFC 3339 time; no expiry set", req.Expires))
+	// The typed outcome mirrors the legacy one on a proposal (WS-N23): created and
+	// corroborated are the same arm in both vocabularies.
+	out.OutcomeV2 = out.Outcome
+	if !repeated {
+		out.Warnings = append(out.Warnings, warnings...)
+		if !expiresOK {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("expires %q is not a date or RFC 3339 time; no expiry set", req.Expires))
+		}
 	}
 	if promoted {
 		afterBaseline(dataDir, workspaceID, out)
@@ -578,6 +657,40 @@ func corroborateEntry(ctx context.Context, tx govstore.Tx, workspaceID, id strin
 	}
 	out := withContent[0]
 	out.Outcome, out.DuplicateOf, out.Corroborations = OutcomeCorroborated, id, len(all)
+	return out, nil
+}
+
+// proposalExactKey is a proposal's idempotency exact key (WS-N22): the same dedupe exact
+// key the store's dedupe postings hash, so two texts that differ only in case or
+// whitespace fold together and one principal's repeat of a proposal finds it.
+func proposalExactKey(workspaceID, content string) int64 {
+	return dedupe.KeysOf(workspaceID, dedupe.NewProfile(content)).Exact
+}
+
+// repeatProposal counts one same-principal repeat of a pending proposal (WS-N22): it
+// increments the store's repeats counter, then returns the existing proposal with its new
+// count and its content, labeled created (it is still the one proposal). It records no
+// vote, revision or quorum contribution; a repeat is a restatement, not an approval.
+func repeatProposal(ctx context.Context, tx govstore.Tx, workspaceID, id, principal string) (ContextEntry, error) {
+	e, repeats, err := tx.RepeatPending(ctx, id, principal)
+	if err != nil {
+		return ContextEntry{}, err
+	}
+	if e.Promoted {
+		// RepeatPending refuses a proposal that promoted before the increment; this is the
+		// belt to its braces, so a repeat never reports a served entry as pending.
+		return ContextEntry{}, fmt.Errorf("entry %s: %w", id, ErrInvalidInput)
+	}
+	_, ce, err := loadEntryTx(ctx, tx, workspaceID, id)
+	if err != nil {
+		return ContextEntry{}, err
+	}
+	withContent, _, err := attachContent(ctx, tx, []ContextEntry{ce})
+	if err != nil || len(withContent) == 0 {
+		return ContextEntry{}, cmp.Or(err, fmt.Errorf("entry %s: content withheld", id))
+	}
+	out := withContent[0]
+	out.Outcome, out.Repeats = OutcomeCreated, repeats
 	return out, nil
 }
 
@@ -827,29 +940,31 @@ type RememberRequest struct {
 	ScopeDir string `json:"scope_dir,omitempty"`
 }
 
-var rememberOps = map[string]func(dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error){
-	"propose": func(dataDir, workspaceID string, req RememberRequest, _ ContextActor) (*ContextEntry, error) {
-		return ProposeContext(dataDir, workspaceID, req.proposal())
+// rememberOps dispatches remember's ops. ctx is the caller's request context; the
+// proposal ops pass it on to bound their wait for the write lease.
+var rememberOps = map[string]func(ctx context.Context, dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error){
+	"propose": func(ctx context.Context, dataDir, workspaceID string, req RememberRequest, _ ContextActor) (*ContextEntry, error) {
+		return ProposeContextWithContext(ctx, dataDir, workspaceID, req.proposal())
 	},
-	"supersede": func(dataDir, workspaceID string, req RememberRequest, _ ContextActor) (*ContextEntry, error) {
+	"supersede": func(ctx context.Context, dataDir, workspaceID string, req RememberRequest, _ ContextActor) (*ContextEntry, error) {
 		if len(req.Supersedes) == 0 {
 			return nil, fmt.Errorf("op supersede needs supersedes: %w", ErrInvalidInput)
 		}
-		return ProposeContext(dataDir, workspaceID, req.proposal())
+		return ProposeContextWithContext(ctx, dataDir, workspaceID, req.proposal())
 	},
-	"tier": func(dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
+	"tier": func(_ context.Context, dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
 		return SetMemoryTier(dataDir, workspaceID, req.EntryID, req.Tier, req.Reason, actor)
 	},
-	"edit": func(dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
+	"edit": func(_ context.Context, dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
 		return EditContext(dataDir, workspaceID, req.EntryID, EditRequest{
 			BaseRevision: req.BaseRevision, Reason: req.Reason, OldString: req.OldString, NewString: req.NewString,
 			Content: req.Content, Description: req.Description, Expires: req.Expires,
 		}, actor)
 	},
-	"retire": func(dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
+	"retire": func(_ context.Context, dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
 		return RetireContext(dataDir, workspaceID, req.EntryID, req.Reason, actor)
 	},
-	"restore": func(dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
+	"restore": func(_ context.Context, dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
 		return RestoreContext(dataDir, workspaceID, req.EntryID, req.Reason, actor)
 	},
 }
@@ -895,6 +1010,12 @@ func NormalizeRememberOp(raw string) (string, error) {
 // cites are checked and bound to it first, and secrets are redacted from every text
 // field that is stored (old_string only locates stored text and is never stored).
 func Remember(dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
+	return RememberWithContext(context.Background(), dataDir, workspaceID, req, actor)
+}
+
+// RememberWithContext is Remember for a caller that has a request context (an HTTP or
+// MCP request): a proposal's wait for the governance write lease ends when it does.
+func RememberWithContext(ctx context.Context, dataDir, workspaceID string, req RememberRequest, actor ContextActor) (*ContextEntry, error) {
 	op, err := NormalizeRememberOp(req.Op)
 	if err != nil {
 		return nil, err
@@ -916,7 +1037,7 @@ func Remember(dataDir, workspaceID string, req RememberRequest, actor ContextAct
 		red.scrub(&req.Claims[i].Subject, &req.Claims[i].Object)
 	}
 	req.Source, req.OpenMode, req.Caller = actor.ID, actor.OpenMode, actor
-	out, err := run(dataDir, workspaceID, req, actor)
+	out, err := run(ctx, dataDir, workspaceID, req, actor)
 	if err != nil {
 		return nil, err
 	}

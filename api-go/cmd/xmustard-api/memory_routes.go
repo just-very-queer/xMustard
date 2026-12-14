@@ -2,10 +2,13 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
+	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/workspaceops"
 )
 
@@ -59,7 +62,7 @@ func registerMemoryRoutes(mux routeRegistrar) {
 		}); !ok {
 			return
 		}
-		result, err := workspaceops.Remember(dataDirOf(r), r.PathValue("workspace_id"), req, caller.actor())
+		result, err := workspaceops.RememberWithContext(r.Context(), dataDirOf(r), r.PathValue("workspace_id"), req, caller.actor())
 		respondMemoryWrite(w, r, caller, result, err)
 	})
 	mux.HandleFunc("POST /api/workspaces/{workspace_id}/context/{entry_id}/verify", func(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +237,7 @@ func respondMemoryWrite(w http.ResponseWriter, r *http.Request, caller memoryCal
 				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 			})
 		}
-		writeJSON(w, status, map[string]any{"error": err.Error(), "violations": pv.Violations})
+		writeMutationRefusal(w, err, status, pv.Violations)
 		return
 	}
 	for _, denied := range memoryAuthorityErrors {
@@ -243,13 +246,78 @@ func respondMemoryWrite(w http.ResponseWriter, r *http.Request, caller memoryCal
 				Action: "denied", Actor: caller.id(), Detail: err.Error(),
 				Method: r.Method, Path: r.URL.Path, RemoteAddr: r.RemoteAddr,
 			})
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+			writeMutationRefusal(w, err, http.StatusForbidden, nil)
 			return
 		}
 	}
 	if err != nil {
-		respondError(w, err)
+		respondMutationRefusal(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// respondMutationRefusal answers a refused governed-memory write with its typed refusal
+// beside the legacy error (WS-N23). The status is the error's own class (423 for a lock,
+// 409 for a conflict and for a stale revision), and the refusal names the closed-union
+// arm, a stable code and, for a stale revision, the current revision and digest to
+// rebase on. A fault that is not a typed refusal keeps the plain error: no outcome is
+// claimed for a server error.
+func respondMutationRefusal(w http.ResponseWriter, r *http.Request, err error) {
+	// Memory admission is not a governed-memory decision: a write refused because the
+	// budget's heavy slot is held (a legacy import waiting on it, govstore's own
+	// acquireImportSlot) re-answers the protocol-correct 503 the rest of the API does,
+	// with Retry-After and "overloaded":true, which the MCP bridge turns back into a
+	// retryable overload. It keeps that status here (WS-N23 changed no existing one).
+	if errors.Is(err, budget.ErrOverloaded) {
+		writeOverloaded(w)
+		return
+	}
+	status := http.StatusInternalServerError
+	if de, ok := workspaceops.AsDomainError(err); ok {
+		status = httpStatusForClass(de.Class)
+	} else if refusal, ok := workspaceops.MutationRefusalFor(err); ok {
+		// A store error that reached here unwrapped (a *ConflictError from a caller that
+		// did not go through mapStoreErr) still carries the class its arm implies, so a
+		// stale revision is a 409 and a busy store a 423, never the 500 of an untyped
+		// error. An internal fault classifies to no refusal, so it keeps its 500.
+		status = httpStatusForClass(refusal.Class)
+	}
+	writeMutationRefusal(w, err, status, nil)
+}
+
+// writeMutationRefusal writes the error body for a governed-memory write refusal at
+// status: the legacy error text, the policy violations when the refusal has them, and
+// the typed refusal members when the error classifies.
+func writeMutationRefusal(w http.ResponseWriter, err error, status int, violations any) {
+	// A typed domain error discloses its public message and nothing else, exactly as
+	// respondError did: an internal fault's cause is logged, never returned, and a
+	// non-internal class keeps its Public text without the cause appended. A missing
+	// target keeps the legacy "Missing resource" text.
+	message := err.Error()
+	if de, ok := workspaceops.AsDomainError(err); ok {
+		if de.Class == workspaceops.ClassInternal {
+			// The cause, not the public text: the public text is already "internal error",
+			// and an operator reading the log wants the detail behind it.
+			log.Printf("internal error: %v", errors.Unwrap(de)) // detail logged, not disclosed
+			message = "internal error"
+		} else {
+			message = de.Public
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		message = "Missing resource"
+	}
+	body := map[string]any{"error": message}
+	if violations != nil {
+		body["violations"] = violations
+	}
+	if refusal, ok := workspaceops.MutationRefusalFor(err); ok {
+		body["outcome"] = refusal.Outcome
+		body["code"] = refusal.Code
+		if refusal.Outcome == workspaceops.OutcomeStaleRevision {
+			body["base_revision"], body["current_revision"] = refusal.BaseRevision, refusal.CurrentRevision
+			body["head_revision"], body["current_digest"] = refusal.HeadRevision, refusal.CurrentDigest
+		}
+	}
+	writeJSON(w, status, body)
 }

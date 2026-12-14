@@ -63,6 +63,10 @@ var rememberTool = &Tool{
 		// a distinct verifier.
 		{Name: "job_id", Type: typeString, Desc: "op=job: the job answered"},
 		{Name: "decision", Type: typeString, MaxLen: maxJobDecision, Desc: "op=job: what you concluded"},
+		// Same-principal idempotency (WS-N22, opt-in): a repeat of the same normalized
+		// content returns the pending proposal already held, its repeats incremented,
+		// instead of a second entry. Off by default, so an existing call writes what it did.
+		{Name: "idempotent", Type: typeBoolean, Desc: "a repeat of the same content returns the pending proposal (repeats+1)"},
 	},
 	Doc: "### Handoff capsules\n\n`kind=handoff` stores a handoff capsule for the next session, in any client, instead of " +
 		"proposing a memory: session evidence, never verified or pushed as memory. `content` is one JSON object " +
@@ -106,9 +110,22 @@ var rememberTool = &Tool{
 		"inside it. It is validated and refused by name when malformed, not defaulted. Choosing a tier, at proposal " +
 		"or with op=tier (entry_id, tier, reason), needs a human approver, and core must fit the " +
 		"workspace's core budget. The workspace's write policy checks every write server-side: a refusal lists its " +
-		"violations as {field, rule, limit, actual}.",
-	// Proposing is additive (never destroys state) and not idempotent: each call is a
-	// new proposal.
+		"violations as {field, rule, limit, actual}.\n\n" +
+		"Every write result also carries `outcome_v2`, one arm of a closed union: `created`, `corroborated`, " +
+		"`updated` (a revision, tier, lifecycle state or expiry changed), `already_exists` (the requested state " +
+		"already held, so nothing changed), `conflict` (a lost lease, a readonly verified entry, a quota), " +
+		"`stale_revision` (a base revision that is not the head, with `current_revision` and `current_digest` to " +
+		"rebase on), `locked` (another writer holds the store; retry) or `refused` (invalid, unauthorized or " +
+		"policy-refused before it ran). A refusal body carries the same `outcome` and a stable `code` beside " +
+		"`error`. A lock answers 423, a conflict and a stale revision 409. An arm a client does not know is never " +
+		"success: only `created`, `corroborated` and `updated` are.\n\n" +
+		"`idempotent` opts a proposal into same-principal idempotency: a repeat of the same content (after " +
+		"lower-casing and collapsing whitespace) in the same workspace and scope returns the pending proposal already " +
+		"held with `outcome` `created` and its `repeats` counter incremented, instead of writing a second entry. A " +
+		"repeat is a restatement, not a vote: it reaches no quorum and never promotes, so it cannot stand in for a " +
+		"peer's approval. The default is off, so a call without it writes a new proposal each time.",
+	// Proposing is additive (never destroys state). Without `idempotent` each call is a
+	// new proposal; with it a same-principal repeat folds onto the pending one.
 	Annotations: Annotations{Title: "Propose a memory"},
 	Output: map[string]string{
 		"id": "string", "workspace_id": "string", "status": "string", "promoted": "boolean",
@@ -136,6 +153,9 @@ var rememberTool = &Tool{
 		}
 		if n, err := strconv.ParseInt(a["base_revision"], 10, 64); err == nil {
 			payload["base_revision"] = n
+		}
+		if a["idempotent"] == "true" {
+			payload["idempotent"] = true
 		}
 		b, _ := json.Marshal(payload)
 		return "POST", wsPath(a, "/context"), string(b)

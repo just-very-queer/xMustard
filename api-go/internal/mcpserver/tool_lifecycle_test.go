@@ -37,6 +37,11 @@ func TestLifecycleArgumentsBuild(t *testing.T) {
 				`"content":"c","relations":[{"kind":"refines","target":"e1"},{"kind":"contradicts","target":"e2"}]}`},
 		{recallTool, map[string]string{"workspace_id": "w", "subject": "go", "predicate": "pinned_to", "include_merged": "true"},
 			"/api/workspaces/w/context/active?include_merged=true&subject=go&predicate=pinned_to&max_chars=4000", ""},
+		// WS-N22 same-principal idempotency: `idempotent` travels in the body only when set.
+		{rememberTool, map[string]string{"workspace_id": "w", "content": "c", "idempotent": "true"},
+			"/api/workspaces/w/context", `{"content":"c","idempotent":true}`},
+		{rememberTool, map[string]string{"workspace_id": "w", "content": "c", "idempotent": "false"},
+			"/api/workspaces/w/context", `{"content":"c"}`},
 	}
 	for _, c := range cases {
 		_, path, body := c.tool.Build(c.args)

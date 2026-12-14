@@ -101,7 +101,9 @@ func checkCoreBudget(ctx context.Context, r govstore.Reader, p MemoryPolicy, wor
 }
 
 // SetMemoryTier moves an entry into or out of the core tier on behalf of actor, with a
-// reason recorded on the tier_change event. The checks run in order and fail closed:
+// reason recorded on the tier_change event. A tier change is a governance mutation (the
+// tier is protected memory), so it runs under the workspace's write lease like propose
+// and verify. The checks run in order and fail closed:
 // valid ids, tier and reason; a readable policy; the write policy (tier is protected, so
 // actor must be a human approver, and size caps apply to the entry's text); for core,
 // the entry is served, not quarantined, and fits the core budget. Nothing is pushed
@@ -131,7 +133,10 @@ func SetMemoryTier(dataDir, workspaceID, entryID, tier, reason string, actor Con
 	sa := actor.storeActor(contextRoot(dataDir, workspaceID))
 	sa.Note = reason
 	var out ContextEntry
-	err = memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	// changed records whether the tier actually moved: SetTier leaves an entry that
+	// already holds the tier untouched, which is already_exists rather than updated.
+	var changed bool
+	err = governanceUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		e, ce, err := loadEntryTx(ctx, tx, workspaceID, entryID)
 		if err != nil {
 			return err
@@ -159,11 +164,19 @@ func SetMemoryTier(dataDir, workspaceID, entryID, tier, reason string, actor Con
 		if _, err := tx.SetTier(ctx, e.ID, t, sa); err != nil {
 			return err
 		}
+		// The store keeps an unset tier as "" for deferred; compare in the vocabulary the
+		// caller names, so a deferred-to-deferred change is already_exists.
+		changed = fallbackString(e.Tier, TierDeferred) != t
 		out, err = entryAfter(ctx, tx, workspaceID, entryID)
 		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	if changed {
+		markMutationOutcome(&out) // updated
+	} else {
+		out.OutcomeV2 = OutcomeAlreadyExists
 	}
 	return &out, nil
 }

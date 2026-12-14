@@ -152,6 +152,58 @@ func withOpsStore(ctx context.Context, dir string, fn func(*govstore.SQLStore) e
 	return fn(s)
 }
 
+// Two processes each run governance writes on one store over one DB file. The real write
+// path takes a lease per write and waits for a live holder, so each write commits under a
+// higher token, no write is refused for the lease, and the token is strictly increasing.
+func TestTwoProcessesGovernanceWritesTakeSuccessiveTokens(t *testing.T) {
+	const ws = "wsFencedProcs"
+	if dir := os.Getenv(childDirEnv); dir != "" {
+		awaitStart(t, dir)
+		for i := 0; i < multiProcessWrites; i++ {
+			if _, err := ProposeContext(dir, ws, ProposeContextRequest{Content: fmt.Sprintf("%s %d", os.Getenv(childRoleEnv), i)}); err != nil {
+				t.Fatalf("%s propose %d: %v", os.Getenv(childRoleEnv), i, err)
+			}
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	if _, err := ProposeContext(dir, ws, ProposeContextRequest{Content: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	runWithChildren(t, t.Name(), dir, []string{"proc-a", "proc-b"}, func() {
+		for i := 0; i < multiProcessWrites; i++ {
+			if _, err := ProposeContext(dir, ws, ProposeContextRequest{Content: fmt.Sprintf("parent %d", i)}); err != nil {
+				t.Errorf("parent propose %d: %v", i, err)
+			}
+		}
+	})
+	all, err := ListContextEntries(dir, ws, "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 3*multiProcessWrites + 1; len(all) != want {
+		t.Fatalf("entries after two processes = %d, want %d", len(all), want)
+	}
+	// Every write took and released a token, so the token grew by one per write (a free
+	// grant on the first, an advance on each release), and no lease is left held.
+	s, release, err := acquireMemoryStore(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	lease, err := s.WriteLease(context.Background(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Holder != "" {
+		t.Fatalf("a lease was left held after every write: %+v", lease)
+	}
+	if lease.Token < int64(len(all)) {
+		t.Fatalf("lease token %d is below the %d writes: a token was reused", lease.Token, len(all))
+	}
+}
+
 // The JSON stores that remain (feedback, runs, tokens) take a cross-process lock
 // around their read-modify-write: three processes bumping the same feedback counter,
 // the same run record and the same token file lose no update.

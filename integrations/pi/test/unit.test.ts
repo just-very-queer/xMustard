@@ -344,8 +344,9 @@ describe("tool specs mirror the MCP server", () => {
 				relations: "supports:ctx_2",
 				paths: " a.go , b.go ",
 				tier: "core",
+				idempotent: true,
 			}).body,
-			'{"base_revision":7,"claims":[{"object":"obj","predicate":"pred","subject":"sub"}],"content":"c","description":"d","entry_id":"ctx_1","evidence":["xm1.E"],"expires":"2030-01-01","kind":"gotcha","new_string":"b","old_string":"a","op":"edit","paths":["a.go","b.go"],"reason":"r","relations":[{"kind":"supports","target":"ctx_2"}],"run_id":"run_1","session_id":"s1","supersedes":["ctx_0"],"tags":["x","y"],"tier":"core","title":"t","topic":"a/b"}',
+			'{"base_revision":7,"claims":[{"object":"obj","predicate":"pred","subject":"sub"}],"content":"c","description":"d","entry_id":"ctx_1","evidence":["xm1.E"],"expires":"2030-01-01","idempotent":true,"kind":"gotcha","new_string":"b","old_string":"a","op":"edit","paths":["a.go","b.go"],"reason":"r","relations":[{"kind":"supports","target":"ctx_2"}],"run_id":"run_1","session_id":"s1","supersedes":["ctx_0"],"tags":["x","y"],"tier":"core","title":"t","topic":"a/b"}',
 		);
 		assert.equal(
 			spec("why_failed").build({

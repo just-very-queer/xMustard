@@ -3,6 +3,7 @@ package govstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1623,6 +1624,48 @@ func TestJobLeasesAndWatermarks(t *testing.T) {
 	}
 }
 
+// ClaimJob's bounded scan is a queue state, not a held database: when its whole window
+// is expired leases that used up their attempts, it refuses with ErrConflict (409), so
+// the WS-N23 mapping never answers 423 locked with "retry once it finishes" for a claim
+// that only another job's enqueue can make succeed. maxListLimit+1 jobs leased with one
+// attempt each and then expired put the claimant's window entirely on that side.
+func TestClaimScanExhaustionIsAConflictNotBusy(t *testing.T) {
+	ctx := context.Background()
+	clk := newClock()
+	s := openTestStore(t, clk)
+	worker := Actor{Principal: "worker"}
+	mustUpdate(t, s, func(tx Tx) error {
+		for i := range maxListLimit + 1 {
+			if _, _, err := tx.EnqueueJob(ctx, JobInput{WorkspaceID: "ws1", Kind: JobDedupeCluster,
+				ConflictSignature: fmt.Sprintf("dedupe:a%04d,b%04d", i, i), CandidateIDs: []string{"a", "b"},
+				Instructions: "merge if same", MaxAttempts: 1}, worker); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	// Lease each job once so its single attempt is spent, then let the leases expire.
+	mustUpdate(t, s, func(tx Tx) error {
+		for range maxListLimit + 1 {
+			if _, ok, err := tx.ClaimJob(ctx, ClaimRequest{WorkspaceID: "ws1", Lease: time.Minute}, worker); err != nil || !ok {
+				return fmt.Errorf("claim %v ok=%t: %w", err, ok, err)
+			}
+		}
+		return nil
+	})
+	clk.Advance(2 * time.Minute)
+	err := s.Update(ctx, func(tx Tx) error {
+		_, _, err := tx.ClaimJob(ctx, ClaimRequest{WorkspaceID: "ws1", Lease: time.Minute}, worker)
+		return err
+	})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("scan exhaustion: got %v, want ErrConflict", err)
+	}
+	if errors.Is(err, ErrBusy) {
+		t.Fatalf("scan exhaustion borrowed ErrBusy, which the WS-N23 mapping answers 423 locked: %v", err)
+	}
+}
+
 func TestFeedbackCountersAndEvidenceMeta(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t, newClock())
@@ -2138,6 +2181,58 @@ func TestParseCodeAnchorValue(t *testing.T) {
 		if _, err := ParseCodeAnchorValue(bad); err == nil {
 			t.Fatalf("%q was accepted", bad)
 		}
+	}
+}
+
+// WS-N21: an approve vote carries the evidence fingerprint and manifest it rested on,
+// round-trips through ListVotes and ServedVotes, and a re-cast replaces both in place.
+func TestVoteCarriesEvidenceFingerprint(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t, nil)
+	propose(t, s, "ctx_fp", "fingerprint", "content", "a.go")
+	manifest := "revision 1 abc\npath a.go deadbeef\nanchor symbol a.go#Listen\n"
+	fp := Digest(manifest)
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.RecordVote(ctx, VoteInput{EntryID: "ctx_fp", Verdict: VerdictApprove,
+			EvidenceFingerprint: fp, EvidenceManifest: manifest}, bob)
+		return err
+	})
+	votes, err := s.ListVotes(ctx, "ctx_fp", 0)
+	if err != nil || len(votes) != 1 || votes[0].EvidenceFingerprint != fp || votes[0].EvidenceManifest != manifest {
+		t.Fatalf("stored vote = %+v, %v", votes, err)
+	}
+	// The manifest is internal (a refusal needs it); the wire shape carries only the
+	// fingerprint, so the JSON keeps the fingerprint and drops the manifest.
+	raw, _ := json.Marshal(votes[0])
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["evidence_fingerprint"] != fp || wire["evidence_manifest"] != nil {
+		t.Fatalf("vote wire shape = %s", raw)
+	}
+	// ServedVotes returns the same columns.
+	served, err := s.ServedVotes(ctx, []string{"ctx_fp"})
+	if err != nil || len(served["ctx_fp"]) != 1 || served["ctx_fp"][0].EvidenceFingerprint != fp {
+		t.Fatalf("served votes = %+v, %v", served, err)
+	}
+	// A re-cast replaces the fingerprint in place; the column is bounded to the digest.
+	next := Digest("revision 1 def\n")
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.RecordVote(ctx, VoteInput{EntryID: "ctx_fp", Verdict: VerdictApprove,
+			EvidenceFingerprint: next, EvidenceManifest: "revision 1 def\n"}, bob)
+		return err
+	})
+	votes, _ = s.ListVotes(ctx, "ctx_fp", 0)
+	if len(votes) != 1 || votes[0].EvidenceFingerprint != next || votes[0].EvidenceManifest != "revision 1 def\n" {
+		t.Fatalf("re-cast vote = %+v", votes)
+	}
+	if err := s.Update(ctx, func(tx Tx) error {
+		_, err := tx.RecordVote(ctx, VoteInput{EntryID: "ctx_fp", Verdict: VerdictApprove,
+			EvidenceFingerprint: "short"}, bob)
+		return err
+	}); err == nil {
+		t.Fatal("a fingerprint that is not a digest was stored")
 	}
 }
 

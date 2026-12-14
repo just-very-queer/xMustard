@@ -58,6 +58,13 @@ type DedupeReader interface {
 	DedupeCandidates(ctx context.Context, q DedupeQuery) ([]DedupeHit, error)
 	Corroborations(ctx context.Context, entryID string) ([]Corroboration, error)
 	MemoryCounts(ctx context.Context, workspaceID, principal string) (MemoryCounts, error)
+	// PendingProposalByKey finds the pending proposal one principal already made of the
+	// same exact-normalized content in the same workspace and scope (WS-N22). It returns
+	// the newest such entry's id, its repeats counter and true; ok is false when the
+	// principal holds no such pending proposal. Oldest-to-newest is not the point here:
+	// a repeat of the same proposal is idempotent, so there is at most one pending entry
+	// per key that a repeat should fold onto.
+	PendingProposalByKey(ctx context.Context, q ProposalKeyQuery) (id string, repeats int, ok bool, err error)
 }
 
 // DedupeWriter records corroborations and fills in postings of older entries.
@@ -68,6 +75,13 @@ type DedupeWriter interface {
 	// BackfillDedupeKeys computes the postings of up to max entries that existed before
 	// migration 4 and reports how many it did.
 	BackfillDedupeKeys(ctx context.Context, max int) (int, error)
+	// RepeatPending increments a pending proposal's repeats counter by one, atomically,
+	// and returns the entry with its new count (WS-N22). It is refused unless the entry
+	// is still an active, unpromoted pending proposal written by the same principal: a
+	// repeat of memory that has since been promoted or retired, or of another
+	// principal's proposal, is never counted. The count reaches no revision, no vote and
+	// no quorum; it records only that the same principal restated its own proposal.
+	RepeatPending(ctx context.Context, id, principal string) (Entry, int, error)
 }
 
 // putDedupeKeys replaces an entry's postings with those of content.
@@ -166,9 +180,121 @@ func (r *reader) activeIDs(ctx context.Context, workspaceID string, pks []int64)
 	return out, nil
 }
 
+// ProposalKeyQuery is the idempotency key of a proposal (WS-N22): the workspace, the
+// principal and the proposal's scope, plus the dedupe exact key of its normalized
+// content (dedupe.NormalizeExact → sha256, the same exact key the dedupe postings hash).
+// A pending proposal whose stored served content normalizes to the same text, in the
+// same workspace and scope, authored by the same principal, shares this key.
+type ProposalKeyQuery struct {
+	WorkspaceID string
+	// Principal is the author's display id; it is compared through principalKey.
+	Principal string
+	Scope     string
+	ScopeKey  string
+	// ExactKey is dedupe.KeysOf(workspace, dedupe.NewProfile(content)).Exact. The content
+	// digest alone cannot be the key because two texts that differ only in case or
+	// whitespace must fold together, and the raw sha256 of content would not.
+	ExactKey int64
+}
+
+// maxProposalPostings bounds the posting rows one exact key contributes to a lookup. It is
+// maxPostingsPerKey, the same bound DedupeCandidates uses: a proposal's own key has few
+// postings, but the bound keeps the read a short index range whatever the store holds.
+const maxProposalPostings = maxPostingsPerKey
+
+// PendingProposalByKey finds the pending proposal actor already made of the same exact
+// content, in the same workspace and scope (WS-N22). It reads the exact posting key,
+// filters to a pending, active, unpromoted entry of the same workspace, scope and
+// author, and returns the newest one's id and repeat count. A zero ExactKey has no
+// proposal. A row the proposals cannot share (another scope or author, a promoted or
+// retired entry) is skipped, so a repeat never folds onto memory that has since been
+// served or onto another principal's proposal.
+func (r *reader) PendingProposalByKey(ctx context.Context, q ProposalKeyQuery) (string, int, bool, error) {
+	if err := validID("workspace", q.WorkspaceID); err != nil {
+		return "", 0, false, err
+	}
+	if q.ExactKey == 0 {
+		return "", 0, false, nil
+	}
+	rows, err := r.query(ctx, `SELECT e.id, e.repeats
+		FROM dedupe_keys k JOIN entries e ON e.pk = k.entry_pk
+		WHERE k.key = ? AND e.workspace_id = ? AND e.source_key = ?
+			AND e.scope = ? AND e.scope_key = ?
+			AND e.lifecycle = 'active' AND e.promoted = 0 AND e.status = 'pending'
+		ORDER BY e.pk DESC LIMIT ?`,
+		q.ExactKey, q.WorkspaceID, principalKey(q.Principal), q.Scope, q.ScopeKey, maxProposalPostings)
+	if err != nil {
+		return "", 0, false, err
+	}
+	var id string
+	repeats := 0
+	if err := eachRow(rows, func() {}, func() error {
+		var rowID string
+		var rowRepeats int
+		if err := rows.Scan(&rowID, &rowRepeats); err != nil {
+			return err
+		}
+		// pk DESC puts the newest row first; capture it and ignore older duplicates.
+		if id == "" {
+			id, repeats = rowID, rowRepeats
+		}
+		return nil
+	}); err != nil {
+		return "", 0, false, err
+	}
+	if id == "" {
+		return "", 0, false, nil
+	}
+	return id, repeats, true, nil
+}
+
+// RepeatPending increments a pending proposal's repeats counter by one (WS-N22). Only
+// the author's own active, unpromoted, pending entry takes the repeat: the WHERE carries
+// every condition, so one atomic UPDATE can never lose a count to a concurrent repeat,
+// and a repeat of memory that has since been promoted or retired (or of another
+// principal's proposal) writes nothing. The count reaches no revision, no vote and no
+// quorum, and updated_at is left alone: a repeat is not an edit and not a verdict, so
+// nothing recall ranks or promotion tallies reads it as one.
+func (t *txn) RepeatPending(ctx context.Context, id, principal string) (Entry, int, error) {
+	res, err := t.exec(ctx, `UPDATE entries SET repeats = repeats + 1
+		WHERE id = ? AND source_key = ?
+			AND lifecycle = 'active' AND promoted = 0 AND status = 'pending'`, id, principalKey(principal))
+	if err != nil {
+		return Entry{}, 0, fmt.Errorf("repeat entry %s: %w", id, err)
+	}
+	if rowsAffected(res) == 0 {
+		// Either the id is unknown or the entry is no longer the author's pending
+		// proposal. Read it back so the caller gets a not-found for a missing entry and a
+		// clear refusal otherwise.
+		e, err := t.GetEntry(ctx, id)
+		if err != nil {
+			return Entry{}, 0, err
+		}
+		if !samePrincipalKey(e.Source, principal) {
+			return Entry{}, 0, fmt.Errorf("%w: entry %s was proposed by another principal", ErrInvalid, id)
+		}
+		return Entry{}, 0, fmt.Errorf("%w: entry %s is no longer a pending proposal", ErrInvalid, id)
+	}
+	e, err := t.GetEntry(ctx, id)
+	if err != nil {
+		return Entry{}, 0, err
+	}
+	var repeats int
+	if err := t.queryRow(ctx, `SELECT repeats FROM entries WHERE id = ?`, id).Scan(&repeats); err != nil {
+		return Entry{}, 0, err
+	}
+	return e, repeats, nil
+}
+
+// samePrincipalKey compares two display principals the way the store's *_key columns do.
+func samePrincipalKey(a, b string) bool { return principalKey(a) == principalKey(b) }
+
 // Corroborate records one restatement of a served entry by actor.
 func (t *txn) Corroborate(ctx context.Context, entryID string, actor Actor) (Corroboration, bool, error) {
 	if err := actor.validate(); err != nil {
+		return Corroboration{}, false, err
+	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
 		return Corroboration{}, false, err
 	}
 	e, err := t.GetEntry(ctx, entryID)

@@ -412,6 +412,9 @@ func (t *txn) AppendRevision(ctx context.Context, in RevisionInput, actor Actor)
 	if err := actor.validate(); err != nil {
 		return Revision{}, err
 	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
+		return Revision{}, err
+	}
 	if !validRevisionOps[in.Op] {
 		return Revision{}, fmt.Errorf("%w: revision op %q", ErrInvalid, in.Op)
 	}
@@ -548,6 +551,9 @@ func (t *txn) clearBaselines(ctx context.Context, entryID string) error {
 // the accepted revision within the same transaction.
 func (t *txn) AcceptRevision(ctx context.Context, in AcceptInput, actor Actor) (Entry, error) {
 	if err := actor.validate(); err != nil {
+		return Entry{}, err
+	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
 		return Entry{}, err
 	}
 	cur, err := t.GetEntry(ctx, in.EntryID)

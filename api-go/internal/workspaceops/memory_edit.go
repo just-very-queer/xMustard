@@ -44,7 +44,7 @@ func UpdateContextContent(dataDir, workspaceID, entryID, content string, editor 
 	root := contextRoot(dataDir, workspaceID)
 	actor := editor.storeActor(root)
 	var out ContextEntry
-	err = memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	err = governanceUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		e, ce, err := loadEntryTx(ctx, tx, workspaceID, entryID)
 		if err != nil {
 			return err
@@ -61,6 +61,7 @@ func UpdateContextContent(dataDir, workspaceID, entryID, content string, editor 
 		}, actor)
 		if errors.Is(err, govstore.ErrNoChange) {
 			out = ce
+			out.OutcomeV2 = OutcomeAlreadyExists
 			return nil
 		}
 		if err != nil {
@@ -69,6 +70,10 @@ func UpdateContextContent(dataDir, workspaceID, entryID, content string, editor 
 		if err := regate(ctx, tx, ce, editor.OpenMode, requireMulti, threshold, actor); err != nil {
 			return err
 		}
+		// settleEntry returns the entry with RePropose set when a promotion was refused
+		// because an approval's evidence changed (WS-N21); it wrote the one re_propose
+		// event and left the entry as it was, so the edit is kept and the caller learns
+		// why it is not promoted.
 		out, _, err = settleEntry(ctx, tx, workspaceID, entryID, threshold, root, actor)
 		return err
 	})
@@ -77,6 +82,9 @@ func UpdateContextContent(dataDir, workspaceID, entryID, content string, editor 
 	}
 	out.Content = content
 	out.ContentDigest = ""
+	// A legacy in-place edit that stored nothing (identical content) did not change the
+	// entry; every other edit did (WS-N23).
+	markMutationOutcome(&out)
 	red.annotate(&out)
 	return &out, nil
 }
@@ -166,7 +174,7 @@ func EditContext(dataDir, workspaceID, entryID string, req EditRequest, editor C
 	actor := editor.storeActor(root)
 	var out ContextEntry
 	var red ingestRedaction
-	err = memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	err = governanceUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		red = ingestRedaction{}
 		e, ce, err := loadEntryTx(ctx, tx, workspaceID, entryID)
 		if err != nil {
@@ -202,16 +210,32 @@ func EditContext(dataDir, workspaceID, entryID string, req EditRequest, editor C
 		if err := policy.enforce(editedWrite(e, ce, content, description, expiresAt), editor); err != nil {
 			return err
 		}
+		expiryChanged := false
 		if expiresAt != "" {
 			if err := editor.authorizeExpiry(ce); err != nil {
 				return err
 			}
-			if _, err := tx.SetExpiry(ctx, entryID, expiresAt, actor); err != nil {
+			expired, err := tx.SetExpiry(ctx, entryID, expiresAt, actor)
+			if err != nil {
 				return err
 			}
+			// Compare the entry's stored canonical expiry on both sides. The caller's
+			// text is not that form ("2099-01-02T00:00:00Z" against the store's nine
+			// fractional digits), so comparing it would report an update SetExpiry did
+			// not make — an inferred success on a no-op, which WS-N23 forbids.
+			expiryChanged = expired.ExpiresAt != e.ExpiresAt
 		}
 		if !changed {
 			out, err = entryAfter(ctx, tx, workspaceID, entryID)
+			if err == nil {
+				// Reaching here means an expiry was given (no change and no expiry is
+				// refused above). It moved the entry only if the stored value changed;
+				// otherwise the call found the requested state already held.
+				out.OutcomeV2 = OutcomeAlreadyExists
+				if expiryChanged {
+					out.OutcomeV2 = OutcomeUpdated
+				}
+			}
 			return err
 		}
 		rv, err := tx.AppendRevision(ctx, govstore.RevisionInput{
@@ -229,8 +253,13 @@ func EditContext(dataDir, workspaceID, entryID string, req EditRequest, editor C
 			return err
 		}
 		if note := selfAssertion(editor.OpenMode, ce.RequireVerification, requireMulti); note != "" {
-			if _, err := tx.RecordVote(ctx, govstore.VoteInput{EntryID: entryID, Revision: rv.Revision,
-				Verdict: govstore.VerdictApprove, Note: note}, actor); err != nil {
+			// The assertion binds to the evidence it rests on like any approval (WS-N21).
+			assertion := govstore.VoteInput{EntryID: entryID, Revision: rv.Revision,
+				Verdict: govstore.VerdictApprove, Note: note}
+			if err := stampApprovalEvidence(ctx, tx, root, entryID, rv.Revision, &assertion); err != nil {
+				return err
+			}
+			if _, err := tx.RecordVote(ctx, assertion, actor); err != nil {
 				return err
 			}
 		}
@@ -246,6 +275,7 @@ func EditContext(dataDir, workspaceID, entryID string, req EditRequest, editor C
 	if !expiresOK {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("expires %q is not a date or RFC 3339 time; no expiry set", req.Expires))
 	}
+	markMutationOutcome(&out)
 	red.annotate(&out)
 	return &out, nil
 }
@@ -332,7 +362,8 @@ func RetireContext(dataDir, workspaceID, entryID, reason string, actor ContextAc
 	root := contextRoot(dataDir, workspaceID)
 	by := actor.storeActor(root)
 	var out ContextEntry
-	err := memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	var before, after string
+	err := governanceUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		e, ce, err := loadEntryTx(ctx, tx, workspaceID, entryID)
 		if err != nil {
 			return err
@@ -347,12 +378,29 @@ func RetireContext(dataDir, workspaceID, entryID, reason string, actor ContextAc
 		if !actor.Verifier {
 			return ErrVerifierRequired
 		}
+		// Retiring promoted memory is a retract verdict, and a repeated identical retract
+		// below quorum upserts the same vote row: the tally, state and revision are exactly
+		// as they were, so the call changed nothing and must not claim a false updated
+		// (WS-N23). The signature is the same one VerifyContextOutcome compares.
+		if before, err = verifyMutationSignature(ctx, tx, entryID, 0, by.Principal); err != nil {
+			return err
+		}
 		out, _, err = castVerdict(ctx, tx, dataDir, workspaceID, root, e, ce, actor, by,
 			govstore.VoteInput{EntryID: entryID, Verdict: govstore.VerdictRetract, Note: "retire: " + reason})
-		return err
+		if err != nil {
+			return err
+		}
+		if after, err = verifyMutationSignature(ctx, tx, entryID, 0, by.Principal); err != nil {
+			return err
+		}
+		if before == after {
+			out.OutcomeV2 = OutcomeAlreadyExists
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	markMutationOutcome(&out)
 	return &out, nil
 }

@@ -146,6 +146,9 @@ check-backend:
 	fi
 	cd api-go && go test ./...
 	cd api-go && go build ./...
+# The darwin lease probe (fence_darwin.go) compiles and vets here on every platform;
+# only a test run on macOS executes it.
+	cd api-go && GOOS=darwin go vet ./internal/govstore/
 	cd api-go && go vet -tags review ./cmd/xmustard-ops/ ./internal/workspaceops/ && \
 		go test -tags review -run 'Review|Merge' ./cmd/xmustard-ops/ ./internal/workspaceops/
 	cd rust-core && cargo test

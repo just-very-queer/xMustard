@@ -50,6 +50,7 @@ const (
 	ClassConflict                       // 409 — state conflict (already exists, wrong phase)
 	ClassUnavailable                    // 503 — a dependency/runtime is not configured/ready
 	ClassForbidden                      // 403 — the deployment or the caller may not do this
+	ClassLocked                         // 423 — the state is held by another writer; retry once it releases (WS-N23)
 )
 
 // DomainError carries a typed class + a client-safe public message, decoupling HTTP
@@ -85,6 +86,12 @@ func Unavailable(public string) *DomainError {
 }
 func Forbidden(public string) *DomainError {
 	return &DomainError{Class: ClassForbidden, Public: public}
+}
+
+// Locked reports state another writer holds, which a retry may succeed against once it
+// releases (HTTP 423). It is a state condition, not a caller fault, so it is not 400.
+func Locked(public string) *DomainError {
+	return &DomainError{Class: ClassLocked, Public: public}
 }
 
 // AsDomainError unwraps err to a *DomainError if one is in its chain.

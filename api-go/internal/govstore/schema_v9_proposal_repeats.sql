@@ -1,0 +1,13 @@
+-- govstore schema, migration 0009: same-principal proposal repeats (WS-N22).
+--
+-- A proposal can be idempotent for the principal that made it: keyed by (workspace,
+-- principal, scope, normalized content), a repeat returns the proposal already held and
+-- counts the restatement instead of writing a second entry. The counter lives on the
+-- proposal because a repeat changes no revision, no vote and no lifecycle state, and
+-- nothing else needs to read it.
+--
+-- The default of 1 is the proposal itself, so every entry written before this migration
+-- is one proposal. ADD COLUMN is O(1): SQLite stores the default and reads it for older
+-- rows, so the file does not grow until a row is rewritten. Repeats are a restatement
+-- count, never votes: no repeat reaches quorum or promotes an entry.
+ALTER TABLE entries ADD COLUMN repeats INTEGER NOT NULL DEFAULT 1 CHECK (repeats >= 1);

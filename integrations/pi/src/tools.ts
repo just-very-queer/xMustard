@@ -129,8 +129,9 @@ const impactQuery: readonly string[] = [
 ];
 
 // How one member of a JSON request body travels: as the string the argument carries, as a
-// comma-separated list, as a number, or parsed into a structure (claims, relations).
-type BodyKind = "string" | "list" | "number" | "claims" | "relations";
+// comma-separated list, as a number, a boolean, or parsed into a structure (claims,
+// relations).
+type BodyKind = "string" | "list" | "number" | "boolean" | "claims" | "relations";
 // A body member is [name, kind]; the list is sorted by name because Go marshals a map, so
 // the keys come out sorted whatever order Go added them in. Both clients then send the
 // same bytes and the same Go argument digest.
@@ -173,6 +174,11 @@ function bodyOf(a: ToolArgs, members: readonly BodyMember[]): Record<string, unk
 			case "number":
 				payload[name] = Number(v);
 				break;
+			case "boolean":
+				// Go's Build sends `idempotent` only when it is true (a["idempotent"] ==
+				// "true"); a false value is omitted, so the body bytes match Go's.
+				if (v === "true") payload[name] = true;
+				break;
 			case "claims": {
 				const claims = parseClaims(v);
 				if (claims.length > 0) payload[name] = claims;
@@ -194,7 +200,7 @@ function bodyOf(a: ToolArgs, members: readonly BodyMember[]): Record<string, unk
 const rememberBody: readonly BodyMember[] = [
 	["base_revision", "number"], ["claims", "claims"], ["content", "string"], ["decision", "string"],
 	["description", "string"],
-	["entry_id", "string"], ["evidence", "list"], ["expires", "string"], ["job_id", "string"], ["kind", "string"],
+	["entry_id", "string"], ["evidence", "list"], ["expires", "string"], ["idempotent", "boolean"], ["job_id", "string"], ["kind", "string"],
 	["new_string", "string"], ["old_string", "string"], ["op", "string"], ["paths", "list"],
 	["reason", "string"], ["relations", "relations"], ["run_id", "string"], ["session_id", "string"],
 	["supersedes", "list"], ["tags", "list"], ["tier", "string"], ["title", "string"], ["topic", "string"],
@@ -390,6 +396,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "claims", type: "string", maxLength: 4096 },
 			{ name: "relations", type: "string", maxLength: 1024 },
 			{ name: "tier", type: "string", enum: ["core", "deferred"], desc: "core needs a human approver" },
+			{ name: "idempotent", type: "boolean", desc: "a repeat of the same content returns the pending proposal (repeats+1)" },
 		],
 		build: (a) => ({ method: "POST", path: ws(a, "/context"), body: JSON.stringify(bodyOf(a, rememberBody)) }),
 	},

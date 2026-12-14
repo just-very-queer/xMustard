@@ -53,6 +53,9 @@ type JobOutcome struct {
 	Proposed *ContextEntry `json:"proposed,omitempty"`
 	// Decision is what the agent concluded, recorded on the job.
 	Decision string `json:"decision,omitempty"`
+	// OutcomeV2 is the typed mutation outcome (WS-N23): the proposal's arm when the answer
+	// proposed an entry, else updated (the job's state moved).
+	OutcomeV2 string `json:"outcome_v2,omitempty"`
 	// RequiresVerification is true for a proposal: the agent's own answer never promotes it.
 	RequiresVerification bool `json:"requires_verification"`
 }
@@ -148,7 +151,7 @@ func AnswerJob(ctx context.Context, dataDir, workspaceID string, in JobRequest) 
 			// another agent take a job whose answer never landed.
 			return nil, fmt.Errorf("remember(op=job) with a proposal needs title and content: %w", ErrInvalidInput)
 		}
-		entry, err := Remember(dataDir, workspaceID, proposal, in.Actor)
+		entry, err := RememberWithContext(ctx, dataDir, workspaceID, proposal, in.Actor)
 		if err != nil {
 			return nil, err
 		}
@@ -170,6 +173,13 @@ func AnswerJob(ctx context.Context, dataDir, workspaceID string, in JobRequest) 
 		return nil, err
 	}
 	out.State = done.State
+	// A job answer that proposed an entry carries the proposal's own typed outcome;
+	// an answer that proposed nothing still changed the job, so it reports updated.
+	if out.Proposed != nil {
+		out.OutcomeV2 = out.Proposed.OutcomeV2
+	} else {
+		out.OutcomeV2 = OutcomeUpdated
+	}
 	return out, nil
 }
 

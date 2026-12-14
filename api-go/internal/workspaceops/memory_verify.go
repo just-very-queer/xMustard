@@ -158,12 +158,24 @@ func VerifyContextOutcome(dataDir, workspaceID, entryID string, voter ContextAct
 	c.actor = voter.storeActor(c.root)
 	var out ContextEntry
 	var promoted bool
-	err = memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	// A repeated verdict or report (the same verdict, note and target from the same
+	// principal on the same revision) upserts the same row and leaves the tally and the
+	// entry exactly as they were: the call records an audit event and nothing else. The
+	// signatures around the write say so, and the result reports already_exists instead
+	// of an inferred updated (WS-N23: never inferred success).
+	var before, after string
+	err = governanceUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		var err error
 		if c.entry, c.view, err = loadEntryTx(ctx, tx, workspaceID, entryID); err != nil {
 			return err
 		}
-		out, promoted, err = apply(ctx, tx, c)
+		if before, err = verifyMutationSignature(ctx, tx, entryID, req.Revision, c.actor.Principal); err != nil {
+			return err
+		}
+		if out, promoted, err = apply(ctx, tx, c); err != nil {
+			return err
+		}
+		after, err = verifyMutationSignature(ctx, tx, entryID, req.Revision, c.actor.Principal)
 		return err
 	})
 	if err != nil {
@@ -180,12 +192,85 @@ func VerifyContextOutcome(dataDir, workspaceID, entryID string, voter ContextAct
 		out.Title, out.Description, out.Topic = "", "", ""
 		out.Tags, out.Paths, out.StalePaths, out.StaleAnchors = nil, nil, nil, nil
 		out.SearchTokens = nil
+		// A refused promotion names WHAT changed (WS-N21). The paths and anchors are
+		// the author's own metadata, so a peer sees the refusal, the current fingerprint
+		// and the approvals to re-cast, but not the evidence set it came from.
+		if out.RePropose != nil {
+			out.RePropose.Paths, out.RePropose.Anchors = nil, nil
+		}
 	}
 	if promoted {
 		afterBaseline(dataDir, workspaceID, out)
 	}
+	if before == after {
+		// Nothing moved: the principal re-cast its own identical verdict or report, so the
+		// vote row was overwritten with the same values and the tally, state and revision
+		// are exactly as they were. The audit event was recorded, but the entry did not
+		// change, so the result says so.
+		out.OutcomeV2 = OutcomeAlreadyExists
+	}
+	markMutationOutcome(&out)
 	red.annotate(&out)
 	return &out, nil
+}
+
+// verifyMutationSignature is the state a verify write leaves behind, as one string: the
+// entry's status, promotion, verification mode, lifecycle, revision, head, updated time
+// and drift flags, its tally on the served revision and on the revision the request
+// names (when a pending one), and the caller's own vote (verdict, note, target, digest,
+// evidence) or outcome report. Two equal signatures around a verify mean the call
+// changed nothing.
+func verifyMutationSignature(ctx context.Context, tx govstore.Tx, entryID string, revision int64, principal string) (string, error) {
+	e, err := tx.GetEntry(ctx, entryID)
+	if err != nil {
+		return "", err
+	}
+	served, err := tallySignature(ctx, tx, entryID, 0)
+	if err != nil {
+		return "", err
+	}
+	pending := served
+	if revision != 0 && revision != e.Revision {
+		if pending, err = tallySignature(ctx, tx, entryID, revision); err != nil {
+			return "", err
+		}
+	}
+	votes, err := tx.ListVotes(ctx, entryID, revision)
+	if err != nil {
+		return "", err
+	}
+	var mine string
+	for _, v := range votes {
+		if strings.EqualFold(strings.TrimSpace(v.Principal), strings.TrimSpace(principal)) {
+			// The evidence fingerprint is part of the signature: re-casting the same
+			// verdict after the evidence moved restamps it, which is a real change even
+			// though the verdict, note and digest are the same.
+			mine = "vote:" + v.Verdict + "\x00" + v.Note + "\x00" + v.Target + "\x00" + v.ContentDigest +
+				"\x00" + v.EvidenceFingerprint + "\x00" + v.EvidenceHandle
+		}
+	}
+	outcomes, err := tx.ListOutcomes(ctx, entryID)
+	if err != nil {
+		return "", err
+	}
+	for _, o := range outcomes {
+		if strings.EqualFold(strings.TrimSpace(o.Principal), strings.TrimSpace(principal)) {
+			mine += "|outcome:" + o.Outcome + "\x00" + o.Note
+		}
+	}
+	return fmt.Sprintf("%s|%t|%s|%s|%d|%d|%d|%s|%t|%s|%s|%s|%s",
+		e.Status, e.Promoted, e.VerificationMode, e.Lifecycle, e.Revision, e.HeadRevision, e.RequiredVerifications,
+		e.UpdatedAt, e.NeedsReverify, e.StaleSince, served, pending, mine), nil
+}
+
+// tallySignature renders one revision's tally as a comparable string.
+func tallySignature(ctx context.Context, tx govstore.Tx, entryID string, revision int64) (string, error) {
+	t, err := tx.Tally(ctx, entryID, revision)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d/%d/%d/%d/%d/%d", t.Approvals, t.Rejections, t.PeerApprovals, t.PeerRejections,
+		t.Retractions, t.Duplicates), nil
 }
 
 // castVerdict records one verdict inside tx and settles what it decides (see
@@ -206,11 +291,22 @@ func castVerdict(ctx context.Context, tx govstore.Tx, dataDir, workspaceID, root
 		return ContextEntry{}, false, err
 	}
 	// a delegated principal's vote is refused here, before it is recorded (WS-N13); the
-	// lifecycle-relevant check stays alongside the other count-affecting guards
+	// lifecycle-relevant check stays alongside the other count-affecting guards, ahead of
+	// the evidence stamp, so a refused vote reads no anchor content
 	if ownerBoundVerdicts[in.Verdict] {
 		if err := checkDelegationDistinct(ctx, tx, dataDir, workspaceID, e, in, voter); err != nil {
 			return ContextEntry{}, false, err
 		}
+	}
+	// An approve binds to the evidence it rests on (WS-N21): the revision it votes on,
+	// the entry's anchors and the content hash of every path anchor, stamped in this
+	// transaction so the promotion can re-read and compare them.
+	rev := in.Revision
+	if rev == 0 {
+		rev = e.Revision
+	}
+	if err := stampApprovalEvidence(ctx, tx, root, in.EntryID, rev, &in); err != nil {
+		return ContextEntry{}, false, err
 	}
 	if _, err := tx.RecordVote(ctx, in, actor); err != nil {
 		return ContextEntry{}, false, err
@@ -226,9 +322,21 @@ func castVerdict(ctx context.Context, tx govstore.Tx, dataDir, workspaceID, root
 		}
 		out, promoted, err := settleRevision(ctx, tx, workspaceID, in.EntryID, in.Revision, threshold, root, actor)
 		out.Diff = diff
+		if out.RePropose != nil {
+			// Accepting the revision promoted nothing: the evidence an approval rested on
+			// changed, so settleEntry recorded one re_propose event and left the entry as
+			// it was (WS-N21).
+			promoted = false
+		}
 		return out, promoted, err
 	}
 	out, promoted, err := settleEntry(ctx, tx, workspaceID, in.EntryID, threshold, root, actor)
+	if out.RePropose != nil {
+		// The promotion was refused because an approval's evidence changed. The vote
+		// that triggered the settle is kept (one re_propose event is written); the
+		// refusal carries the drift to the caller instead of promoting.
+		return out, false, nil
+	}
 	if err == nil && in.Verdict == govstore.VerdictApprove {
 		var cleared bool
 		if cleared, err = reverifyOnApprove(ctx, tx, root, e, ce, voter, actor); cleared {
@@ -351,6 +459,27 @@ func settleEntry(ctx context.Context, tx govstore.Tx, workspaceID, entryID strin
 			return ContextEntry{}, false, err
 		}
 		ce.VerificationMode = govstore.VerificationMode(tally, ce.RequiredVerifications, threshold)
+	}
+	if ce.Promoted && !e0.Promoted {
+		// The promotion transition rests on the evidence its approvals read (WS-N21).
+		// Re-read it in this same transaction, so a change between the approvals and now
+		// refuses the transition instead of promoting code nobody checked. The refusal
+		// is recorded as one re_propose event, the entry is left exactly as it was, and
+		// its approvals are kept: re-casting a stale one replaces it and the next settle
+		// can promote. An entry already promoted is not re-checked here; drift-on-recall
+		// and re-verification cover it, so an ordinary vote never demotes it.
+		drift, err := checkPromotionEvidence(ctx, tx, root, e0, ce, served.Author)
+		if err != nil {
+			return ContextEntry{}, false, err
+		}
+		if drift != nil {
+			if err := refusePromotion(ctx, tx, workspaceID, e0, actor, drift); err != nil {
+				return ContextEntry{}, false, err
+			}
+			out, err := entryAfter(ctx, tx, workspaceID, entryID)
+			out.RePropose = drift
+			return out, false, err
+		}
 	}
 	promo := govstore.Promotion{Status: ce.Status, Promoted: ce.Promoted, VerificationMode: ce.VerificationMode}
 	pendingStart := e0.Metadata[validFromKey]
