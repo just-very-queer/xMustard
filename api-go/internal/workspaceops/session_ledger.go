@@ -490,7 +490,8 @@ func (w *ledgerWriter) trimTouched(all bool) {
 }
 
 // trimLedger applies ledgerBounds to one session row (the bounds are per session row,
-// so no workspace is needed).
+// so no workspace is needed). It runs unfenced: it deletes session_events rows only,
+// which no fenced governance write reads (governanceUpdate).
 func trimLedger(dataDir, row string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), ledgerJobTimeout)
 	defer cancel()

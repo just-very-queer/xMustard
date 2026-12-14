@@ -1129,6 +1129,10 @@
                     "description": "last UTC date served (YYYY-MM-DD)",
                     "type": "string"
                   },
+                  "idempotent": {
+                    "description": "a repeat of the same content returns the pending proposal (repeats+1)",
+                    "type": "boolean"
+                  },
                   "job_id": {
                     "description": "op=job: the job answered",
                     "type": "string"
@@ -2170,6 +2174,10 @@
                   "expires": {
                     "description": "last UTC date served (YYYY-MM-DD)",
                     "type": "string"
+                  },
+                  "idempotent": {
+                    "description": "a repeat of the same content returns the pending proposal (repeats+1)",
+                    "type": "boolean"
                   },
                   "job_id": {
                     "description": "op=job: the job answered",

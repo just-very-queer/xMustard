@@ -274,3 +274,93 @@ func TestMigrationV4BackfillsOlderEntries(t *testing.T) {
 		return nil
 	})
 }
+
+// WS-N22: the idempotency key finds one principal's pending proposal of the same exact
+// content in the same workspace and scope, counts repeats atomically, and never folds
+// onto memory that promoted, another principal's proposal, or another scope.
+func TestPendingProposalByKeyFindsOnePendingProposal(t *testing.T) {
+	s := openTestStore(t, newClock())
+	ctx := context.Background()
+	const content = "The billing worker retries a failed charge three times with backoff."
+	key := dedupe.KeysOf("ws1", dedupe.NewProfile(content)).Exact
+
+	// No proposal yet.
+	lookup := func(principal, scope, scopeKey string) (string, int, bool) {
+		t.Helper()
+		var id string
+		var repeats int
+		var ok bool
+		if err := s.View(ctx, func(r Reader) error {
+			var err error
+			id, repeats, ok, err = r.PendingProposalByKey(ctx, ProposalKeyQuery{
+				WorkspaceID: "ws1", Principal: principal, Scope: scope, ScopeKey: scopeKey, ExactKey: key})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id, repeats, ok
+	}
+	if _, _, ok := lookup("alice", "workspace", ""); ok {
+		t.Fatal("a proposal was found before one was written")
+	}
+
+	// alice's workspace proposal is found by case/whitespace-normalized content.
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.InsertEntry(ctx, NewEntry{ID: "p1", WorkspaceID: "ws1", Scope: "workspace",
+			Content: "  the BILLING worker retries a failed charge three times with backoff. "}, alice)
+		return err
+	})
+	if id, repeats, ok := lookup("alice", "workspace", ""); !ok || id != "p1" || repeats != 1 {
+		t.Fatalf("normalized-equal lookup = %q repeats=%d ok=%v", id, repeats, ok)
+	}
+	// Another principal does not share alice's proposal, and alice at another scope does not.
+	if _, _, ok := lookup("bob", "workspace", ""); ok {
+		t.Fatal("another principal folded onto alice's proposal")
+	}
+	if _, _, ok := lookup("alice", "dir", "api-go"); ok {
+		t.Fatal("another scope folded onto alice's workspace proposal")
+	}
+
+	// A repeat increments atomically and reports the new count.
+	mustUpdate(t, s, func(tx Tx) error {
+		_, repeats, err := tx.RepeatPending(ctx, "p1", "alice")
+		if err != nil {
+			return err
+		}
+		if repeats != 2 {
+			return fmt.Errorf("first repeat reported %d, want 2", repeats)
+		}
+		return nil
+	})
+	if _, repeats, _ := lookup("alice", "workspace", ""); repeats != 2 {
+		t.Fatalf("stored repeats after one repeat = %d, want 2", repeats)
+	}
+
+	// Only the author's own proposal takes the repeat.
+	if got := mustFail(t, s, func(tx Tx) error { _, _, err := tx.RepeatPending(ctx, "p1", "bob"); return err }); !errors.Is(got, ErrInvalid) {
+		t.Fatalf("a repeat by another principal: %v", got)
+	}
+
+	// Once it promotes, the key no longer finds it and a repeat is refused: a restatement
+	// of served memory is a corroboration, not a repeat.
+	mustUpdate(t, s, func(tx Tx) error {
+		_, err := tx.SetPromotion(ctx, "p1", Promotion{Status: StatusVerified, Promoted: true, VerificationMode: ModeSingleAgent}, alice)
+		return err
+	})
+	if _, _, ok := lookup("alice", "workspace", ""); ok {
+		t.Fatal("a promoted entry was still a pending proposal")
+	}
+	if got := mustFail(t, s, func(tx Tx) error { _, _, err := tx.RepeatPending(ctx, "p1", "alice"); return err }); !errors.Is(got, ErrInvalid) {
+		t.Fatalf("a repeat of promoted memory: %v", got)
+	}
+}
+
+// A migration 9 proposal reads as one repeat (the column default), and an entry that
+// never knew repeats keeps the default rather than a zero that a CHECK would reject.
+func TestRepeatsDefaultToOne(t *testing.T) {
+	s := openTestStore(t, newClock())
+	propose(t, s, "e1", "t", "a durable fact that predates migration 9")
+	if n := countRows(t, s, "SELECT repeats FROM entries WHERE id = 'e1'"); n != 1 {
+		t.Fatalf("a fresh proposal reads repeats = %d, want 1", n)
+	}
+}

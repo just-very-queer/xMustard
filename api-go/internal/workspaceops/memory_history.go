@@ -404,7 +404,7 @@ func lifecycleWrite(dataDir, workspaceID, entryID, reason string, actor ContextA
 	ctx := context.Background()
 	by := actor.storeActor(contextRoot(dataDir, workspaceID))
 	var out ContextEntry
-	err := memoryUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
+	err := governanceUpdate(ctx, dataDir, workspaceID, func(tx govstore.Tx) error {
 		e, ce, err := loadAnyEntryTx(ctx, tx, workspaceID, entryID)
 		if err != nil {
 			return err
@@ -418,6 +418,7 @@ func lifecycleWrite(dataDir, workspaceID, entryID, reason string, actor ContextA
 	if err != nil {
 		return nil, err
 	}
+	markMutationOutcome(&out)
 	red.annotate(&out)
 	return &out, nil
 }

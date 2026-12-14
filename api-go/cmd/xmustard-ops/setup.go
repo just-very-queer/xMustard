@@ -34,6 +34,7 @@ import (
 //	xmustard-ops daemon <status|restart|stop> [--label L] [--unit-dir DIR] [--port N] [--wait 30s]
 //	xmustard-ops store backup [--data-dir DIR | --file PATH] [--out PATH]
 //	xmustard-ops store check [--data-dir DIR | --file PATH]
+//	xmustard-ops store lease-clear <workspace_id> --reason TEXT [--data-dir DIR | --file PATH]
 //	xmustard-ops store restore <backup> [--data-dir DIR] [--label L] [--unit-dir DIR] [--port N] [--wait 30s]
 //
 // Rerunning setup after an upgrade restarts the daemon on the new binaries; the new
@@ -349,19 +350,20 @@ func runDaemon(e lifecycleEnv, args []string) int {
 
 // storeActions are the `store` subcommands.
 var storeActions = map[string]func(lifecycleEnv, []string) int{
-	"backup":  runStoreBackup,
-	"check":   runStoreCheck,
-	"restore": runStoreRestore,
+	"backup":      runStoreBackup,
+	"check":       runStoreCheck,
+	"restore":     runStoreRestore,
+	"lease-clear": runStoreLeaseClear,
 }
 
-// runStore is `store <backup|check|restore>`.
+// runStore is `store <backup|check|restore|lease-clear>`.
 func runStore(e lifecycleEnv, args []string) int {
 	if len(args) < 1 {
-		return e.usage("usage: xmustard-ops store <backup|check|restore> [flags]")
+		return e.usage("usage: xmustard-ops store <backup|check|restore|lease-clear> [flags]")
 	}
 	act, ok := storeActions[args[0]]
 	if !ok {
-		return e.usage("usage: xmustard-ops store <backup|check|restore> [flags]")
+		return e.usage("usage: xmustard-ops store <backup|check|restore|lease-clear> [flags]")
 	}
 	return act(e, args[1:])
 }
@@ -405,6 +407,42 @@ func runStoreBackup(e lifecycleEnv, args []string) int {
 		return e.fail(err)
 	}
 	return e.emit(map[string]any{"source": src, "backup": info})
+}
+
+// runStoreLeaseClear is the operator's recovery for a governance write lease stuck on a
+// holder that cannot be proven gone (another host, or one whose process start could not
+// be read). It advances the workspace's token and frees the lease, so a live holder's next
+// write is refused as stale, and records why. Only an operator runs it, after deciding the
+// holder is gone; the daemon's write path never calls it.
+func runStoreLeaseClear(e lifecycleEnv, args []string) int {
+	usage := "usage: xmustard-ops store lease-clear <workspace_id> --reason TEXT [--data-dir DIR | --file PATH]"
+	if len(args) < 1 || strings.HasPrefix(args[0], "-") {
+		return e.usage(usage)
+	}
+	fs, f := e.flagSet("store lease-clear")
+	file := fs.String("file", "", "the store file (default: the data dir's governance.db)")
+	reason := fs.String("reason", "", "why the lease is being cleared (required, recorded)")
+	if fs.Parse(args[1:]) != nil || fs.NArg() > 0 || strings.TrimSpace(*reason) == "" {
+		return e.usage(usage)
+	}
+	path, err := e.storeFile(f, *file)
+	if err != nil {
+		return e.fail(err)
+	}
+	s, err := govstore.Open(context.Background(), path, govstore.Options{})
+	if err != nil {
+		return e.fail(err)
+	}
+	defer s.Close()
+	lease, err := s.ClearWriteFence(context.Background(), args[0], *reason)
+	if err != nil {
+		return e.fail(err)
+	}
+	audit, err := s.WriteFenceAudit(context.Background(), args[0], 0, 10)
+	if err != nil {
+		return e.fail(err)
+	}
+	return e.emit(map[string]any{"workspace_id": args[0], "lease": lease, "audit": audit})
 }
 
 // runStoreCheck verifies a store file read-only: identity, schema, quick_check.

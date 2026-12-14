@@ -31,10 +31,19 @@ type Vote struct {
 	Note           string `json:"note,omitempty"`
 	EvidenceHandle string `json:"evidence_handle,omitempty"`
 	ContentDigest  string `json:"content_digest"`
-	SessionID      string `json:"session_id,omitempty"`
-	Ordinal        int64  `json:"ordinal"`
-	Epoch          int64  `json:"epoch,omitempty"`
-	At             string `json:"at"`
+	// EvidenceFingerprint is the digest of the evidence set the verdict rested on
+	// (WS-N21): the served revision's digest, the entry's anchors and the content
+	// hashes of its declared paths, as they were when the verdict was cast. An empty
+	// fingerprint is a legacy verdict (or a verdict that does not decide promotion).
+	EvidenceFingerprint string `json:"evidence_fingerprint,omitempty"`
+	// EvidenceManifest is the canonical snapshot behind the fingerprint (the revision
+	// digest, the anchors and the path hashes), kept so a refusal can name what changed.
+	// Empty when the verdict predates the fingerprint or its set was past the bound.
+	EvidenceManifest string `json:"-"`
+	SessionID        string `json:"session_id,omitempty"`
+	Ordinal          int64  `json:"ordinal"`
+	Epoch            int64  `json:"epoch,omitempty"`
+	At               string `json:"at"`
 }
 
 // VoteInput casts actor's verdict. Revision 0 means the served revision; a pending
@@ -46,6 +55,12 @@ type VoteInput struct {
 	Target         string // duplicate_of target entry
 	Note           string
 	EvidenceHandle string
+	// EvidenceFingerprint binds an approve to the evidence it rested on (WS-N21).
+	// Promotion refuses to rest on an approval whose fingerprint no longer matches, so
+	// an approval that leaves it empty never promotes on its own.
+	EvidenceFingerprint string
+	// EvidenceManifest is the canonical evidence snapshot the fingerprint digests.
+	EvidenceManifest string
 }
 
 // Tally counts the distinct latest verdicts on one revision in the entry's current vote
@@ -111,7 +126,8 @@ func (r *reader) ListVotes(ctx context.Context, entryID string, revision int64) 
 		return nil, err
 	}
 	rows, err := r.query(ctx, `SELECT v.entry_id, v.revision, v.principal, v.principal_owner, v.principal_kind, v.verdict,
-		v.target, v.note, v.evidence_handle, v.content_digest, v.session_id, v.ordinal, v.epoch, v.at
+		v.target, v.note, v.evidence_handle, v.content_digest, v.evidence_fingerprint, v.evidence_manifest,
+		v.session_id, v.ordinal, v.epoch, v.at
 		FROM votes v JOIN entries e ON e.id = v.entry_id AND e.vote_epoch = v.epoch
 		WHERE v.entry_id = ? AND v.revision = ? ORDER BY v.ordinal, v.pk`, entryID, rev)
 	if err != nil {
@@ -122,7 +138,8 @@ func (r *reader) ListVotes(ctx context.Context, entryID string, revision int64) 
 	for rows.Next() {
 		var v Vote
 		if err := rows.Scan(&v.EntryID, &v.Revision, &v.Principal, &v.PrincipalOwner, &v.PrincipalKind, &v.Verdict,
-			&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.SessionID, &v.Ordinal, &v.Epoch, &v.At); err != nil {
+			&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.EvidenceFingerprint, &v.EvidenceManifest, &v.SessionID,
+			&v.Ordinal, &v.Epoch, &v.At); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -141,7 +158,8 @@ func (r *reader) ServedVotes(ctx context.Context, ids []string) (map[string][]Vo
 			args[i] = id
 		}
 		rows, err := r.query(ctx, `SELECT v.entry_id, v.revision, v.principal, v.principal_owner, v.principal_kind,
-			v.verdict, v.target, v.note, v.evidence_handle, v.content_digest, v.session_id, v.ordinal, v.epoch, v.at
+			v.verdict, v.target, v.note, v.evidence_handle, v.content_digest, v.evidence_fingerprint,
+			v.evidence_manifest, v.session_id, v.ordinal, v.epoch, v.at
 			FROM votes v JOIN entries e ON e.id = v.entry_id AND e.vote_epoch = v.epoch AND e.revision = v.revision
 			WHERE v.entry_id IN (`+placeholders(len(chunk))+`) ORDER BY v.entry_id, v.ordinal, v.pk`, args...)
 		if err != nil {
@@ -150,7 +168,8 @@ func (r *reader) ServedVotes(ctx context.Context, ids []string) (map[string][]Vo
 		for rows.Next() {
 			var v Vote
 			if err := rows.Scan(&v.EntryID, &v.Revision, &v.Principal, &v.PrincipalOwner, &v.PrincipalKind, &v.Verdict,
-				&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.SessionID, &v.Ordinal, &v.Epoch, &v.At); err != nil {
+				&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.EvidenceFingerprint, &v.EvidenceManifest, &v.SessionID,
+				&v.Ordinal, &v.Epoch, &v.At); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -194,7 +213,8 @@ func (r *reader) PendingOwnerVoices(ctx context.Context, keys []PendingKey) (map
 			args = append(args, k.EntryID, k.Revision)
 		}
 		rows, err := r.query(ctx, `SELECT v.entry_id, v.revision, v.principal, v.principal_owner, v.principal_kind,
-			v.verdict, v.target, v.note, v.evidence_handle, v.content_digest, v.session_id, v.ordinal, v.epoch, v.at
+			v.verdict, v.target, v.note, v.evidence_handle, v.content_digest, v.evidence_fingerprint,
+			v.evidence_manifest, v.session_id, v.ordinal, v.epoch, v.at
 			FROM votes v JOIN entries e ON e.id = v.entry_id AND e.vote_epoch = v.epoch
 			WHERE v.verdict IN (`+placeholders(2)+`) AND (`+strings.Join(clauses, " OR ")+`)
 			ORDER BY v.entry_id, v.revision, v.ordinal, v.pk`, args...)
@@ -204,7 +224,8 @@ func (r *reader) PendingOwnerVoices(ctx context.Context, keys []PendingKey) (map
 		for rows.Next() {
 			var v Vote
 			if err := rows.Scan(&v.EntryID, &v.Revision, &v.Principal, &v.PrincipalOwner, &v.PrincipalKind, &v.Verdict,
-				&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.SessionID, &v.Ordinal, &v.Epoch, &v.At); err != nil {
+				&v.Target, &v.Note, &v.EvidenceHandle, &v.ContentDigest, &v.EvidenceFingerprint, &v.EvidenceManifest, &v.SessionID,
+				&v.Ordinal, &v.Epoch, &v.At); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -397,6 +418,9 @@ func (t *txn) RecordVote(ctx context.Context, in VoteInput, actor Actor) (Vote, 
 	if err := actor.validate(); err != nil {
 		return Vote{}, err
 	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
+		return Vote{}, err
+	}
 	if !validVerdicts[in.Verdict] {
 		return Vote{}, fmt.Errorf("%w: verdict %q", ErrInvalid, in.Verdict)
 	}
@@ -453,15 +477,18 @@ func (t *txn) RecordVote(ctx context.Context, in VoteInput, actor Actor) (Vote, 
 		return Vote{}, err
 	}
 	if _, err := t.exec(ctx, `INSERT INTO votes (entry_id, revision, principal, principal_key, principal_owner,
-		principal_kind, verdict, target, note, evidence_handle, content_digest, session_id, ordinal, epoch, at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		principal_kind, verdict, target, note, evidence_handle, content_digest, evidence_fingerprint,
+		evidence_manifest, session_id, ordinal, epoch, at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (entry_id, revision, principal_key) DO UPDATE SET principal = excluded.principal,
 		principal_owner = excluded.principal_owner, principal_kind = excluded.principal_kind,
 		verdict = excluded.verdict, target = excluded.target, note = excluded.note,
 		evidence_handle = excluded.evidence_handle, content_digest = excluded.content_digest,
+		evidence_fingerprint = excluded.evidence_fingerprint,
+		evidence_manifest = excluded.evidence_manifest,
 		session_id = excluded.session_id, epoch = excluded.epoch, at = excluded.at`,
 		in.EntryID, rev, principal, key, actor.Owner, actor.Kind, in.Verdict, in.Target, in.Note, in.EvidenceHandle,
-		rv.ContentDigest, actor.SessionID, ordinal, cur.VoteEpoch, at); err != nil {
+		rv.ContentDigest, in.EvidenceFingerprint, in.EvidenceManifest, actor.SessionID, ordinal, cur.VoteEpoch, at); err != nil {
 		return Vote{}, err
 	}
 	evType := EventVote
@@ -478,6 +505,7 @@ func (t *txn) RecordVote(ctx context.Context, in VoteInput, actor Actor) (Vote, 
 	return Vote{
 		EntryID: in.EntryID, Revision: rev, Principal: principal, PrincipalOwner: actor.Owner, PrincipalKind: actor.Kind,
 		Verdict: in.Verdict, Target: in.Target, Note: in.Note, EvidenceHandle: in.EvidenceHandle,
-		ContentDigest: rv.ContentDigest, SessionID: actor.SessionID, Ordinal: ordinal, Epoch: cur.VoteEpoch, At: at,
+		ContentDigest: rv.ContentDigest, EvidenceFingerprint: in.EvidenceFingerprint,
+		EvidenceManifest: in.EvidenceManifest, SessionID: actor.SessionID, Ordinal: ordinal, Epoch: cur.VoteEpoch, At: at,
 	}, nil
 }

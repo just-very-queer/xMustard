@@ -30,6 +30,15 @@ var schemaV5CollectionMembers string
 //go:embed schema_v6_run_verdicts.sql
 var schemaV6RunVerdicts string
 
+//go:embed schema_v7_write_fence.sql
+var schemaV7WriteFence string
+
+//go:embed schema_v8_evidence_fingerprint.sql
+var schemaV8EvidenceFingerprint string
+
+//go:embed schema_v9_proposal_repeats.sql
+var schemaV9ProposalRepeats string
+
 // migration is one forward-only schema step. Migrations are append-only: an applied
 // migration's SQL may never change, which Open verifies through its checksum. Later
 // workstreams add a step here (for example 0002) and keep every earlier one.
@@ -46,6 +55,9 @@ var migrations = []migration{
 	{version: 4, name: "dedupe postings, corroborations and quotas", sql: schemaV4Dedupe},
 	{version: 5, name: "collection membership", sql: schemaV5CollectionMembers},
 	{version: 6, name: "run outcome verdicts", sql: schemaV6RunVerdicts},
+	{version: 7, name: "governance write leases and their audit", sql: schemaV7WriteFence},
+	{version: 8, name: "approval-time evidence fingerprints", sql: schemaV8EvidenceFingerprint},
+	{version: 9, name: "same-principal proposal repeats", sql: schemaV9ProposalRepeats},
 }
 
 // applicationID marks the file as a govstore database ("xGOV" in ASCII).

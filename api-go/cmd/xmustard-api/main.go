@@ -661,6 +661,8 @@ func httpStatusForClass(c workspaceops.ErrorClass) int {
 		return http.StatusServiceUnavailable
 	case workspaceops.ClassForbidden:
 		return http.StatusForbidden
+	case workspaceops.ClassLocked:
+		return http.StatusLocked // 423: another writer holds the state; retry once it releases (WS-N23)
 	default:
 		return http.StatusInternalServerError
 	}

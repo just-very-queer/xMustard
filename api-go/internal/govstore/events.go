@@ -74,6 +74,10 @@ const (
 	// EventAnchorReanchor records a memory's quoted-code anchor following its code to
 	// the lines it moved to (WS-28B): the range it left and the range it took.
 	EventAnchorReanchor = "anchor_reanchor"
+	// EventRePropose records a refused promotion (WS-N21): the evidence an approval
+	// rested on changed before the entry could be promoted, so the transition was
+	// refused with the re_propose outcome and the approvals that need re-casting.
+	EventRePropose = "re_propose"
 )
 
 var validEventTypes = set(EventPropose, EventImport, EventVote, EventReject, EventEdit, EventRevisionAccepted,
@@ -82,7 +86,7 @@ var validEventTypes = set(EventPropose, EventImport, EventVote, EventReject, Eve
 	EventAnchors, EventBaseline, EventStaleObserved, EventDriftCleared, EventClaim, EventRelation, EventFeedback,
 	EventCollection, EventCollectionMember, EventGrant, EventRevoke, EventApplicability, EventNote, EventGate, EventIndexBaseline,
 	EventMergeApproval, EventMergeApprovalRevoked, EventReviewRecord, EventReviewFinding, EventReviewTriage,
-	EventReviewReanchor, EventMemoryPolicy, EventCorroborate, EventAnchorReanchor)
+	EventReviewReanchor, EventMemoryPolicy, EventCorroborate, EventAnchorReanchor, EventRePropose)
 
 // eventSubjects is the subject kind each review event type names. Every other type
 // names a memory (or nothing), so AppendEvent, which writes memory events, can never
@@ -175,7 +179,13 @@ func (t *txn) insertEvent(ctx context.Context, actor Actor, ev eventRow) (int64,
 		return 0, fmt.Errorf("%w: a %s event names a %s, not a %s", ErrInvalid, ev.Type, want, subject)
 	}
 	var data any
-	if p := actor.provenance(); p != nil {
+	// Only an explicitly presented Actor.Fence puts the generation on the event. A write
+	// that merely runs under the transaction's lease (WithWriteFence) records nothing
+	// here: events are served on the wire (entry provenance, history), so adding a field
+	// to them on the default path would change the client-visible shape. The lease
+	// decisions a caller needs are in write_fence_audit (WS-N6).
+	p := actor.provenance()
+	if p != nil {
 		ev.Data = withProvenance(ev.Data, p)
 	}
 	if ev.Data != nil {
@@ -222,6 +232,9 @@ func withProvenance(data any, p map[string]any) map[string]any {
 // entry that is not purged, and its workspace comes from that entry.
 func (t *txn) AppendEvent(ctx context.Context, in EventInput, actor Actor) (Event, error) {
 	if err := actor.validate(); err != nil {
+		return Event{}, err
+	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
 		return Event{}, err
 	}
 	ws := in.WorkspaceID

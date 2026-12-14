@@ -103,6 +103,12 @@ var rememberFields = []struct {
 		}
 		return strconv.FormatBool(*q.RequireVerification)
 	}},
+	{"idempotent", proposeOps, func(q RememberRequest) string {
+		if !q.Idempotent {
+			return ""
+		}
+		return "true"
+	}},
 	{"base_revision", editOps, func(q RememberRequest) string {
 		if q.BaseRevision == 0 {
 			return ""

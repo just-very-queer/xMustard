@@ -554,6 +554,9 @@ func (t *txn) insertEntry(ctx context.Context, in NewEntry, o entryOrigin, actor
 	case in.RequiredVerifications < 0:
 		return Entry{}, fmt.Errorf("%w: required_verifications %d", ErrInvalid, in.RequiredVerifications)
 	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
+		return Entry{}, err
+	}
 	source := strings.TrimSpace(o.source)
 	if source == "" || validName("source", source) != nil {
 		return Entry{}, fmt.Errorf("%w: entry source %q", ErrInvalid, o.source)
@@ -669,6 +672,9 @@ func (t *txn) SetPromotion(ctx context.Context, id string, p Promotion, actor Ac
 	if err := actor.validate(); err != nil {
 		return Entry{}, err
 	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
+		return Entry{}, err
+	}
 	switch {
 	case !validStatuses[p.Status]:
 		return Entry{}, fmt.Errorf("%w: status %q", ErrInvalid, p.Status)
@@ -749,6 +755,9 @@ func (t *txn) Supersede(ctx context.Context, in SupersedeInput, actor Actor) err
 	if err := actor.validate(); err != nil {
 		return err
 	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
+		return err
+	}
 	if len(in.OldIDs) == 0 {
 		return fmt.Errorf("%w: nothing to supersede", ErrInvalid)
 	}
@@ -807,6 +816,9 @@ var transitions = map[string]map[string]string{
 // Transition retracts, archives, merges or restores an entry.
 func (t *txn) Transition(ctx context.Context, id string, in TransitionInput, actor Actor) (Entry, error) {
 	if err := actor.validate(); err != nil {
+		return Entry{}, err
+	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
 		return Entry{}, err
 	}
 	cur, err := t.GetEntry(ctx, id)
@@ -935,6 +947,9 @@ func (t *txn) SetRequiredVerifications(ctx context.Context, id string, n int, ac
 
 func (t *txn) updateField(ctx context.Context, id string, actor Actor, evType, column string, value any,
 	current func(Entry) string, display string) (Entry, error) {
+	if err := t.assertActorFence(ctx, actor); err != nil {
+		return Entry{}, err
+	}
 	cur, err := t.GetEntry(ctx, id)
 	if err != nil {
 		return Entry{}, err
@@ -960,6 +975,9 @@ func (t *txn) updateField(ctx context.Context, id string, actor Actor, evType, c
 // SetClassification replaces kind, topic, tags and metadata.
 func (t *txn) SetClassification(ctx context.Context, id string, c Classification, actor Actor) (Entry, error) {
 	if err := actor.validate(); err != nil {
+		return Entry{}, err
+	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
 		return Entry{}, err
 	}
 	if err := validName("kind", c.Kind); err != nil {
@@ -1034,6 +1052,9 @@ func (t *txn) SetClassification(ctx context.Context, id string, c Classification
 // before the purge still hold the text. Purge is idempotent.
 func (t *txn) Purge(ctx context.Context, id, reason string, actor Actor) error {
 	if err := actor.validate(); err != nil {
+		return err
+	}
+	if err := t.assertActorFence(ctx, actor); err != nil {
 		return err
 	}
 	cur, err := t.GetEntry(ctx, id)

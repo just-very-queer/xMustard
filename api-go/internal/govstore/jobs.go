@@ -335,7 +335,12 @@ func (t *txn) ClaimJob(ctx context.Context, req ClaimRequest, actor Actor) (Job,
 		j, err := t.GetJob(ctx, id)
 		return j, err == nil, err
 	}
-	return Job{}, false, fmt.Errorf("%w: too many expired jobs to scan", ErrBusy)
+	// The bounded scan reached its window without a claimable job: every candidate was
+	// an expired lease that had used up its attempts, so each was failed and skipped. A
+	// later claim succeeds once another answerable job is enqueued. This is a queue state,
+	// not a held database, so it is a conflict (409) and must not borrow ErrBusy, whose
+	// WS-N23 mapping is the 423 locked answer for a store held by another writer.
+	return Job{}, false, fmt.Errorf("%w: too many expired jobs to scan", ErrConflict)
 }
 
 func (t *txn) leaseUpdate(ctx context.Context, lease Lease, set string, args ...any) (Job, error) {

@@ -67,7 +67,11 @@ type RetentionReport struct {
 	RevisionContent int64 `json:"revision_content"`
 }
 
-// ApplyRetention runs one retention pass.
+// ApplyRetention runs one retention pass. It takes no governance write lease (WS-N6): the
+// rows it deletes (session_events, sessions, deliveries, evidence_meta, finished jobs,
+// run_outcomes) are none that a fenced writer reads, and in revisions it drops only the
+// content of a revision that is neither served nor pending, never a state or digest
+// (TestUnfencedWritersLeaveTheFencedRowsAlone).
 func (s *SQLStore) ApplyRetention(ctx context.Context, p RetentionPolicy) (RetentionReport, error) {
 	var rep RetentionReport
 	if s.closed.Load() {

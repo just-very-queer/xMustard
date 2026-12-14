@@ -169,15 +169,51 @@ func memoryView(ctx context.Context, dataDir, workspaceID string, fn func(govsto
 // mapStoreErr turns store errors into the package's error classes, so HTTP and MCP keep
 // answering 404 / 400 / 409 as they did for the JSON store.
 func mapStoreErr(err error) error {
-	switch {
-	case err == nil:
+	return MapStoreError(err)
+}
+
+// MapStoreError is mapStoreErr, exported so a transport can classify a store failure it
+// receives unwrapped, and so a route test can drive the same mapping a memory write goes
+// through rather than rebuilding its result by hand (WS-N23). It is not a second mapper,
+// and it is idempotent: a *DomainError that already came out of it (withMemoryStore maps
+// once) is returned unchanged. Without that, a second pass re-matched the cause through
+// Unwrap and rebuilt the message from err.Error() — Public plus ": " plus the cause — so
+// a 409 carried its text doubled on the wire (finding on WS-N6, n6 round 3).
+func MapStoreError(err error) error {
+	if err == nil {
 		return nil
+	}
+	if _, ok := AsDomainError(err); ok {
+		return err
+	}
+	var stale *govstore.StaleFenceError
+	switch {
 	case errors.Is(err, govstore.ErrNotFound):
 		return fmt.Errorf("%w: %v", os.ErrNotExist, err)
 	case errors.Is(err, govstore.ErrInvalid):
 		return fmt.Errorf("%v: %w", err, ErrInvalidInput)
+	case errors.As(err, &stale):
+		// The write's lease was taken over (its holder was judged gone) before it
+		// committed. Like the ErrFenceHeld arm, the public text is the store's own phrase,
+		// not its message: StaleFenceError names the current holder's host and pid and the
+		// workspace, which are internal and stay on the cause.
+		return Conflict("the workspace's governance write lease was taken over before this write committed; " +
+			"retry the write").WithCause(err)
 	case errors.Is(err, govstore.ErrConflict), errors.Is(err, govstore.ErrInvariant):
 		return Conflict(err.Error()).WithCause(err)
+	case errors.Is(err, govstore.ErrFenceHeld):
+		// The workspace's write lease is held by a process that cannot be proven gone (on
+		// another host, or one whose start marker could not be read). A retry may succeed
+		// once the holder releases, so this is a 409 with a reason rather than a 500.
+		return Conflict("the workspace's governance write lease is held by another process; " +
+			"retry once it releases, or clear it with `xmustard-ops store lease-clear` if that holder is gone").WithCause(err)
+	case errors.Is(err, govstore.ErrBusy):
+		// Another writer held the store past its busy timeout (WS-N23). Wall-clock
+		// contention is a lock, not a server fault: the same call can succeed once the
+		// other writer finishes, so it answers 423 with the locked outcome instead of the
+		// untyped 500 it used to fall through to.
+		return Locked("the governance store is held by another writer; retry once it finishes").
+			WithCause(fmt.Errorf("%w: %w", govstore.ErrBusy, err))
 	}
 	return err
 }
@@ -483,4 +519,214 @@ func attachContent(ctx context.Context, r govstore.Reader, entries []ContextEntr
 		kept = append(kept, e)
 	}
 	return kept, withheld, nil
+}
+
+// --- governance write leases (WS-N6) -----------------------------------------------
+
+// governanceWriteWait bounds how long one governance write waits before it runs: for this
+// process's earlier writer on the workspace (the in-process gate) and for another
+// process's live lease, together. It is deliberately longer than the store's
+// DefaultBusyTimeout (5 s): the wait is for a live holder to finish its own write, which
+// can itself take a few seconds under a bulk import or checkpoint, and treating that as a
+// lock failure every time would make two healthy processes collide. It is not unbounded:
+// a holder that never releases is answered with a 409 naming it, and the operator can
+// clear it. A variable only so a test can shorten it.
+var governanceWriteWait = time.Minute
+
+// governanceGates serializes this process's governance writes per store and workspace,
+// so two goroutines never both hold the lease: the second waits for the first to commit
+// and release. The entry is reference-counted and removed when its last caller leaves,
+// so the map is bounded by the writes in flight, not by every (store, workspace) pair
+// that ever wrote: workspace ids come from callers, so an uncounted map would grow
+// without bound.
+var governanceGates = struct {
+	sync.Mutex
+	gates map[string]*governanceGate
+}{gates: map[string]*governanceGate{}}
+
+type governanceGate struct {
+	ch   chan struct{}
+	refs int
+}
+
+// acquireGovernanceGate takes the gate for key, creating it at refcount 0 when absent so
+// it never blocks on creation. The returned release hands the slot back and drops the
+// entry when it was the last user.
+func acquireGovernanceGate(key string) (*governanceGate, func()) {
+	governanceGates.Lock()
+	g := governanceGates.gates[key]
+	if g == nil {
+		g = &governanceGate{ch: make(chan struct{}, 1)}
+		governanceGates.gates[key] = g
+	}
+	g.refs++
+	governanceGates.Unlock()
+	return g, func() {
+		governanceGates.Lock()
+		g.refs--
+		if g.refs == 0 {
+			delete(governanceGates.gates, key)
+		}
+		governanceGates.Unlock()
+	}
+}
+
+// governanceUpdate runs one governance mutation (propose, verify, promote, supersede,
+// retract) under a fencing token: it takes the workspace's write lease, runs fn in a
+// transaction that asserts the token before anything is written, then releases the lease.
+// A late write from a writer whose lease was taken over is refused with a typed conflict
+// instead of committing.
+//
+// The lease is per write, not per process, so two processes interleave writes exactly as
+// they did under SQLite's own locking: the second waits for the first to release, then
+// takes the next token. The token is what a takeover invalidates; nothing about holding a
+// lease survives between writes. Consequences worth stating plainly:
+//   - A superseded token is refused: a writer whose lease a later acquisition reclaimed
+//     (its process was proven gone) cannot commit its late write.
+//   - A live but stalled holder is waited for, not displaced: governanceWriteWait bounds
+//     the wait and the caller then gets a typed conflict, because wall-clock time alone
+//     never authorizes a takeover.
+//   - The callers on this path are the entry-mutating governance writes (propose, verify,
+//     promote, supersede, retract, edit, retire, restore and a tier change), including
+//     what rides inside them: a vote's approval-evidence stamp and delegation guard, a
+//     promotion's backdated valid_from. They are the ones contended over one entry. Other
+//     writers (stale marking, baselines, the policy event, run outcomes and their
+//     verdicts, review records, merge approvals, and the store writers listed next) are
+//     not fenced: none changes an entry's lifecycle, votes or revisions, and each writes
+//     beside a governance write the way any two SQLite writers do, which its own
+//     transaction serializes.
+//   - What a fenced writer reads to decide (its compare-and-set) is an existing entry's
+//     row (lifecycle, served and head revision, digest), that entry's revision rows
+//     (state and digest, and the content of the served, head and pending ones), their
+//     votes, and the lease row. The unfenced store writers below never change one of
+//     those rows, which is why the token need not cover them; govstore's
+//     TestUnfencedWritersLeaveTheFencedRowsAlone pins each one's table set:
+//   - The session ledger (its appends, trimLedger's per-session trim, and the recall
+//     observability rows it carries, WS-N24) writes sessions and session_events (and
+//     transcript_fts, through session_events' triggers). No fenced writer reads either.
+//   - ShareMemory, the one writer behind POST /context/shares (WS-N8), reads the entry
+//     and writes grants, applicability and their events: the applicability row records
+//     the served revision it read, but nothing writes entries, revisions or votes.
+//   - Retention (govstore ApplyRetention) deletes from session_events, sessions,
+//     deliveries, evidence_meta, finished jobs and run_outcomes, none of them read by a
+//     fenced writer; in revisions it drops only the content (content_dropped_*) of a
+//     revision that is neither served, head nor pending, which no fenced writer reads
+//     (the head is always the served or a pending revision), and it never changes a
+//     revision's state or digest, which the schema's revisions_immutable trigger forbids.
+//   - The legacy context_entries.json import (importLegacyContextEntries, run by
+//     withMemoryStore before any fence is taken) does write entries, revisions and votes
+//     (with their anchors, dedupe keys, search rows and events), but only for ids the
+//     store does not hold: an id that exists
+//     is counted unchanged or conflicting and left untouched, so the rows a fenced
+//     writer read for an existing entry never move, and a fenced propose racing it on a
+//     new id loses to the UNIQUE key, as two plain inserts would. The legacy
+//     agent_feedback.json import writes path_feedback only.
+//   - ctx bounds the waits (the in-process gate and the lease, one governanceWriteWait in
+//     all); the write itself, once its lease is granted, runs on a context the caller
+//     cannot cancel.
+func governanceUpdate(ctx context.Context, dataDir, workspaceID string, fn func(govstore.Tx) error) error {
+	if err := validateSafeID("workspace", workspaceID); err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	path, err := filepath.Abs(memoryStorePath(dataDir))
+	if err != nil {
+		return err
+	}
+	// One budget bounds the whole wait, the in-process gate and the lease alike, so a
+	// writer queued behind others in this process waits governanceWriteWait in all rather
+	// than one budget per writer ahead of it, and gets the same 409 class when it runs out.
+	waitCtx, cancel := context.WithTimeout(ctx, governanceWriteWait)
+	defer cancel()
+	// The gate is held for the whole write (take, write, release); its entry is dropped
+	// when the last writer on this (store, workspace) leaves, so parallel writes on one
+	// key share an entry only while they are in flight.
+	gate, releaseGate := acquireGovernanceGate(path + "\x00" + workspaceID)
+	select {
+	case gate.ch <- struct{}{}:
+	case <-waitCtx.Done():
+		releaseGate()
+		return governanceGateTimeout(ctx, workspaceID)
+	}
+	defer func() { <-gate.ch; releaseGate() }()
+
+	var fence govstore.Fence
+	if err := withMemoryStore(ctx, dataDir, workspaceID, func(s *govstore.SQLStore) error {
+		var err error
+		fence, err = s.AcquireWriteFenceBlocking(waitCtx, workspaceID, govstore.CurrentProcessFence())
+		return err
+	}); err != nil {
+		// withMemoryStore mapped the error once, so this returns it as mapped: mapping it
+		// again here was the double-map that doubled a 409's text on the wire.
+		return err
+	}
+	// Release the lease whatever the write does; a release that lost a race is a no-op.
+	// A release that loses to another writer's hold on the store (ErrBusy) is retried a
+	// few times rather than logged and dropped: a dropped release leaves a live process
+	// holding the lease, which every other writer then waits the full governanceWriteWait
+	// for and answers 409. Only when it still fails is the leaked lease logged loudly, so
+	// an operator knows to clear it.
+	defer func() {
+		if rerr := releaseGovernanceFence(ctx, dataDir, workspaceID, fence); rerr != nil {
+			log.Printf("memory: LEAKED write lease %s (token %d, holder %s): release failed, another writer must wait "+
+				"or the lease must be cleared with `xmustard-ops store lease-clear`: %v",
+				workspaceID, fence.Token, fence.Holder, rerr)
+		}
+	}()
+	// ctx bounds the waits only. Once the lease is held the write runs to completion on a
+	// context the caller cannot cancel, so a disconnected client neither leaves a granted
+	// lease idle nor abandons a write half-reported; the release above has its own budget.
+	wctx := context.WithoutCancel(ctx)
+	err = withMemoryStore(wctx, dataDir, workspaceID, func(s *govstore.SQLStore) error {
+		return s.WithWriteFence(wctx, fence, fn)
+	})
+	// Already mapped once by withMemoryStore (see above): return it as it is.
+	return err
+}
+
+// governanceGateTimeout answers a write whose budget ran out (or whose caller cancelled)
+// while it waited for this process's earlier writer on the workspace. It is the lease
+// wait's 409 class (ErrFenceHeld, conflict) with its own public text: the writer ahead is
+// in this process, so the lease-clear advice of a stuck holder does not apply. Nothing
+// is audited: no lease decision was made.
+func governanceGateTimeout(ctx context.Context, workspaceID string) error {
+	reason := "waited for the holder"
+	if errors.Is(ctx.Err(), context.Canceled) {
+		reason = "caller cancelled"
+	}
+	self := govstore.CurrentProcessFence()
+	cause := &govstore.FenceHolderError{WorkspaceID: workspaceID, Holder: self.HolderName(), Host: self.Host,
+		PID: self.PID, Reason: reason}
+	return Conflict("another governance write on this workspace is still in progress in this process; " +
+		"retry once it finishes").WithCause(cause)
+}
+
+// governanceReleaseRetry bounds how long a failed lease release is retried when another
+// writer held the store (ErrBusy) at the moment the write finished.
+const governanceReleaseRetry = 30 * time.Second
+
+// releaseGovernanceFence frees the write lease after one governance write, retrying while
+// the store is busy. A release is cheap (one UPDATE) and runs after the write committed,
+// so it must not be the step that leaks a lease: the release gets its own retry budget,
+// independent of the request's context, which may already be done.
+func releaseGovernanceFence(ctx context.Context, dataDir, workspaceID string, fence govstore.Fence) error {
+	rctx := context.WithoutCancel(ctx)
+	deadline := time.Now().Add(governanceReleaseRetry)
+	wait := 5 * time.Millisecond
+	for {
+		err := withMemoryStore(rctx, dataDir, workspaceID, func(s *govstore.SQLStore) error {
+			return s.ReleaseWriteFence(rctx, fence)
+		})
+		if err == nil || !errors.Is(err, govstore.ErrBusy) || time.Now().Add(wait).After(deadline) {
+			return err
+		}
+		select {
+		case <-rctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 100*time.Millisecond)
+	}
 }

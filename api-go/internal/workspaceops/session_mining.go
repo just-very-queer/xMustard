@@ -197,7 +197,7 @@ func mineSession(ctx context.Context, dataDir string, ev LedgerEvent) (int, erro
 			continue
 		}
 		seen[tag] = true
-		e, err := proposeCandidate(dataDir, workspaceID, key, principal, c, tag)
+		e, err := proposeCandidate(ctx, dataDir, workspaceID, key, principal, c, tag)
 		if err != nil {
 			ledgerStats.failed.Add(1)
 			continue
@@ -236,17 +236,18 @@ func minedTags(ctx context.Context, r govstore.Reader, workspaceID string, into 
 
 // proposeCandidate proposes one finding through remember, as the session's principal,
 // asking for peer verification so that it stays pending. Evidence handles that can no
-// longer be cited (expired, revoked) are dropped rather than failing the proposal.
-func proposeCandidate(dataDir, workspaceID, key, principal string, c minedCandidate, tag string) (*ContextEntry, error) {
+// longer be cited (expired, revoked) are dropped rather than failing the proposal. ctx
+// bounds the governance write's waits, so a cancelled mining pass stops queueing.
+func proposeCandidate(ctx context.Context, dataDir, workspaceID, key, principal string, c minedCandidate, tag string) (*ContextEntry, error) {
 	peers := true
 	actor := ContextActor{ID: ledgerPrincipal(principal), OpenMode: strings.TrimSpace(principal) == "", Kind: "agent", SessionID: key}
 	req := RememberRequest{ProposeContextRequest: ProposeContextRequest{Title: c.title, Content: c.content,
 		Permission: "readwrite", Paths: c.paths, RequireVerification: &peers, Kind: "candidate",
 		Tags: []string{"mined", tag}}, Evidence: c.handles}
-	e, err := Remember(dataDir, workspaceID, req, actor)
+	e, err := RememberWithContext(ctx, dataDir, workspaceID, req, actor)
 	if err != nil && len(req.Evidence) > 0 {
 		req.Evidence = nil
-		e, err = Remember(dataDir, workspaceID, req, actor)
+		e, err = RememberWithContext(ctx, dataDir, workspaceID, req, actor)
 	}
 	return e, err
 }

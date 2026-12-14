@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"xmustard/api-go/internal/daemon"
+	"xmustard/api-go/internal/govstore"
 	"xmustard/api-go/internal/workspaceops"
 )
 
@@ -255,6 +256,63 @@ func TestStoreBackupCheckAndRestoreCommands(t *testing.T) {
 	if matches, _ := filepath.Glob(filepath.Join(data, "governance.db.pre-restore-*")); len(matches) == 0 {
 		t.Fatal("the replaced store was not kept")
 	}
+}
+
+// store lease-clear frees a governance write lease stuck on a holder that cannot be
+// proven gone, advancing the token and auditing the reason; it needs a reason.
+func TestStoreLeaseClearCommand(t *testing.T) {
+	e, out, errOut, _, home := lifecycleTest(t, "linux", nil)
+	data := filepath.Join(home, "data")
+	ws := "ws"
+	if _, err := workspaceops.Remember(data, ws, workspaceops.RememberRequest{ProposeContextRequest: workspaceops.ProposeContextRequest{
+		Title: "t", Content: "leased"}}, workspaceops.ContextActor{ID: "author"}); err != nil {
+		t.Fatal(err)
+	}
+	before := leaseTokenAfterRemembers(t, data, ws)
+	// A no-reason call is a usage error.
+	if code := runLifecycle(e, "store", "lease-clear", ws, "--data-dir", data); code != exitUsage {
+		t.Fatalf("lease-clear without a reason: exit %d, want usage", code)
+	}
+	workspaceops.CloseMemoryStores()
+	if code := runLifecycle(e, "store", "lease-clear", ws, "--reason", "holder host is gone", "--data-dir", data); code != 0 {
+		t.Fatalf("lease-clear: exit %d: %s", code, errOut)
+	}
+	res := decodeOut(t, out)
+	// The emitted lease is snake_case like FenceAudit beside it, and clearing advances the
+	// token past the one the lease row held: a cleared lease reports before+1.
+	lease := res["lease"].(map[string]any)
+	tok, ok := lease["token"].(float64)
+	if !ok {
+		t.Fatalf("lease-clear emitted no snake_case token (got %v): %v", lease, res)
+	}
+	if int64(tok) != before+1 || lease["workspace_id"] != ws || lease["holder"] != nil {
+		t.Fatalf("lease-clear token = %v, want %d (before %d), free and for %s: %v", lease["token"], before+1, before, ws, res)
+	}
+	audit, _ := res["audit"].([]any)
+	found := false
+	for _, a := range audit {
+		if strings.Contains(a.(map[string]any)["detail"].(string), "operator cleared") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("lease-clear recorded no audit: %v", res)
+	}
+}
+
+// leaseTokenAfterRemembers reports the workspace's lease token as the store sees it.
+func leaseTokenAfterRemembers(t *testing.T, data, ws string) int64 {
+	t.Helper()
+	s, err := govstore.Open(context.Background(), filepath.Join(data, "governance.db"), govstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	info, err := s.WriteLease(context.Background(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Token
 }
 
 // A package manager links its versioned binaries into one bin dir. The unit names the

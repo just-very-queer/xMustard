@@ -52,11 +52,8 @@ type PossibleDuplicate struct {
 	Quarantine string `json:"quarantine,omitempty"`
 }
 
-// Write outcomes of a proposal.
-const (
-	OutcomeCreated      = "created"
-	OutcomeCorroborated = "corroborated"
-)
+// Write outcomes of a proposal live in memory_outcomes.go with the rest of the closed
+// mutation-outcome union (WS-N23): OutcomeCreated and OutcomeCorroborated.
 
 // duplicateMatch classifies a similarity, the first class it reaches.
 func duplicateMatch(exact bool, sim float64) (string, bool) {

@@ -232,6 +232,10 @@ type Store interface {
 	// Update is not re-entrant: the process has one writer connection, so an Update
 	// started inside fn waits for it until ctx ends.
 	Update(ctx context.Context, fn func(Tx) error) error
+	// WithWriteFence is Update under a governance write lease: f is asserted inside the
+	// transaction before fn runs, so a superseded lease writes nothing. Every mutation
+	// fn makes also asserts f, whichever check comes first (WS-N6).
+	WithWriteFence(ctx context.Context, f Fence, fn func(Tx) error) error
 	// View runs fn against one read snapshot.
 	View(ctx context.Context, fn func(Reader) error) error
 	// ImportContextEntriesJSON migrates a workspace's legacy context_entries.json in
@@ -251,6 +255,20 @@ type Store interface {
 	QuickCheck(ctx context.Context) error
 	// SchemaInfo reports the schema version, fingerprint and file statistics.
 	SchemaInfo(ctx context.Context) (SchemaInfo, error)
+	// AcquireWriteFence grants the workspace's next fencing token to holder, or refuses
+	// with a typed error when a live holder cannot be proven gone (WS-N6).
+	AcquireWriteFence(ctx context.Context, workspaceID string, holder FenceHolder) (Fence, error)
+	// ReleaseWriteFence frees the lease when f still holds it; a superseded f is a no-op.
+	ReleaseWriteFence(ctx context.Context, f Fence) error
+	// CheckWriteFence reports whether f is still the workspace's current lease.
+	CheckWriteFence(ctx context.Context, f Fence) error
+	// ClearWriteFence is the operator recovery for a lease stuck on a holder that cannot
+	// be proven gone: it advances the token, frees the lease and audits the reason.
+	ClearWriteFence(ctx context.Context, workspaceID, reason string) (Fence, error)
+	// WriteLease reports the workspace's current lease (zero when it has none).
+	WriteLease(ctx context.Context, workspaceID string) (WriteLeaseInfo, error)
+	// WriteFenceAudit pages the workspace's lease decisions, oldest first.
+	WriteFenceAudit(ctx context.Context, workspaceID string, after int64, limit int) ([]FenceAudit, error)
 	// Close closes both connection pools.
 	Close() error
 }
@@ -282,6 +300,10 @@ type Actor struct {
 	// revoked or re-minted delegate token: the guards read the write's own record, not
 	// the live store.
 	DelegatedBy string
+	// Fence is the governance write lease the write runs under (WS-N6). A mutation that
+	// names one is refused with *StaleFenceError unless it is the workspace's current
+	// lease, checked inside the mutation's own transaction. Nil writes as before.
+	Fence *Fence
 }
 
 // provenance is the event record of a's provenance, nil when it has none.
@@ -297,6 +319,9 @@ func (a Actor) provenance() map[string]any {
 	}
 	if len(a.Evidence) > 0 {
 		p["evidence"] = a.Evidence
+	}
+	if a.Fence != nil {
+		p["fence_token"] = a.Fence.Token
 	}
 	if len(p) == 0 {
 		return nil
@@ -572,6 +597,24 @@ func (s *SQLStore) Close() error {
 
 // Update runs fn inside one write transaction.
 func (s *SQLStore) Update(ctx context.Context, fn func(Tx) error) (err error) {
+	return s.update(ctx, nil, fn)
+}
+
+// WithWriteFence is Update under the write lease f (WS-N6). A stale f is refused before
+// fn runs, and the refusal is audited, so a late writer's attempt to write under a
+// superseded token is on record even though nothing committed.
+func (s *SQLStore) WithWriteFence(ctx context.Context, f Fence, fn func(Tx) error) error {
+	err := s.update(ctx, &f, fn)
+	if err != nil {
+		s.auditFenceRefusal(ctx, f.WorkspaceID, askerOfFence(f), err)
+	}
+	return err
+}
+
+// update runs fn inside one write transaction under an optional fence. The fence is
+// asserted first, before the caller's callback, so a superseded lease writes nothing at
+// all rather than rolling back mid-way.
+func (s *SQLStore) update(ctx context.Context, fence *Fence, fn func(Tx) error) (err error) {
 	if s.closed.Load() {
 		return ErrClosed
 	}
@@ -584,9 +627,10 @@ func (s *SQLStore) Update(ctx context.Context, fn func(Tx) error) (err error) {
 		return mapErr(err)
 	}
 	t := &txn{
-		reader:  reader{q: sqlTx, stmts: newStmtCache(sqlTx), now: s.opts.Now, statements: s.opts.StatementCounter},
-		tx:      sqlTx,
-		touched: map[string]struct{}{},
+		reader:     reader{q: sqlTx, stmts: newStmtCache(sqlTx), now: s.opts.Now, statements: s.opts.StatementCounter},
+		tx:         sqlTx,
+		touched:    map[string]struct{}{},
+		writeFence: fence,
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -597,6 +641,11 @@ func (s *SQLStore) Update(ctx context.Context, fn func(Tx) error) (err error) {
 			_ = sqlTx.Rollback()
 		}
 	}()
+	if fence != nil {
+		if err = t.assertFence(ctx, fence); err != nil {
+			return err
+		}
+	}
 	if err = fn(t); err != nil {
 		return err
 	}
@@ -899,6 +948,9 @@ func (r *reader) nowText() string { return canonTime(r.now()) }
 type txn struct {
 	reader
 	tx *sql.Tx
+	// writeFence is the lease the whole transaction runs under (WithWriteFence). Every
+	// governance mutation asserts it inside its own transaction before writing.
+	writeFence *Fence
 	// touched holds entries whose votes or state changed; checkInvariants re-verifies
 	// them before commit. Past maxTouched ids the set is dropped and touchedAll makes
 	// the commit check every peer_verified entry instead, so a bulk transaction never

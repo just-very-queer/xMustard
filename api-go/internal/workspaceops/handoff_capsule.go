@@ -199,9 +199,11 @@ type HandoffRecord struct {
 	WorkspaceID string `json:"workspace_id"`
 	Kind        string `json:"kind"`
 	Status      string `json:"status"`
-	SessionID   string `json:"session_id"`
-	Client      string `json:"client,omitempty"`
-	Principal   string `json:"principal,omitempty"`
+	// OutcomeV2 is the typed mutation outcome (WS-N23): created for a stored capsule.
+	OutcomeV2 string `json:"outcome_v2,omitempty"`
+	SessionID string `json:"session_id"`
+	Client    string `json:"client,omitempty"`
+	Principal string `json:"principal,omitempty"`
 	// RecordClass is raw for an agent's capsule and derived for one the ledger built;
 	// Auto marks the latter.
 	RecordClass string         `json:"record_class"`
@@ -304,6 +306,8 @@ func storeHandoff(ctx context.Context, dataDir, workspaceID, key, principal stri
 	touched(dataDir, sessRow)
 	rec := handoffRecord(workspaceID, key, client, actor.Principal, row, data, paths)
 	rec.Status = "stored"
+	// A capsule write always adds a ledger row, so its typed outcome is created (WS-N23).
+	rec.OutcomeV2 = OutcomeCreated
 	if rep := injection.Scan(c.Render(), strings.Join(paths, "\n")); !rep.Clean() {
 		rec.InjectionFlags = rep.Flags
 		rec.Warnings = append(rec.Warnings, "the capsule matches instruction patterns ("+strings.Join(rep.Flags, ", ")+

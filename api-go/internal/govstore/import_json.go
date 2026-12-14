@@ -145,7 +145,11 @@ func (r *ImportReport) warn(msgs []string) {
 // errInvalidEntry marks a malformed legacy entry.
 var errInvalidEntry = errors.New("invalid legacy entry")
 
-// ImportContextEntriesJSON imports a legacy context_entries.json stream.
+// ImportContextEntriesJSON imports a legacy context_entries.json stream. It takes no
+// governance write lease (WS-N6): it inserts only entries whose id the store does not
+// hold, with their revisions and votes, and leaves an existing entry's rows untouched, so
+// no row a fenced writer read for its compare-and-set moves under it
+// (TestUnfencedWritersLeaveTheFencedRowsAlone).
 func (s *SQLStore) ImportContextEntriesJSON(ctx context.Context, workspaceID string, src io.Reader, opts ImportOptions) (ImportReport, error) {
 	var rep ImportReport
 	if err := validID("workspace", workspaceID); err != nil {
@@ -651,7 +655,8 @@ type legacyFeedback struct {
 const unknownLastUsed = "1970-01-01T00:00:00.000000000Z"
 
 // ImportFeedbackJSON imports a legacy agent_feedback.json array. Counters and
-// last_used merge by maximum, so re-importing the same file changes nothing.
+// last_used merge by maximum, so re-importing the same file changes nothing. It writes
+// path_feedback only, which no fenced governance write reads, so it takes no lease.
 func (s *SQLStore) ImportFeedbackJSON(ctx context.Context, workspaceID string, src io.Reader) (int, error) {
 	if err := validID("workspace", workspaceID); err != nil {
 		return 0, err
