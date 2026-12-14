@@ -67,6 +67,22 @@ option. It ships no NOTICE file and is a dependency of signal-hook, not a transl
   Used at signal-hook-registry 1.4.8, pulled in by signal-hook for the same
   forwarding. xMustard contributes no changes to it.
 
+This product includes software translated from code-review-graph
+(https://github.com/tirth8205/code-review-graph.git), licensed under the MIT License
+(third_party/code-review-graph/LICENSE).
+
+  Copyright (c) 2026 Tirth Kanani
+
+  Translated at upstream commit 6b12d11 (2026-09-18), from
+  code_review_graph/eval/benchmarks/impact_accuracy.py (the co-change evaluation
+  protocol), into:
+
+    scripts/bench/cochange.py
+
+  This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
+  states the changes xMustard contributors made to it. Ideas only, no code, from the
+  same upstream: bounded cached history reads.
+
 Design references (ideas only; no code, text or tests are copied from them):
 
   SWE-bench (https://github.com/SWE-bench/SWE-bench), licensed under the MIT License.

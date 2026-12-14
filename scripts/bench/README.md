@@ -10,6 +10,7 @@ scratch repositories and data roots. None of them talks to a model provider.
 | Budget v2 | `make bench-gate` (CI suite), `make bench-parity` (parity-scale suite) | summed PSS of the xMustard-owned tree ≤ 95.4 MiB on a valid, complete workload (summed ps-RSS where the platform has no PSS) |
 | Gate v2 unit tests | `make bench-test` | stdlib `unittest`, no binaries needed |
 | Edit-location gold (WS-N18) | `make bench-editloc` (`editloc_gold.py`) | not a gate: coverage@1 and precision@k of `symbolgraph edit-location` over a checked-in 10-case own gold (`editloc-gold/cases.json`), with the `exact\|lower_bound` marker pinned per case; a regression floor for the stage, not ContextBench's verified subset (whose measurement is open under OQ-N18), never a competitor claim |
+| Co-change (EVAL-COCHANGE) | `make bench-impact` (`cochange.py`; local or nightly, networked) | a per-language ratchet, never an absolute threshold: impact's precision@10, recall@10, recall@20 and F1@10 (seed's referrers plus the walk from the seed's changed symbols, graded by the commit's other changed files) and the companions holdout's recall@5 and precision@5 hold their floors in `cochange_baseline.json` within its tolerance; the circular upper bound is reported, never gated |
 | Streaming-runtime baseline (WS-RT1, box only) | `rt_fixtures.sh <dir> nested t100k t1m u200k`, then `rt_baseline.sh <dir> <out> <case>...` | not a gate: records wall time, peak RSS and the core's `pass_counters` per call, and the API's `core_passes` growth per API call |
 
 ## Budget gate v2 (`rss_bench_v2.py`)
@@ -275,3 +276,64 @@ pull request from `parity/ws-10` into `feat/parity-v2` (both pushed first):
    `bench-unit`) and reports it; the step is `continue-on-error`, so the red blocks
    nothing until the decision lands — then drop `continue-on-error` and the bare ledger
    becomes the gate the ledger describes.
+
+## Co-change harness (`cochange.py`, EVAL-COCHANGE)
+
+Grades impact ranking and co-change companions by what authors changed together, never by
+the graph that makes the prediction. Targets (`cochange_baseline.json` `targets`):
+xMustard itself at a pinned commit, from this checkout's history (the remote when the
+checkout lacks the commit), and the `cline`, `pi-mono` and `openhands` fixtures, fetched
+at their pinned commits with their `history_depth` from `parity_fixtures.json` into
+`--cache` (default `$XMUSTARD_FIXTURE_CACHE/xmustard-cochange`, else the temp dir). A
+cached checkout is reused only at the pinned HEAD and depth with a clean working tree
+(`git status` shows nothing but the harness's own untracked `.xmustardignore`); otherwise
+it is fetched again, since the index reads the working tree. `openhands`' `enterprise/`
+stays out of the index (an untracked root `.xmustardignore`, rewritten from the fixture's
+`exclude` list on every run and removed when the list is empty) and out of both truths.
+
+- Selection: the last N=300 non-merge commits before the snapshot that change 2-20
+  source files, all present at the snapshot. A present path is a source file when the
+  snapshot's index has it; a path only in history is classified by extension. Every
+  passed-over commit is counted by reason (`snapshot`, `no_parent`, `no_source_files`,
+  `single_file`, `too_many_files`, `not_at_snapshot`), `reached_n` says whether the
+  history had N, and `fingerprint` is a SHA-256 over the selected commits and their
+  source files. `cline` reaches 185 of 300 (it moved its tree, so older commits name
+  files absent at the pin): its floors are over 185 graded commits, not 300.
+- `impact`: the seed is the first changed source file in sorted order; the truth is the
+  commit's other changed source files. The prediction is `symbolgraph impact-file`
+  (`impact path=`, depth 2) united with the depth-2 walk from only the seed file's
+  changed symbols. The plan names those symbols through `impact scope=commit
+  head=<sha>`; the MCP tool serves that scope with the core's `symbolgraph changes`
+  (`workspaceops.DetectChangesCtx`), so the harness calls `symbolgraph changes
+  --scope=commit --head=<sha>` directly and maps the seed file's symbols onto the
+  snapshot's index. The walks run with `include_tests=true`: the truth counts a
+  co-changed test file like any other source file, so a predictor that never listed
+  tests could not reach it. `first_visit` ranks by hop count, then path; `weighted` is
+  reported unavailable until the core has `order=score` (C-WEIGHTED). A failed or
+  unlaunchable core call, or a walk that hit its time budget, is an error row, kept in
+  the report and out of every aggregate. Quietly thinner predictions are counted per
+  variant, not hidden: `seed_walks_unmatched` (a seed symbol's UID that the index's
+  lookup did not match, so its walk named no target), `rows_with_unmatched_walks`,
+  `seed_symbols_truncated` (more than 50 changed symbols), and `changes_partial` and
+  `changes_truncated` (rows whose `changes` call was cut short). The circular upper
+  bound grades the same ranking against the truth plus the seed's depth-1 referrers:
+  reported, never gated.
+- `companions`: the same commits; the seed is held out and predicted from the rest by
+  association rules over co-change counts from strictly earlier commits (confidence,
+  then support, then path), top 5.
+- Gate: each target's floors were measured at a snapshot, N, protocol and selection
+  fingerprint; another one is incomparable and fails until `--reset-baseline`. Each
+  gated mode and variant must grade at least its floor's `rows` for `all`, less
+  `row_tolerance` (0): error rows stay out of the means, so this check is what fails a
+  run where predictions turned into errors. A metric fails when it drops more than
+  `tolerance` below its floor; a language with fewer than `min_rows` rows is reported,
+  not gated, and `all` always is. A variant with floors that the run asked for but
+  could not measure (`weighted` reported unavailable) fails; one the run did not ask
+  for (`--variants`, `--modes`) is skipped. `--update-baseline` raises floors (never
+  lowers them) and leaves alone a mode and variant that graded fewer rows than its
+  floors. `--reset-baseline` replaces a target's floors only from a run that measured
+  every mode and variant the target has floors for, with no error rows; otherwise it
+  leaves them alone and exits 1 (a narrower `--modes` or `--variants` is refused before
+  anything runs). `--no-gate` reports only.
+
+The workflow `.github/workflows/cochange.yml` runs it nightly and on demand.

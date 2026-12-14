@@ -1,0 +1,91 @@
+# The co-change harness (EVAL-COCHANGE): impact ranking and the companions holdout,
+# graded by what Git history changed together and ratcheted against
+# scripts/bench/cochange_baseline.json. Networked (it fetches the parity fixtures with
+# history) and minutes long, so it runs nightly and on demand, never per pull request.
+# Actions are pinned to commit SHAs; the tag is in the comment.
+name: cochange
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated targets (empty: every target in cochange_baseline.json)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cochange-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  cochange:
+    name: make bench-impact
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the xmustard target reads this repository's own history back from its
+          # pinned snapshot
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: rust-core
+          key: release
+      - run: cd rust-core && cargo build --release --locked --bin xmustard-core
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fixtures
+          key: cochange-${{ hashFiles('scripts/bench/parity_fixtures.json', 'scripts/bench/cochange_baseline.json') }}
+      - name: Co-change harness (snapshots pinned by commit and tree)
+        env:
+          XMUSTARD_CORE_BIN: ${{ github.workspace }}/rust-core/target/release/xmustard-core
+          XMUSTARD_FIXTURE_CACHE: ${{ runner.temp }}/fixtures
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          make bench-impact BENCH_OUT=bench-out COCHANGE_ARGS="${TARGETS:+--targets $TARGETS}"
+      - name: Report summary
+        if: always()
+        run: |
+          if [ -f bench-out/cochange.json ]; then
+            python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          r = json.load(open("bench-out/cochange.json"))
+          print("## Co-change harness\n")
+          for name, t in r["targets"].items():
+              if "error" in t:
+                  print(f"- **{name}**: error: {t['error']}")
+                  continue
+              s = t["selection"]
+              print(f"- **{name}** at `{t['snapshot']['commit'][:12]}`: {s['selected']}/{s['n']} commits, skipped {s['skipped']}")
+              for v, body in (t.get("impact") or {}).get("variants", {}).items():
+                  if body.get("unavailable"):
+                      print(f"  - impact {v}: unavailable: {body['unavailable']}")
+                      continue
+                  print(f"  - impact {v}: {body['aggregates']['all']}, rows {body['rows']}, "
+                        f"{body['seed_walks_unmatched']}/{body['seed_walks']} seed walks unmatched, "
+                        f"changes partial {body['changes_partial']} truncated {body['changes_truncated']}")
+              if t.get("companions"):
+                  print(f"  - companions: {t['companions']['aggregates']['all']}")
+          print(f"\nGate: {r['gate']['failed']} failed check(s)")
+          EOF
+          fi
+          true
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cochange-report
+          path: bench-out/
+          if-no-files-found: ignore

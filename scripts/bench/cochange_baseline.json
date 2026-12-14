@@ -1,0 +1,298 @@
+{
+ "schema": 1,
+ "about": "Targets and ratchet floors for scripts/bench/cochange.py (EVAL-COCHANGE). Each target is pinned to a snapshot commit and tree; a parity fixture is named by its key in parity_fixtures.json, which pins it and its history_depth. floors holds, per target, the snapshot, N, protocol and selection (a SHA-256 over the selected commits and their source files) they were measured at, and the per-mode, per-variant, per-language means with the ok rows each mean is over. rows is the number of commits actually graded, which can be below N: cline reaches 185 of N=300 eligible commits within its history (179 typescript, 5 tsx, 1 python), because it moved its tree and older commits name files absent at the pin; its floors are over those 185. A floor only moves up (--update-baseline), and never from a run that graded fewer rows; a moved snapshot, N, protocol or selection is incomparable and needs --reset-baseline. The gate fails when a gated mode and variant grades fewer ok rows for all than its floor's rows less row_tolerance (error rows stay out of the means, so this is what catches a wave of predictor errors), when a metric drops more than tolerance below its floor, and when a variant with floors that the run asked for could not be measured; a language with fewer than min_rows rows is reported, not gated. impact walks include test files (include_tests=true), because the truth counts a co-changed test file like any other source file. The circular upper bound is never gated. Co-change truth is noisy: these are ratchets, never absolute thresholds.",
+ "tolerance": 0.01,
+ "min_rows": 20,
+ "row_tolerance": 0,
+ "targets": {
+  "xmustard": {
+   "license": "MIT",
+   "url": "https://github.com/just-very-queer/xMustard.git",
+   "mirrors": [
+    "."
+   ],
+   "commit": "d0f36fa6796697ca5ea5a6361d637c5f10a410aa",
+   "tree": "160c0f9ed40f1515a835bc565b8020c162f53f82",
+   "history_depth": null
+  },
+  "cline": {
+   "fixture": "cline"
+  },
+  "pi-mono": {
+   "fixture": "pi-mono"
+  },
+  "openhands": {
+   "fixture": "openhands"
+  }
+ },
+ "floors": {
+  "xmustard": {
+   "snapshot": "d0f36fa6796697ca5ea5a6361d637c5f10a410aa",
+   "n": 300,
+   "protocol": 1,
+   "selection": "2c1eed1314b9d69b931ccf404a1976fad0ac5accefc25a82162b572026b39fae",
+   "metrics": {
+    "impact": {
+     "first_visit": {
+      "all": {
+       "rows": 300,
+       "precision@10": 0.075,
+       "recall@10": 0.1904,
+       "recall@20": 0.2442,
+       "f1@10": 0.0878
+      },
+      "c": {
+       "rows": 2,
+       "precision@10": 0.0,
+       "recall@10": 0.0,
+       "recall@20": 0.0,
+       "f1@10": 0.0
+      },
+      "go": {
+       "rows": 190,
+       "precision@10": 0.0684,
+       "recall@10": 0.1758,
+       "recall@20": 0.2304,
+       "f1@10": 0.0759
+      },
+      "python": {
+       "rows": 11,
+       "precision@10": 0.4909,
+       "recall@10": 0.7727,
+       "recall@20": 0.7727,
+       "f1@10": 0.5193
+      },
+      "rust": {
+       "rows": 95,
+       "precision@10": 0.0389,
+       "recall@10": 0.1481,
+       "recall@20": 0.2086,
+       "f1@10": 0.0591
+      },
+      "typescript": {
+       "rows": 2,
+       "precision@10": 0.2,
+       "recall@10": 0.5834,
+       "recall@20": 0.5834,
+       "f1@10": 0.2967
+      }
+     }
+    },
+    "companions": {
+     "holdout": {
+      "all": {
+       "rows": 300,
+       "recall@5": 0.61,
+       "precision@5": 0.1601
+      },
+      "c": {
+       "rows": 2,
+       "recall@5": 0.5,
+       "precision@5": 0.1666
+      },
+      "go": {
+       "rows": 190,
+       "recall@5": 0.5368,
+       "precision@5": 0.1355
+      },
+      "python": {
+       "rows": 11,
+       "recall@5": 0.7273,
+       "precision@5": 0.5091
+      },
+      "rust": {
+       "rows": 95,
+       "recall@5": 0.7368,
+       "precision@5": 0.1677
+      },
+      "typescript": {
+       "rows": 2,
+       "recall@5": 1.0,
+       "precision@5": 0.2
+      }
+     }
+    }
+   }
+  },
+  "cline": {
+   "snapshot": "ee59f81706981e0a64c8b32f8f0415c9d39561fa",
+   "n": 300,
+   "protocol": 1,
+   "selection": "f2f793e925c67fe29c26be011a9a5801b6bb27d003480218b530038a70374e58",
+   "metrics": {
+    "impact": {
+     "first_visit": {
+      "all": {
+       "rows": 185,
+       "precision@10": 0.0181,
+       "recall@10": 0.0496,
+       "recall@20": 0.0642,
+       "f1@10": 0.0224
+      },
+      "python": {
+       "rows": 1,
+       "precision@10": 0.0,
+       "recall@10": 0.0,
+       "recall@20": 0.0,
+       "f1@10": 0.0
+      },
+      "tsx": {
+       "rows": 5,
+       "precision@10": 0.0733,
+       "recall@10": 0.1182,
+       "recall@20": 0.1182,
+       "f1@10": 0.075
+      },
+      "typescript": {
+       "rows": 179,
+       "precision@10": 0.0166,
+       "recall@10": 0.048,
+       "recall@20": 0.0631,
+       "f1@10": 0.0211
+      }
+     }
+    },
+    "companions": {
+     "holdout": {
+      "all": {
+       "rows": 185,
+       "recall@5": 0.373,
+       "precision@5": 0.0866
+      },
+      "python": {
+       "rows": 1,
+       "recall@5": 0.0,
+       "precision@5": 0.0
+      },
+      "tsx": {
+       "rows": 5,
+       "recall@5": 0.2,
+       "precision@5": 0.04
+      },
+      "typescript": {
+       "rows": 179,
+       "recall@5": 0.3799,
+       "precision@5": 0.0884
+      }
+     }
+    }
+   }
+  },
+  "pi-mono": {
+   "snapshot": "5fd446ca1843682e8da3fec4ceb71c42f56fbace",
+   "n": 300,
+   "protocol": 1,
+   "selection": "45dfd8c1e7a2c2a846a7fa54e316f11db3b63e75c391db5d0df750a7e9674fba",
+   "metrics": {
+    "impact": {
+     "first_visit": {
+      "all": {
+       "rows": 300,
+       "precision@10": 0.08,
+       "recall@10": 0.2635,
+       "recall@20": 0.36,
+       "f1@10": 0.1012
+      },
+      "javascript": {
+       "rows": 1,
+       "precision@10": 0.0,
+       "recall@10": 0.0,
+       "recall@20": 0.0,
+       "f1@10": 0.0
+      },
+      "typescript": {
+       "rows": 299,
+       "precision@10": 0.0802,
+       "recall@10": 0.2644,
+       "recall@20": 0.3612,
+       "f1@10": 0.1016
+      }
+     }
+    },
+    "companions": {
+     "holdout": {
+      "all": {
+       "rows": 300,
+       "recall@5": 0.5133,
+       "precision@5": 0.1226
+      },
+      "javascript": {
+       "rows": 1,
+       "recall@5": 0.0,
+       "precision@5": 0.0
+      },
+      "typescript": {
+       "rows": 299,
+       "recall@5": 0.5151,
+       "precision@5": 0.123
+      }
+     }
+    }
+   }
+  },
+  "openhands": {
+   "snapshot": "38f7b1baa1ab1146a950d5797bdc3f3511a13858",
+   "n": 300,
+   "protocol": 1,
+   "selection": "cfe10875410eafbc146281ad7b9e775fab27bb0cea215c9d0942d9ce935d0d77",
+   "metrics": {
+    "impact": {
+     "first_visit": {
+      "all": {
+       "rows": 300,
+       "precision@10": 0.0596,
+       "recall@10": 0.2329,
+       "recall@20": 0.2551,
+       "f1@10": 0.0773
+      },
+      "python": {
+       "rows": 116,
+       "precision@10": 0.1352,
+       "recall@10": 0.567,
+       "recall@20": 0.6236,
+       "f1@10": 0.1804
+      },
+      "tsx": {
+       "rows": 148,
+       "precision@10": 0.0109,
+       "recall@10": 0.0163,
+       "recall@20": 0.0163,
+       "f1@10": 0.0098
+      },
+      "typescript": {
+       "rows": 36,
+       "precision@10": 0.0167,
+       "recall@10": 0.047,
+       "recall@20": 0.0495,
+       "f1@10": 0.0226
+      }
+     }
+    },
+    "companions": {
+     "holdout": {
+      "all": {
+       "rows": 300,
+       "recall@5": 0.4367,
+       "precision@5": 0.1001
+      },
+      "python": {
+       "rows": 116,
+       "recall@5": 0.5948,
+       "precision@5": 0.1481
+      },
+      "tsx": {
+       "rows": 148,
+       "recall@5": 0.3514,
+       "precision@5": 0.0732
+      },
+      "typescript": {
+       "rows": 36,
+       "recall@5": 0.2778,
+       "precision@5": 0.0556
+      }
+     }
+    }
+   }
+  }
+ }
+}

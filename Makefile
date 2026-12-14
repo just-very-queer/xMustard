@@ -15,7 +15,7 @@ CURSOR_RUSTC_FLAGS := $(if $(filter Linux,$(shell uname -s)),-C target-feature=+
 
 .PHONY: build install relay backend backend-platform go-api go-api-build rust-core-check \
 	rust-core-scan migration-check dev scan check check-backend check-rss-lines
-.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval bench-editloc
+.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval bench-editloc bench-impact
 .PHONY: release release-sums
 
 build:
@@ -181,3 +181,13 @@ bench-retrieval:
 bench-editloc:
 	mkdir -p $(BENCH_OUT)
 	python3 scripts/bench/editloc_gold.py --report $(BENCH_OUT)/editloc-gold.json
+
+# Co-change harness (EVAL-COCHANGE): impact ranking and the companions holdout, graded by
+# what Git history changed together and ratcheted against scripts/bench/cochange_baseline.json.
+# Networked (it fetches the parity fixtures' history) and minutes long: a local or nightly
+# gate, not a per-pull-request one. COCHANGE_ARGS passes flags, for example
+# COCHANGE_ARGS="--targets xmustard" (local history only) or "--update-baseline".
+COCHANGE_ARGS ?=
+bench-impact:
+	mkdir -p $(BENCH_OUT)
+	python3 scripts/bench/cochange.py --report $(BENCH_OUT)/cochange.json $(COCHANGE_ARGS)
