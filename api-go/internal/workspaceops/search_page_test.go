@@ -179,3 +179,25 @@ func TestSearchCursorStopsAtTheEndAndTheWindow(t *testing.T) {
 		}
 	}
 }
+
+// The retrieval NL bench renders SearchPageShape as the page an agent's search returns,
+// so with no feedback recorded it must be byte for byte what WorkspaceSearchPage gives
+// for the same core answer: the same next_cursor and the same re-encode.
+func TestSearchPageShapeIsTheSearchPage(t *testing.T) {
+	ws := "wsSearchShape"
+	dir := seedFeedbackWorkspace(t, ws)
+	useFeedbackRecorder(t, feedbackMaxPendingPaths)
+	fakeSearchCore(t, searchPageBody)
+
+	page, err := WorkspaceSearchPage(context.Background(), dir, ws, SearchRequest{Query: "retry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaped := SearchPageShape(ws, "retry", json.RawMessage(searchPageBody))
+	if string(shaped) != string(page) {
+		t.Fatalf("SearchPageShape drifted from the search page:\nshape: %s\npage:  %s", shaped, page)
+	}
+	if !strings.Contains(string(shaped), `"next_cursor"`) {
+		t.Fatalf("the page with hits left carries no next_cursor: %s", shaped)
+	}
+}

@@ -11,6 +11,7 @@
 //	xmustard-eval run      --corpus eval/tasks/seed.yaml --out DIR [--config run.yaml] [flags]
 //	xmustard-eval validate --corpus eval/tasks/seed.yaml [--oracles] [--out DIR]
 //	xmustard-eval report   --out DIR
+//	xmustard-eval budget-render [--max-chars N] < pages.jsonl   (EVAL-NL context cost)
 //
 // A dry run needs no credentials: --driver fake:claude (or fake:codex, fake:pi, fake:opencode).
 // See eval/tasks/README.md for the corpus schema and the real-model operator step.
@@ -50,6 +51,8 @@ func realMain(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdValidate(args[1:], stdout, stderr)
 	case "report":
 		return cmdReport(args[1:], stdout, stderr)
+	case "budget-render":
+		return cmdBudgetRender(args[1:], stdin, stdout, stderr)
 	case "fake-agent":
 		return runFakeAgent(args[1:], stdin, stdout)
 	case "watchdog":
@@ -78,6 +81,7 @@ func usage(w io.Writer) {
   xmustard-eval validate --corpus FILE [--oracles] [--tasks id,id] [--out DIR]
                          [--containment auto|sandbox-exec|bwrap|none]
   xmustard-eval report --out DIR
+  xmustard-eval budget-render [--max-chars N] < pages.jsonl > rendered.jsonl
 `)
 }
 

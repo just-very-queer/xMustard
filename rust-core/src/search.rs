@@ -391,6 +391,100 @@ impl Lane {
     fn bit(self) -> u8 {
         1 << self as u8
     }
+
+    /// The lane a `XMUSTARD_SEARCH_LANES` entry names. The fuzzy lane answers to both
+    /// of the names it reports itself under.
+    fn from_name(name: &str) -> Option<Lane> {
+        match name {
+            "bm25" => Some(Lane::Bm25),
+            "name" => Some(Lane::Name),
+            "fuzzy" | "semantic" => Some(Lane::Fuzzy),
+            "structural" => Some(Lane::Structural),
+            "proximity" => Some(Lane::Proximity),
+            "docs" => Some(Lane::Docs),
+            "intent" => Some(Lane::Intent),
+            _ => None,
+        }
+    }
+}
+
+/// The environment variable of the hidden lane-ablation switch (EVAL-NL).
+pub const LANES_ENV: &str = "XMUSTARD_SEARCH_LANES";
+
+/// The hidden per-lane ablation switch (EVAL-NL, `make bench-retrieval-nl`). The value
+/// of `XMUSTARD_SEARCH_LANES` is a comma-separated list of `-<lane>` entries, for
+/// example `-proximity,-fuzzy`; each named lane then contributes nothing to fusion, and
+/// a candidate that no remaining lane ranks leaves the result, so the answer is the
+/// one the search would give without those lanes. The rerank still runs over what
+/// remains. It is a measurement switch, not a setting: it is read only by the core's
+/// `search` command (the CLI and the resident worker), the answer lists what it turned
+/// off under `degradations`, and an entry it does not understand is listed there as
+/// ignored rather than refused. Unset, or blank, it is the default and changes no byte
+/// of the answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneSwitch {
+    off: u8,
+    ignored: Vec<String>,
+}
+
+impl LaneSwitch {
+    /// The switch the environment sets; the default when the variable is unset or is
+    /// not valid UTF-8.
+    pub fn from_env() -> LaneSwitch {
+        std::env::var(LANES_ENV)
+            .map(|v| LaneSwitch::parse(&v))
+            .unwrap_or_default()
+    }
+
+    /// Parse a switch value. Blank entries are skipped; an entry that is not `-` and a
+    /// lane name is kept as ignored.
+    pub fn parse(raw: &str) -> LaneSwitch {
+        let mut switch = LaneSwitch::default();
+        for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            match entry
+                .strip_prefix('-')
+                .map(|n| n.trim().to_ascii_lowercase())
+                .and_then(|n| Lane::from_name(&n))
+            {
+                Some(lane) => switch.off |= lane.bit(),
+                None => switch.ignored.push(entry.to_string()),
+            }
+        }
+        switch
+    }
+
+    /// Whether the switch leaves every lane on and reports nothing.
+    pub fn is_default(&self) -> bool {
+        self.off == 0 && self.ignored.is_empty()
+    }
+
+    fn allows(&self, lane: Lane) -> bool {
+        self.off & lane.bit() == 0
+    }
+
+    /// What the answer lists under `degradations`: the lanes turned off, then the
+    /// entries ignored. Empty for the default switch.
+    fn degradations(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let off: Vec<&str> = Lane::ALL
+            .iter()
+            .filter(|l| !self.allows(**l))
+            .map(|l| l.name())
+            .collect();
+        if !off.is_empty() {
+            out.push(format!(
+                "lanes off for measurement ({LANES_ENV}): {}",
+                off.join(", ")
+            ));
+        }
+        if !self.ignored.is_empty() {
+            out.push(format!(
+                "{LANES_ENV} entries ignored (expected -<lane>): {}",
+                self.ignored.join(", ")
+            ));
+        }
+        out
+    }
 }
 
 fn score_key(lane: Lane, lane_name: &'static str) -> &'static str {
@@ -580,6 +674,9 @@ pub struct SearchOptions<'a> {
     pub intent_provider: Option<&'a dyn crate::intent::DecisionProvider>,
     /// The one bounded yes/no question for the intent call.
     pub intent_question: Option<&'a crate::intent::Question>,
+    /// The hidden lane-ablation switch (EVAL-NL). The default leaves every lane on;
+    /// the `search` command fills it from `XMUSTARD_SEARCH_LANES`.
+    pub lanes: LaneSwitch,
 }
 
 /// The strongest deterministic evidence for one file's intent-preview priority.
@@ -2155,13 +2252,19 @@ pub fn search(
     drop(shared_paths);
 
     // ---- Reciprocal Rank Fusion ----
+    // The hidden ablation switch (EVAL-NL) skips the lanes it names here; unset, it
+    // allows every lane and the loop is the default fusion.
+    degradations.extend(opts.lanes.degradations());
     let mut rrf = vec![0f64; cands.len()];
     let mut in_lanes = vec![0u8; cands.len()];
     for lane in if body_only {
         Lane::BODY_ONLY.as_slice()
     } else {
         Lane::ALL.as_slice()
-    } {
+    }
+    .iter()
+    .filter(|l| opts.lanes.allows(**l))
+    {
         let mut ranked: Vec<(f64, u32)> = cands
             .iter()
             .enumerate()
@@ -2180,10 +2283,14 @@ pub fn search(
         }
     }
     let mut order: Vec<usize> = (0..cands.len()).collect();
+    if opts.lanes.off != 0 {
+        // a candidate only an ablated lane ranked is not part of the ablated answer
+        order.retain(|&i| in_lanes[i] != 0);
+    }
     sort_by_score(&cands, &rrf, &mut order);
 
     // ---- rerank the top RERANK_K, then read what the page shows ----
-    let total = cands.len();
+    let total = order.len();
     let page_end = (opts.offset + opts.limit).min(total);
     let mut ctx: HashMap<usize, Ctx> = HashMap::new();
     let mut final_score = rrf.clone();
@@ -2755,6 +2862,100 @@ mod tests {
     fn intent_lane_has_a_distinct_public_identity_from_fuzzy_embeddings() {
         assert_eq!(Lane::Intent.name(), "intent");
         assert_ne!(fuzzy_lane(), Lane::Intent.name());
+    }
+
+    #[test]
+    fn lane_switch_parses_minus_entries_and_lists_what_it_ignores() {
+        // unset and blank are the default: nothing off, nothing reported
+        for blank in ["", " ", " , ,"] {
+            let s = LaneSwitch::parse(blank);
+            assert!(s.is_default(), "{blank:?}");
+            assert!(s.degradations().is_empty());
+        }
+        let s = LaneSwitch::parse("-proximity, -Fuzzy");
+        assert!(!s.allows(Lane::Proximity) && !s.allows(Lane::Fuzzy));
+        assert!(s.allows(Lane::Bm25) && s.allows(Lane::Name) && s.allows(Lane::Docs));
+        assert_eq!(
+            s.degradations(),
+            [format!(
+                "lanes off for measurement ({LANES_ENV}): {}, proximity",
+                fuzzy_lane()
+            )]
+        );
+        // the fuzzy lane answers to both of its public names
+        assert_eq!(LaneSwitch::parse("-semantic"), LaneSwitch::parse("-fuzzy"));
+        // a bare name or an unknown lane is ignored, and said to be
+        let s = LaneSwitch::parse("proximity,-nope");
+        assert!(Lane::ALL.iter().all(|l| s.allows(*l)));
+        assert!(!s.is_default());
+        assert_eq!(
+            s.degradations(),
+            [format!(
+                "{LANES_ENV} entries ignored (expected -<lane>): proximity, -nope"
+            )]
+        );
+    }
+
+    #[test]
+    fn lane_switch_removes_a_lane_and_the_candidates_only_it_ranked() {
+        let repo = indexed_repo(&[
+            (
+                "a.rs",
+                "pub fn compute_widget_total() {}\npub fn unrelated_thing() {}\n",
+            ),
+            (
+                "b.rs",
+                "pub fn other_helper() { compute_widget_total(); }\n",
+            ),
+        ]);
+        let run = |lanes: &str| {
+            search(
+                repo.path(),
+                "ws",
+                None,
+                "compute_widget_total",
+                &SearchOptions {
+                    limit: 10,
+                    lanes: LaneSwitch::parse(lanes),
+                    ..Default::default()
+                },
+            )
+        };
+        // a blank switch is the default answer
+        let default = run("");
+        let plain = hybrid_search(repo.path(), "ws", "compute_widget_total", 10, None);
+        assert_eq!(default.hits, plain.hits);
+        assert_eq!(default.total, plain.total);
+        assert_eq!(default.degradations, plain.degradations);
+        assert!(
+            default
+                .hits
+                .iter()
+                .any(|h| h.lanes_matched.contains(&"name")),
+            "{:?}",
+            default.hits
+        );
+
+        let no_name = run("-name");
+        assert!(!no_name.hits.is_empty());
+        for h in &no_name.hits {
+            assert!(!h.lanes_matched.contains(&"name"), "{h:?}");
+            assert!(!h.scores.contains_key("name"), "{h:?}");
+        }
+        assert!(
+            no_name
+                .degradations
+                .iter()
+                .any(|d| d == &format!("lanes off for measurement ({LANES_ENV}): name")),
+            "{:?}",
+            no_name.degradations
+        );
+
+        // with every lane off no candidate is ranked, so none is returned
+        let none = run("-bm25,-name,-fuzzy,-structural,-proximity,-docs,-intent");
+        assert_eq!(none.total, 0);
+        assert!(none.hits.is_empty());
+        assert_eq!(none.omitted, 0);
     }
 
     #[test]

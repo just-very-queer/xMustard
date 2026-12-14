@@ -374,26 +374,55 @@ func WorkspaceSearchPage(ctx context.Context, dataDir, workspaceID string, req S
 	return fuseSearchFeedback(dataDir, workspaceID, raw), nil
 }
 
+// SearchPageShape is what WorkspaceSearchPage makes of one working-tree core search page
+// when no agent feedback is recorded: workspaceSearch's next_cursor (withListCursor),
+// then fuseSearchFeedback's re-encoding (reencodeSearchPage), whose boosts are then
+// empty so no hit moves. It records no retrieval signal. The retrieval NL bench's
+// context-cost harness (xmustard-eval budget-render, EVAL-NL) renders this shape through
+// the search tool's budget ladder, so the characters it counts are the ones an agent's
+// search returns. It calls the same two steps the search path calls, and
+// TestSearchPageShapeIsTheSearchPage pins the bytes to WorkspaceSearchPage's.
+func SearchPageShape(workspaceID, query string, raw json.RawMessage) json.RawMessage {
+	var page struct {
+		Offset int `json:"offset"`
+	}
+	_ = json.Unmarshal(raw, &page)
+	shaped := withListCursor(raw, "hits", page.Offset, SearchRequest{Query: query}.rankingKey(workspaceID))
+	return reencodeSearchPage(shaped, nil)
+}
+
 // fuseSearchFeedback re-ranks a raw search result with the feedback boost and
 // buffers a retrieval signal for the top hits. Recording only enqueues in memory
 // (feedback_recorder.go), so the search never waits on the feedback store. Returns
 // raw unchanged if it can't parse or has no hits.
 func fuseSearchFeedback(dataDir, workspaceID string, raw json.RawMessage) json.RawMessage {
+	return reencodeSearchPage(raw, func(hits []searchHit) []searchHit {
+		hits = applyFeedbackToHits(dataDir, workspaceID, hits)
+		// record retrieval for the top results (the slice the agent actually sees).
+		top := hits
+		if len(top) > 8 {
+			top = top[:8]
+		}
+		paths := make([]string, 0, len(top))
+		for _, h := range top {
+			paths = append(paths, h.Path)
+		}
+		feedbackRec.enqueue(dataDir, workspaceID, "retrieval", paths)
+		return hits
+	})
+}
+
+// reencodeSearchPage decodes a search page, lets rerank reorder its hits (nil keeps
+// them), and encodes it again: the page shape every working-tree search answer has.
+// It returns raw unchanged if it can't parse or has no hits.
+func reencodeSearchPage(raw json.RawMessage, rerank func([]searchHit) []searchHit) json.RawMessage {
 	var res searchResult
 	if err := json.Unmarshal(raw, &res); err != nil || len(res.Hits) == 0 {
 		return raw
 	}
-	res.Hits = applyFeedbackToHits(dataDir, workspaceID, res.Hits)
-	// record retrieval for the top results (the slice the agent actually sees).
-	top := res.Hits
-	if len(top) > 8 {
-		top = top[:8]
+	if rerank != nil {
+		res.Hits = rerank(res.Hits)
 	}
-	paths := make([]string, 0, len(top))
-	for _, h := range top {
-		paths = append(paths, h.Path)
-	}
-	feedbackRec.enqueue(dataDir, workspaceID, "retrieval", paths)
 	out, err := json.Marshal(res)
 	if err != nil {
 		return raw
