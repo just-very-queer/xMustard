@@ -1,8 +1,9 @@
 {
  "schema": 1,
- "about": "Pinned parity-scale fixtures for scripts/bench/rss_bench_v2.py (PAR-EVAL-05). Each is fetched at an exact upstream commit into a scratch cache (never vendored into this repository), checked against its commit and tree id, then materialized from git objects into a workspace repo whose tree id, file count and on-disk content SHA-256 are pinned below. Only Apache-2.0 and MIT sources are used (PARITY_REQUIREMENTS §2.4, §12.3).",
+ "about": "Pinned parity-scale fixtures for scripts/bench/rss_bench_v2.py (PAR-EVAL-05). Each is fetched at an exact upstream commit into a scratch cache (never vendored into this repository), checked against its commit and tree id, then materialized from git objects into a workspace repo whose tree id, file count and on-disk content SHA-256 are pinned below. Only Apache-2.0 and MIT sources are used (PARITY_REQUIREMENTS §2.4, §12.3). history_depth is the commit depth scripts/bench/cochange.py (EVAL-COCHANGE) fetches the same pinned commit with, into its own cache, for co-change history: at least 300 commits, enough to reach its 300 eligible commits where the history has them (cline renamed its tree, so its older commits name files absent at the pin).",
  "fixtures": {
   "cline": {
+   "history_depth": 5000,
    "license": "Apache-2.0",
    "url": "https://github.com/cline/cline.git",
    "mirrors": ["research/cline"],
@@ -17,6 +18,7 @@
    ]
   },
   "pi-mono": {
+   "history_depth": 2000,
    "license": "MIT",
    "url": "https://github.com/badlogic/pi-mono.git",
    "mirrors": ["research/pi-mono"],
@@ -30,6 +32,7 @@
    ]
   },
   "openhands": {
+   "history_depth": 2000,
    "license": "MIT outside enterprise/; enterprise/ is separately licensed and excluded from the workspace",
    "url": "https://github.com/OpenHands/OpenHands.git",
    "mirrors": ["research/OpenHands"],
