@@ -15,7 +15,7 @@ CURSOR_RUSTC_FLAGS := $(if $(filter Linux,$(shell uname -s)),-C target-feature=+
 
 .PHONY: build install relay backend backend-platform go-api go-api-build rust-core-check \
 	rust-core-scan migration-check dev scan check check-backend check-rss-lines
-.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval bench-editloc bench-impact
+.PHONY: bench-test bench-reconcile bench-gate bench-parity bench-retrieval bench-editloc bench-impact bench-retrieval-nl
 .PHONY: release release-sums
 
 build:
@@ -176,6 +176,14 @@ bench-parity:
 bench-retrieval:
 	mkdir -p $(BENCH_OUT)
 	scripts/bench/retrieval-gate.sh --report $(BENCH_OUT)/retrieval-gate.json
+
+# Natural-language and commit-derived localization (EVAL-NL): file recall, symbol hit,
+# MRR, nDCG and context cost per subset, with per-lane ablation and the cases.json
+# regeneration check. Report-only until three stable runs set its floors; internal only.
+# XMUSTARD_NL_REPO names a clone holding the pinned commit when this checkout is shallow.
+bench-retrieval-nl:
+	mkdir -p $(BENCH_OUT)
+	python3 scripts/bench/retrieval_nl.py --report $(BENCH_OUT)/retrieval-nl.json
 
 # Edit-location coverage/precision over the checked-in gold (WS-N18); internal only.
 bench-editloc:

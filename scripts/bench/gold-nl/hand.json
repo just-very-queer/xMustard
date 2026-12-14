@@ -1,0 +1,670 @@
+{
+ "version": 1,
+ "about": "Hand-written cases for the retrieval NL bench (EVAL-NL). The fixture is scripts/bench/gold/repo with scripts/bench/gold-nl/distractors laid over it: near-synonym files (an API key check beside the session check, a sliding window beside the token bucket, a TTL cache beside the LRU cache, throttle beside debounce) and callers for the two-hop cases. A concept query describes what the code does without naming it. A two-hop query describes a callee (`via`) and asks for the code that uses it, so the gold is one call away from the words. Gold is a declaration: its path, name and 1-based inclusive line span. Internal measurement only, not a competitor metric.",
+ "fixture": [
+  "scripts/bench/gold/repo",
+  "scripts/bench/gold-nl/distractors"
+ ],
+ "cases": [
+  {
+   "id": "concept-01",
+   "kind": "concept",
+   "query": "check that a bearer token belongs to a signed in user",
+   "gold": {
+    "path": "auth/session.go",
+    "name": "ValidateSession",
+    "lines": [
+     15,
+     20
+    ]
+   }
+  },
+  {
+   "id": "concept-02",
+   "kind": "concept",
+   "query": "report to the load balancer that the service is alive",
+   "gold": {
+    "path": "httpapi/handlers.go",
+    "name": "HandleHealthCheck",
+    "lines": [
+     6,
+     9
+    ]
+   }
+  },
+  {
+   "id": "concept-03",
+   "kind": "concept",
+   "query": "answer requests for paths that do not exist",
+   "gold": {
+    "path": "httpapi/handlers.go",
+    "name": "HandleNotFound",
+    "lines": [
+     12,
+     14
+    ]
+   }
+  },
+  {
+   "id": "concept-04",
+   "kind": "concept",
+   "query": "log the path of every incoming request",
+   "gold": {
+    "path": "httpapi/middleware.go",
+    "name": "WithRequestLog",
+    "lines": [
+     6,
+     10
+    ]
+   }
+  },
+  {
+   "id": "concept-05",
+   "kind": "concept",
+   "query": "allowance that refills at a fixed rate to limit how often a client may call",
+   "gold": {
+    "path": "ratelimit/bucket.go",
+    "name": "TokenBucket",
+    "lines": [
+     6,
+     10
+    ]
+   }
+  },
+  {
+   "id": "concept-06",
+   "kind": "concept",
+   "query": "take one permit from the limiter if any remain",
+   "gold": {
+    "path": "ratelimit/bucket.go",
+    "name": "Allow",
+    "lines": [
+     13,
+     19
+    ]
+   }
+  },
+  {
+   "id": "concept-07",
+   "kind": "concept",
+   "query": "drop the oldest entry when the cache reaches its capacity",
+   "gold": {
+    "path": "src/cache.rs",
+    "name": "evict_oldest",
+    "lines": [
+     11,
+     16
+    ]
+   }
+  },
+  {
+   "id": "concept-08",
+   "kind": "concept",
+   "query": "read application settings from a file on disk",
+   "gold": {
+    "path": "src/config.rs",
+    "name": "load_config",
+    "lines": [
+     9,
+     12
+    ]
+   }
+  },
+  {
+   "id": "concept-09",
+   "kind": "concept",
+   "query": "what release identifier does the library report",
+   "gold": {
+    "path": "src/lib.rs",
+    "name": "version",
+    "lines": [
+     6,
+     8
+    ]
+   }
+  },
+  {
+   "id": "concept-10",
+   "kind": "concept",
+   "query": "split a url query into key value pairs",
+   "gold": {
+    "path": "src/parser.rs",
+    "name": "parse_query_string",
+    "lines": [
+     4,
+     10
+    ]
+   }
+  },
+  {
+   "id": "concept-11",
+   "kind": "concept",
+   "query": "call a function again and again waiting longer each time it fails",
+   "gold": {
+    "path": "store/retry.go",
+    "name": "RetryWithBackoff",
+    "lines": [
+     6,
+     17
+    ]
+   }
+  },
+  {
+   "id": "concept-12",
+   "kind": "concept",
+   "query": "download a json document from the server",
+   "gold": {
+    "path": "web/src/api.ts",
+    "name": "fetchJson",
+    "lines": [
+     2,
+     5
+    ]
+   }
+  },
+  {
+   "id": "concept-13",
+   "kind": "concept",
+   "query": "take a percentage off the shopping cart price",
+   "gold": {
+    "path": "web/src/checkout.ts",
+    "name": "applyDiscount",
+    "lines": [
+     6,
+     10
+    ]
+   }
+  },
+  {
+   "id": "concept-14",
+   "kind": "concept",
+   "query": "postpone running a callback until input has been quiet for a while",
+   "gold": {
+    "path": "web/src/debounce.ts",
+    "name": "debounce",
+    "lines": [
+     2,
+     8
+    ]
+   }
+  },
+  {
+   "id": "concept-15",
+   "kind": "concept",
+   "query": "show an amount of cents as money text",
+   "gold": {
+    "path": "web/src/format.ts",
+    "name": "formatCurrency",
+    "lines": [
+     2,
+     4
+    ]
+   }
+  },
+  {
+   "id": "concept-16",
+   "kind": "concept",
+   "query": "render a fraction as a percent string",
+   "gold": {
+    "path": "web/src/format.ts",
+    "name": "formatPercent",
+    "lines": [
+     7,
+     9
+    ]
+   }
+  },
+  {
+   "id": "concept-17",
+   "kind": "concept",
+   "query": "pick the first route whose prefix fits the address path",
+   "gold": {
+    "path": "web/src/router.ts",
+    "name": "matchRoute",
+    "lines": [
+     7,
+     9
+    ]
+   }
+  },
+  {
+   "id": "concept-18",
+   "kind": "concept",
+   "query": "who is logged in and when does their login expire",
+   "gold": {
+    "path": "auth/session.go",
+    "name": "Session",
+    "lines": [
+     9,
+     12
+    ]
+   }
+  },
+  {
+   "id": "concept-19",
+   "kind": "concept",
+   "query": "a navigation entry with a name and a path pattern",
+   "gold": {
+    "path": "web/src/router.ts",
+    "name": "Route",
+    "lines": [
+     1,
+     4
+    ]
+   }
+  },
+  {
+   "id": "concept-20",
+   "kind": "concept",
+   "query": "shopping basket holding the subtotal in cents",
+   "gold": {
+    "path": "web/src/checkout.ts",
+    "name": "Cart",
+    "lines": [
+     1,
+     3
+    ]
+   }
+  },
+  {
+   "id": "concept-21",
+   "kind": "concept",
+   "query": "verify an api key against the list of allowed keys",
+   "gold": {
+    "path": "auth/apikey.go",
+    "name": "ValidateAPIKey",
+    "lines": [
+     7,
+     12
+    ]
+   }
+  },
+  {
+   "id": "concept-22",
+   "kind": "concept",
+   "query": "compare a password with its stored hash in constant time",
+   "gold": {
+    "path": "auth/password.go",
+    "name": "VerifyPassword",
+    "lines": [
+     16,
+     19
+    ]
+   }
+  },
+  {
+   "id": "concept-23",
+   "kind": "concept",
+   "query": "count requests in a moving time window and refuse once over the limit",
+   "gold": {
+    "path": "ratelimit/window.go",
+    "name": "Permit",
+    "lines": [
+     13,
+     26
+    ]
+   }
+  },
+  {
+   "id": "concept-24",
+   "kind": "concept",
+   "query": "bound how many workers run at the same time",
+   "gold": {
+    "path": "ratelimit/semaphore.go",
+    "name": "Semaphore",
+    "lines": [
+     4,
+     6
+    ]
+   }
+  },
+  {
+   "id": "concept-25",
+   "kind": "concept",
+   "query": "keep checking a condition at a fixed interval until a deadline",
+   "gold": {
+    "path": "store/poll.go",
+    "name": "PollUntil",
+    "lines": [
+     6,
+     15
+    ]
+   }
+  },
+  {
+   "id": "concept-26",
+   "kind": "concept",
+   "query": "stop calling a failing dependency after several errors in a row",
+   "gold": {
+    "path": "store/circuit.go",
+    "name": "Call",
+    "lines": [
+     15,
+     25
+    ]
+   }
+  },
+  {
+   "id": "concept-27",
+   "kind": "concept",
+   "query": "report whether dependencies are up so traffic may be routed here",
+   "gold": {
+    "path": "httpapi/ready.go",
+    "name": "HandleReadiness",
+    "lines": [
+     6,
+     12
+    ]
+   }
+  },
+  {
+   "id": "concept-28",
+   "kind": "concept",
+   "query": "turn a panic inside a handler into an internal server error",
+   "gold": {
+    "path": "httpapi/recover.go",
+    "name": "WithPanicRecovery",
+    "lines": [
+     6,
+     15
+    ]
+   }
+  },
+  {
+   "id": "concept-29",
+   "kind": "concept",
+   "query": "remove cache entries that have outlived their time to live",
+   "gold": {
+    "path": "src/ttl_cache.rs",
+    "name": "expire_stale",
+    "lines": [
+     12,
+     17
+    ]
+   }
+  },
+  {
+   "id": "concept-30",
+   "kind": "concept",
+   "query": "override settings with values from environment variables",
+   "gold": {
+    "path": "src/env.rs",
+    "name": "load_env_overrides",
+    "lines": [
+     9,
+     13
+    ]
+   }
+  },
+  {
+   "id": "concept-31",
+   "kind": "concept",
+   "query": "split an http header into its name and value",
+   "gold": {
+    "path": "src/headers.rs",
+    "name": "parse_header_line",
+    "lines": [
+     2,
+     5
+    ]
+   }
+  },
+  {
+   "id": "concept-32",
+   "kind": "concept",
+   "query": "hand out an idle database connection",
+   "gold": {
+    "path": "src/pool.rs",
+    "name": "checkout",
+    "lines": [
+     8,
+     10
+    ]
+   }
+  },
+  {
+   "id": "concept-33",
+   "kind": "concept",
+   "query": "run a callback at most once per interval however often it is triggered",
+   "gold": {
+    "path": "web/src/throttle.ts",
+    "name": "throttle",
+    "lines": [
+     2,
+     11
+    ]
+   }
+  },
+  {
+   "id": "concept-34",
+   "kind": "concept",
+   "query": "turn a money string back into a whole number of cents",
+   "gold": {
+    "path": "web/src/money.ts",
+    "name": "parseCents",
+    "lines": [
+     2,
+     5
+    ]
+   }
+  },
+  {
+   "id": "concept-35",
+   "kind": "concept",
+   "query": "add sales tax at a rate to a subtotal",
+   "gold": {
+    "path": "web/src/tax.ts",
+    "name": "applyTax",
+    "lines": [
+     2,
+     4
+    ]
+   }
+  },
+  {
+   "id": "concept-36",
+   "kind": "concept",
+   "query": "send a json body to the api with a post request",
+   "gold": {
+    "path": "web/src/http.ts",
+    "name": "postJson",
+    "lines": [
+     2,
+     8
+    ]
+   }
+  },
+  {
+   "id": "concept-37",
+   "kind": "concept",
+   "query": "register every endpoint on a fresh request multiplexer",
+   "gold": {
+    "path": "httpapi/routes.go",
+    "name": "NewMux",
+    "lines": [
+     6,
+     13
+    ]
+   }
+  },
+  {
+   "id": "concept-38",
+   "kind": "concept",
+   "query": "bring the service up and listen on the configured address",
+   "gold": {
+    "path": "src/server.rs",
+    "name": "start_server",
+    "lines": [
+     4,
+     7
+    ]
+   }
+  },
+  {
+   "id": "concept-39",
+   "kind": "concept",
+   "query": "derive the stored digest of a password and salt",
+   "gold": {
+    "path": "auth/password.go",
+    "name": "HashPassword",
+    "lines": [
+     10,
+     13
+    ]
+   }
+  },
+  {
+   "id": "concept-40",
+   "kind": "concept",
+   "query": "free a slot for the next waiting worker",
+   "gold": {
+    "path": "ratelimit/semaphore.go",
+    "name": "Release",
+    "lines": [
+     14,
+     16
+    ]
+   }
+  },
+  {
+   "id": "two-hop-01",
+   "kind": "two_hop",
+   "query": "code that calls the helper doubling its delay after every failed attempt",
+   "via": "store/retry.go",
+   "gold": {
+    "path": "store/sync.go",
+    "name": "Run",
+    "lines": [
+     11,
+     13
+    ]
+   }
+  },
+  {
+   "id": "two-hop-02",
+   "kind": "two_hop",
+   "query": "where the liveness endpoint for load balancers gets registered",
+   "via": "httpapi/handlers.go",
+   "gold": {
+    "path": "httpapi/routes.go",
+    "name": "NewMux",
+    "lines": [
+     6,
+     13
+    ]
+   }
+  },
+  {
+   "id": "two-hop-03",
+   "kind": "two_hop",
+   "query": "startup code that first reads the settings file from disk",
+   "via": "src/config.rs",
+   "gold": {
+    "path": "src/server.rs",
+    "name": "start_server",
+    "lines": [
+     4,
+     7
+    ]
+   }
+  },
+  {
+   "id": "two-hop-04",
+   "kind": "two_hop",
+   "query": "the input handler that waits until typing pauses before querying",
+   "via": "web/src/debounce.ts",
+   "gold": {
+    "path": "web/src/search_box.ts",
+    "name": "onSearchInput",
+    "lines": [
+     4,
+     6
+    ]
+   }
+  },
+  {
+   "id": "two-hop-05",
+   "kind": "two_hop",
+   "query": "moving to a new address after finding the first route that matches it",
+   "via": "web/src/router.ts",
+   "gold": {
+    "path": "web/src/navigate.ts",
+    "name": "navigateTo",
+    "lines": [
+     4,
+     8
+    ]
+   }
+  },
+  {
+   "id": "two-hop-06",
+   "kind": "two_hop",
+   "query": "printed total that shows cents as a currency string",
+   "via": "web/src/format.ts",
+   "gold": {
+    "path": "web/src/invoice.ts",
+    "name": "invoiceLine",
+    "lines": [
+     5,
+     7
+    ]
+   }
+  },
+  {
+   "id": "two-hop-07",
+   "kind": "two_hop",
+   "query": "the total of a cart with no percentage taken off",
+   "via": "web/src/checkout.ts",
+   "gold": {
+    "path": "web/src/checkout.ts",
+    "name": "cartTotal",
+    "lines": [
+     12,
+     14
+    ]
+   }
+  },
+  {
+   "id": "two-hop-08",
+   "kind": "two_hop",
+   "query": "handler wrapper that answers too many requests when the refilling bucket is empty",
+   "via": "ratelimit/bucket.go",
+   "gold": {
+    "path": "httpapi/limit.go",
+    "name": "WithLimiter",
+    "lines": [
+     10,
+     18
+    ]
+   }
+  },
+  {
+   "id": "two-hop-09",
+   "kind": "two_hop",
+   "query": "page that checks the bearer session token of the caller before answering",
+   "via": "auth/session.go",
+   "gold": {
+    "path": "httpapi/account.go",
+    "name": "HandleAccount",
+    "lines": [
+     11,
+     19
+    ]
+   }
+  },
+  {
+   "id": "two-hop-10",
+   "kind": "two_hop",
+   "query": "storing a row evicts the least recently used cache entry first",
+   "via": "src/cache.rs",
+   "gold": {
+    "path": "src/store.rs",
+    "name": "put",
+    "lines": [
+     10,
+     13
+    ]
+   }
+  }
+ ]
+}

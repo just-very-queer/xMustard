@@ -627,6 +627,70 @@ fn cli_flags_lead_the_positionals() {
     assert_eq!(cli(&["--limit=3", root, "ws", "q"]).status.code(), Some(2));
 }
 
+/// The hidden lane-ablation switch (EVAL-NL) is read by the core's search command.
+/// Unset or blank, the answer is the default one; set, the named lanes rank nothing and
+/// the answer says which lanes were off.
+#[test]
+fn the_search_command_reads_the_lane_switch_and_unset_changes_nothing() {
+    let r = fixture();
+    build(r.path(), ContentRetention::Symbol);
+    let root = r.path().to_str().unwrap();
+    let q = "RetryWithBackoff retry delay";
+    // the members that describe the ranking (generated_at and freshness carry clocks)
+    let cli = |lanes: Option<&str>| {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["search", root, "ws", q, "10"]);
+        match lanes {
+            Some(v) => cmd.env(search::LANES_ENV, v),
+            None => cmd.env_remove(search::LANES_ENV),
+        };
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        ["hits", "total", "omitted", "degradations"].map(|k| v[k].clone())
+    };
+    let unset = cli(None);
+    let lib = serde_json::to_value(query(r.path(), q, 10)).unwrap();
+    assert_eq!(
+        unset,
+        ["hits", "total", "omitted", "degradations"].map(|k| lib[k].clone()),
+        "unset, the command answers what the library's default answers"
+    );
+    assert_eq!(unset, cli(Some("")));
+    assert_eq!(unset, cli(Some(" , ")));
+    let lanes_of = |hits: &Value| -> Vec<String> {
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["lanes_matched"].as_array().unwrap().clone())
+            .map(|l| l.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(lanes_of(&unset[0]).iter().any(|l| l == "name"));
+
+    let ablated = cli(Some("-name"));
+    assert!(!ablated[0].as_array().unwrap().is_empty());
+    assert!(!lanes_of(&ablated[0]).iter().any(|l| l == "name"));
+    assert!(
+        ablated[3]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == "lanes off for measurement (XMUSTARD_SEARCH_LANES): name"),
+        "{:?}",
+        ablated[3]
+    );
+    let none = cli(Some(
+        "-bm25,-name,-fuzzy,-structural,-proximity,-docs,-intent",
+    ));
+    assert_eq!(none[1], 0);
+    assert!(none[0].as_array().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // BM25 cache measurement (resident service, real corpora)
 // ---------------------------------------------------------------------------

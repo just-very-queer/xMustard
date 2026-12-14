@@ -869,6 +869,8 @@ fn search(args: Args) -> CmdResult {
                 .as_ref()
                 .map(|p| p as &dyn xmustard_core::intent::DecisionProvider),
             intent_question: intent_question.as_ref(),
+            // the hidden lane-ablation switch (EVAL-NL); unset, every lane runs
+            lanes: xmustard_core::search::LaneSwitch::from_env(),
         },
     ))
 }
