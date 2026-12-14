@@ -541,7 +541,7 @@ fn changed(v: &Value) -> BTreeSet<(String, String, bool, u64)> {
             (
                 s["name"].as_str().unwrap().to_string(),
                 s["change"].as_str().unwrap().to_string(),
-                s["contract_break"].as_bool().unwrap(),
+                s["contract_break"] == true,
                 s["line"].as_u64().unwrap(),
             )
         })
@@ -565,8 +565,8 @@ fn changes_map_hunks_to_current_spans_with_untracked_files_and_contract_breaks()
     let want: BTreeSet<(String, String, bool, u64)> = [
         ("added", "added", false, 10),
         ("fresh", "added", false, 1),
-        ("greet", "modified", true, 2),
-        ("other", "modified", false, 6),
+        ("greet", "signature", true, 2),
+        ("other", "body", false, 6),
     ]
     .into_iter()
     .map(|(n, c, b, l)| (n.to_string(), c.to_string(), b, l))
@@ -655,6 +655,1162 @@ fn changes_read_commits_ranges_and_compare_and_refuse_bad_revisions() {
         // a refusal exits 2, which the API answers as the caller's error
         assert_eq!(out.status.code(), Some(2), "{bad:?} must be refused");
     }
+}
+
+// ---------------------------------------------------------------------------
+// change classes and moves (C-CLASSES)
+// ---------------------------------------------------------------------------
+
+/// The changed symbol named `name`.
+fn changed_symbol<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["changed_symbols"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v:#}"))
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no {name}: {v:#}"))
+}
+
+/// One language's fixture: a callee file, a caller in another file, the callee with a
+/// comment, docstring or layout edit only, and the callee with a body edit. Each edit
+/// changes the file's size: `write` backdates mtimes, so a same-size edit would look
+/// clean to Git's stat check.
+struct ClassFixture {
+    lang: &'static str,
+    files: Vec<(&'static str, &'static str)>,
+    callee: &'static str,
+    cosmetic: &'static str,
+    body: &'static str,
+    caller: &'static str,
+}
+
+fn class_fixtures() -> Vec<ClassFixture> {
+    vec![
+        ClassFixture {
+            lang: "typescript",
+            files: vec![
+                (
+                    "src/svc.ts",
+                    "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n",
+                ),
+                ("src/app.ts", APP),
+            ],
+            callee: "src/svc.ts",
+            cosmetic: "/** Greets someone. */\nexport function greet(name: string): string {\n    // the greeting\n    return 'hi ' +\n        name;\n}\n",
+            body: "export function greet(name: string): string {\n  return 'hey ' + name;\n}\n",
+            caller: "main",
+        },
+        ClassFixture {
+            lang: "python",
+            files: vec![
+                ("pkg/__init__.py", ""),
+                (
+                    "pkg/svc.py",
+                    "def greet(name):\n    \"\"\"Say hi.\"\"\"\n    return \"hi \" + name\n",
+                ),
+                (
+                    "app.py",
+                    "from pkg.svc import greet\n\n\ndef main():\n    return greet(\"x\")\n",
+                ),
+            ],
+            callee: "pkg/svc.py",
+            cosmetic: "def greet(name):\n  \"\"\"Say hi to someone.\"\"\"\n  # the greeting\n  return \"hi \" + name\n",
+            body: "def greet(name):\n    \"\"\"Say hi.\"\"\"\n    return \"hey \" + name\n",
+            caller: "main",
+        },
+        ClassFixture {
+            lang: "go",
+            files: vec![
+                ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+                (
+                    "calc/calc.go",
+                    "package calc\n\n// Add adds.\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+                ),
+                (
+                    "main.go",
+                    "package main\n\nimport \"example.com/m/calc\"\n\nfunc main() {\n\t_ = calc.Add(1, 2)\n}\n",
+                ),
+            ],
+            callee: "calc/calc.go",
+            cosmetic: "package calc\n\n// Add adds two numbers.\nfunc Add(a, b int) int {\n\t// the sum\n\treturn a +\n\t\tb\n}\n",
+            body: "package calc\n\n// Add adds.\nfunc Add(a, b int) int {\n\treturn a - b + 1\n}\n",
+            caller: "main",
+        },
+        ClassFixture {
+            lang: "java",
+            files: vec![
+                (
+                    "src/demo/Calc.java",
+                    "package demo;\n\npublic class Calc {\n  /** Adds. */\n  public static int add(int a, int b) {\n    return a + b;\n  }\n}\n",
+                ),
+                (
+                    "src/demo/App.java",
+                    "package demo;\n\npublic class App {\n  public static int run() {\n    return Calc.add(1, 2);\n  }\n}\n",
+                ),
+            ],
+            callee: "src/demo/Calc.java",
+            cosmetic: "package demo;\n\npublic class Calc {\n  /** Adds two numbers. */\n  public static int add(int a, int b) {\n      // the sum\n      return a + b;\n  }\n}\n",
+            body: "package demo;\n\npublic class Calc {\n  /** Adds. */\n  public static int add(int a, int b) {\n    return a - b + 1;\n  }\n}\n",
+            caller: "App.run",
+        },
+        ClassFixture {
+            lang: "rust",
+            files: vec![
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "mod svc;\n\npub fn run() -> u32 {\n    svc::twice(2)\n}\n",
+                ),
+                (
+                    "src/svc.rs",
+                    "/// Twice.\npub fn twice(x: u32) -> u32 {\n    x * 2\n}\n",
+                ),
+            ],
+            callee: "src/svc.rs",
+            cosmetic: "/// Twice x.\n#[doc = \"More.\"]\npub fn twice(x: u32) -> u32 {\n        // double it\n        x * 2\n}\n",
+            body: "/// Twice.\npub fn twice(x: u32) -> u32 {\n    x * 3 + 1\n}\n",
+            caller: "run",
+        },
+    ]
+}
+
+// C-CLASSES evaluation target: a comment-, docstring- or layout-only diff lists its
+// symbols as cosmetic and seeds no walk, in every fixture language, while a body edit
+// to the same symbol does walk to its caller.
+#[test]
+fn comment_only_diffs_are_cosmetic_and_seed_no_walk_in_five_languages() {
+    for f in class_fixtures() {
+        let r = repo(&files(&f.files));
+        build(r.path());
+        write(r.path(), f.callee, f.cosmetic);
+        let v = changes(r.path(), &["--scope=all"]);
+        let classes: BTreeSet<String> = changed(&v).into_iter().map(|c| c.1).collect();
+        assert_eq!(
+            classes,
+            ["cosmetic".to_string()].into(),
+            "{}: {v:#}",
+            f.lang
+        );
+        assert!(v["affected"].is_null(), "{}: {v:#}", f.lang);
+        assert_eq!(v["contract_breaks"], 0, "{}", f.lang);
+
+        write(r.path(), f.callee, f.body);
+        let v = changes(r.path(), &["--scope=all"]);
+        let classes: BTreeSet<String> = changed(&v).into_iter().map(|c| c.1).collect();
+        assert_eq!(classes, ["body".to_string()].into(), "{}: {v:#}", f.lang);
+        assert!(
+            names(&v["affected"]).contains(f.caller),
+            "{}: {v:#}",
+            f.lang
+        );
+    }
+}
+
+const SVC_TWO: &str = "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n\nexport function other(): number {\n  return 2;\n}\n";
+const UTIL: &str = "export function helper(): number {\n  return 1;\n}\n";
+const SVC_LEFT: &str = "export function other(): number {\n  return 2;\n}\n";
+const UTIL_WITH_GREET: &str = "export function helper(): number {\n  return 1;\n}\n\nexport function greet(name: string): string {\n  return 'hi ' + name;\n}\n";
+
+// A function moved to another file is one `moved` symbol at its new place carrying the
+// old one; its contract broke only while a file outside the diff still imports it there.
+#[test]
+fn a_cross_file_move_is_moved_and_breaks_only_when_a_third_file_imports_the_old_one() {
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", APP),
+    ]));
+    build(r.path());
+    write(r.path(), "src/svc.ts", SVC_LEFT);
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(
+        changed(&v),
+        [("greet".to_string(), "moved".to_string(), true, 5)].into(),
+        "{v:#}"
+    );
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        (
+            greet["path"].as_str(),
+            greet["from_path"].as_str(),
+            greet["from_line"].as_u64()
+        ),
+        (Some("src/util.ts"), Some("src/svc.ts"), Some(1)),
+        "{v:#}"
+    );
+    assert_eq!(greet["signature_change"], "moved");
+    assert_eq!(
+        greet["old_importers"],
+        serde_json::json!({"total": 1, "paths": ["src/app.ts"], "source": "graph"})
+    );
+    // the index still has it at its old place, and its callers are walked from there
+    assert_eq!(greet["graph_match"], "from_path", "{v:#}");
+    assert!(names(&v["affected"]).contains("main"), "{v:#}");
+    assert_eq!(v["contract_breaks"], 1);
+
+    // the importer follows it in the same diff: nothing outside the diff imports the
+    // old place any more
+    write(
+        r.path(),
+        "src/app.ts",
+        "import { greet } from './util';\nexport function main(): string { return greet('x'); }\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        (greet["change"].as_str(), greet["contract_break"].as_bool()),
+        (Some("moved"), Some(false)),
+        "{v:#}"
+    );
+    assert_eq!(greet["old_importers"]["total"], 0, "{v:#}");
+    assert!(greet.get("signature_change").is_none(), "{v:#}");
+
+    // the importer is in the diff for another reason and still imports the old place:
+    // its new side says the import is broken
+    write(
+        r.path(),
+        "src/app.ts",
+        "import { greet } from './svc';\nexport function main(): string { return greet('xy'); }\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        (greet["change"].as_str(), greet["contract_break"].as_bool()),
+        (Some("moved"), Some(true)),
+        "{v:#}"
+    );
+    assert_eq!(
+        greet["old_importers"]["paths"],
+        serde_json::json!(["src/app.ts"]),
+        "{v:#}"
+    );
+}
+
+// Two removed copies of one body and one added copy: no unique partner, so no move.
+#[test]
+fn two_identical_moved_bodies_are_not_paired() {
+    let r = repo(&files(&[
+        ("src/a.ts", UTIL),
+        ("src/b.ts", UTIL),
+        ("src/app.ts", APP),
+    ]));
+    build(r.path());
+    fs::remove_file(r.path().join("src/a.ts")).unwrap();
+    fs::remove_file(r.path().join("src/b.ts")).unwrap();
+    write(r.path(), "src/c.ts", UTIL);
+    let v = changes(r.path(), &["--scope=all"]);
+    let got: Vec<(String, String)> = changed(&v).into_iter().map(|c| (c.1, c.0)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("added".to_string(), "helper".to_string()),
+            ("removed".to_string(), "helper".to_string()),
+        ],
+        "{v:#}"
+    );
+    assert_eq!(v["changed_symbols_total"], 3, "{v:#}");
+}
+
+// The index was rebuilt after the move, so the old file is gone from it: the importers
+// of the old module path come from the import table, and the importer still naming it
+// makes the move a contract break.
+#[test]
+fn a_fresh_index_move_reads_the_old_importers_from_the_import_table() {
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n",
+        ),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", APP),
+    ]));
+    fs::remove_file(r.path().join("src/svc.ts")).unwrap();
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    commit(r.path(), "move greet");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        (
+            greet["change"].as_str(),
+            greet["contract_break"].as_bool(),
+            greet["from_path"].as_str()
+        ),
+        (Some("moved"), Some(true), Some("src/svc.ts")),
+        "{v:#}"
+    );
+    assert_eq!(
+        greet["old_importers"],
+        serde_json::json!({"total": 1, "paths": ["src/app.ts"], "source": "imports_table"})
+    );
+    assert_eq!(greet["graph_match"], "exact", "{v:#}");
+    // the old place is gone: the walk starts from its importers' dependents
+    assert!(v["affected"].is_object(), "{v:#}");
+}
+
+// Go imports packages, not files: a function moved between files of one package breaks
+// nothing, one moved to another package breaks its importers.
+#[test]
+fn a_go_move_within_a_package_breaks_nothing_and_across_packages_breaks_importers() {
+    let add = "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n";
+    let r = repo(&files(&[
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ("calc/a.go", add),
+        (
+            "calc/c.go",
+            "package calc\n\nfunc Double(a int) int {\n\treturn Add(a, a)\n}\n",
+        ),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/m/calc\"\n\nfunc main() {\n\t_ = calc.Add(1, 2)\n}\n",
+        ),
+    ]));
+    build(r.path());
+    fs::remove_file(r.path().join("calc/a.go")).unwrap();
+    write(r.path(), "calc/b.go", add);
+    let v = changes(r.path(), &["--scope=all"]);
+    let a = changed_symbol(&v, "Add");
+    assert_eq!(
+        (a["change"].as_str(), a["contract_break"].as_bool()),
+        (Some("moved"), Some(false)),
+        "{v:#}"
+    );
+    assert!(a.get("contract_break_unknown").is_none(), "{v:#}");
+
+    fs::remove_file(r.path().join("calc/b.go")).unwrap();
+    write(
+        r.path(),
+        "other/b.go",
+        "package other\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let a = changed_symbol(&v, "Add");
+    assert_eq!(
+        (a["change"].as_str(), a["contract_break"].as_bool()),
+        (Some("moved"), Some(true)),
+        "{v:#}"
+    );
+    let importers = a["old_importers"]["paths"].as_array().unwrap();
+    assert!(importers.iter().any(|p| p == "main.go"), "{v:#}");
+}
+
+/// The moved symbol's (change, contract_break as `true`, `false` or `unknown`,
+/// contract_break_unknown is set).
+fn move_verdict(s: &Value) -> (Option<&str>, &'static str, bool) {
+    let verdict = match &s["contract_break"] {
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::String(u) if u == "unknown" => "unknown",
+        other => panic!("contract_break {other}: {s:#}"),
+    };
+    (
+        s["change"].as_str(),
+        verdict,
+        s.get("contract_break_unknown").is_some(),
+    )
+}
+
+/// The old importer paths of a moved symbol.
+fn old_importer_paths(s: &Value) -> BTreeSet<String> {
+    s["old_importers"]["paths"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{s:#}"))
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect()
+}
+
+// The index was rebuilt after a method moved out of a class that still stands, so the
+// old file is indexed without the method: its importers bind to the class, and they
+// still break.
+#[test]
+fn a_fresh_index_member_move_out_of_a_still_imported_class_breaks_its_importers() {
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export class Widget {\n  render(): string {\n    return 'r';\n  }\n\n  size(): number {\n    return 2;\n  }\n}\n",
+        ),
+        (
+            "src/util.ts",
+            "export class Helper {\n  ping(): number {\n    return 1;\n  }\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { Widget } from './svc';\nexport function main(): string {\n  return new Widget().render();\n}\n",
+        ),
+    ]));
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export class Widget {\n  size(): number {\n    return 2;\n  }\n}\n",
+    );
+    write(
+        r.path(),
+        "src/util.ts",
+        "export class Helper {\n  ping(): number {\n    return 1;\n  }\n\n  render(): string {\n    return 'r';\n  }\n}\n",
+    );
+    commit(r.path(), "move render");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let render = changed_symbol(&v, "Helper.render");
+    assert_eq!(
+        move_verdict(render),
+        (Some("moved"), "true", false),
+        "{v:#}"
+    );
+    assert_eq!(render["from_path"], "src/svc.ts", "{v:#}");
+    assert_eq!(render["old_importers"]["source"], "graph", "{v:#}");
+    assert_eq!(
+        old_importer_paths(render),
+        ["src/app.ts".to_string()].into(),
+        "{v:#}"
+    );
+    assert_eq!(v["contract_breaks"], 1, "{v:#}");
+    // the old node is gone: the walk starts from the importers
+    assert!(v["affected"].is_object(), "{v:#}");
+}
+
+const JAVA_CALC: &str = "package demo;\n\npublic class Calc {\n  public static int add(int a, int b) {\n    return a + b;\n  }\n\n  public static int sub(int a, int b) {\n    return a - b;\n  }\n}\n";
+const JAVA_CALC_LEFT: &str = "package demo;\n\npublic class Calc {\n  public static int sub(int a, int b) {\n    return a - b;\n  }\n}\n";
+const JAVA_UTIL: &str =
+    "package demo;\n\npublic class Util {\n  public static int one() {\n    return 1;\n  }\n}\n";
+const JAVA_UTIL_WITH_ADD: &str = "package demo;\n\npublic class Util {\n  public static int one() {\n    return 1;\n  }\n\n  public static int add(int a, int b) {\n    return a + b;\n  }\n}\n";
+
+// The same in Java, with the class imported from another package and used without an
+// import from its own package: both callers break.
+#[test]
+fn a_fresh_index_java_member_move_breaks_importers_and_same_package_users() {
+    let same_package = (
+        "src/demo/App.java",
+        "package demo;\n\npublic class App {\n  public static int run() {\n    return Calc.add(1, 2);\n  }\n}\n",
+    );
+    let importer = (
+        "src/main/Main.java",
+        "package main;\n\nimport demo.Calc;\n\npublic class Main {\n  public static int go() {\n    return Calc.add(3, 4);\n  }\n}\n",
+    );
+    for callers in [vec![same_package, importer], vec![same_package]] {
+        let mut list = vec![
+            ("src/demo/Calc.java", JAVA_CALC),
+            ("src/demo/Util.java", JAVA_UTIL),
+        ];
+        list.extend(callers.iter().copied());
+        let r = repo(&files(&list));
+        write(r.path(), "src/demo/Calc.java", JAVA_CALC_LEFT);
+        write(r.path(), "src/demo/Util.java", JAVA_UTIL_WITH_ADD);
+        commit(r.path(), "move add");
+        build(r.path());
+        let v = changes(r.path(), &["--scope=commit"]);
+        let add = changed_symbol(&v, "Util.add");
+        assert_eq!(move_verdict(add), (Some("moved"), "true", false), "{v:#}");
+        assert_eq!(add["old_importers"]["source"], "graph", "{v:#}");
+        let want: BTreeSet<String> = callers.iter().map(|(p, _)| p.to_string()).collect();
+        assert_eq!(old_importer_paths(add), want, "{v:#}");
+    }
+}
+
+// Go code uses its own package's names without an import: once a fresh index has
+// dropped the old place, a function moved to another package may still be called from
+// its old package's other files, which the index cannot show, so the break is unknown.
+#[test]
+fn a_fresh_index_go_move_out_of_a_package_with_other_files_is_an_unknown_break() {
+    let r = repo(&files(&[
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        (
+            "calc/a.go",
+            "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+        ),
+        (
+            "calc/c.go",
+            "package calc\n\nfunc Double(a int) int {\n\treturn Add(a, a)\n}\n",
+        ),
+    ]));
+    fs::remove_file(r.path().join("calc/a.go")).unwrap();
+    write(
+        r.path(),
+        "other/b.go",
+        "package other\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+    );
+    commit(r.path(), "move Add");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let add = changed_symbol(&v, "Add");
+    assert_eq!(move_verdict(add), (Some("moved"), "unknown", true), "{v:#}");
+    assert!(
+        add["contract_break_unknown"]
+            .as_str()
+            .unwrap()
+            .contains("without an import"),
+        "{v:#}"
+    );
+    assert_eq!(v["contract_breaks_unknown"], 1, "{v:#}");
+    assert_eq!(v["contract_breaks"], 0, "{v:#}");
+}
+
+const RUBY_GREET: &str = "def greet(name)\n  \"hi \" + name\nend\n";
+const RUBY_HELPER: &str = "def helper\n  1\nend\n";
+
+// A moved export whose old importers cannot be read is never a silent "no break": a
+// lexically walked old file, or one a fresh index no longer holds in a language without
+// a module-path rule, sets contract_break_unknown.
+#[test]
+fn a_move_whose_old_importers_cannot_be_read_is_an_unknown_contract_break() {
+    let r = repo(&files(&[
+        ("lib/a.rb", RUBY_GREET),
+        ("lib/b.rb", RUBY_HELPER),
+        (
+            "app.rb",
+            "require_relative 'lib/a'\n\ndef main\n  greet('x')\nend\n",
+        ),
+    ]));
+    build(r.path());
+    fs::remove_file(r.path().join("lib/a.rb")).unwrap();
+    write(
+        r.path(),
+        "lib/b.rb",
+        &format!("{RUBY_HELPER}\n{RUBY_GREET}"),
+    );
+    // the index still holds lib/a.rb, walked on lexical file edges
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        move_verdict(greet),
+        (Some("moved"), "unknown", true),
+        "{v:#}"
+    );
+    assert!(
+        greet["contract_break_unknown"]
+            .as_str()
+            .unwrap()
+            .contains("lexical"),
+        "{v:#}"
+    );
+    assert_eq!(v["contract_breaks_unknown"], 1, "{v:#}");
+
+    // a fresh index no longer holds lib/a.rb, and Ruby has no module-path rule
+    commit(r.path(), "move greet");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        move_verdict(greet),
+        (Some("moved"), "unknown", true),
+        "{v:#}"
+    );
+    assert!(
+        greet["contract_break_unknown"]
+            .as_str()
+            .unwrap()
+            .contains("module path"),
+        "{v:#}"
+    );
+    assert_eq!(v["contract_breaks_unknown"], 1, "{v:#}");
+    assert_eq!(v["contract_breaks"], 0, "{v:#}");
+}
+
+// Every symbol of a renamed file is a moved row, its old file's importers read once
+// for all of them: the importer of greet breaks greet only, by the index's edges; once a
+// fresh index has dropped the old file, its import rows count for every symbol.
+#[test]
+fn a_renamed_file_moves_every_symbol_and_reads_the_old_importers_per_symbol() {
+    let r = repo(&files(&[("src/svc.ts", SVC_TWO), ("src/app.ts", APP)]));
+    build(r.path());
+    fs::remove_file(r.path().join("src/svc.ts")).unwrap();
+    write(r.path(), "src/service.ts", SVC_TWO);
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(move_verdict(greet), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(
+        old_importer_paths(greet),
+        ["src/app.ts".to_string()].into(),
+        "{v:#}"
+    );
+    let other = changed_symbol(&v, "other");
+    assert_eq!(
+        move_verdict(other),
+        (Some("moved"), "false", false),
+        "{v:#}"
+    );
+    assert_eq!(other["old_importers"]["total"], 0, "{v:#}");
+    assert_eq!(v["contract_breaks"], 1, "{v:#}");
+
+    commit(r.path(), "rename");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    for name in ["greet", "other"] {
+        let s = changed_symbol(&v, name);
+        assert_eq!(move_verdict(s), (Some("moved"), "true", false), "{v:#}");
+        assert_eq!(s["old_importers"]["source"], "imports_table", "{v:#}");
+    }
+}
+
+const TS_TWO_RENDERS: &str = "export class Widget {\n  render(): string {\n    return 'w';\n  }\n}\n\nexport class Panel {\n  render(): string {\n    return 'p';\n  }\n}\n";
+const TS_WIDGET_USER: &str = "import { Widget } from './svc';\nexport function main(): string {\n  return new Widget().render();\n}\n";
+
+// The graph knows a symbol by its short name and kind. An index rebuilt after a method
+// moved out of a class still holds a same-named method of a sibling class in the old
+// file: that node is not the moved one, so the importers of the old class still count.
+#[test]
+fn a_fresh_index_move_never_takes_a_same_named_sibling_for_the_old_node() {
+    let r = repo(&files(&[
+        ("src/svc.ts", TS_TWO_RENDERS),
+        (
+            "src/util.ts",
+            "export class Helper {\n  ping(): number {\n    return 1;\n  }\n}\n",
+        ),
+        ("src/app.ts", TS_WIDGET_USER),
+    ]));
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export class Widget {\n  size(): number {\n    return 2;\n  }\n}\n\nexport class Panel {\n  render(): string {\n    return 'p';\n  }\n}\n",
+    );
+    write(
+        r.path(),
+        "src/util.ts",
+        "export class Helper {\n  ping(): number {\n    return 1;\n  }\n\n  render(): string {\n    return 'w';\n  }\n}\n",
+    );
+    commit(r.path(), "move Widget.render");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let render = changed_symbol(&v, "Helper.render");
+    assert_eq!(render["from_path"], "src/svc.ts", "{v:#}");
+    assert_eq!(
+        move_verdict(render),
+        (Some("moved"), "true", false),
+        "{v:#}"
+    );
+    assert_eq!(
+        old_importer_paths(render),
+        ["src/app.ts".to_string()].into(),
+        "{v:#}"
+    );
+    // Panel.render's node is no stand-in for the old place
+    assert_eq!(render["graph_match"], "exact", "{v:#}");
+}
+
+// The same with a Java overload: the remaining Calc.add(String) is not the moved
+// Calc.add(int, int), so Calc's importers and same-package users still break.
+#[test]
+fn a_fresh_index_overload_move_never_takes_the_remaining_overload_for_the_old_node() {
+    let calc = "package demo;\n\npublic class Calc {\n  public static int add(int a, int b) {\n    return a + b;\n  }\n\n  public static int add(String a) {\n    return a.length();\n  }\n}\n";
+    let calc_left = "package demo;\n\npublic class Calc {\n  public static int add(String a) {\n    return a.length();\n  }\n}\n";
+    let r = repo(&files(&[
+        ("src/demo/Calc.java", calc),
+        ("src/demo/Util.java", JAVA_UTIL),
+        (
+            "src/demo/App.java",
+            "package demo;\n\npublic class App {\n  public static int run() {\n    return Calc.add(1, 2);\n  }\n}\n",
+        ),
+        (
+            "src/main/Main.java",
+            "package main;\n\nimport demo.Calc;\n\npublic class Main {\n  public static int go() {\n    return Calc.add(3, 4);\n  }\n}\n",
+        ),
+    ]));
+    write(r.path(), "src/demo/Calc.java", calc_left);
+    write(r.path(), "src/demo/Util.java", JAVA_UTIL_WITH_ADD);
+    commit(r.path(), "move add(int, int)");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let add = changed_symbol(&v, "Util.add");
+    assert_eq!(add["from_path"], "src/demo/Calc.java", "{v:#}");
+    assert_eq!(move_verdict(add), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(
+        old_importer_paths(add),
+        [
+            "src/demo/App.java".to_string(),
+            "src/main/Main.java".to_string()
+        ]
+        .into(),
+        "{v:#}"
+    );
+    // its dependents are counted at its new place, never at the remaining overload
+    // (whose callers the resolver binds by name)
+    assert_eq!(add["direct_dependents"], 0, "{v:#}");
+}
+
+// A method moved between classes of one file: a stale index finds the old method for
+// the new place and a fresh one the new method for the old place, by name. Neither is
+// taken: the stale index walks from the old node, the fresh one from the old class.
+#[test]
+fn a_same_file_container_move_matches_neither_place_to_the_other() {
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export class Widget {\n  render(): string {\n    return 'w';\n  }\n}\n\nexport class Panel {\n  size(): number {\n    return 2;\n  }\n}\n",
+        ),
+        ("src/app.ts", TS_WIDGET_USER),
+    ]));
+    build(r.path());
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export class Widget {\n  width(): number {\n    return 1;\n  }\n}\n\nexport class Panel {\n  size(): number {\n    return 2;\n  }\n\n  render(): string {\n    return 'w';\n  }\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let render = changed_symbol(&v, "Panel.render");
+    assert_eq!(render["from_path"], "src/svc.ts", "{v:#}");
+    assert_eq!(
+        move_verdict(render),
+        (Some("moved"), "true", false),
+        "{v:#}"
+    );
+    // the index's Widget.render is the old place, never the new one
+    assert_eq!(render["graph_match"], "from_path", "{v:#}");
+    assert_eq!(
+        old_importer_paths(render),
+        ["src/app.ts".to_string()].into(),
+        "{v:#}"
+    );
+
+    commit(r.path(), "move render to Panel");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let render = changed_symbol(&v, "Panel.render");
+    assert_eq!(
+        move_verdict(render),
+        (Some("moved"), "true", false),
+        "{v:#}"
+    );
+    assert_eq!(
+        old_importer_paths(render),
+        ["src/app.ts".to_string()].into(),
+        "{v:#}"
+    );
+}
+
+// Go and Java code names its own package's symbols without an import: a file of the
+// old package in the diff whose new side still names the moved symbol there breaks;
+// one that now names it at its new place does not.
+#[test]
+fn a_same_package_user_in_the_diff_still_naming_the_old_place_breaks() {
+    let add = "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n";
+    let double = |body: &str| format!("package calc\n\n{body}func Double(a int) int {{\n\treturn ");
+    let r = repo(&files(&[
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ("calc/a.go", add),
+        ("calc/c.go", &format!("{}Add(a, a)\n}}\n", double(""))),
+    ]));
+    build(r.path());
+    fs::remove_file(r.path().join("calc/a.go")).unwrap();
+    write(
+        r.path(),
+        "other/b.go",
+        "package other\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+    );
+    // edited, still calling the old package's Add
+    write(
+        r.path(),
+        "calc/c.go",
+        &format!("{}Add(a, a) + 1\n}}\n", double("// Double doubles.\n")),
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let a = changed_symbol(&v, "Add");
+    assert_eq!(move_verdict(a), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(
+        old_importer_paths(a),
+        ["calc/c.go".to_string()].into(),
+        "{v:#}"
+    );
+    // edited to call it at its new place
+    write(
+        r.path(),
+        "calc/c.go",
+        "package calc\n\nimport \"example.com/m/other\"\n\nfunc Double(a int) int {\n\treturn other.Add(a, a)\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let a = changed_symbol(&v, "Add");
+    assert_eq!(move_verdict(a), (Some("moved"), "false", false), "{v:#}");
+
+    let app = |call: &str| {
+        format!(
+            "package demo;\n\npublic class App {{\n  public static int run() {{\n    return {call};\n  }}\n}}\n"
+        )
+    };
+    let r = repo(&files(&[
+        ("src/demo/Calc.java", JAVA_CALC),
+        ("src/demo/Util.java", JAVA_UTIL),
+        ("src/demo/App.java", &app("Calc.add(1, 2)")),
+    ]));
+    build(r.path());
+    write(r.path(), "src/demo/Calc.java", JAVA_CALC_LEFT);
+    write(r.path(), "src/demo/Util.java", JAVA_UTIL_WITH_ADD);
+    write(r.path(), "src/demo/App.java", &app("Calc.add(1, 2) + 1"));
+    let v = changes(r.path(), &["--scope=all"]);
+    let add = changed_symbol(&v, "Util.add");
+    assert_eq!(move_verdict(add), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(
+        old_importer_paths(add),
+        ["src/demo/App.java".to_string()].into(),
+        "{v:#}"
+    );
+    // (a different size: `write` backdates mtimes)
+    write(r.path(), "src/demo/App.java", &app("Util.add(1, 20)"));
+    let v = changes(r.path(), &["--scope=all"]);
+    let add = changed_symbol(&v, "Util.add");
+    assert_eq!(move_verdict(add), (Some("moved"), "false", false), "{v:#}");
+}
+
+// A fresh index's Go fallback reads the import rows whose path is the old package's
+// directory or ends in `/` and it, exactly: no wildcard, no case folding.
+#[test]
+fn a_fresh_index_go_package_fallback_matches_the_directory_exactly() {
+    let add =
+        |pkg: &str| format!("package {pkg}\n\nfunc Add(a, b int) int {{\n\treturn a + b\n}}\n");
+    let user = |path: &str, pkg: &str| {
+        format!(
+            "package main\n\nimport \"example.com/m/{path}\"\n\nfunc main() {{\n\t_ = {pkg}.Add(1, 2)\n}}\n"
+        )
+    };
+    let r = repo(&files(&[
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ("my_pkg/a.go", &add("my_pkg")),
+        ("myXpkg/x.go", &add("myXpkg")),
+        ("cmd/real/main.go", &user("my_pkg", "my_pkg")),
+        ("cmd/decoy/main.go", &user("myXpkg", "myXpkg")),
+    ]));
+    fs::remove_file(r.path().join("my_pkg/a.go")).unwrap();
+    write(r.path(), "other/b.go", &add("other"));
+    commit(r.path(), "move Add");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let a = v["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["path"] == "other/b.go")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(move_verdict(a), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(a["old_importers"]["source"], "imports_table", "{v:#}");
+    assert_eq!(
+        old_importer_paths(a),
+        ["cmd/real/main.go".to_string()].into(),
+        "{v:#}"
+    );
+}
+
+// Wave 1 target (C-CLASSES with C-SEVERED.1), the part this item answers: renaming a
+// file lists every caller's file outside the diff as an old importer, in five
+// languages, from a stale index's graph and from a fresh index's import table. A fresh
+// index no longer holding a Java file cannot show its same-package users, which need no
+// import: that is an unknown break, never a silent "no break". (Listing each caller
+// with its line after a symbol rename is C-SEVERED.1's `severed_callers`.)
+#[test]
+fn a_file_rename_lists_every_caller_file_outside_the_diff_in_five_languages() {
+    // (fixture language, moved symbol, new path, caller file)
+    let renames = [
+        ("typescript", "greet", "src/svc2.ts", "src/app.ts"),
+        ("python", "greet", "pkg/svc2.py", "app.py"),
+        ("go", "Add", "calc2/calc.go", "main.go"),
+        (
+            "java",
+            "Calc.add",
+            "src/demo2/Calc.java",
+            "src/demo/App.java",
+        ),
+        ("rust", "twice", "src/svc2.rs", "src/lib.rs"),
+    ];
+    for f in class_fixtures() {
+        let &(_, symbol, to, caller) = renames
+            .iter()
+            .find(|r| r.0 == f.lang)
+            .expect("a rename per fixture language");
+        let r = repo(&files(&f.files));
+        build(r.path());
+        let text = fs::read_to_string(r.path().join(f.callee)).unwrap();
+        fs::remove_file(r.path().join(f.callee)).unwrap();
+        write(r.path(), to, &text);
+        let v = changes(r.path(), &["--scope=all"]);
+        let s = changed_symbol(&v, symbol);
+        assert_eq!(s["from_path"], f.callee, "{}: {v:#}", f.lang);
+        assert_eq!(
+            move_verdict(s),
+            (Some("moved"), "true", false),
+            "{}: {v:#}",
+            f.lang
+        );
+        assert!(
+            old_importer_paths(s).contains(caller),
+            "stale index, {}: {v:#}",
+            f.lang
+        );
+
+        commit(r.path(), "rename");
+        build(r.path());
+        let v = changes(r.path(), &["--scope=commit"]);
+        let s = changed_symbol(&v, symbol);
+        if f.lang == "java" {
+            assert_eq!(move_verdict(s), (Some("moved"), "unknown", true), "{v:#}");
+            continue;
+        }
+        assert_eq!(
+            move_verdict(s),
+            (Some("moved"), "true", false),
+            "{}: {v:#}",
+            f.lang
+        );
+        assert_eq!(
+            s["old_importers"]["source"], "imports_table",
+            "{}: {v:#}",
+            f.lang
+        );
+        assert!(
+            old_importer_paths(s).contains(caller),
+            "fresh index, {}: {v:#}",
+            f.lang
+        );
+    }
+}
+
+/// The contract_break_unknown cause of `greet` in `v` (empty when it has none).
+fn greet_cause(v: &Value) -> String {
+    changed_symbol(v, "greet")["contract_break_unknown"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+// A TS/JS import through a path alias (tsconfig `paths`) or a workspace package resolves
+// to no file, so no import edge and no target key records which file it reaches. A
+// moved export whose old module may be imported that way is an unknown break, never a
+// silent false: by its name, or whole by a specifier ending in the old module's name.
+#[test]
+fn a_move_whose_old_module_is_imported_through_a_path_alias_is_an_unknown_break() {
+    let alias_app =
+        "import { greet } from '@/svc';\nexport function main(): string { return greet('x'); }\n";
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", alias_app),
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"src/*\"]}}}\n",
+        ),
+    ]));
+    build(r.path());
+    write(r.path(), "src/svc.ts", SVC_LEFT);
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        move_verdict(greet),
+        (Some("moved"), "unknown", true),
+        "{v:#}"
+    );
+    assert!(greet_cause(&v).contains("src/app.ts"), "{v:#}");
+    assert_eq!(v["contract_breaks_unknown"], 1, "{v:#}");
+
+    // in the diff, imported whole through the alias: its new side tells
+    write(
+        r.path(),
+        "src/app.ts",
+        "import * as svc from '@/svc';\nexport function main(): string { return svc.greet('xy'); }\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(
+        move_verdict(changed_symbol(&v, "greet")),
+        (Some("moved"), "unknown", true),
+        "{v:#}"
+    );
+    assert!(greet_cause(&v).contains("src/app.ts"), "{v:#}");
+
+    // updated to the new place through the alias, and a package import of another
+    // name: nothing may reach the old place
+    write(
+        r.path(),
+        "src/app.ts",
+        "import { greet } from '@/util';\nimport { other } from 'left-pad';\nexport function main(): string { return greet('xyz') + other; }\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(
+        move_verdict(changed_symbol(&v, "greet")),
+        (Some("moved"), "false", false),
+        "{v:#}"
+    );
+
+    // a fresh index: the old node is gone, and the import table holds the alias row
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", alias_app),
+    ]));
+    write(r.path(), "src/svc.ts", SVC_LEFT);
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    commit(r.path(), "move greet");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    assert_eq!(
+        move_verdict(changed_symbol(&v, "greet")),
+        (Some("moved"), "unknown", true),
+        "{v:#}"
+    );
+    assert!(greet_cause(&v).contains("src/app.ts"), "{v:#}");
+}
+
+// The old file still re-exports the moved symbol from its new place, so its importers
+// still find it there: no break, the importers listed.
+#[test]
+fn a_move_the_old_file_re_exports_from_the_new_place_breaks_nothing() {
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", APP),
+    ]));
+    build(r.path());
+    write(
+        r.path(),
+        "src/svc.ts",
+        &format!("export {{ greet }} from './util';\n{SVC_LEFT}"),
+    );
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        move_verdict(greet),
+        (Some("moved"), "false", false),
+        "{v:#}"
+    );
+    assert_eq!(
+        old_importer_paths(greet),
+        ["src/app.ts".to_string()].into(),
+        "{v:#}"
+    );
+    assert_eq!(v["contract_breaks"], 0, "{v:#}");
+
+    // re-exported under another name: the old name is gone
+    write(
+        r.path(),
+        "src/svc.ts",
+        &format!("export {{ greet as hello }} from './util';\n{SVC_LEFT}"),
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(
+        move_verdict(changed_symbol(&v, "greet")),
+        (Some("moved"), "true", false),
+        "{v:#}"
+    );
+
+    // Python: a module's imported names are its attributes
+    let r = repo(&files(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/svc.py",
+            "def greet(name):\n    return \"hi \" + name\n\n\ndef other():\n    return 2\n",
+        ),
+        ("pkg/util.py", "def helper():\n    return 1\n"),
+        (
+            "app.py",
+            "from pkg.svc import greet\n\n\ndef main():\n    return greet(\"x\")\n",
+        ),
+    ]));
+    build(r.path());
+    write(
+        r.path(),
+        "pkg/svc.py",
+        "from .util import greet\n\n\ndef other():\n    return 2\n",
+    );
+    write(
+        r.path(),
+        "pkg/util.py",
+        "def helper():\n    return 1\n\n\ndef greet(name):\n    return \"hi \" + name\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(
+        move_verdict(greet),
+        (Some("moved"), "false", false),
+        "{v:#}"
+    );
+    assert!(old_importer_paths(greet).contains("app.py"), "{v:#}");
+}
+
+// A file of the diff that star-imports the old module and still calls the moved symbol
+// breaks: a module wildcard (`from pkg.svc import *`) names the module, not only its
+// package directory.
+#[test]
+fn a_file_of_the_diff_star_importing_the_old_module_breaks() {
+    let r = repo(&files(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/svc.py",
+            "def greet(name):\n    return \"hi \" + name\n\n\ndef other():\n    return 2\n",
+        ),
+        ("pkg/util.py", "def helper():\n    return 1\n"),
+        (
+            "app.py",
+            "from pkg.svc import *\n\n\ndef main():\n    return greet(\"x\")\n",
+        ),
+    ]));
+    build(r.path());
+    write(r.path(), "pkg/svc.py", "def other():\n    return 2\n");
+    write(
+        r.path(),
+        "pkg/util.py",
+        "def helper():\n    return 1\n\n\ndef greet(name):\n    return \"hi \" + name\n",
+    );
+    write(
+        r.path(),
+        "app.py",
+        "from pkg.svc import *\n\n\ndef main():\n    return greet(\"x\") + \"!\"\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let greet = changed_symbol(&v, "greet");
+    assert_eq!(move_verdict(greet), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(
+        old_importer_paths(greet),
+        ["app.py".to_string()].into(),
+        "{v:#}"
+    );
+}
+
+// A Go file of the old package that is in the diff but whose new side was not parsed
+// (here, over the size cap) may still use the moved symbol without an import: an
+// unknown break, as for a peer outside the diff.
+#[test]
+fn an_unparsed_peer_in_the_diff_makes_a_go_package_move_unknown() {
+    let double = "package calc\n\nfunc Double(a int) int {\n\treturn Add(a, a)\n}\n";
+    let r = repo(&files(&[
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        (".xmustard.json", "{\"index\": {\"max_file_size\": 200}}\n"),
+        (
+            "calc/a.go",
+            "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+        ),
+        ("calc/c.go", double),
+    ]));
+    fs::remove_file(r.path().join("calc/a.go")).unwrap();
+    write(
+        r.path(),
+        "other/b.go",
+        "package other\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+    );
+    write(
+        r.path(),
+        "calc/c.go",
+        &format!("{double}\n// {}\n", "padding ".repeat(30)),
+    );
+    commit(r.path(), "move Add");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let c = v["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "calc/c.go")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert_eq!(c["unparsed"], "unreadable_or_oversized", "{v:#}");
+    let add = changed_symbol(&v, "Add");
+    assert_eq!(move_verdict(add), (Some("moved"), "unknown", true), "{v:#}");
+    assert!(
+        add["contract_break_unknown"]
+            .as_str()
+            .unwrap()
+            .contains("without an import"),
+        "{v:#}"
+    );
 }
 
 // A changed file whose name is not UTF-8 (the symbol diff prints names raw) is counted

@@ -2314,3 +2314,269 @@ fn self_parent_or(node: Node<'_>) -> Node<'_> {
         _ => node,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Body hashes (C-CLASSES): what a symbol's code is, apart from its layout and comments
+// ---------------------------------------------------------------------------
+
+/// Separates the tokens a body hash reads.
+const BODY_SEP: u8 = 0x1F;
+/// Closes a syntax node in a body hash (its kind opened it).
+const BODY_CLOSE: u8 = 0x1E;
+
+/// [`extract`], plus one body hash per symbol when the file was parsed with its grammar
+/// (None when it was extracted lexically). Only the diff-to-symbol changeset calls this:
+/// the index build calls [`extract`], which never computes them, and no body hash is
+/// stored, so the index and the fact cache are unchanged.
+pub fn extract_with_body_hashes(
+    lang: Lang,
+    text: &str,
+    invalid_utf8: bool,
+    max_parse_bytes: usize,
+) -> (FileFacts, Option<Vec<u64>>) {
+    let facts = extract(lang, text, invalid_utf8, max_parse_bytes);
+    let hashes = (facts.engine == "tree_sitter")
+        .then(|| body_hashes(lang, text, &facts.symbols))
+        .flatten();
+    (facts, hashes)
+}
+
+/// One FNV-1a-64 body hash per symbol of `symbols`, from a fresh parse whose tree is
+/// dropped before returning; None when the grammar does not parse the text. A symbol's
+/// span runs from the start of its first line (`start_line`, which takes in its doc
+/// comments, attributes and decorators) to its end byte.
+///
+/// The hash reads the span's syntax in order, with `0x1F` after every token:
+/// - the text of every leaf token, and of every string or character literal whole (so
+///   the whitespace inside a literal counts);
+/// - the kind of every named node with children inside the span when it opens, and
+///   `0x1E` when it closes, so a statement moved out of a block (a Python dedent) changes the hash
+///   although its tokens do not;
+/// - any non-blank text between tokens that no leaf covers, split on whitespace.
+///
+/// It skips comments (JS/TS JSDoc and Rust `///` doc comments are comments), Rust
+/// `#[doc]` attributes, Python line continuations and a Python docstring (the first
+/// statement of a function or class body when it is a lone string), except a docstring
+/// holding a doctest (`>>>`), which a test runner executes. A directive comment, which a
+/// compiler or checker reads, is a token like code: Go `//go:` directives (`go:embed`,
+/// `go:linkname`, `go:noinline`, ...), `//export`, `//line` and `// +build` lines and
+/// comments holding cgo `#cgo` or `#include` lines; TS/JS `@ts-` pragmas and `///
+/// <reference` lines; Python `# type:` comments. Whitespace between tokens is never
+/// read. So a comment, docstring or indentation edit leaves the hash unchanged, and any
+/// edit to code or a directive changes it.
+///
+/// Memory invalidation (`api-go/internal/workspaceops/memory_invalidation.go`, baseline
+/// kind `symbol_body`) deliberately hashes the declaration's raw lines instead: a memory
+/// may quote a comment or docstring, so for memory any byte edit is drift, while for
+/// change impact a comment or layout edit is cosmetic.
+pub fn body_hashes(lang: Lang, text: &str, symbols: &[SymbolFact]) -> Option<Vec<u64>> {
+    let mut parser = Parser::new();
+    parser.set_language(&lang.grammar()?).ok()?;
+    let tree = parser.parse(text, None)?;
+    drop(parser);
+    let root = tree.root_node();
+    let src = text.as_bytes();
+    let starts = chunks::line_starts(src);
+    Some(
+        symbols
+            .iter()
+            .map(|s| {
+                // from the start of its first line, so the attributes, decorators and
+                // annotations above the declaration count (doc comments are skipped)
+                let line = starts
+                    .get(s.start_line.saturating_sub(1) as usize)
+                    .map_or(s.start_byte, |&b| b.min(s.start_byte));
+                let end = (s.end_byte as usize).min(src.len());
+                body_hash(lang, src, root, line as usize, end)
+            })
+            .collect(),
+    )
+}
+
+/// FNV-1a-64 over the tokens of a body.
+struct BodyHasher {
+    h: u64,
+    /// The byte up to which the source has been read (tokens, skipped trivia, gaps).
+    read: usize,
+    end: usize,
+}
+
+impl BodyHasher {
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.h ^= u64::from(x);
+            self.h = self.h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn token(&mut self, b: &[u8]) {
+        self.bytes(b);
+        self.bytes(&[BODY_SEP]);
+    }
+
+    /// Read the text between the last token and `to` that no leaf covers: blank in
+    /// every grammar but a few node kinds that keep text outside their children.
+    fn gap(&mut self, src: &[u8], to: usize) {
+        let to = to.min(self.end);
+        if to > self.read {
+            for w in src[self.read..to].split(|b| b.is_ascii_whitespace()) {
+                if !w.is_empty() {
+                    self.token(w);
+                }
+            }
+            self.read = to;
+        }
+    }
+
+    fn leaf(&mut self, src: &[u8], n: Node<'_>) {
+        self.gap(src, n.start_byte());
+        let (a, b) = (n.start_byte().max(self.read), n.end_byte().min(self.end));
+        if b > a {
+            self.token(&src[a..b]);
+        } else {
+            self.token(&[]);
+        }
+        self.read = self.read.max(b);
+    }
+
+    fn skip(&mut self, src: &[u8], n: Node<'_>) {
+        self.gap(src, n.start_byte());
+        self.read = self.read.max(n.end_byte().min(self.end));
+    }
+}
+
+/// A literal read whole, whitespace included.
+fn is_literal(kind: &str) -> bool {
+    kind.contains("string") || kind.contains("char_literal") || kind.contains("heredoc")
+}
+
+/// What a body hash skips: comments but directives, Rust doc attributes, Python line
+/// continuations and docstrings without a doctest.
+fn is_body_trivia(lang: Lang, src: &[u8], n: Node<'_>) -> bool {
+    let kind = n.kind();
+    if kind.contains("comment") {
+        return !is_directive_comment(lang, &src[n.byte_range()]);
+    }
+    match lang {
+        Lang::Rust if matches!(kind, "attribute_item" | "inner_attribute_item") => {
+            let t = &src[n.byte_range()];
+            let t = t.strip_prefix(b"#").unwrap_or(t);
+            let t = t.strip_prefix(b"!").unwrap_or(t);
+            let t = t.strip_prefix(b"[").unwrap_or(t);
+            let t = t.trim_ascii_start();
+            t.starts_with(b"doc")
+                && !t
+                    .get(3)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        }
+        Lang::Python => kind == "line_continuation" || is_python_docstring(src, n),
+        _ => false,
+    }
+}
+
+/// A comment a compiler, linker or checker reads (see [`body_hashes`]): hashed as code.
+fn is_directive_comment(lang: Lang, text: &[u8]) -> bool {
+    let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+    match lang {
+        Lang::Go => {
+            text.starts_with(b"//go:")
+                || text.starts_with(b"//export ")
+                || text.starts_with(b"//line ")
+                || text.starts_with(b"/*line ")
+                || text.starts_with(b"// +build")
+                || has(b"#cgo")
+                || has(b"#include")
+        }
+        l if l.is_js_family() => has(b"@ts-") || text.starts_with(b"/// <reference"),
+        Lang::Python => text
+            .strip_prefix(b"#")
+            .is_some_and(|t| t.trim_ascii_start().starts_with(b"type:")),
+        _ => false,
+    }
+}
+
+/// The first statement of a function or class body when it is a lone string without a
+/// doctest.
+fn is_python_docstring(src: &[u8], n: Node<'_>) -> bool {
+    if n.kind() != "expression_statement" || n.named_child_count() != 1 {
+        return false;
+    }
+    if !n
+        .named_child(0)
+        .is_some_and(|c| matches!(c.kind(), "string" | "concatenated_string"))
+    {
+        return false;
+    }
+    let Some(block) = n.parent().filter(|p| p.kind() == "block") else {
+        return false;
+    };
+    if block.named_child(0).map(|c| c.id()) != Some(n.id()) {
+        return false;
+    }
+    if !block
+        .parent()
+        .is_some_and(|d| matches!(d.kind(), "function_definition" | "class_definition"))
+    {
+        return false;
+    }
+    !src[n.byte_range()].windows(3).any(|w| w == b">>>")
+}
+
+/// A named node inside the span opens and closes in the hash; one reaching past it (the
+/// file, or a block a comment line widened the span into) is context, not content.
+fn structural(n: Node<'_>, start: usize, end: usize) -> bool {
+    n.is_named() && n.start_byte() >= start && n.end_byte() <= end
+}
+
+/// The body hash of the bytes `start..end` (see [`body_hashes`]).
+fn body_hash(lang: Lang, src: &[u8], root: Node<'_>, start: usize, end: usize) -> u64 {
+    let mut h = BodyHasher {
+        h: 0xcbf2_9ce4_8422_2325,
+        read: start,
+        end,
+    };
+    if end <= start {
+        return h.h;
+    }
+    let top = root.descendant_for_byte_range(start, end).unwrap_or(root);
+    let mut c = top.walk();
+    let mut depth = 0usize;
+    'walk: loop {
+        let n = c.node();
+        let overlaps = n.start_byte() < end && n.end_byte() > start;
+        if overlaps {
+            if is_body_trivia(lang, src, n) {
+                h.skip(src, n);
+            } else if n.child_count() == 0 || is_literal(n.kind()) {
+                h.leaf(src, n);
+            } else {
+                h.gap(src, n.start_byte());
+                if structural(n, start, end) {
+                    h.token(n.kind().as_bytes());
+                }
+                if c.goto_first_child() {
+                    depth += 1;
+                    continue 'walk;
+                }
+            }
+        }
+        // the next node: a sibling, or close the parents left
+        loop {
+            if depth == 0 {
+                break 'walk;
+            }
+            if c.goto_next_sibling() {
+                continue 'walk;
+            }
+            c.goto_parent();
+            depth -= 1;
+            let p = c.node();
+            h.gap(src, p.end_byte());
+            if structural(p, start, end) {
+                h.token(&[BODY_CLOSE]);
+            }
+        }
+    }
+    h.gap(src, end);
+    h.h
+}
