@@ -11,11 +11,11 @@ import (
 
 // Issue intelligence: deterministic, inspectable heuristics over the workspace
 // issue records — quality scoring, duplicate detection, triage suggestions, and
-// test suggestions. These back the issue-detail UI actions. They are pure (the
+// test suggestions. These back the issue-intelligence routes. They are pure (the
 // scoring functions take records and return scores) so they are easy to test;
 // the exported entry points load the workspace snapshot and delegate.
 
-// ---- response shapes (match frontend/src/lib/types.ts) ----
+// ---- response shapes (the issue-intelligence wire contract) ----
 
 type IssueQualityScore struct {
 	IssueID         string   `json:"issue_id"`

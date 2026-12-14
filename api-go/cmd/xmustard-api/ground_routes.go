@@ -16,7 +16,7 @@ import (
 // registerGroundRoutes mounts the `ground` route: session grounding, fitted to the
 // output-budget contract (WS-54) when the caller asks for it. The budget is opt-in
 // over HTTP: a caller that sends neither sections nor max_chars (the Pi adapter,
-// whose closed mirror cannot send them, and the UI) gets the unbudgeted result, as
+// whose closed mirror cannot send them, and other HTTP clients) gets the unbudgeted result, as
 // before the budget existed. The MCP ground tool always sends max_chars. A budgeted
 // result carries output_budget, which says what was reduced, keeps the signals of
 // what was left out, and says how to get it in full.

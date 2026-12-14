@@ -18,8 +18,8 @@ import (
 )
 
 // Change-state delivery: resolves a workspace's repo root + absolute data dir and
-// delegates gitnexus-style change tracking to the Rust core. Feeds the cockpit
-// UI's "change state" pane and the MCP `changed_since` tool.
+// delegates gitnexus-style change tracking to the Rust core. Feeds the change-state
+// HTTP route and the MCP `changed_since` tool.
 
 // resolveChangeRoot returns the workspace's repository root and the absolute data
 // dir from the workspace registry (no snapshot parse).

@@ -200,7 +200,7 @@ func buildHandler(c serverConfig, api http.Handler) http.Handler {
 	c = c.normalized()
 	handler := api
 	if c.posture.platform() {
-		log.Printf("surface: profile=platform — core and platform routes served (the UI needs this profile)")
+		log.Printf("surface: profile=platform — core and platform routes served (the HTTP client surface)")
 	} else {
 		log.Printf("surface: profile=core — nine tools, memory, evidence and auth only; platform routes 404 (XMUSTARD_PROFILE=platform serves them)")
 	}

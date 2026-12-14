@@ -40,7 +40,7 @@ var groundTool = &Tool{
 	Output:         map[string]string{"workspace_id": "string", "summary": "string", "generated_at": "string"},
 	MaxResultChars: boundedResultChars,
 	// Over plain HTTP the budget is opt-in, so clients that cannot send these arguments
-	// (Pi's closed mirror, the UI) keep the unbudgeted result; the MCP tool always opts
+	// (Pi's closed mirror) keep the unbudgeted result; the MCP tool always opts
 	// in, with max_chars defaulting to groundbudget.DefaultMaxChars.
 	Build: func(a map[string]string) (string, string, string) {
 		maxChars := a["max_chars"]

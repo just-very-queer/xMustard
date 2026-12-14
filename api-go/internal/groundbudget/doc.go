@@ -14,7 +14,7 @@ func Markdown() string {
 	fmt.Fprintf(&b, "### Output budget\n\n")
 	fmt.Fprintf(&b, "The MCP ground tool always budgets its result; `max_chars` defaults to %d. Over plain HTTP the budget "+
 		"applies only when `sections` or `max_chars` is given: without either, `GET .../session-grounding` returns the "+
-		"unbudgeted result with no `%s` (the Pi adapter and the UI read it that way). `%s` is always returned; `sections` "+
+		"unbudgeted result with no `%s` (the Pi adapter reads it that way). `%s` is always returned; `sections` "+
 		"selects the others (default: all). `max_chars` bounds the UTF-8 bytes of the JSON result, which are never fewer "+
 		"than its characters.\n\n", DefaultMaxChars, ReportMember, names[0])
 	b.WriteString("Sections, most important first:\n\n| section | members | cap | contents | get it in full |\n|---|---|---|---|---|\n")

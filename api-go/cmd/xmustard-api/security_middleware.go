@@ -27,7 +27,7 @@ import (
 
 const (
 	profileCore     = "core"     // default: the nine tools, memory, evidence, auth
-	profilePlatform = "platform" // adds the platform routes the UI uses
+	profilePlatform = "platform" // adds the platform routes HTTP clients use
 )
 
 // mcpToolOrder is the order tools are listed in (the MCP tools/list order).
@@ -283,7 +283,7 @@ func (p *exposurePosture) hostAllowed(host string) bool {
 
 // originAllowed rejects cross-origin browser requests: a page on another site must
 // not drive the API (open mode has no credential to stop it). Loopback origins are
-// allowed on a loopback bind (the dev UI proxies from localhost:5173).
+// allowed on a loopback bind (a local page or dev server on another port).
 func (p *exposurePosture) originAllowed(origin, host string) bool {
 	norm, ok := normalizeOrigin(origin)
 	if !ok {

@@ -1,6 +1,6 @@
 # xMustard Repository Guide
 
-This repository contains xMustard: shared, verified memory and repository intelligence for existing coding agents. The Go API (`api-go`, on `127.0.0.1:8042`) serves the HTTP routes and the MCP endpoint at `/mcp`, and calls a Rust semantic core (`rust-core`). Stdio MCP clients connect through the Rust `xmustard-relay`; the older Go stdio shim `xmustard-mcp` still works. The React frontend is a secondary consumer; UI work is outside the current focus. The Python backend was retired to the local `archive/2026-06-16-python-backend/`.
+This repository contains xMustard: shared, verified memory and repository intelligence for existing coding agents. The Go API (`api-go`, on `127.0.0.1:8042`) serves the HTTP routes and the MCP endpoint at `/mcp`, and calls a Rust semantic core (`rust-core`). Stdio MCP clients connect through the Rust `xmustard-relay`; the older Go stdio shim `xmustard-mcp` still works. The web UI was removed on 2026-12-08; a native desktop app is planned, and the HTTP API (platform profile) and MCP are its client contract. The Python backend was retired to the local `archive/2026-06-16-python-backend/`.
 
 ## Start Here
 
@@ -39,7 +39,6 @@ This repository contains xMustard: shared, verified memory and repository intell
 - `packaging/homebrew/`: Homebrew formula and its bump helper (`bump.sh`)
 - `.github/workflows/check.yml`: CI for backend checks, the Pi and OpenCode checks and both gates; `release.yml`: the tag-triggered release (`make release` per platform, a draft GitHub release)
 - `backend/`: runtime `data/` + `sql/` only (Python retired to `archive/`)
-- `frontend/src/`: React app, queue views, detail panes, and shared client types
 - `docs/`: vision, status, architecture, security, release notes, plans, benchmarks, audits, and indexed history (map: `docs/README.md`)
 - `archive/`: local retired code and conversation transcripts; historical context (not tracked)
 - `research/`: cloned reference repos used to shape the product roadmap (not tracked)
@@ -74,16 +73,9 @@ Gates and adapters:
 - `cd integrations/pi && npm ci && npm run check`: when the Pi extension or the tool schemas change
 - `cd integrations/opencode && npm ci && npm run check`: when the OpenCode plugin changes
 
-Frontend work:
-
-Only when a task includes the optional UI (`make check-frontend`):
-
-- `cd frontend && npm run lint`
-- `cd frontend && npm run build`
-
 ## Guidance For Agents
 
-- keep backend and frontend contracts in sync
+- keep the HTTP API and MCP contracts stable: they are the client contract for agents and the planned native app
 - deepen the existing agent tools before expanding the interface
 - favor concise, inspectable markdown guidance files
 - when updating docs, keep them aligned with the code that actually ships

@@ -290,7 +290,7 @@ func TestExposureMiddleware(t *testing.T) {
 		{"allowlisted host", health, map[string]string{"Host": "proxy.internal"}, 200, ""},
 		{"rebinding host", health, map[string]string{"Host": "attacker.example:8042"}, 403, "host_not_allowed"},
 		{"rebinding host without port", health, map[string]string{"Host": "evil.example"}, 403, "host_not_allowed"},
-		{"dev UI origin", health, map[string]string{"Origin": "http://localhost:5173"}, 200, ""},
+		{"loopback origin", health, map[string]string{"Origin": "http://localhost:3000"}, 200, ""},
 		{"allowlisted origin", health, map[string]string{"Origin": "https://ui.example.com"}, 200, ""},
 		{"foreign origin", health, map[string]string{"Origin": "https://evil.example"}, 403, "origin_not_allowed"},
 		{"null origin", health, map[string]string{"Origin": "null"}, 403, "origin_not_allowed"},

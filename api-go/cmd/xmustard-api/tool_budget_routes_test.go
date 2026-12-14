@@ -140,7 +140,7 @@ func report(t *testing.T, out map[string]any) map[string]any {
 	return rep
 }
 
-// The budget is opt-in over HTTP (the Pi adapter and the UI keep their results), and a
+// The budget is opt-in over HTTP (the Pi adapter keeps its results), and a
 // budgeted search, explain or impact ends with output_budget.
 func TestToolBudgetIsOptInOverHTTP(t *testing.T) {
 	base := budgetServer(t)
