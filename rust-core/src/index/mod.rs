@@ -1679,6 +1679,8 @@ fn incremental(
     // rewrote is resolved again
     affected.extend(resolve::forwarding_importers(conn, &forwards_moved).map_err(sql_err)?);
     deps.after_resolve(conn).map_err(sql_err)?;
+    deps.names
+        .extend(resolve::package_names(conn, &touched_paths).map_err(sql_err)?);
     affected.extend(edges::files_referencing(conn, &deps.names).map_err(sql_err)?);
     affected.extend(&deps.files);
     affected.extend(&orphaned);

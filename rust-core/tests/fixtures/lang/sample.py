@@ -33,3 +33,20 @@ class Outer(Base):
 
 def _private():
     pass
+
+
+def binds(items, pairs):
+    for item in items:
+        item.save()
+    for k, v in pairs:
+        k.save()
+    with open(items) as fh:
+        fh.read()
+    try:
+        pass
+    except ValueError as err:
+        err.save()
+    names = [n.name for n in items]
+    if (m := items.first()):
+        m.save()
+    return sorted(names, key=lambda x: x.name)

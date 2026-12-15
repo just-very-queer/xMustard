@@ -35,7 +35,14 @@ pub const MAX_SYMBOLS_PER_FILE: usize = crate::treesitter::MAX_SYMBOLS_PER_FILE;
 pub const MAX_REFS_PER_FILE: usize = 100_000;
 
 /// Bump when extraction output changes for the same bytes. Part of the analyzer version.
-pub const EXTRACTOR_REVISION: u32 = 7;
+///
+/// 8 (G-UNTYPED, one above main's 7): Python and Java emit BIND refs for loop,
+/// comprehension, `with`/`except` `as`, walrus, lambda, catch, resource and pattern
+/// variables, and a binding scoped to one expression or block carries the
+/// [`crate::index::facts::SCOPED_BIND`] qualifier prefix. The stored fact rows change;
+/// the schema, the fact codec and the CSR layout do not (a qualifier is still a
+/// string), so `SCHEMA_VERSION`, `CODEC_VERSION` and CSR `FORMAT_VERSION` stay.
+pub const EXTRACTOR_REVISION: u32 = 8;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded
