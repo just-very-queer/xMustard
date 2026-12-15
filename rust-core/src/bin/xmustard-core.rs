@@ -1383,7 +1383,31 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             let canonical = fs::canonicalize(&root).map_err(|e| failed(format!("{root}: {e}")))?;
             let cfg = xmustard_core::index::config::IndexConfig::load(&canonical)
                 .map_err(|e| failed(format!("config: {e}")))?;
-            let src = source(&root, &ws);
+            // ground's broken_callers read the code index's reference table: without an
+            // index there is none, and building the legacy graph would buy nothing
+            if q.severed_only && !xmustard_core::index::reader::exists(Path::new(&root)) {
+                return json(&serde_json::json!({
+                    "severed_callers_total": null,
+                    "severed_callers_unknown": "the root has no code index, so there is no reference table to read severed callers from",
+                }));
+            }
+            let src = if q.severed_only {
+                // the reference table answers or nothing does: an index brought to another
+                // identity is read and reported stale below, never swapped for the legacy
+                // graph, which has no references and costs a whole-tree parse
+                sg::query_source_for(Path::new(&root), &ws, None)
+            } else {
+                source(&root, &ws)
+            };
+            if q.severed_only
+                && let Some(why) = severed_stale(src.index(), key.as_deref())
+            {
+                return json(&serde_json::json!({
+                    "severed_callers_total": null,
+                    "severed_callers_unknown": why,
+                    "freshness": src.freshness(std::iter::empty()),
+                }));
+            }
             let mut out = Err(detect_changes::DetectError::Failed(
                 "the graph was not walked".into(),
             ));
@@ -1574,6 +1598,54 @@ impl NavFlags {
                 .map_err(|_| CmdError::usage(format!("{usage} (--{name} must be a number)"))),
         }
     }
+}
+
+/// Why ground's broken_callers cannot be read from `index` (the code index that
+/// answers, None when none does) for a read that observed the repository identity
+/// `key`, or None when they can. The severed callers are the references in files
+/// outside the diff, so they are exact only while the index holds those files as they
+/// are now: brought to the identity the read observed (the orchestrator refreshes it
+/// first, waiting a bounded time) and at HEAD. Otherwise a file that changed since the
+/// index generation and is not in the diff keeps its stale references, which name
+/// callers that are gone and miss new ones (C-SEVERED.1).
+fn severed_stale(
+    index: Option<&xmustard_core::index::reader::Opened>,
+    key: Option<&str>,
+) -> Option<String> {
+    use xmustard_core::index::envelope::Status;
+    let Some(o) = index else {
+        return Some(
+            "the code index could not be read, so there is no reference table to read severed callers from"
+                .into(),
+        );
+    };
+    let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
+    let rel = &o.relation;
+    if rel.status != Status::Current {
+        let behind = rel
+            .behind_by
+            .map(|n| format!(" by {n} commit(s)"))
+            .unwrap_or_default();
+        return Some(format!(
+            "the code index is {}{behind} against HEAD (indexed commit {}, HEAD {}): files changed since it was built are not in its references",
+            rel.status.versioned(),
+            fallback(short(&rel.indexed_commit), "none"),
+            fallback(short(&rel.head), "none"),
+        ));
+    }
+    if let Some(k) = key
+        && k != o.meta.identity_key
+    {
+        return Some(
+            "the code index was not brought to this read's repository identity (its refresh is still running, was refused or failed): files edited since it was built are not in its references"
+                .into(),
+        );
+    }
+    None
+}
+
+fn fallback(s: String, none: &str) -> String {
+    if s.is_empty() { none.to_string() } else { s }
 }
 
 /// `out` as JSON with the freshness and coverage of the source that answered.

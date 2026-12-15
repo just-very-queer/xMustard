@@ -140,7 +140,7 @@ func HookSyntaxCheck(ctx context.Context, ws ResolvedWorkspace, rels []string) (
 
 // hookUnsampled are the ground fields a hook does not compute: they come from the
 // change-tracking scan and the symbol graph, which run in the Rust core with git.
-var hookUnsampled = []string{"drift", "baseline", "changed_files", "dirty_symbols", "contract_breaks", "coverage"}
+var hookUnsampled = []string{"drift", "baseline", "changed_files", "dirty_symbols", "contract_breaks", "broken_callers", "coverage"}
 
 // HookGrounding is ground's spawn-free part, for SessionStart and SubagentStart: the
 // failed runs and open failures, and the memory section. The change and index fields

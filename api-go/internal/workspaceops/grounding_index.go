@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/rustcore"
@@ -26,6 +27,15 @@ type groundingIndex struct {
 	DirtySymbols    *int            `json:"dirty_symbols"`
 	ContractBreaks  *int            `json:"contract_breaks"`
 	BrokenContracts []string        `json:"broken_contracts,omitempty"`
+	// BrokenCallers (C-SEVERED.1) counts the callers outside the change that still name
+	// an export the change removed, re-signed or moved away from them (the diff since
+	// the baseline's HEAD, its severed_callers_total); BrokenCallerRows are the first
+	// [maxBrokenCallerRows] of them. Null, and listed unknown, when it could not be read.
+	// BrokenCallersTruncated says the count is a lower bound: the core stopped reading
+	// one name's references at its scan cap.
+	BrokenCallers          *int           `json:"broken_callers"`
+	BrokenCallersTruncated bool           `json:"broken_callers_truncated,omitempty"`
+	BrokenCallerRows       []BrokenCaller `json:"broken_caller_rows,omitempty"`
 	// Coverage is the symbol graph's coverage block, the one search, explain and
 	// impact report: whether it is complete and, per language pack, how many files
 	// were extracted with a grammar (supported), had no grammar in this build
@@ -42,6 +52,23 @@ type groundingIndex struct {
 	// listed unknown, when the core does not report it.
 	IndexStatus *IndexStatus `json:"index_status"`
 }
+
+// BrokenCaller is one caller of ground's broken_callers: a use, outside the change, of
+// the old name of an export the change broke (a name match: a namesake's use reads the
+// same; drop_cause says the resolver could not bind it there).
+type BrokenCaller struct {
+	// Symbol is the changed export, Change how it changed (removed, signature, moved).
+	Symbol     string `json:"symbol"`
+	SymbolPath string `json:"symbol_path"`
+	Change     string `json:"change"`
+	Path       string `json:"path"`
+	Line       int    `json:"line"`
+	Caller     string `json:"caller,omitempty"`
+	DropCause  string `json:"drop_cause,omitempty"`
+}
+
+// maxBrokenCallerRows bounds ground's broken_caller_rows.
+const maxBrokenCallerRows = 5
 
 // IndexStatus is the index-status payload (WS-N20, OQ-N20 default): the file, chunk
 // and symbol counts of the generation that answered, `provenance` saying what answered
@@ -150,16 +177,134 @@ func (s *groundingIndex) build(ctx context.Context, dataDir, workspaceID string)
 	switch {
 	case err == nil:
 		s.changesRaw = changesRaw
-		return append(unknown, s.buildChanges(changesRaw)...), nil
+		unknown = append(unknown, s.buildChanges(changesRaw)...)
 	case indexFailure(err):
 		reason := "working changes failed: " + err.Error()
 		for _, f := range []string{"changed_files", "dirty_symbols", "contract_breaks"} {
 			unknown = append(unknown, GroundingUnknown{Field: f, Reason: reason})
 		}
-		return unknown, nil
 	default:
 		return nil, err
 	}
+	severed, err := s.buildSevered(ctx, dataDir, workspaceID)
+	switch {
+	case err == nil:
+		return append(unknown, severed...), nil
+	case indexFailure(err):
+		return append(unknown, GroundingUnknown{Field: "broken_callers", Reason: "severed callers failed: " + err.Error()}), nil
+	default:
+		return nil, err
+	}
+}
+
+// buildSevered fills broken_callers (C-SEVERED.1) from the core's diff-to-symbol
+// changes since the baseline's HEAD (the working tree against it, untracked files
+// included; HEAD when there is no baseline), walk skipped: the callers outside the
+// change that still name a removed, re-signed or moved export. With no changed file
+// there is nothing to sever, and no process is started. A core refusal (a baseline HEAD
+// the repository no longer has) is the section's unknown, not the call's error.
+//
+// The callers are the code index's references in files outside the diff, exact only
+// while the index holds those files as they are now. So when an index answered the
+// coverage, it is first brought to the identity this read observes, as every graph read
+// does (a bounded wait, no refresh while heavy work holds the slot), and the core reads
+// no count from an index behind HEAD or that identity: broken_callers is then unknown
+// with the reason. Without an index nothing is refreshed: ground never builds one.
+func (s *groundingIndex) buildSevered(ctx context.Context, dataDir, workspaceID string) ([]GroundingUnknown, error) {
+	if s.ChangedFiles != nil && *s.ChangedFiles == 0 {
+		zero := 0
+		s.BrokenCallers = &zero
+		return nil, nil
+	}
+	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"changes"}
+	if st := s.IndexStatus; st != nil && st.Provenance != IndexProvenanceAdvisory {
+		args = append(args, ensureCodeIndex(ctx, root).flags()...)
+	}
+	if b := s.Baseline; b != nil && b.Head != nil && *b.Head != "" {
+		args = append(args, "--scope=compare", "--base="+*b.Head)
+	} else {
+		args = append(args, "--scope=workspace")
+	}
+	args = append(args, "--severed-only=true", root, workspaceID)
+	out, err := rustcore.RunSymbolgraph(ctx, args...)
+	var refusal *rustcore.Refusal
+	if errors.As(err, &refusal) {
+		return []GroundingUnknown{{Field: "broken_callers", Reason: "severed callers refused: " + refusal.Reason}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.fillSevered(out), nil
+}
+
+// fillSevered reads broken_callers and its first rows from a changes result. The count
+// and its rows come together or not at all: an unknown count has no rows beside it.
+func (s *groundingIndex) fillSevered(raw []byte) []GroundingUnknown {
+	var res struct {
+		Total     *int     `json:"severed_callers_total"`
+		Unknown   string   `json:"severed_callers_unknown"`
+		Partial   bool     `json:"partial"`
+		Notes     []string `json:"notes"`
+		Freshness *struct {
+			Status        string `json:"status"`
+			IndexedCommit string `json:"indexed_commit"`
+			Head          string `json:"head"`
+		} `json:"freshness"`
+		Symbols []struct {
+			Name    string `json:"name"`
+			Path    string `json:"path"`
+			Change  string `json:"change"`
+			Severed *struct {
+				Truncated bool `json:"truncated"`
+				Callers   []struct {
+					Path      string `json:"path"`
+					Line      int    `json:"line"`
+					Caller    string `json:"caller"`
+					DropCause string `json:"drop_cause"`
+				} `json:"callers"`
+			} `json:"severed_callers"`
+		} `json:"changed_symbols"`
+	}
+	unknown := func(reason string) []GroundingUnknown {
+		return []GroundingUnknown{{Field: "broken_callers", Reason: reason}}
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return unknown("changes result undecodable: " + err.Error())
+	}
+	switch f := res.Freshness; {
+	case res.Unknown != "":
+		return unknown(res.Unknown)
+	case res.Total == nil:
+		return unknown("the graph has no reference table to read callers from (no code index)")
+	case res.Partial:
+		// some changed files were not read: a count would read as complete
+		return unknown("partial: " + strings.Join(res.Notes, "; "))
+	case f == nil:
+		return unknown("the changes result carries no index freshness, so its references cannot be vouched for")
+	case f.Status != "current":
+		// the core answers no count from such an index; a count beside it is not taken
+		return unknown(fmt.Sprintf("the code index is %s against HEAD (indexed commit %s, HEAD %s)",
+			f.Status, fallbackString(f.IndexedCommit, "none"), fallbackString(f.Head, "none")))
+	}
+	for _, sym := range res.Symbols {
+		if sym.Severed == nil {
+			continue
+		}
+		s.BrokenCallersTruncated = s.BrokenCallersTruncated || sym.Severed.Truncated
+		for _, c := range sym.Severed.Callers {
+			if len(s.BrokenCallerRows) == maxBrokenCallerRows {
+				break
+			}
+			s.BrokenCallerRows = append(s.BrokenCallerRows, BrokenCaller{Symbol: sym.Name, SymbolPath: sym.Path, Change: sym.Change,
+				Path: c.Path, Line: c.Line, Caller: c.Caller, DropCause: c.DropCause})
+		}
+	}
+	s.BrokenCallers = res.Total
+	return nil
 }
 
 // fillBaseline fills Baseline from drift; without a baseline it stays null and is

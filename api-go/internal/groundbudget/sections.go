@@ -99,6 +99,10 @@ var sections = []Section{
 		Members: []Member{
 			{Name: "changed_files", Signal: true}, {Name: "dirty_symbols", Signal: true},
 			{Name: "contract_breaks", Signal: true}, {Name: "broken_contracts", Signal: true},
+			// callers outside the change that still name a broken export (C-SEVERED.1): a
+			// signal, its rows reduced to their count, never dropped
+			{Name: "broken_callers", Signal: true}, {Name: "broken_callers_truncated", Signal: true},
+			{Name: "broken_caller_rows", Signal: true},
 			{Name: "coverage", Signal: true},
 			// the answering generation's file/chunk/symbol counts with provenance; the
 			// whole object is kept at the counts rung, so eligible_files, references and
@@ -106,7 +110,7 @@ var sections = []Section{
 			{Name: "index_status", Signal: true},
 		},
 		Recover: "ground sections=index max_chars=N; past 65536 chars, recover_uri",
-		Doc:     "working-tree changes against the indexed baseline, changed signatures in the order the index lists them, per-language symbol coverage, and index_status: the file, chunk and symbol counts of the generation that answered with its provenance (live, snapshot or advisory), generation and observed_at (null when no index answered, never zero)",
+		Doc:     "working-tree changes against the indexed baseline, changed signatures in the order the index lists them, broken_callers (the callers outside the change that still name an export it removed, re-signed or moved, by name match, a lower bound when broken_callers_truncated, with the first 5 in broken_caller_rows; unknown when the code index is behind HEAD or the working tree), per-language symbol coverage, and index_status: the file, chunk and symbol counts of the generation that answered with its provenance (live, snapshot or advisory), generation and observed_at (null when no index answered, never zero)",
 	},
 	{
 		Name: "memory", Cap: 2048,

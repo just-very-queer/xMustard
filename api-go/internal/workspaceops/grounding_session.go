@@ -498,6 +498,13 @@ func (g *SessionGrounding) summarize() {
 	}
 	g.Summary = fmt.Sprintf("%s changed file(s), %s dirty symbol(s), %s contract break(s), %s failed run(s), %s stale memory.",
 		count(g.ChangedFiles), count(g.DirtySymbols), count(g.ContractBreaks), runs, count(g.StaleMemory))
+	if g.BrokenCallers != nil && *g.BrokenCallers > 0 {
+		atLeast := ""
+		if g.BrokenCallersTruncated {
+			atLeast = "at least "
+		}
+		g.Summary += fmt.Sprintf(" %s%d caller(s) outside the change still name an export it removed, re-signed or moved (broken_callers).", atLeast, *g.BrokenCallers)
+	}
 	if n := g.MemoryVerificationModes[VerificationSelfAssertedOpen]; n > 0 {
 		g.Summary += fmt.Sprintf(" %d memory self-asserted in open mode (not peer-verified).", n)
 	}

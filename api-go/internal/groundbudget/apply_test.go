@@ -478,6 +478,63 @@ func TestIndexStatusKeepsEveryCountAtTheCountsRung(t *testing.T) {
 	}
 }
 
+// broken_callers (C-SEVERED.1) is an index signal: on every rung its count and its
+// lower-bound flag survive, its rows go at most to their count, and an omitted index
+// section moves all three to output_budget.signals.
+func TestBrokenCallersSurviveEveryRung(t *testing.T) {
+	rows := make([]map[string]any, 5)
+	for i := range rows {
+		rows[i] = map[string]any{"symbol": fmt.Sprintf("pkg.Gone%d", i), "symbol_path": "internal/pkg/gone.go", "change": "removed",
+			"path": fmt.Sprintf("internal/caller/file_%04d.go", i), "line": i + 1, "caller": fmt.Sprintf("Caller%d", i),
+			"drop_cause": "unresolved" + strings.Repeat("x", 200)}
+	}
+	// a small index section is returned whole, rows and all
+	g := groundResult(1, 1, 1, 0)
+	g["broken_callers"], g["broken_callers_truncated"], g["broken_caller_rows"] = 7, true, rows
+	got, rep, _ := apply(t, g, Request{MaxChars: MaxMaxChars})
+	if r, ok := got["broken_caller_rows"].([]any); !ok || len(r) != 5 || got["broken_callers"] != 7.0 || rep.Sections["index"].State != "" {
+		t.Fatalf("a small index section is not returned whole: %v (report %+v)", got["broken_caller_rows"], rep.Sections["index"])
+	}
+	// a large one is trimmed, counted and omitted in turn
+	g = groundResult(100, 40, 200, 0)
+	g["broken_callers"], g["broken_callers_truncated"], g["broken_caller_rows"] = 7, true, rows
+	seen := map[string]bool{}
+	for max := MaxMaxChars; max >= MinMaxChars; max -= 10 {
+		got, rep, _ := apply(t, g, Request{MaxChars: max})
+		state := rep.Sections["index"].State
+		if state == "" {
+			state = "full"
+		}
+		seen[state] = true
+		if state == "omitted" {
+			if rep.Signals["broken_callers"] != 7.0 || rep.Signals["broken_callers_truncated"] != true || rep.Signals["broken_caller_rows"] != 5.0 {
+				t.Fatalf("max_chars=%d: omitted index lost broken_callers from signals: %v", max, rep.Signals)
+			}
+			continue
+		}
+		if got["broken_callers"] != 7.0 || got["broken_callers_truncated"] != true {
+			t.Fatalf("max_chars=%d (%s): broken_callers %v, truncated %v", max, state, got["broken_callers"], got["broken_callers_truncated"])
+		}
+		switch r := got["broken_caller_rows"].(type) {
+		case []any:
+			if n, counted := rep.Sections["index"].Total["broken_caller_rows"]; len(r) != 5 && (!counted || n != 5) {
+				t.Fatalf("max_chars=%d (%s): rows cut to %d without their count: %+v", max, state, len(r), rep.Sections["index"])
+			}
+		case float64:
+			if r != 5 {
+				t.Fatalf("max_chars=%d (%s): rows counted %v, want 5", max, state, r)
+			}
+		default:
+			if _, counted := rep.Sections["index"].Total["broken_caller_rows"]; !counted {
+				t.Fatalf("max_chars=%d (%s): broken_caller_rows dropped silently: %v (report %+v)", max, state, got["broken_caller_rows"], rep.Sections["index"])
+			}
+		}
+	}
+	if !seen["counts"] || !seen["omitted"] {
+		t.Fatalf("the budgets tried did not reach every stage: %v", seen)
+	}
+}
+
 // The pinned summary is held to its cap in a full request, and sections=summary alone
 // lifts it, so its recover hint works.
 func TestSummaryAloneLiftsItsCap(t *testing.T) {

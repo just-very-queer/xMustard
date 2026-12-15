@@ -2164,3 +2164,350 @@ fn impact_lists_cycles_past_the_listed_files_and_components() {
         "the target's file is past the listed ones"
     );
 }
+
+// ---- C-SEVERED.1: callers outside the diff of a removed, changed or moved export ----
+
+/// The (path, line, caller) rows of `name`'s severed callers in `v`.
+fn severed_rows(v: &Value, name: &str) -> BTreeSet<(String, u64, String)> {
+    let s = changed_symbol(v, name);
+    let sev = &s["severed_callers"];
+    assert_eq!(sev["provenance"], "name_match", "{s:#}");
+    sev["callers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no severed_callers: {s:#}"))
+        .iter()
+        .map(|c| {
+            (
+                c["path"].as_str().unwrap().to_string(),
+                c["line"].as_u64().unwrap(),
+                c["caller"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+// C-SEVERED.1 evaluation target: renaming an exported function without touching its
+// caller lists the caller, with its line and containing symbol, in five languages,
+// whether the index still has the old name (stale) or was rebuilt after the rename
+// (fresh: the removed symbol has no graph node and no dependents any more).
+#[test]
+fn a_rename_lists_the_caller_outside_the_diff_as_severed_in_five_languages() {
+    // (language, old name, new name, caller path, caller line)
+    let renames = [
+        ("typescript", "greet", "salute", "src/app.ts", 2),
+        ("python", "greet", "salute", "app.py", 5),
+        ("go", "Add", "Total", "main.go", 6),
+        ("java", "add", "plus", "src/demo/App.java", 5),
+        ("rust", "twice", "double", "src/lib.rs", 4),
+    ];
+    for f in class_fixtures() {
+        let &(_, old, new, caller_path, line) = renames
+            .iter()
+            .find(|r| r.0 == f.lang)
+            .expect("a rename per fixture language");
+        let r = repo(&files(&f.files));
+        build(r.path());
+        let text = fs::read_to_string(r.path().join(f.callee)).unwrap();
+        // a new size: `write` backdates mtimes, so a same-size edit looks clean to Git
+        write(r.path(), f.callee, &text.replace(old, new));
+        let name = if f.lang == "java" { "Calc.add" } else { old };
+        let want: BTreeSet<(String, u64, String)> =
+            [(caller_path.to_string(), line, f.caller.to_string())].into();
+        for fresh in [false, true] {
+            let v = if fresh {
+                commit(r.path(), "rename");
+                build(r.path());
+                changes(r.path(), &["--scope=commit"])
+            } else {
+                changes(r.path(), &["--scope=all"])
+            };
+            let s = changed_symbol(&v, name);
+            assert_eq!(
+                (s["change"].as_str(), s["contract_break"].as_bool()),
+                (Some("removed"), Some(true)),
+                "{} fresh={fresh}: {v:#}",
+                f.lang
+            );
+            assert_eq!(
+                severed_rows(&v, name),
+                want,
+                "{} fresh={fresh}: {v:#}",
+                f.lang
+            );
+            assert_eq!(s["severed_callers"]["total"], 1, "{}: {v:#}", f.lang);
+            assert_eq!(v["severed_callers_total"], 1, "{}: {v:#}", f.lang);
+        }
+    }
+}
+
+// A caller in a file of the diff is the diff's own business (its new side is listed
+// there); only the callers outside it are severed. A signature change lists them too.
+#[test]
+fn a_caller_in_the_diff_is_not_severed_and_a_signature_change_lists_the_rest() {
+    let other = "import { greet } from './svc';\n\nexport function shout(): string {\n  return greet('X').toUpperCase();\n}\n";
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n",
+        ),
+        ("src/app.ts", APP),
+        ("src/other.ts", other),
+    ]));
+    build(r.path());
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export function salute(name: string): string {\n  return 'hi ' + name;\n}\n",
+    );
+    // app.ts is edited too: it is in the diff, so its stale call is not listed
+    write(r.path(), "src/app.ts", &format!("// edited\n{APP}"));
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(
+        severed_rows(&v, "greet"),
+        [("src/other.ts".to_string(), 4, "shout".to_string())].into(),
+        "{v:#}"
+    );
+    assert_eq!(v["severed_callers_total"], 1, "{v:#}");
+
+    // a signature change keeps the name: every caller outside the diff is listed
+    write(r.path(), "src/app.ts", APP);
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export function greet(name: string, loud: boolean): string {\n  return 'hi ' + name;\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(changed_symbol(&v, "greet")["change"], "signature", "{v:#}");
+    assert_eq!(
+        severed_rows(&v, "greet"),
+        [
+            ("src/app.ts".to_string(), 2, "main".to_string()),
+            ("src/other.ts".to_string(), 4, "shout".to_string()),
+        ]
+        .into(),
+        "{v:#}"
+    );
+
+    // a body change breaks no contract: nothing is severed, and the total is a known 0
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export function greet(name: string): string {\n  return 'hey ' + name;\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    assert!(
+        changed_symbol(&v, "greet").get("severed_callers").is_none(),
+        "{v:#}"
+    );
+    assert_eq!(v["severed_callers_total"], 0, "{v:#}");
+}
+
+// A moved export keeps its name at the new place: only its old importers' references
+// are severed, never a file that already imports the name from elsewhere. Severed-only
+// skips the walk.
+#[test]
+fn a_moved_export_severs_only_its_old_importers_and_severed_only_skips_the_walk() {
+    let elsewhere =
+        "import { greet } from './util';\nexport function wave(): string { return greet('y'); }\n";
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", APP),
+        ("src/wave.ts", elsewhere),
+    ]));
+    build(r.path());
+    write(r.path(), "src/svc.ts", SVC_LEFT);
+    write(r.path(), "src/util.ts", UTIL_WITH_GREET);
+    let v = changes(r.path(), &["--scope=all"]);
+    assert_eq!(changed_symbol(&v, "greet")["change"], "moved", "{v:#}");
+    assert_eq!(
+        severed_rows(&v, "greet"),
+        [("src/app.ts".to_string(), 2, "main".to_string())].into(),
+        "{v:#}"
+    );
+    assert!(v["affected"].is_object(), "{v:#}");
+    let v = changes(r.path(), &["--scope=all", "--severed-only=true"]);
+    assert!(v["affected"].is_null(), "{v:#}");
+    assert_eq!(v["severed_callers_total"], 1, "{v:#}");
+}
+
+// An export moved to a place that no longer exports it still severs its old importers:
+// whether it qualifies is the old side's export, not the new side's.
+#[test]
+fn an_export_moved_and_unexported_still_severs_its_old_importers() {
+    let r = repo(&files(&[
+        ("src/svc.ts", SVC_TWO),
+        ("src/util.ts", UTIL),
+        ("src/app.ts", APP),
+    ]));
+    build(r.path());
+    write(r.path(), "src/svc.ts", SVC_LEFT);
+    write(
+        r.path(),
+        "src/util.ts",
+        &UTIL_WITH_GREET.replace("export function greet", "function greet"),
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let s = changed_symbol(&v, "greet");
+    assert_eq!(
+        (s["change"].as_str(), s["contract_break"].as_bool()),
+        (Some("moved"), Some(true)),
+        "{v:#}"
+    );
+    assert_eq!(
+        severed_rows(&v, "greet"),
+        [("src/app.ts".to_string(), 2, "main".to_string())].into(),
+        "{v:#}"
+    );
+    assert_eq!(v["severed_callers_total"], 1, "{v:#}");
+}
+
+// Without a code index there is no reference table: severed-only answers at once that
+// the total is unknown (null), never 0, and builds no legacy graph to say so.
+#[test]
+fn severed_only_without_an_index_is_an_unknown_total() {
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n",
+        ),
+        ("src/app.ts", APP),
+    ]));
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export function salute(name: string): string {\n  return 'hi ' + name;\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all", "--severed-only=true"]);
+    assert!(v["severed_callers_total"].is_null(), "{v:#}");
+    assert!(
+        v["severed_callers_unknown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no code index"),
+        "{v:#}"
+    );
+    assert!(v.get("changed_symbols").is_none(), "{v:#}");
+}
+
+// ground's severed callers are the references of files outside the diff, so they are
+// exact only while the index holds those files as they are now. An index behind HEAD
+// (a pull since it was built) keeps a caller file's old references: the read answers
+// an unknown total with the reason, never a count from them. So does an index brought
+// to another repository identity than the read observed; one brought to it answers.
+#[test]
+fn severed_only_reads_no_count_from_an_index_behind_head_or_the_read_identity() {
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n",
+        ),
+        ("src/app.ts", APP),
+        ("src/other.ts", "export const x = 1;\n"),
+    ]));
+    build(r.path());
+    // a pull adds a caller outside the later diff; the index does not see it
+    write(
+        r.path(),
+        "src/other.ts",
+        "import { greet } from './svc';\nexport function wave(): string {\n  return greet('z');\n}\n",
+    );
+    commit(r.path(), "pull");
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export function salute(name: string): string {\n  return 'hi ' + name;\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all", "--severed-only=true"]);
+    assert!(v["severed_callers_total"].is_null(), "{v:#}");
+    let why = v["severed_callers_unknown"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("is behind by 1 commit(s) against HEAD"),
+        "{v:#}"
+    );
+    assert_eq!(v["freshness"]["status"], "behind", "{v:#}");
+
+    // brought to an identity: a read that observed another one gets no count either
+    let root = r.path().to_str().unwrap();
+    ok_json(&[
+        "index",
+        "update",
+        root,
+        "--identity-key",
+        "k1",
+        "--identity-limitations",
+        "0",
+    ]);
+    let read = |key: &str| {
+        let key = format!("--identity-key={key}");
+        sg(
+            "changes",
+            r.path(),
+            &[&key, "--scope=all", "--severed-only=true"],
+            &[],
+        )
+    };
+    let v = read("k2");
+    assert!(v["severed_callers_total"].is_null(), "{v:#}");
+    assert!(
+        v["severed_callers_unknown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not brought to this read's repository identity"),
+        "{v:#}"
+    );
+    let v = read("k1");
+    assert_eq!(v["severed_callers_total"], 2, "{v:#}");
+    assert!(v.get("severed_callers_unknown").is_none(), "{v:#}");
+    assert_eq!(
+        severed_rows(&v, "greet"),
+        [
+            ("src/app.ts".to_string(), 2, "main".to_string()),
+            ("src/other.ts".to_string(), 3, "wave".to_string()),
+        ]
+        .into(),
+        "{v:#}"
+    );
+}
+
+// A diff listing cut at its cap leaves the files past it neither excluded as part of
+// the change nor read for their broken exports: the total is there but says why it is
+// not exact, on impact and on ground's severed-only read alike.
+#[test]
+fn a_diff_past_the_listing_cap_marks_the_severed_total_not_exact() {
+    let r = repo(&files(&[
+        (
+            "src/svc.ts",
+            "export function greet(name: string): string {\n  return 'hi ' + name;\n}\n",
+        ),
+        ("src/app.ts", APP),
+    ]));
+    build(r.path());
+    write(
+        r.path(),
+        "src/svc.ts",
+        "export function salute(name: string): string {\n  return 'hi ' + name;\n}\n",
+    );
+    let v = changes(r.path(), &["--scope=all", "--severed-only=true"]);
+    assert_eq!(v["severed_callers_total"], 1, "{v:#}");
+    assert!(v.get("severed_callers_unknown").is_none(), "{v:#}");
+    // untracked padding sorted after src/: the listing keeps src/svc.ts and cuts the rest
+    for i in 0..1000 {
+        write(r.path(), &format!("zz/pad{i:04}.txt"), "x\n");
+    }
+    for flags in [
+        &["--scope=all", "--severed-only=true"][..],
+        &["--scope=all"][..],
+    ] {
+        let v = changes(r.path(), flags);
+        assert_eq!(v["truncated"], true, "{v:#}");
+        assert_eq!(v["severed_callers_total"], 1, "{flags:?}: {v:#}");
+        assert!(
+            v["severed_callers_unknown"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("more than 1000 files"),
+            "{flags:?}: {v:#}"
+        );
+    }
+}

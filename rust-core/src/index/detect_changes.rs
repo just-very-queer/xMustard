@@ -54,8 +54,26 @@
 //! The walk starts from a moved symbol's new node and its old node; when the index no
 //! longer holds the old node, from the old importers' files instead.
 //!
+//! **Severed callers (C-SEVERED.1).** A removed, signature-changed or moved export
+//! (its `contract_break` true) lists `severed_callers`: the use references of its old
+//! short name in indexed files outside the diff (one indexed `refs` read per symbol,
+//! matched through `names.id`), each with its file, line, containing symbol and the
+//! resolver's drop causes for that name in that file (`resolve_drops`), at most
+//! [`MAX_SEVERED`] listed with the total. A moved symbol's are limited to its old
+//! importers' files, since its name still exists at the new place. The index has moved
+//! on or not; either way a caller outside the diff kept its references, so a rename,
+//! delete or move no longer reports a contract break with zero callers. The rows are a
+//! name match (`provenance: name_match`): a namesake's use is listed too, which the
+//! drop cause (or its absence) helps tell apart. `severed_callers_total` sums them over
+//! every changed symbol, listed or not; null when the graph has no reference table.
+//! `severed_callers_unknown` says why the sum is not exact although it is there: the
+//! diff listing was cut at [`MAX_FILES`], so the files past the cap were neither excluded
+//! as part of the change nor read for their broken exports.
+//!
 //! The parse runs in a one-shot process (`symbolgraph changes`), not in the resident
-//! service: grammars and parse transients leave with it.
+//! service: grammars and parse transients leave with it. `--severed-only=true` skips the
+//! walk and every per-symbol graph lookup the severed callers do not need (graph match,
+//! direct dependents, unmapped files), for `ground`'s `broken_callers`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -73,6 +91,10 @@ pub use super::changeset::{MAX_FILES, MAX_PARSED};
 /// Changed symbols listed by default and at most.
 pub const DEFAULT_SYMBOLS: usize = 200;
 pub const MAX_SYMBOLS: usize = 500;
+/// Severed callers listed per changed symbol (every one is counted).
+pub const MAX_SEVERED: usize = 20;
+/// Reference rows of one name read at most: past it the total is a lower bound.
+pub const MAX_SEVERED_SCAN: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct ChangesQuery {
@@ -85,6 +107,9 @@ pub struct ChangesQuery {
     pub limit: usize,
     /// The walk from the changed symbols (`target` unused; depth 2 by default).
     pub impact: impact::Query,
+    /// Skip the walk and the per-symbol graph lookups: only the changed symbols, their
+    /// contract and severed callers.
+    pub severed_only: bool,
 }
 
 impl ChangesQuery {
@@ -99,6 +124,7 @@ impl ChangesQuery {
             worktree: None,
             limit: DEFAULT_SYMBOLS,
             impact: walk,
+            severed_only: false,
         }
     }
 
@@ -118,6 +144,13 @@ impl ChangesQuery {
                     self.limit = impact::bounded(value, 1, MAX_SYMBOLS as u64)
                         .map_err(|e| format!("--symbols: {e}"))?
                         as usize
+                }
+                "severed-only" => {
+                    self.severed_only = match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err("--severed-only: use true or false".into()),
+                    }
                 }
                 _ => rest.push(flag),
             }
@@ -156,6 +189,36 @@ pub struct OldImporters {
 
 /// Old importers listed per moved symbol.
 pub const MAX_OLD_IMPORTERS: usize = 20;
+
+/// A reference outside the diff to a changed symbol's old name (see the module doc).
+#[derive(Debug, Clone, Serialize)]
+pub struct SeveredCaller {
+    pub path: String,
+    pub line: u32,
+    /// The containing symbol's qualified name and kind; absent at file scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_kind: Option<String>,
+    /// The resolver's drop causes for the name in that file (comma-joined): it could
+    /// not bind the reference there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_cause: Option<String>,
+}
+
+/// The severed callers of one changed symbol.
+#[derive(Debug, Clone, Serialize)]
+pub struct Severed {
+    /// Every caller row outside the diff (a lower bound when `truncated`).
+    pub total: usize,
+    /// In path and line order, at most [`MAX_SEVERED`].
+    pub callers: Vec<SeveredCaller>,
+    /// `name_match`: the rows match the old name, not a binding to the symbol.
+    pub provenance: &'static str,
+    /// More than [`MAX_SEVERED_SCAN`] reference rows named it: `total` is a lower bound.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
 
 /// Whether a changed symbol's contract broke: `true`, `false` or `"unknown"` on the
 /// wire (the plan's tri-state, kept wire-compatible with the boolean it extends).
@@ -219,6 +282,11 @@ pub struct ChangedSymbol {
     /// A moved exported symbol's old importers outside the diff.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_importers: Option<OldImporters>,
+    /// The callers outside the diff still naming a broken export's old name (see the
+    /// module doc); absent when its contract did not break or the graph has no
+    /// reference table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severed_callers: Option<Severed>,
     /// Dependents one hop upstream in the graph (callers, importers, subtypes within
     /// the walk's relation types); absent when it has no graph node. A moved symbol
     /// counts them at its old place when the graph still has it there.
@@ -254,6 +322,13 @@ pub struct Changes {
     /// `contract_break_unknown`).
     #[serde(skip_serializing_if = "is_zero")]
     pub contract_breaks_unknown: usize,
+    /// Severed callers over every changed symbol, listed or not; null when the graph
+    /// has no reference table to read them from.
+    pub severed_callers_total: Option<usize>,
+    /// Why `severed_callers_total` is not exact although it is there (see the module
+    /// doc); absent when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severed_callers_unknown: Option<String>,
     /// One upstream walk from every changed symbol in the graph.
     pub affected: Option<impact::Impact>,
     /// A listing was cut at its cap.
@@ -311,6 +386,8 @@ pub fn detect<G: Graph + ?Sized>(
         changed_symbols_total: 0,
         contract_breaks: 0,
         contract_breaks_unknown: 0,
+        severed_callers_total: None,
+        severed_callers_unknown: None,
         affected: None,
         truncated: false,
         partial: false,
@@ -392,7 +469,12 @@ pub fn detect<G: Graph + ?Sized>(
     let mut moves = Moves::new(g, &in_diff, &list, &entries, &sides, alias_names);
     for r in &mut rows {
         if r.class == Class::Moved {
-            moves.place(r, &q.impact, &mut seeds)?;
+            moves.place(r, &q.impact, !q.severed_only, &mut seeds)?;
+            continue;
+        }
+        if q.severed_only {
+            // a removed or re-signed export's contract and severed callers need no graph
+            // node: only the walk and the dependents do
             continue;
         }
         let s = &mut r.sym;
@@ -403,6 +485,14 @@ pub fn detect<G: Graph + ?Sized>(
                 seeds.insert(node);
             }
         }
+    }
+    out.severed_callers_total = severed(g, &mut rows, &in_diff)?;
+    if listing.truncated && out.severed_callers_total.is_some() {
+        out.severed_callers_unknown = Some(format!(
+            "the diff lists more than {MAX_FILES} files and the files past the cap were not \
+             read: a caller there may be counted although it is part of the change, and \
+             their broken exports are not counted"
+        ));
     }
     let mut symbols: Vec<ChangedSymbol> = rows.into_iter().map(|r| r.sym).collect();
     let count = |c: ContractBreak| symbols.iter().filter(|s| s.contract_break == c).count();
@@ -432,7 +522,7 @@ pub fn detect<G: Graph + ?Sized>(
             }
         })
         .collect();
-    if has_symbol_snapshot {
+    if has_symbol_snapshot && !q.severed_only {
         for (i, e) in list.iter().enumerate() {
             if e.change == Change::Deleted
                 || e.binary
@@ -451,7 +541,7 @@ pub fn detect<G: Graph + ?Sized>(
         }
         out.unmapped_files_total = out.unmapped_files.as_ref().map(Vec::len);
     }
-    if !seeds.is_empty() {
+    if !seeds.is_empty() && !q.severed_only {
         let mut walk = q.impact.clone();
         walk.direction = impact::Direction::Upstream;
         let mut affected = impact::run_nodes(g, &walk, seeds.into_iter().collect(), losses)?;
@@ -477,6 +567,11 @@ struct Row {
     /// A moved symbol's old side: its qualified name, whether it was exported, and its
     /// file's language.
     from: Option<(String, bool, Lang)>,
+    /// Whether it is exported (on the side it is listed on).
+    exported: bool,
+    /// A moved symbol whose contract broke: the files that imported or used its old
+    /// place, the only ones whose references to its name are severed.
+    severed_scope: Option<BTreeSet<String>>,
 }
 
 /// The listed row of one changeset entry.
@@ -514,16 +609,73 @@ fn row(entries: &[(&Entry, Lang)], sides: &[Sides], c: changeset::SymbolChange) 
             signature_change,
             contract_break_unknown: None,
             old_importers: None,
+            severed_callers: None,
             direct_dependents: None,
             graph_match: "none",
         },
         class: c.class,
         file: at.file,
+        exported: s.exported,
+        severed_scope: None,
         from: from.map(|o| {
             let f = fact(o, false);
             (f.qualified_name.clone(), f.exported, entries[o.file].1)
         }),
     }
+}
+
+/// Fill each broken export's severed callers (see the module doc) and return their sum,
+/// or None when the graph has no reference table.
+fn severed<G: Graph + ?Sized>(
+    g: &G,
+    rows: &mut [Row],
+    in_diff: &BTreeSet<&str>,
+) -> Result<Option<usize>, String> {
+    let mut sum = g.has_symbol_snapshot().then_some(0usize);
+    for r in rows.iter_mut() {
+        // a moved symbol's callers named its old place: the old side's export counts
+        let exported = r.from.as_ref().map_or(r.exported, |f| f.1);
+        let qualifies = r.sym.contract_break == ContractBreak::Yes
+            && exported
+            && matches!(r.class, Class::Removed | Class::Signature | Class::Moved);
+        if !qualifies {
+            continue;
+        }
+        let old = match &r.from {
+            Some((name, _, _)) => name.as_str(),
+            None => r.sym.name.as_str(),
+        };
+        let short = old.rsplit('.').next().unwrap_or(old);
+        let scope = r.severed_scope.as_ref();
+        let mut found = Severed {
+            total: 0,
+            callers: Vec::new(),
+            provenance: "name_match",
+            truncated: false,
+        };
+        let read = g.visit_name_refs(short, MAX_SEVERED_SCAN, &mut |n| {
+            if in_diff.contains(n.path) || scope.is_some_and(|s| !s.contains(n.path)) {
+                return;
+            }
+            found.total += 1;
+            if found.callers.len() < MAX_SEVERED {
+                found.callers.push(SeveredCaller {
+                    path: n.path.to_string(),
+                    line: n.line,
+                    caller: n.caller.map(|(q, _)| q.to_string()),
+                    caller_kind: n.caller.map(|(_, k)| k.to_string()),
+                    drop_cause: n.drop_cause.map(str::to_string),
+                });
+            }
+        })?;
+        let Some(more) = read else {
+            return Ok(None);
+        };
+        found.truncated = more;
+        sum = Some(sum.unwrap_or(0) + found.total);
+        r.sym.severed_callers = Some(found);
+    }
+    Ok(sum)
 }
 
 /// The importers of one old file, read once per old path: a renamed or moved file
@@ -927,6 +1079,7 @@ impl<'a, G: Graph + ?Sized> Moves<'a, G> {
         &mut self,
         r: &mut Row,
         walk: &impact::Query,
+        dependents: bool,
         seeds: &mut BTreeSet<u32>,
     ) -> Result<(), String> {
         let g = self.g;
@@ -946,7 +1099,9 @@ impl<'a, G: Graph + ?Sized> Moves<'a, G> {
             (None, Some(_)) => "from_path",
             (None, None) => "none",
         };
-        if let Some((n, _)) = old_node.or(new_node) {
+        if let Some((n, _)) = old_node.or(new_node)
+            && dependents
+        {
             s.direct_dependents = Some(impact::direct_dependents(g, walk, n)?);
         }
         seeds.extend(new_node.iter().chain(&old_node).map(|(n, _)| *n));
@@ -1087,6 +1242,7 @@ impl<'a, G: Graph + ?Sized> Moves<'a, G> {
         } else if !found.is_empty() {
             s.contract_break = ContractBreak::Yes;
             s.signature_change = Some("moved");
+            r.severed_scope = Some(found.clone());
         } else if let Some(why) = unknown {
             s.contract_break = ContractBreak::Unknown;
             s.contract_break_unknown = Some(why);
