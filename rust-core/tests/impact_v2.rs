@@ -2165,6 +2165,68 @@ fn impact_lists_cycles_past_the_listed_files_and_components() {
     );
 }
 
+const CX_BEFORE: &str = "package p\n\nfunc Check(a, b int) int {\n\tif a > 0 {\n\t\treturn 1\n\t}\n\treturn 0\n}\n\nfunc Grow(xs [][]int) int {\n\treturn len(xs)\n}\n\nfunc Same(a int) int {\n\treturn a\n}\n";
+const CX_AFTER: &str = "package p\n\nfunc Check(a, b int) int {\n\tif a > 0 {\n\t\tif b > 0 {\n\t\t\treturn 2\n\t\t}\n\t\treturn 1\n\t}\n\treturn 0\n}\n\nfunc Grow(xs [][]int) int {\n\tn := 0\n\tfor _, row := range xs {\n\t\tfor _, v := range row {\n\t\t\tif v > 0 && v < 100 {\n\t\t\t\tif v%2 == 0 {\n\t\t\t\t\tn++\n\t\t\t\t} else if v%3 == 0 {\n\t\t\t\t\tn += 2\n\t\t\t\t} else {\n\t\t\t\t\tn--\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tif n > 1000 || n < -1000 {\n\t\treturn 0\n\t}\n\treturn n\n}\n\nfunc Same(a int) int {\n\treturn a\n}\n\nfunc Added(a int) int {\n\tif a > 0 {\n\t\treturn a\n\t}\n\treturn 0\n}\n";
+
+// H-COMPLEX: a modified callable carries its complexity on both sides of the diff, and
+// a cognitive rise of at least 5 to at least 15 is flagged; two nested ifs raise
+// Check by 2 (not flagged), the rewrite of Grow by 15 (flagged).
+#[test]
+fn changes_carry_complexity_deltas_and_flag_a_steep_rise() {
+    let r = repo(&files(&[("p/p.go", CX_BEFORE)]));
+    build(r.path());
+    write(r.path(), "p/p.go", CX_AFTER);
+    commit(r.path(), "nest");
+    let v = changes(r.path(), &["--scope=commit"]);
+    let by_name = |n: &str| -> Value {
+        v["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == n)
+            .unwrap_or_else(|| panic!("{n}: {v:#}"))
+            .clone()
+    };
+    let check = by_name("Check");
+    assert_eq!(
+        check["complexity"],
+        serde_json::json!({
+            "before": {"cyclomatic": 2, "cognitive": 1, "max_nesting": 1},
+            "after": {"cyclomatic": 3, "cognitive": 3, "max_nesting": 2},
+        }),
+        "{check:#}"
+    );
+    assert!(check.get("complexity_rise").is_none(), "{check:#}");
+    let grow = by_name("Grow");
+    assert_eq!(
+        grow["complexity"],
+        serde_json::json!({
+            "before": {"cyclomatic": 1, "cognitive": 0, "max_nesting": 0},
+            "after": {"cyclomatic": 9, "cognitive": 15, "max_nesting": 4},
+        }),
+        "{grow:#}"
+    );
+    assert_eq!(grow["complexity_rise"], true, "{grow:#}");
+    assert_eq!(v["complexity_rises"], 1, "{v:#}");
+    // an added callable has no before side; an untouched one is not listed
+    let added = by_name("Added");
+    assert_eq!(added["change"], "added");
+    assert!(added.get("complexity").is_none(), "{added:#}");
+    assert!(
+        v["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["name"] != "Same"),
+        "{v:#}"
+    );
+    // a diff without a rise omits the count
+    let quiet = changes_fixture();
+    edit_without_reindexing(quiet.path());
+    let q = changes(quiet.path(), &["--scope=all"]);
+    assert!(q.get("complexity_rises").is_none(), "{q:#}");
+}
+
 // ---- C-SEVERED.1: callers outside the diff of a removed, changed or moved export ----
 
 /// The (path, line, caller) rows of `name`'s severed callers in `v`.

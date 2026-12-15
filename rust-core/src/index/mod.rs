@@ -59,6 +59,7 @@ pub mod impact;
 pub mod lang;
 pub mod lexical;
 pub mod meta;
+pub mod metrics;
 pub mod namepath;
 pub mod names;
 pub mod occurrences;

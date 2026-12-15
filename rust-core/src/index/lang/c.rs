@@ -29,4 +29,5 @@ pub(super) static PACK: Pack = Pack {
     ident_kinds: C_IDENTS,
     export: Export::Unless(&["static"]),
     lexical: C_LEXICAL,
+    metrics: &crate::index::metrics::C,
 };

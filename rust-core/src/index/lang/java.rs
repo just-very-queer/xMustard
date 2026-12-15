@@ -24,4 +24,5 @@ pub(super) static PACK: Pack = Pack {
             "Method",
         ),
     ],
+    metrics: &crate::index::metrics::JAVA,
 };

@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use super::config::ContentRetention;
 
 /// Bump on any table or column change. Part of the schema fingerprint.
-pub const SCHEMA_VERSION: u32 = 4;
+/// 5: `symbols.metrics` (H-COMPLEX).
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Table definitions. Secondary indexes are in `INDEX_DDL` so a full build can create
 /// them after the bulk insert.
@@ -70,7 +71,8 @@ CREATE TABLE symbols(
   signature_hash TEXT,
   exported INTEGER NOT NULL,
   depth INTEGER NOT NULL,
-  local INTEGER NOT NULL
+  local INTEGER NOT NULL,
+  metrics INTEGER
 );
 
 CREATE TABLE refs(

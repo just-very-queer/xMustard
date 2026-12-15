@@ -261,6 +261,10 @@ var explainLadders = []*Ladder{
 		Signals: append([]string{"epistemic"}, envelope...),
 		Keep:    envelopeKeep,
 		Rungs: []Rung{
+			// H-COMPLEX: the breakdown is the first thing to go; the numbers and the
+			// percentile stay with the symbol
+			{Name: "no_contributions", Op: opOmit, Omit: []string{"complexity.contributions", "complexity.contributions_omitted"},
+				Doc: "the complexity breakdown (contributions) goes; cyclomatic, cognitive, max_nesting and the percentile stay"},
 			signalCounts,
 			signalFlags,
 			{Name: "no_snippets", List: "incoming", Drop: []string{"snippet"}, Doc: "incoming references lose their snippet"},

@@ -104,6 +104,9 @@ pub struct SymbolFact {
     pub local: bool,
     /// UID collision suffix assigned within the file (see `uid`).
     pub uid_suffix: String,
+    /// Packed complexity of a callable with a body (`metrics::Metrics::pack`); 0 for
+    /// any other symbol and for lexically extracted files.
+    pub metrics: u32,
 }
 
 impl SymbolFact {
@@ -257,6 +260,7 @@ impl FileFacts {
             w.str(&s.signature_hash);
             w.0.push(u8::from(s.exported) | u8::from(s.local) << 1);
             w.str(&s.uid_suffix);
+            w.uv(s.metrics as u64);
         }
         w.uv(self.refs.len() as u64);
         let (mut line, mut byte) = (0i64, 0i64);
@@ -313,6 +317,7 @@ impl FileFacts {
             let signature_hash = r.str()?;
             let f = r.byte()?;
             let uid_suffix = r.str()?;
+            let metrics = r.u32()?;
             symbols.push(SymbolFact {
                 name,
                 qualified_name,
@@ -330,6 +335,7 @@ impl FileFacts {
                 exported: f & 1 != 0,
                 local: f & 2 != 0,
                 uid_suffix,
+                metrics,
             });
         }
         let n_refs = r.len()?;
@@ -424,7 +430,9 @@ impl FileFacts {
     }
 }
 
-const CODEC_VERSION: u8 = 3;
+/// Bump when the encoding changes; a cached blob of another version is re-extracted.
+/// 4: `SymbolFact::metrics` (H-COMPLEX).
+const CODEC_VERSION: u8 = 4;
 
 struct Enc(Vec<u8>);
 
@@ -547,6 +555,7 @@ mod tests {
                 depth: 1,
                 local: false,
                 uid_suffix: String::new(),
+                metrics: (3 << 20) | (5 << 8) | 2,
             }],
             refs: vec![RefFact(0, 2, 4, 20, 0, ref_kind::CALL, flow::RETURNS, 1)],
             imports: vec![ImportFact {

@@ -1225,7 +1225,9 @@ fn synthetic_store(db: &Path, head: &str, generation: i64) {
             .unwrap();
         let mut sym = conn
             .prepare(
-                "INSERT INTO symbols VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 10, ?8, ?8, ?8, 0, NULL, 1, 0, 0)",
+                // the last column is the packed complexity (cyclomatic 3, cognitive 2,
+                // nesting 1) a real callable carries
+                "INSERT INTO symbols VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 10, ?8, ?8, ?8, 0, NULL, 1, 0, 0, 3146241)",
             )
             .unwrap();
         for f in 0..FILES {
@@ -1431,8 +1433,53 @@ impl Drop for Serve {
     }
 }
 
+/// The one real file of the synthetic repository. explain symbol= on its first
+/// callable (`uid0`) re-parses it in the service to recompute the complexity breakdown
+/// (H-COMPLEX), so every round holds a tree of a file near the parse bound.
+const EXPLAINED: &str = "pkg000/module00/file00000.ts";
+
+/// About 60 KB of TypeScript under the parse bounds (64 KiB, 24,000 tokens). Its first
+/// callable, `first`, is two ifs: cyclomatic 3, cognitive 2, nesting 1, the packed value
+/// the synthetic store gives every symbol, so the breakdown matches the index.
+fn explained_source() -> String {
+    let mut s = String::from(
+        "function first(a: boolean, b: boolean): number {\n  if (a) {\n    return 1;\n  }\n  if (b) {\n    return 2;\n  }\n  return 0;\n}\n",
+    );
+    let mut i = 0;
+    while s.len() < 60_000 {
+        s.push_str(&format!(
+            "// {i}: a filler callable with a long comment, so the file nears the byte bound well inside the token bound\nexport function filler{i}(x: number): number {{\n  if (x > {i} && x < {i} * 2) {{\n    for (let k = 0; k < x; k++) {{\n      x = x > k ? x - k : x + k;\n    }}\n  }}\n  return x;\n}}\n"
+        ));
+        i += 1;
+    }
+    s
+}
+
+/// Point the synthetic store's file 1 and its symbol 1 (`uid0`, a Function) at the
+/// real `first` of `text`.
+fn point_at_explained(db: &Path, text: &str) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE files SET content_hash = ?1, size = ?2, line_count = ?3 WHERE id = 1",
+        params![
+            index::scan::blob_id(text.as_bytes()),
+            text.len() as i64,
+            text.lines().count() as i64
+        ],
+    )
+    .unwrap();
+    let end = text.find("\n}\n").unwrap() + 2;
+    conn.execute(
+        "UPDATE symbols SET start_byte = 0, end_byte = ?1, start_line = 1, end_line = 9, \
+         name_line = 1, name_col = 9 WHERE id = 1",
+        params![end as i64],
+    )
+    .unwrap();
+}
+
 /// Queries every tool path runs, several times over.
-/// One agent's query round: search, impact, trace and explain (cluster-of).
+/// One agent's query round: search, impact, trace, explain path (cluster-of) and explain
+/// symbol= (context, which re-parses a file for the complexity breakdown).
 fn round_calls(root: &str, i: usize) -> Vec<(&'static str, Vec<String>)> {
     let name = synthetic_name(i * 37 % 60_000);
     let other = synthetic_name(i * 53 % 60_000 + 1);
@@ -1445,6 +1492,7 @@ fn round_calls(root: &str, i: usize) -> Vec<(&'static str, Vec<String>)> {
             "symbolgraph",
             v(&["cluster-of", root, "ws", "pkg001/module02/file00120.ts"]),
         ),
+        ("symbolgraph", v(&["context", root, "ws", "uid0"])),
     ]
 }
 
@@ -1537,12 +1585,14 @@ const SETTLE_STABLE_MIB: f64 = 0.25;
 /// Measure the service on the synthetic store: base after the handshake, then after
 /// queries, then during and after a snapshot swap with queries in flight.
 fn measure(storage: &str, load: Load) -> Measured {
-    let r = repo(&[("README.md", "synthetic\n")]);
+    let explained = explained_source();
+    let r = repo(&[("README.md", "synthetic\n"), (EXPLAINED, &explained)]);
     let root = r.path().to_str().unwrap().to_string();
     let head = git(r.path(), &["rev-parse", "HEAD"]);
     let dir = index_dir();
     let db = dir.path().join(index::DB_FILE);
     synthetic_store(&db, &head, 1);
+    point_at_explained(&db, &explained);
     // the index worker writes the segment; the service only reads it
     index::ensure_graph_segment(&db).unwrap();
 
@@ -1560,6 +1610,12 @@ fn measure(storage: &str, load: Load) -> Measured {
         }
     }
     let steady = s.mem_settled(SETTLE_MS);
+    // the rounds' explain symbol= re-parsed the file: its breakdown is listed
+    let ctx = s.call("symbolgraph", &["context", &root, "ws", "uid0"]);
+    assert!(
+        ctx["complexity"]["contributions"].is_array(),
+        "explain symbol= did not re-parse {EXPLAINED}: {ctx}"
+    );
 
     // swap: a new generation lands while four clients keep querying
     let pid = s.child.id();
@@ -1594,6 +1650,7 @@ fn measure(storage: &str, load: Load) -> Measured {
     };
     let next = dir.path().join("next.db");
     synthetic_store(&next, &head, 2);
+    point_at_explained(&next, &explained);
     {
         let conn = Connection::open(&next).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();

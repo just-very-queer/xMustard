@@ -23,6 +23,7 @@ use crate::index::extract::{
 use crate::index::facts::{
     FileFacts, ImportFact, RefFact, SCOPED_BIND, SymbolFact, flow, ref_kind,
 };
+use crate::index::metrics::Breakdown;
 
 /// Node kinds that put their descendants on the return path.
 const RETURN_KINDS: &[&str] = &["return_statement", "return_expression", "return"];
@@ -369,6 +370,16 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
 
 /// Extract the facts of one file with its pack's tag query; None without a grammar.
 pub fn extract(lang: Lang, text_src: &str) -> Option<FileFacts> {
+    extract_with(lang, text_src, None).map(|(facts, _)| facts)
+}
+
+/// `extract`, and the complexity breakdown of the callable declared at `want` (a byte
+/// range) when one is asked for.
+pub fn extract_with(
+    lang: Lang,
+    text_src: &str,
+    want: Option<(u32, u32)>,
+) -> Option<(FileFacts, Option<Breakdown>)> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()?).ok()?;
     // Retained-heap hooks (WS-N17), as in the walker path: the probe owns the tree.
@@ -393,7 +404,9 @@ pub fn extract(lang: Lang, text_src: &str) -> Option<FileFacts> {
         &mut facts,
     );
     facts.imports = tagged.imports;
-    Some(facts)
+    // complexity, before the tree drops (H-COMPLEX)
+    let breakdown = crate::index::metrics::annotate(lang, root, src, &mut facts, want);
+    Some((facts, breakdown))
 }
 
 /// Symbols from the definitions, in source order; returns the declaration name nodes.
@@ -463,6 +476,7 @@ fn symbols(
             depth: open.len() as u32,
             local,
             uid_suffix: String::new(),
+            metrics: 0,
             name,
         });
         open.push((end, idx, local || callable));

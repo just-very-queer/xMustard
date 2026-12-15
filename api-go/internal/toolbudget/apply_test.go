@@ -872,6 +872,37 @@ func TestOmitRungsNameWhatTheyRemove(t *testing.T) {
 	}
 }
 
+// H-COMPLEX: the no_contributions rung takes the breakdown and its omitted count
+// together; a count of entries past a list that is gone would mislead.
+func TestNoContributionsDropsTheOmittedCountWithTheList(t *testing.T) {
+	var contribs []map[string]any
+	for i := 0; i < 8; i++ {
+		contribs = append(contribs, map[string]any{"line": 10 + i, "kind": "if", "weight": 2, "note": strings.Repeat("n", 200)})
+	}
+	res := map[string]any{
+		"symbol":   map[string]any{"uid": "Function:a.go:F#0", "name_path": "F"},
+		"incoming": []map[string]any{{"relation": "CALLS", "path": "b.go", "line": 3, "snippet": "3: F()"}},
+		"complexity": map[string]any{
+			"cyclomatic": 12, "cognitive": 20, "max_nesting": 3,
+			"contributions": contribs, "contributions_omitted": 3,
+		},
+	}
+	a := run(t, "explain", res, Request{MaxChars: 1200}, Page{}, nil)
+	if a.rep.DegradedStage != "no_contributions" {
+		t.Fatalf("report %+v", a.rep)
+	}
+	cx := a.out["complexity"].(map[string]any)
+	if _, ok := cx["contributions"]; ok {
+		t.Fatalf("contributions kept: %v", cx)
+	}
+	if _, ok := cx["contributions_omitted"]; ok {
+		t.Fatalf("contributions_omitted outlived its list: %v", cx)
+	}
+	if cx["cognitive"] != float64(20) || cx["cyclomatic"] != float64(12) {
+		t.Fatalf("the numbers must stay: %v", cx)
+	}
+}
+
 func TestStaleReportAndNonObjects(t *testing.T) {
 	r := searchResult(1, 0)
 	r[ReportMember] = map[string]any{"stale": true}

@@ -78,6 +78,7 @@ mod tests {
             depth: 0,
             local: false,
             uid_suffix: String::new(),
+            metrics: 0,
         }
     }
 

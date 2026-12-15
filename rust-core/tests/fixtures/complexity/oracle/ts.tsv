@@ -1,0 +1,13 @@
+# fallow 3.31.0 health on oracle.ts: name, cyclomatic, cognitive
+find	5	11
+grade	4	4
+kind	4	1
+logic	5	4
+loops	5	6
+nested	4	6
+plain	1	0
+previs	3	1
+safe	3	3
+seq	4	2
+size	4	3
+stride	3	2

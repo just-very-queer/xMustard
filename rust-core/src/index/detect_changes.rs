@@ -9,6 +9,15 @@
 //! `contract_break` (`true`); a moved exported symbol whose old importers cannot be read
 //! is `"unknown"`, never `false`.
 //!
+//! A changed symbol with both places carries its complexity on both sides (H-COMPLEX:
+//! cyclomatic, cognitive and max nesting, measured by the same parse), and
+//! `complexity_rise` when its cognitive complexity rose by at least
+//! [`changeset::RISE_DELTA`] to at least [`changeset::RISE_FLOOR`]: a flag for review,
+//! never a block; `complexity_rises` counts them over the whole diff. Local symbols are
+//! not listed, and a named callable declared inside another is its own complexity
+//! frame, so an edit inside a nested named callable moves neither its container's
+//! numbers nor `complexity_rise` (the impact doc says so).
+//!
 //! The changed symbols are matched to the graph by path, name and kind, and one upstream
 //! walk (impact v2) from all of them but the cosmetic ones gives the dependents by
 //! depth, the risk and the completeness envelope; a moved symbol walks from its old
@@ -80,7 +89,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::changeset::{self, At, Class, Entry, Retain, SideFacts, Sides};
+use super::changeset::{self, At, Class, ComplexityDelta, Entry, Retain, SideFacts, Sides};
 use super::config::IndexConfig;
 use super::facts::{ImportFact, SymbolFact};
 use super::impact::{self, Graph};
@@ -297,6 +306,14 @@ pub struct ChangedSymbol {
     /// symbol found only at its old place), `file` (a language walked on file edges: its
     /// file) or `none` (not in the graph: new since the index generation, or unindexed).
     pub graph_match: &'static str,
+    /// A callable's complexity on both sides of the diff (H-COMPLEX): present when both
+    /// places exist and both sides measured it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<ComplexityDelta>,
+    /// Its cognitive complexity rose by at least `RISE_DELTA` to at least `RISE_FLOOR`:
+    /// the edit made it much harder to reason about. A flag, never a block.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub complexity_rise: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -322,6 +339,9 @@ pub struct Changes {
     /// `contract_break_unknown`).
     #[serde(skip_serializing_if = "is_zero")]
     pub contract_breaks_unknown: usize,
+    /// Changed symbols with `complexity_rise` (counted before the listing cap).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub complexity_rises: usize,
     /// Severed callers over every changed symbol, listed or not; null when the graph
     /// has no reference table to read them from.
     pub severed_callers_total: Option<usize>,
@@ -386,6 +406,7 @@ pub fn detect<G: Graph + ?Sized>(
         changed_symbols_total: 0,
         contract_breaks: 0,
         contract_breaks_unknown: 0,
+        complexity_rises: 0,
         severed_callers_total: None,
         severed_callers_unknown: None,
         affected: None,
@@ -498,6 +519,7 @@ pub fn detect<G: Graph + ?Sized>(
     let count = |c: ContractBreak| symbols.iter().filter(|s| s.contract_break == c).count();
     out.contract_breaks = count(ContractBreak::Yes);
     out.contract_breaks_unknown = count(ContractBreak::Unknown);
+    out.complexity_rises = symbols.iter().filter(|s| s.complexity_rise).count();
     out.changed_symbols_total = symbols.len();
     // contract breaks first, then unknown ones, then path order
     symbols.sort_by(|a, b| {
@@ -592,6 +614,7 @@ fn row(entries: &[(&Entry, Lang)], sides: &[Sides], c: changeset::SymbolChange) 
         _ => None,
     };
     let from = (c.class == Class::Moved).then_some(c.old).flatten();
+    let complexity = c.complexity(sides);
     Row {
         sym: ChangedSymbol {
             name: s.qualified_name.clone(),
@@ -612,6 +635,8 @@ fn row(entries: &[(&Entry, Lang)], sides: &[Sides], c: changeset::SymbolChange) 
             severed_callers: None,
             direct_dependents: None,
             graph_match: "none",
+            complexity_rise: complexity.is_some_and(|d| d.rise()),
+            complexity,
         },
         class: c.class,
         file: at.file,

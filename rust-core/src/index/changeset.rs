@@ -36,6 +36,15 @@
 //! bodies are never paired by guess. A matched pair becomes one `moved` symbol at its
 //! new place, carrying the old one.
 //!
+//! **Complexity** (H-COMPLEX). A symbol with both places carries its complexity on
+//! both sides ([`SymbolChange::complexity`]: cyclomatic, cognitive and max nesting, as
+//! the same parse stored them on [`SymbolFact::metrics`]); a callable whose cognitive
+//! complexity rose by at least [`RISE_DELTA`] to at least [`RISE_FLOOR`] is a
+//! [`ComplexityDelta::rise`]. A named callable declared inside another is its own frame,
+//! so an edit inside it moves neither its container's numbers nor the rise. A side that
+//! parsed with errors gives lower bounds ([`ComplexityDelta::lower_bound`]), and a
+//! lower-bound `before` never makes a rise.
+//!
 //! Ideas, no code: comparing comment-stripped forms so cosmetic edits do not count as
 //! changes (Agentless, MIT), and the exactly-one-candidate guard (open-code-review,
 //! Apache-2.0); see NOTICE.
@@ -48,6 +57,7 @@ use super::config::IndexConfig;
 use super::extract;
 use super::facts::{ImportFact, RefFact, SymbolFact};
 use super::lang::Lang;
+use super::metrics::Metrics;
 use crate::gitdiff::{self, Change, FileDiff, Hunk, Mode, Resolved, Side, Touch};
 
 /// Changed files listed (every one is counted).
@@ -214,6 +224,9 @@ pub struct SideFacts {
     pub uses: Vec<(u32, Option<u32>)>,
     /// Retained with [`Retain::imports`].
     pub imports: Vec<ImportFact>,
+    /// The side parsed with errors: its complexity numbers are lower bounds, because a
+    /// branch inside an error region is not counted.
+    pub parse_errors: bool,
 }
 
 impl SideFacts {
@@ -258,7 +271,10 @@ pub fn facts_of(
         let b = at(s.end_line).max(a).min(text.len());
         fnv(&text.as_bytes()[a.min(b)..b])
     };
-    let mut out = SideFacts::default();
+    let mut out = SideFacts {
+        parse_errors: facts.parse_errors,
+        ..SideFacts::default()
+    };
     let mut kept_body = body.as_ref().map(|_| Vec::new());
     for (i, s) in facts.symbols.into_iter().enumerate() {
         if s.local {
@@ -471,6 +487,82 @@ pub struct SymbolChange {
     pub new: Option<At>,
 }
 
+impl SymbolChange {
+    /// Its complexity on both sides: None unless both places exist and both sides
+    /// measured it (a callable with a body in a parsed file). A side that parsed with
+    /// errors is marked in [`ComplexityDelta::lower_bound`].
+    pub fn complexity(&self, sides: &[Sides]) -> Option<ComplexityDelta> {
+        let side = |at: At, new: bool| {
+            let s = &sides[at.file];
+            let f = if new { s.1.as_ref() } else { s.0.as_ref() };
+            f.map_or((0, false), |f| {
+                (f.symbols[at.symbol].metrics, f.parse_errors)
+            })
+        };
+        let (before, before_errors) = side(self.old?, false);
+        let (after, after_errors) = side(self.new?, true);
+        let mut d = ComplexityDelta::of(before, after)?;
+        d.lower_bound = match (before_errors, after_errors) {
+            (false, false) => None,
+            (true, false) => Some(LowerBound::Before),
+            (false, true) => Some(LowerBound::After),
+            (true, true) => Some(LowerBound::Both),
+        };
+        Some(d)
+    }
+}
+
+/// A cognitive rise of at least this much, ending at least at `RISE_FLOOR`, is a
+/// [`ComplexityDelta::rise`]: judged by the delta, not the absolute value, so a function
+/// that was already complex is not flagged for an edit that left it as it was.
+pub const RISE_DELTA: u32 = 5;
+pub const RISE_FLOOR: u32 = 15;
+
+/// Which side's numbers of a [`ComplexityDelta`] are lower bounds: that side's file
+/// parsed with errors, and a branch inside an error region is not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LowerBound {
+    Before,
+    After,
+    Both,
+}
+
+/// A callable's complexity before and after a diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ComplexityDelta {
+    pub before: Metrics,
+    pub after: Metrics,
+    /// The side (`before`, `after` or `both`) whose numbers are lower bounds, not
+    /// measurements.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower_bound: Option<LowerBound>,
+}
+
+impl ComplexityDelta {
+    /// The delta of two packed values, both exact; None unless both sides measured the
+    /// callable.
+    pub fn of(before: u32, after: u32) -> Option<ComplexityDelta> {
+        Some(ComplexityDelta {
+            before: Metrics::unpack(before)?,
+            after: Metrics::unpack(after)?,
+            lower_bound: None,
+        })
+    }
+
+    /// The edit made it much harder to reason about: a flag for review, never a block.
+    /// Never set when `before` is a lower bound, since the true `before` may be higher
+    /// and the rise smaller; a lower-bound `after` can only understate a rise, so a rise
+    /// it shows is real.
+    pub fn rise(&self) -> bool {
+        !matches!(
+            self.lower_bound,
+            Some(LowerBound::Before | LowerBound::Both)
+        ) && self.after.cognitive >= self.before.cognitive + RISE_DELTA
+            && self.after.cognitive >= RISE_FLOOR
+    }
+}
+
 /// The class of a touched pair, or None when its lines did not change.
 fn compare(old: &SideFacts, a: usize, new: &SideFacts, b: usize) -> Option<Class> {
     let (so, sn) = (&old.symbols[a], &new.symbols[b]);
@@ -590,6 +682,7 @@ mod tests {
             depth: 0,
             local: false,
             uid_suffix: String::new(),
+            metrics: 0,
         }
     }
 
@@ -1046,5 +1139,143 @@ mod tests {
             classes_of(Lang::Python, "a.py", note, note2),
             vec![("f".into(), "cosmetic")]
         );
+    }
+
+    // ---- complexity (H-COMPLEX) ----
+
+    /// The complexity deltas of `old` → `new` for one file, every symbol touched.
+    fn deltas_of(
+        lang: Lang,
+        rel: &str,
+        old: &str,
+        new: &str,
+    ) -> Vec<(String, Option<ComplexityDelta>)> {
+        let mut e = entry(rel, Change::Modified, &[]);
+        e.whole = true;
+        let sides = vec![(Some(parsed(lang, old)), Some(parsed(lang, new)))];
+        classify(&[(&e, lang)], &sides)
+            .into_iter()
+            .map(|c| {
+                let at = c.new.or(c.old).unwrap();
+                let s = &sides[at.file];
+                let f = if c.new.is_some() { &s.1 } else { &s.0 };
+                let name = f.as_ref().unwrap().symbols[at.symbol]
+                    .qualified_name
+                    .clone();
+                (name, c.complexity(&sides))
+            })
+            .collect()
+    }
+
+    // the golden: a body edit that wraps the return in two nested ifs
+    #[test]
+    fn two_nested_ifs_carry_their_complexity_on_both_sides() {
+        let flat = "package p\n\nfunc f(a, b bool) int {\n\treturn 0\n}\n";
+        let nested = "package p\n\nfunc f(a, b bool) int {\n\tif a {\n\t\tif b {\n\t\t\treturn 2\n\t\t}\n\t\treturn 1\n\t}\n\treturn 0\n}\n";
+        let m = |cyclomatic, cognitive, max_nesting| Metrics {
+            cyclomatic,
+            cognitive,
+            max_nesting,
+        };
+        let got = deltas_of(Lang::Go, "p.go", flat, nested);
+        let want = ComplexityDelta {
+            before: m(1, 0, 0),
+            after: m(3, 3, 2),
+            lower_bound: None,
+        };
+        assert_eq!(got, vec![("f".into(), Some(want))]);
+        // a rise of 3 to 3 is no rise: under both the delta and the floor
+        assert!(!want.rise());
+        // added and removed symbols have one side only
+        let none = deltas_of(Lang::Go, "p.go", "package p\n", nested);
+        assert_eq!(none, vec![("f".into(), None)]);
+    }
+
+    #[test]
+    fn a_rise_needs_both_the_delta_and_the_floor() {
+        let m = |cognitive| Metrics {
+            cyclomatic: 1,
+            cognitive,
+            max_nesting: 0,
+        };
+        let d = |a, b| ComplexityDelta {
+            before: m(a),
+            after: m(b),
+            lower_bound: None,
+        };
+        assert!(d(10, 15).rise());
+        assert!(d(0, 20).rise());
+        assert!(!d(11, 15).rise(), "a delta of 4");
+        assert!(!d(5, 14).rise(), "under the floor");
+        assert!(!d(30, 20).rise(), "a fall");
+        // an unmeasured side gives no delta
+        assert_eq!(ComplexityDelta::of(0, m(3).pack()), None);
+        assert_eq!(ComplexityDelta::of(m(3).pack(), 0), None);
+    }
+
+    /// One file whose callable `f` has `before` and `after` cognitive complexity, each
+    /// side parsed with errors or not.
+    fn errored_delta(before: (u32, bool), after: (u32, bool)) -> Option<ComplexityDelta> {
+        let one = |(cognitive, parse_errors): (u32, bool), body: u64| {
+            let mut f = sym("f", "function", (1, 9), "s", false);
+            f.metrics = Metrics {
+                cyclomatic: 1,
+                cognitive,
+                max_nesting: 0,
+            }
+            .pack();
+            SideFacts {
+                parse_errors,
+                ..side(vec![f], &[body], &[body])
+            }
+        };
+        let sides = vec![(Some(one(before, 1)), Some(one(after, 2)))];
+        let c = SymbolChange {
+            class: Class::Body,
+            old: Some(At { file: 0, symbol: 0 }),
+            new: Some(At { file: 0, symbol: 0 }),
+        };
+        c.complexity(&sides)
+    }
+
+    // An old side that parsed with errors under-counts `before`, so the delta is
+    // inflated: it is marked, and it is no rise.
+    #[test]
+    fn a_before_that_parsed_with_errors_is_a_lower_bound_and_no_rise() {
+        let d = errored_delta((2, true), (20, false)).unwrap();
+        assert_eq!(d.lower_bound, Some(LowerBound::Before));
+        assert!(!d.rise(), "{d:?}");
+        let d = errored_delta((2, true), (20, true)).unwrap();
+        assert_eq!(d.lower_bound, Some(LowerBound::Both));
+        assert!(!d.rise(), "{d:?}");
+        // a lower-bound after can only understate a rise: one it shows is real
+        let d = errored_delta((2, false), (20, true)).unwrap();
+        assert_eq!(d.lower_bound, Some(LowerBound::After));
+        assert!(d.rise(), "{d:?}");
+        let d = errored_delta((2, false), (20, false)).unwrap();
+        assert_eq!(d.lower_bound, None);
+        assert!(d.rise(), "{d:?}");
+        let json = serde_json::to_value(errored_delta((2, true), (3, false)).unwrap()).unwrap();
+        assert_eq!(json["lower_bound"], "before", "{json}");
+        let json = serde_json::to_value(errored_delta((2, false), (3, false)).unwrap()).unwrap();
+        assert!(json.get("lower_bound").is_none(), "{json}");
+    }
+
+    // The same through real parses: a broken old side the edit fixes.
+    #[test]
+    fn a_real_old_side_with_a_syntax_error_marks_before_as_a_lower_bound() {
+        let broken =
+            "package p\n\nfunc f(a, b bool) int {\n\tif a {\n\t\treturn ) 1\n\t}\n\treturn 0\n}\n";
+        let fixed =
+            "package p\n\nfunc f(a, b bool) int {\n\tif a {\n\t\treturn 1\n\t}\n\treturn 0\n}\n";
+        assert!(parsed(Lang::Go, broken).parse_errors);
+        assert!(!parsed(Lang::Go, fixed).parse_errors);
+        let got = deltas_of(Lang::Go, "p.go", broken, fixed);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let d = got[0].1.expect("both sides measured f");
+        assert_eq!(d.lower_bound, Some(LowerBound::Before), "{d:?}");
+        let got = deltas_of(Lang::Go, "p.go", fixed, broken);
+        let d = got[0].1.expect("both sides measured f");
+        assert_eq!(d.lower_bound, Some(LowerBound::After), "{d:?}");
     }
 }

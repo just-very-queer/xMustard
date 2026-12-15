@@ -23,4 +23,5 @@ pub(super) static PACK: Pack = Pack {
         (r"^\s*class\s+([A-Z][A-Za-z0-9_]*)\b", "Class"),
         (r"^\s*module\s+([A-Z][A-Za-z0-9_]*)\b", "Module"),
     ],
+    metrics: &crate::index::metrics::RUBY,
 };

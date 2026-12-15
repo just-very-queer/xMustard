@@ -122,6 +122,8 @@ pub struct Pack {
     /// Lexical fallback: (line pattern whose first group is the declared name, kind).
     /// Compiled once per process (`lexical::patterns`).
     pub lexical: &'static [(&'static str, &'static str)],
+    /// Node kinds of the complexity walk (`metrics`, H-COMPLEX).
+    pub metrics: &'static super::metrics::MetricKinds,
 }
 
 /// Declares `$name: Option<fn() -> Language>`, Some only when `$feature` is enabled.
@@ -169,6 +171,11 @@ impl Lang {
 
     pub fn name(self) -> &'static str {
         self.pack().name
+    }
+
+    /// The language a pack name (`files.lang`) stands for.
+    pub fn from_name(name: &str) -> Option<Lang> {
+        PACKS.iter().find(|p| p.name == name).map(|p| p.lang)
     }
 
     pub fn grammar(self) -> Option<Language> {
@@ -389,6 +396,7 @@ static RUST: Pack = Pack {
             "TypeAlias",
         ),
     ],
+    metrics: &super::metrics::RUST,
 };
 
 static GO: Pack = Pack {
@@ -418,6 +426,7 @@ static GO: Pack = Pack {
         ),
         (r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\b", "TypeAlias"),
     ],
+    metrics: &super::metrics::GO,
 };
 
 static TYPESCRIPT: Pack = Pack {
@@ -431,6 +440,7 @@ static TYPESCRIPT: Pack = Pack {
     ident_kinds: JS_IDENTS,
     export: Export::Requires(&["export"]),
     lexical: JS_LEXICAL,
+    metrics: &super::metrics::JS,
 };
 
 static TSX: Pack = Pack {
@@ -444,6 +454,7 @@ static TSX: Pack = Pack {
     ident_kinds: JS_IDENTS,
     export: Export::Requires(&["export"]),
     lexical: JS_LEXICAL,
+    metrics: &super::metrics::JS,
 };
 
 static JAVASCRIPT: Pack = Pack {
@@ -457,6 +468,7 @@ static JAVASCRIPT: Pack = Pack {
     ident_kinds: JS_IDENTS,
     export: Export::Requires(&["export"]),
     lexical: JS_LEXICAL,
+    metrics: &super::metrics::JS,
 };
 
 #[cfg(test)]
