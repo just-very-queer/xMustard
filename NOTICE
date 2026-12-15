@@ -84,11 +84,14 @@ This product includes software translated from code-review-graph
   same upstream: bounded cached history reads, and its TS/JS specifier resolution
   rules (tsconfig `paths` and `baseUrl`, relative and non-relative specifiers), which
   informed the tsconfig and workspace mapping in rust-core/src/index/resolve/ts_config.rs
-  (G-TSMOD); no code, text or fixtures are copied for that mapping. Its
-  incremental-fidelity edit kinds and known-failure list, as ideas only, shaped the
-  generative incremental-equals-rebuild oracle in rust-core/tests/index_fidelity.rs
-  (EVAL-ROT); that upstream file was not opened and no code, text or fixtures are
-  copied from it.
+  (G-TSMOD), and suffix-indexed module placement that drops ambiguity, which informed
+  the per-run first-segment index that places Python packages under monorepo roots
+  and keeps a segment held by several roots ambiguous
+  (rust-core/src/index/resolve/imports_python.rs, G-PLACE); no code, text or fixtures
+  are copied for either. Its incremental-fidelity edit kinds and known-failure list,
+  as ideas only, shaped the generative incremental-equals-rebuild oracle in
+  rust-core/tests/index_fidelity.rs (EVAL-ROT); that upstream file was not opened and
+  no code, text or fixtures are copied from it.
 
 This product includes software translated from codebase-memory-mcp
 (https://github.com/DeusData/codebase-memory-mcp.git), licensed under the MIT License
@@ -207,8 +210,10 @@ Design references (ideas only; no code, text or tests are copied from them):
 
   grok-cli (https://github.com/superagent-ai/grok-cli), licensed under the MIT License.
   Its language-server root discovery (the nearest-marker walk) informed selecting the
-  governing tsconfig/jsconfig (rust-core/src/index/resolve/ts_config.rs, G-TSMOD). No
-  code is copied, and it is not an xMustard runtime dependency.
+  governing tsconfig/jsconfig (rust-core/src/index/resolve/ts_config.rs, G-TSMOD) and
+  binding a Python import to the nearest project root that holds it
+  (rust-core/src/index/resolve/imports_python.rs, G-PLACE). No code is copied, and it
+  is not an xMustard runtime dependency.
 
   fallow (https://github.com/fallow-rs/fallow), licensed under the MIT License. Its
   propagation of `default` through barrels informed binding a default import by the

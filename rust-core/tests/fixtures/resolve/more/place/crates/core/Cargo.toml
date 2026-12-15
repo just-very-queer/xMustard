@@ -1,0 +1,8 @@
+[package]
+name = "my-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "core_lib"
+path = "lib/entry.rs"

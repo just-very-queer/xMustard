@@ -1015,6 +1015,46 @@ fn a_fresh_index_move_reads_the_old_importers_from_the_import_table() {
     assert!(v["affected"].is_object(), "{v:#}");
 }
 
+// A fresh index reads the old importers of a symbol moved out of a deleted module file
+// by the module's name (G-PLACE keeps the incremental update's wider rule apart): an
+// import of a same-named package elsewhere (`import models.user` of `lib/models`) never
+// imported the deleted `models.py`, so it is no old importer.
+#[test]
+fn a_fresh_index_python_move_never_counts_a_same_named_package_importer() {
+    let make = "def make():\n    return 1\n";
+    let r = repo(&files(&[
+        ("models.py", make),
+        ("factory.py", "def build():\n    return 2\n"),
+        ("lib/models/__init__.py", ""),
+        ("lib/models/user.py", "def load():\n    return 3\n"),
+        (
+            "app.py",
+            "import models.user\n\n\ndef run():\n    return models.user.load()\n",
+        ),
+        (
+            "use.py",
+            "from models import make\n\n\ndef go():\n    return make()\n",
+        ),
+    ]));
+    fs::remove_file(r.path().join("models.py")).unwrap();
+    write(
+        r.path(),
+        "factory.py",
+        "def build():\n    return 2\n\n\ndef make():\n    return 1\n",
+    );
+    commit(r.path(), "move make");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let s = changed_symbol(&v, "make");
+    assert_eq!(move_verdict(s), (Some("moved"), "true", false), "{v:#}");
+    assert_eq!(s["old_importers"]["source"], "imports_table", "{v:#}");
+    assert_eq!(
+        old_importer_paths(s),
+        ["use.py".to_string()].into(),
+        "{v:#}"
+    );
+}
+
 // Go imports packages, not files: a function moved between files of one package breaks
 // nothing, one moved to another package breaks its importers.
 #[test]

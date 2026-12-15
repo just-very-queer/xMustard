@@ -1,0 +1,5 @@
+[project]
+name = "pkgproj"
+
+[tool.setuptools.packages.find]
+where = ["src"]

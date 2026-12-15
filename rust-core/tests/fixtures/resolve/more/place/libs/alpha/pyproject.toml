@@ -1,0 +1,5 @@
+[project]
+name = "alpha"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,5 @@
+[project]
+name = "runner"
+
+[tool.setuptools.packages.find]
+where = ["src"]

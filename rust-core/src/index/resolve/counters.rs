@@ -11,9 +11,11 @@
 //! `config.settings.save()` after `import config`, a Java field `repo.save()`), and a
 //! Java call through any other object (`get().save()`). A binding through an import the
 //! resolver cannot map to a file is kept: its specifier may be a path alias for in-repo
-//! code.
+//! code, and an absolute module path that starts in the repository but that no file
+//! holds is kept as `unplaced_module` (G-PLACE): only a path proved to lie outside is
+//! external.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -46,6 +48,11 @@ pub enum Cause {
     UndecidedInterface,
     /// A function or method used as a value (callback): its calls happen elsewhere.
     CallableValue,
+    /// Bound through an absolute module path whose first segment names in-repo code (a
+    /// Python package or directory, a workspace crate, a Go module prefix, a Java package
+    /// directory) but which no indexed file holds. Kept: the binding is in-repo, so the
+    /// dependents it hides are too (G-PLACE).
+    Unplaced,
 }
 
 impl Cause {
@@ -59,6 +66,7 @@ impl Cause {
             Cause::DispatchBoundary => "dispatch_boundary",
             Cause::UndecidedInterface => "undecided_interface",
             Cause::CallableValue => "callable_value",
+            Cause::Unplaced => "unplaced_module",
         }
     }
 }
@@ -79,6 +87,39 @@ pub struct ResolveCounters {
     pub locals: usize,
     /// Drops and boundaries by cause (occurrences).
     pub drops: BTreeMap<&'static str, usize>,
+    /// Module paths that start in the repository but that no file holds, by family:
+    /// how many distinct ones, and the first [`UNPLACED_SAMPLE`] in resolution order.
+    pub unplaced: BTreeMap<&'static str, Unplaced>,
+    /// Module paths already counted under `unplaced` (family, path).
+    #[serde(skip)]
+    unplaced_seen: HashSet<(&'static str, String)>,
+}
+
+/// Unplaced module paths listed per family.
+pub const UNPLACED_SAMPLE: usize = 20;
+
+/// The unplaced module paths of one family.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Unplaced {
+    /// Distinct module paths.
+    pub modules: usize,
+    /// The first of them, as written.
+    pub first: Vec<String>,
+}
+
+impl ResolveCounters {
+    /// Count an unplaced module path of `family` once.
+    pub fn note_unplaced(&mut self, family: &'static str, module: &str) {
+        if self.unplaced_seen.contains(&(family, module.to_string())) {
+            return;
+        }
+        self.unplaced_seen.insert((family, module.to_string()));
+        let u = self.unplaced.entry(family).or_default();
+        u.modules += 1;
+        if u.first.len() < UNPLACED_SAMPLE {
+            u.first.push(module.to_string());
+        }
+    }
 }
 
 /// Resolver coverage of one language family.

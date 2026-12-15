@@ -180,6 +180,12 @@ pub enum Module {
     External,
     /// Inside the repository's layout, but no file holds it.
     Missing,
+    /// An absolute path whose first segment names in-repo code (a package, a crate, a
+    /// module prefix, a package directory), but no file holds the whole path.
+    Unplaced,
+    /// The first segment names a top-level package under several roots, none of them
+    /// nearer the importing file than the others.
+    Ambiguous,
 }
 
 /// What a local name introduced by an import stands for.
@@ -836,6 +842,17 @@ impl Db<'_> {
         self.conn
             .prepare_cached("SELECT id FROM files WHERE path = ?1")?
             .query_row([path], |r| r.get(0))
+            .optional()
+    }
+
+    /// The path a Rust file's `#[path = ".."] mod name;` declaration gives, as written.
+    pub fn mod_path(&self, fid: i64, name: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .prepare_cached(
+                "SELECT name FROM imports WHERE file_id = ?1 AND kind = 'mod' AND module = ?2
+                 AND name IS NOT NULL ORDER BY ord LIMIT 1",
+            )?
+            .query_row(rusqlite::params![fid, name], |r| r.get(0))
             .optional()
     }
 
