@@ -1097,6 +1097,56 @@ impl impact::Graph for Snapshot {
             Ok(true)
         })
     }
+
+    fn visit_name_refs(
+        &self,
+        name: &str,
+        limit: usize,
+        visit: &mut dyn FnMut(impact::NameRef<'_>),
+    ) -> Result<Option<bool>, String> {
+        let kinds: Vec<String> = super::occurrences::USE_KINDS
+            .iter()
+            .map(u8::to_string)
+            .collect();
+        // one indexed read (refs_name), bounded; the drop causes by the resolve_drops
+        // primary key of the reference's file and name
+        let sql = format!(
+            "SELECT f.path, r.line, s.qualified_name, s.kind,
+                    (SELECT group_concat(cause, ',') FROM
+                       (SELECT d.cause FROM resolve_drops d
+                        WHERE d.file_id = r.file_id AND d.name_id = r.name_id ORDER BY d.cause))
+             FROM names n JOIN refs r ON r.name_id = n.id JOIN files f ON f.id = r.file_id
+             LEFT JOIN symbols s ON s.id = r.symbol_id
+             WHERE n.name = ?1 AND r.kind IN ({})
+             ORDER BY f.path, r.line, r.col, r.start_byte LIMIT {}",
+            kinds.join(","),
+            limit.saturating_add(1)
+        );
+        self.with_text(|conn| {
+            let mut st = conn.prepare_cached(&sql)?;
+            let mut rows = st.query([name])?;
+            let mut seen = 0usize;
+            while let Some(r) = rows.next()? {
+                if seen == limit {
+                    return Ok(Some(true));
+                }
+                seen += 1;
+                let path: String = r.get(0)?;
+                let qualified: Option<String> = r.get(2)?;
+                let kind: Option<String> = r.get(3)?;
+                let cause: Option<String> = r.get(4)?;
+                visit(impact::NameRef {
+                    path: &path,
+                    line: r.get(1)?,
+                    caller: qualified
+                        .as_deref()
+                        .map(|q| (q, kind.as_deref().unwrap_or_default())),
+                    drop_cause: cause.as_deref().filter(|c| !c.is_empty()),
+                });
+            }
+            Ok(Some(false))
+        })
+    }
 }
 
 /// The index's coverage in the shape search has always reported, plus the envelope.
@@ -1196,6 +1246,14 @@ impl Opened {
         f.check_paths(&s.root, paths, |p| s.indexed_stat(p));
         f
     }
+}
+
+/// Whether `root` has an index store a read would open, without loading it.
+pub fn exists(root: &Path) -> bool {
+    fs::canonicalize(root)
+        .ok()
+        .and_then(|r| locate(&r))
+        .is_some()
 }
 
 /// The index snapshot for `root`: resident inside `serve`, opened for this call

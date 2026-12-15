@@ -750,6 +750,45 @@ func TestImpactScopeTrimsNestedTiers(t *testing.T) {
 	}
 }
 
+// TestImpactScopeKeepsSeveredCallersPastTheWalk exercises C-SEVERED.1's rung: the
+// severed caller rows outlive the dependent tiers, then go to their counts while every
+// changed symbol, its severed total and severed_callers_total stay.
+func TestImpactScopeKeepsSeveredCallersPastTheWalk(t *testing.T) {
+	callers := make([]map[string]any, 20)
+	for i := range callers {
+		callers[i] = map[string]any{"path": fmt.Sprintf("pkg/caller_with_a_long_path_%02d.go", i), "line": i + 1,
+			"caller": fmt.Sprintf("Caller%02d", i), "caller_kind": "Function", "drop_cause": "unresolved"}
+	}
+	syms := make([]map[string]any, 8)
+	for i := range syms {
+		syms[i] = map[string]any{"name": fmt.Sprintf("Gone%d", i), "path": "pkg/a.go", "change": "removed", "contract_break": true,
+			"severed_callers": map[string]any{"total": 20, "callers": callers, "provenance": "name_match"}}
+	}
+	items := make([]map[string]any, 40)
+	for i := range items {
+		items[i] = map[string]any{"name": fmt.Sprintf("dep_%02d", i), "path": fmt.Sprintf("pkg/d%02d.go", i), "line": i, "edge": "CALLS"}
+	}
+	res := map[string]any{"scope": "all", "changed_symbols": syms, "contract_breaks": 8, "severed_callers_total": 160,
+		"affected": map[string]any{"risk": "HIGH", "by_depth": []map[string]any{{"depth": 1, "items": items, "total": 40}}}}
+	a := run(t, "impact", res, Request{MaxChars: 4000}, Page{}, nil)
+	if a.rep.DegradedStage != "severed_counts" {
+		t.Fatalf("stage %s (%v)", a.rep.DegradedStage, a.rep.Stages)
+	}
+	if !slices.Contains(a.rep.Stages, "tiers_total") {
+		t.Fatalf("the walk's tiers go first: %v", a.rep.Stages)
+	}
+	got := a.out["changed_symbols"].([]any)
+	if len(got) != 8 || a.out["severed_callers_total"] != float64(160) {
+		t.Fatalf("symbols or the sum lost: %v", a.out)
+	}
+	for _, s := range got {
+		sev := s.(map[string]any)["severed_callers"].(map[string]any)
+		if _, rows := sev["callers"]; rows || sev["total"] != float64(20) || sev["provenance"] != "name_match" {
+			t.Fatalf("severed_callers = %v", sev)
+		}
+	}
+}
+
 func TestImpactChangesListsBreaksLast(t *testing.T) {
 	files := make([]map[string]any, 200)
 	for i := range files {

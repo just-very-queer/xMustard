@@ -429,6 +429,32 @@ pub trait Graph {
     ) -> Result<bool, String> {
         Ok(false)
     }
+    /// Visit the use references of the bare `name` in indexed files (the `refs` rows of
+    /// `occurrences::USE_KINDS`, matched through `names.id`), in path, line and column
+    /// order, at most `limit` of them, each with its containing symbol and the resolver's
+    /// drop causes for that name in that file: the changeset's severed callers
+    /// (C-SEVERED.1). Some(true) when more rows exist past `limit`; None when this graph
+    /// has no reference table.
+    fn visit_name_refs(
+        &self,
+        _name: &str,
+        _limit: usize,
+        _visit: &mut dyn FnMut(NameRef<'_>),
+    ) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+}
+
+/// One use reference of a name, as [`Graph::visit_name_refs`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct NameRef<'a> {
+    pub path: &'a str,
+    pub line: u32,
+    /// The containing symbol's qualified name and kind; None at file scope.
+    pub caller: Option<(&'a str, &'a str)>,
+    /// The resolver's drop causes for the name in that file, comma-joined in cause
+    /// order; None when it recorded none.
+    pub drop_cause: Option<&'a str>,
 }
 
 /// The layer a node's own edges are walked on.

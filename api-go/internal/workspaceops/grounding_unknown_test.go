@@ -190,6 +190,7 @@ func TestGroundTakesCoreUnknownsAndTotals(t *testing.T) {
 		script := "#!/bin/sh\ncase \"$1 $2\" in\n" +
 			"\"changetrack drift\") echo '{\"has_baseline\":true,\"stale\":false,\"head_changed\":false,\"dirty\":true,\"baseline_head\":\"abc\",\"baseline_indexed_at\":\"2026-09-25T00:00:00Z\",\"baseline_reason\":\"admin\"}' ;;\n" +
 			"\"changetrack working-changes\") echo '" + tc.changes + "' ;;\n" +
+			"\"symbolgraph changes\") echo '{\"severed_callers_total\":0,\"changed_symbols\":[],\"freshness\":{\"status\":\"current\"}}' ;;\n" +
 			"\"symbolgraph coverage\") echo '{\"complete\":true,\"languages\":{},\"index_status\":{\"provenance\":\"live\",\"generation\":1,\"observed_at\":\"2026-09-25T00:00:00Z\",\"files\":0,\"eligible_files\":0,\"chunks\":0,\"symbols\":0,\"references\":0,\"edges\":0,\"complete\":true}}' ;;\n*) echo '{}' ;;\nesac\n"
 		if err := os.WriteFile(core, []byte(script), 0o755); err != nil {
 			t.Fatal(err)

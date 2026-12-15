@@ -366,6 +366,11 @@ var impactLadders = []*Ladder{
 			{Name: "tiers_trimmed", Op: opFitEach, List: "affected.by_depth", Each: "items", Doc: "each dependent tier keeps its first items (total keeps the count)"},
 			{Name: "files_counts", Op: opCount, List: "changed_files", Doc: "changed files become changed_files_by_change"},
 			{Name: "tiers_total", Op: opTotal, List: "affected.by_depth", Doc: "only affected.counts remain"},
+			// the severed callers (C-SEVERED.1) outlive the walk: they name callers the
+			// walk cannot reach once the index has moved on, so they go to their counts
+			// last, before the changed symbols themselves are cut
+			{Name: "severed_counts", List: "changed_symbols", Drop: []string{"severed_callers.callers"},
+				Doc: "each changed symbol's severed_callers keeps its total, provenance and truncated flag; its caller rows go (severed_callers_total keeps the sum)"},
 			{Name: "symbols_trimmed", Op: opFit, List: "changed_symbols", Doc: "fewer changed symbols, in the order the diff lists them"},
 			{Name: "symbols_counts", Op: opCount, List: "changed_symbols", Doc: "changed symbols become changed_symbols_by_path"},
 		},
