@@ -1,0 +1,2 @@
+class SimpleNamespace:
+    pass

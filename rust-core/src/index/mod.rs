@@ -172,7 +172,8 @@ pub struct IndexReport {
     pub mode: String,
     /// Why this mode ran: `requested`, `no_index`, `schema_changed`, `analyzer_changed`,
     /// `retention_changed`, `config_changed`, `dirty_flag`, `escalated`,
-    /// `unreadable_index`, `corrupt_index`, `changes` or `unchanged`.
+    /// `manifests_changed`, `unreadable_index`, `corrupt_index`, `changes` or
+    /// `unchanged`.
     pub reason: String,
     pub root: String,
     pub index_path: String,
@@ -800,6 +801,13 @@ fn full_build(
             }
         }
         conn.execute_batch("COMMIT").map_err(sql_err)?;
+        // The manifests the import schemes read (G-PLACE), digested from the file rows
+        // before anything resolves: the schemes read them later, so a manifest edited
+        // meanwhile leaves a digest of the older text, which the next update that names
+        // it finds different (one extra rebuild, never a missed one). Nothing of it is
+        // held into the edge phase.
+        let manifests_digest =
+            resolve::manifests::stored_digest(&conn, &scan.root).map_err(sql_err)?;
         // the edge and FTS merge phases set the build's peak: free what the file loop
         // no longer needs first.
         retained::note_phase(retained::Phase::Edges);
@@ -838,6 +846,7 @@ fn full_build(
         drop(defs);
         edges_ms = te.elapsed().as_millis() as u64;
         set_meta_common(&conn, &scan, cfg, generation).map_err(sql_err)?;
+        meta::set(&conn, resolve::manifests::META_KEY, &manifests_digest).map_err(sql_err)?;
         meta::set(&conn, meta::DIRTY_FLAG, "0").map_err(sql_err)?;
         coverage = meta::coverage(&conn, cfg).map_err(sql_err)?;
         meta::set(
@@ -1346,6 +1355,49 @@ fn incremental(
         .collect();
     deleted.sort();
 
+    // The manifests the import schemes read (G-PLACE) are no indexed files: when this
+    // update may have changed one, or the set of files they are read for, the stored
+    // digest is compared, and a changed digest rebuilds.
+    let deleted_paths: HashSet<&str> = deleted.iter().map(|(p, _)| p.as_str()).collect();
+    let added_of = |lang: fn(&str) -> bool| {
+        deleted
+            .iter()
+            .any(|(p, _)| existing.get(p).is_some_and(|e| lang(&e.lang)))
+            || changed
+                .iter()
+                .any(|c| !existing.contains_key(&c.path) && lang(c.lang.name()))
+    };
+    let check_manifests = paths.is_none()
+        || filter
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|p| resolve::manifests::is_manifest(p)))
+        || added_of(resolve::manifests::reads_manifests);
+    if check_manifests {
+        let mut wanted = resolve::manifests::Wanted::default();
+        match partial {
+            // a batch decided alone loaded only its own rows
+            true => wanted
+                .add_stored(conn, |p| deleted_paths.contains(p))
+                .map_err(sql_err)?,
+            false => {
+                for (p, e) in existing
+                    .iter()
+                    .filter(|(p, _)| !deleted_paths.contains(p.as_str()))
+                {
+                    wanted.add(&e.lang, p);
+                }
+            }
+        }
+        for c in &changed {
+            wanted.add(c.lang.name(), &c.path);
+        }
+        let now = wanted.digest(&scan.root);
+        let stored = meta::get(conn, resolve::manifests::META_KEY).map_err(sql_err)?;
+        if stored.as_deref() != Some(now.as_str()) {
+            return Ok(Step::Rebuild("manifests_changed", Box::default()));
+        }
+    }
+
     // ---- TS/JS module configs (G-TSMOD): a listed tree, or a batch naming a config
     // file (a usual config name, or an `extends` target the last run stored), re-reads
     // them. When what they say moved, every import whose alias key moves re-resolves;
@@ -1420,7 +1472,6 @@ fn incremental(
     // when the budget can bind: some file is already over it, or the changed files could
     // push the total past it. ----
     let changed_paths: HashSet<&str> = changed.iter().map(|c| c.path.as_str()).collect();
-    let deleted_paths: HashSet<&str> = deleted.iter().map(|(p, _)| p.as_str()).collect();
     let rewritten = |p: &str| changed_paths.contains(p) || deleted_paths.contains(p);
     let symbols_of = |e: &Existing| {
         let indexed = meta::INDEXED_STATUSES.contains(&e.parse_status.as_str());
@@ -1531,6 +1582,18 @@ fn incremental(
     }
 
     // ---- apply in place under the dirty flag ----
+    // Python package roots and Java package directories follow the set of paths of
+    // their language (G-PLACE): an added or deleted file (`.py` or `.pyi`, `.java`) may
+    // move a top-level package or make a package directory, so the placement is compared
+    // around the writes and the importers of whatever moved re-resolve.
+    let places_before = match added_of(|l| l == "python") {
+        true => Some(resolve::imports_python::Places::load(conn, &scan.root).map_err(sql_err)?),
+        false => None,
+    };
+    let java_dirs_before = match added_of(|l| l == "java") {
+        true => Some(resolve::imports_java::dirs(conn).map_err(sql_err)?),
+        false => None,
+    };
     meta::set(conn, meta::DIRTY_FLAG, "1").map_err(sql_err)?;
     // what other files' edges read from the rewritten files: export signatures (their
     // difference names the dependents) and symbol ids (remapped by UID).
@@ -1638,8 +1701,35 @@ fn incremental(
             )
             .map_err(sql_err)?,
         );
+        affected.extend(resolve::mount_importers(conn, p).map_err(sql_err)?);
         if p.ends_with(".go") {
             affected.extend(resolve::go_importers_of(conn, &mut go_modules, p).map_err(sql_err)?);
+        }
+    }
+    if let Some(before) = &places_before {
+        let after = resolve::imports_python::Places::load(conn, &scan.root).map_err(sql_err)?;
+        for seg in before.changed(&after) {
+            affected.extend(
+                resolve::imports_python::importers_of_segment(conn, &seg).map_err(sql_err)?,
+            );
+        }
+    }
+    // a Go package directory that gains its first Go file or loses its last turns a
+    // binding through it between a placed package, `unresolved` and `unplaced_module`
+    // (G-PLACE), with no export named: the importers of every directory with an added
+    // or deleted Go file re-resolve, by every module path and replacement naming it
+    let go_dirs: BTreeSet<&str> = touched_paths
+        .iter()
+        .filter(|p| p.ends_with(".go"))
+        .map(|p| p.rsplit_once('/').map_or("", |(d, _)| d))
+        .collect();
+    for dir in go_dirs {
+        affected.extend(go_modules.importers_of_dir(conn, dir).map_err(sql_err)?);
+    }
+    if let Some(before) = &java_dirs_before {
+        let after = resolve::imports_java::dirs(conn).map_err(sql_err)?;
+        for dir in before.symmetric_difference(&after) {
+            affected.extend(resolve::imports_java::importers_of_dir(conn, dir).map_err(sql_err)?);
         }
     }
     // alias keys move with the configs, and, where a key depends on which files exist

@@ -1,0 +1,5 @@
+[project]
+name = "svc"
+
+[tool.setuptools.packages.find]
+where = ["src"]

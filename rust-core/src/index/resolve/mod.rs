@@ -57,6 +57,7 @@ pub mod imports_java;
 pub mod imports_python;
 pub mod imports_rust;
 pub mod imports_ts;
+pub mod manifests;
 pub mod mro;
 pub mod scope;
 pub mod ts_config;
@@ -96,7 +97,11 @@ use super::testkind::go_outside_package_build;
 /// build would (Go importers by import path, Java and leading-segment importers of an
 /// added module, calls typed through a renamed type), so an index updated in place
 /// matches its rebuild; indexes written by revision 6 updates may not.
-pub const RESOLVER_REVISION: u32 = 7;
+///
+/// 8 (G-PLACE, one above main's 7): in-repo modules are placed through manifest and
+/// layout roots (an unplaced one gives a kept `unplaced_module` drop, two equal roots an
+/// `ambiguous` one), and the Rust module-`self` qualifier binds the file's module.
+pub const RESOLVER_REVISION: u32 = 8;
 
 /// Global-tier names shorter than this are too common to bind by name alone.
 const MIN_GLOBAL_NAME: usize = 4;
@@ -231,7 +236,7 @@ impl<'c> Resolver<'c> {
                     Family::Rust,
                     Box::new(imports_rust::Rust::new(root)) as Box<dyn Scheme>,
                 ),
-                (Family::Python, Box::new(imports_python::Python::default())),
+                (Family::Python, Box::new(imports_python::Python::new(root))),
                 (Family::Java, Box::new(imports_java::Java::default())),
             ]),
             globals: HashMap::new(),
@@ -346,10 +351,16 @@ impl<'c> Resolver<'c> {
                 Family::Ts => self.ts_import(f, imp)?,
                 Family::Rust | Family::Python | Family::Java => self.module_import(f, imp)?,
                 Family::Go => {
-                    let Some(dir) = self.modules.package_dir(self.db.conn, &imp.module)? else {
+                    let from = f.ctx.dir().to_string();
+                    let Some(dir) = self.modules.package_dir(self.db.conn, &from, &imp.module)?
+                    else {
                         continue; // standard library or a dependency
                     };
                     let files = self.db.go_files_in(&dir)?;
+                    if files.is_empty() {
+                        // inside a module of the repository, but no directory holds it
+                        self.counters.note_unplaced("go", &imp.module);
+                    }
                     let targets = files
                         .iter()
                         .filter(|(_, p)| !go_outside_package_build(p))
@@ -439,10 +450,22 @@ impl<'c> Resolver<'c> {
     /// The files a module path names, read from `from`.
     fn module_of(&mut self, from: &FileCtx, path: &str) -> rusqlite::Result<Module> {
         let db = Db { conn: self.db.conn };
-        match self.schemes.get_mut(&from.family) {
-            Some(scheme) => scheme.module(&db, from, path),
-            None => Ok(Module::External),
+        Ok(match self.schemes.get_mut(&from.family) {
+            Some(scheme) => scheme.module(&db, from, path)?,
+            None => Module::External,
+        })
+    }
+
+    /// [`Resolver::module_of`] for a path meant as a module (an import row, a wildcard
+    /// import, a qualifier left unplaced after head typing): an unplaced one is counted
+    /// in the build report. A qualifier's prefixes tried on the way (`app.models.User`
+    /// of `app.models.User.objects`) are attribute chains, not module paths, and are not.
+    fn module_noted(&mut self, from: &FileCtx, path: &str) -> rusqlite::Result<Module> {
+        let m = self.module_of(from, path)?;
+        if m == Module::Unplaced {
+            self.counters.note_unplaced(from.family.rules().name, path);
         }
+        Ok(m)
     }
 
     fn scheme(&self, family: Family) -> Option<&dyn Scheme> {
@@ -537,6 +560,8 @@ impl<'c> Resolver<'c> {
             Module::Files(files, prefix) => (files, prefix),
             Module::External => return Ok(Found::Drop(Cause::External)),
             Module::Missing => return Ok(Found::Drop(Cause::Unresolved)),
+            Module::Unplaced => return Ok(Found::Drop(Cause::Unplaced)),
+            Module::Ambiguous => return Ok(Found::Drop(Cause::Ambiguous)),
         };
         // a `mod` declaration names a module, which is bound as a module below
         if let Some(s) = self
@@ -572,11 +597,19 @@ impl<'c> Resolver<'c> {
         if imp.kind == "extern_crate" {
             return Ok(());
         }
-        let module = self.module_of(&f.ctx, &imp.module)?;
+        let module = self.module_noted(&f.ctx, &imp.module)?;
         let files = match (&module, item) {
             (Module::Files(files, _), _) => files.clone(),
             (Module::Missing, Some(n)) => {
                 self.note_unresolved(f, n)?;
+                return Ok(());
+            }
+            (Module::Unplaced, Some(n)) => {
+                self.note_name(f, n, Cause::Unplaced)?;
+                return Ok(());
+            }
+            (Module::Ambiguous, Some(n)) => {
+                self.note_name(f, n, Cause::Ambiguous)?;
                 return Ok(());
             }
             _ => return Ok(()),
@@ -622,8 +655,12 @@ impl<'c> Resolver<'c> {
     }
 
     fn note_unresolved(&mut self, f: &mut FileRun, name: &str) -> rusqlite::Result<()> {
+        self.note_name(f, name, Cause::Unresolved)
+    }
+
+    fn note_name(&mut self, f: &mut FileRun, name: &str, cause: Cause) -> rusqlite::Result<()> {
         if let Some(id) = self.db.name_id(name)? {
-            f.drops.note(id, Cause::Unresolved);
+            f.drops.note(id, cause);
         }
         Ok(())
     }
@@ -686,14 +723,29 @@ impl<'c> Resolver<'c> {
             .filter(|i| scheme.is_wildcard(i))
             .map(|i| i.module.clone())
             .collect();
+        // a wildcard import of an in-repo module that no file holds, or that several
+        // roots hold with no rule to choose one, may be what binds the name: a name
+        // nothing else binds is then unplaced or ambiguous (unplaced first), never
+        // external
+        let mut unplaced_wildcard = false;
+        let mut ambiguous_wildcard = false;
         for module in wildcards {
-            if let Module::Files(files, prefix) = self.module_of(ctx, &module)?
-                && let Some(s) = self.export_of(family, &files, &prefix, name, 0)?
-            {
-                return Ok(Found::Hit(s, Tier::ImportScoped, "wildcard-import"));
+            match self.module_noted(ctx, &module)? {
+                Module::Files(files, prefix) => {
+                    if let Some(s) = self.export_of(family, &files, &prefix, name, 0)? {
+                        return Ok(Found::Hit(s, Tier::ImportScoped, "wildcard-import"));
+                    }
+                }
+                Module::Unplaced => unplaced_wildcard = true,
+                Module::Ambiguous => ambiguous_wildcard = true,
+                _ => {}
             }
         }
-        self.global(ctx, name)
+        Ok(match self.global(ctx, name)? {
+            Found::Drop(Cause::External) if unplaced_wildcard => Found::Drop(Cause::Unplaced),
+            Found::Drop(Cause::External) if ambiguous_wildcard => Found::Drop(Cause::Ambiguous),
+            found => found,
+        })
     }
 
     // ---- type hierarchy ----
@@ -972,6 +1024,8 @@ impl<'c> Resolver<'c> {
                     Some(t) => Found::Hit(t, Tier::SameFile, "this"),
                     None => Found::Hit(c, Tier::SameFile, "this"),
                 },
+                // (a Rust module path `self::f` is stored as `RUST_SELF_MODULE`, no
+                // receiver name, so it reaches `through_qualifier` below)
                 None => Found::Drop(Cause::ReceiverUntyped),
             },
             (_, true) => match enclosing {
@@ -1015,16 +1069,32 @@ impl<'c> Resolver<'c> {
         if let Some(found) = self.import_member(&f.ctx, q, &r.name)? {
             // an import binds the head, but the whole qualifier names no module: the
             // head's module may still be in the repository (`config.settings.save()`
-            // after `import config`), and then the qualifier is typed through it
+            // after `import config`), and then the qualifier is typed through it. Since
+            // G-PLACE such a path is unplaced rather than external when its first
+            // segment is in-repo code (`config` is `config.py`, which holds no
+            // `config.settings`): it is typed the same way when a leading run of it is a
+            // module holding the next segment, and else stays unplaced (`app.missing`
+            // after `import app.missing`, where `app` holds no `missing`)
             let head = match found {
                 Found::Drop(Cause::External) if q.contains('.') => {
                     self.module_head(f, r, q, true)?
                 }
+                Found::Drop(Cause::Unplaced) if q.contains('.') => self
+                    .module_head(f, r, q, true)?
+                    .filter(|h| !matches!(h, Head::Unbound(_))),
                 _ => None,
             };
             return match head {
                 Some(head) => self.through_head(f, r, head),
-                None => Ok(found),
+                None => {
+                    // unplaced after head typing too: the qualifier is meant as a module
+                    if matches!(found, Found::Drop(Cause::Unplaced))
+                        && let Some(path) = self.qualifier_path(&f.ctx, q)?
+                    {
+                        self.module_noted(&f.ctx, &path)?;
+                    }
+                    Ok(found)
+                }
             };
         }
         let recv = retag(self.lookup_here(f, q)?, "static-member");
@@ -1261,9 +1331,16 @@ impl<'c> Resolver<'c> {
                 else {
                     return Ok(None);
                 };
-                match self.modules.package_dir(self.db.conn, &imp.module)? {
+                match self
+                    .modules
+                    .package_dir(self.db.conn, ctx.dir(), &imp.module)?
+                {
                     Some(dir) => match self.package_export(&dir, name)? {
                         Some(s) => Found::Hit(s, Tier::ImportScoped, "package"),
+                        // a path inside a module of the repository that no directory holds
+                        None if self.db.go_files_in(&dir)?.is_empty() => {
+                            Found::Drop(Cause::Unplaced)
+                        }
                         None => Found::Drop(Cause::Unresolved),
                     },
                     None => Found::Drop(Cause::External),
@@ -1420,13 +1497,21 @@ impl<'c> Resolver<'c> {
         if let Some((s, _)) = same_package {
             return Ok(Found::Hit(s, Tier::ImportScoped, "same-package"));
         }
+        let mut unplaced_dot = false;
         for imp in &ctx.imports {
-            if matches!(imports_go::qualifier(imp), Qualifier::Dot)
-                && let Some(dir) = self.modules.package_dir(self.db.conn, &imp.module)?
-                && let Some(s) = self.package_export(&dir, name)?
-            {
+            if !matches!(imports_go::qualifier(imp), Qualifier::Dot) {
+                continue;
+            }
+            let Some(dir) = self
+                .modules
+                .package_dir(self.db.conn, ctx.dir(), &imp.module)?
+            else {
+                continue;
+            };
+            if let Some(s) = self.package_export(&dir, name)? {
                 return Ok(Found::Hit(s, Tier::ImportScoped, "dot-import"));
             }
+            unplaced_dot |= self.db.go_files_in(&dir)?.is_empty();
         }
         // a package qualifier names the package itself
         if ctx
@@ -1435,6 +1520,12 @@ impl<'c> Resolver<'c> {
             .any(|i| matches!(imports_go::qualifier(i), Qualifier::Name(n) if n == name))
         {
             return Ok(Found::Module);
+        }
+        // a dot import that no directory holds may declare the name, if it is exported
+        // (a dot import brings in nothing else: `len`, `nil` and lowercase names stay
+        // external)
+        if unplaced_dot && name.starts_with(char::is_uppercase) {
+            return Ok(Found::Drop(Cause::Unplaced));
         }
         // predeclared identifiers, or a name no scope declares
         Ok(Found::Drop(Cause::External))
@@ -1555,6 +1646,9 @@ pub enum Export {
     Bases { qname: String, bases: Vec<String> },
     /// The file uses ES export syntax, so its unexported declarations are not exports.
     EsModule,
+    /// A Rust `#[path = ".."] mod name;` declaration: paths through `name` lead to
+    /// another file.
+    ModPath { module: String, path: String },
 }
 
 pub type Signature = BTreeSet<Export>;
@@ -1610,6 +1704,17 @@ pub fn signature(conn: &Connection, fid: i64) -> rusqlite::Result<Signature> {
     );
     if (Db { conn }).has_es_exports(fid)? {
         out.insert(Export::EsModule);
+    }
+    let mut st = conn.prepare_cached(
+        "SELECT module, name FROM imports WHERE file_id = ?1 AND kind = 'mod' AND name IS NOT NULL",
+    )?;
+    for row in st.query_map([fid], |r| {
+        Ok(Export::ModPath {
+            module: r.get(0)?,
+            path: r.get(1)?,
+        })
+    })? {
+        out.insert(row?);
     }
     Ok(out)
 }
@@ -1682,6 +1787,24 @@ impl Dependents {
                     self.types.extend(bases.iter().cloned());
                 }
                 Export::EsModule => importers_changed = true,
+                // paths through the module now lead elsewhere: files importing it by name;
+                // and the file it names (with the files mounted below it) takes or loses
+                // the module path of the mount
+                Export::ModPath { module, path: rel } => {
+                    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+                    let at = match dir {
+                        "" => format!("{module}.rs"),
+                        d => format!("{d}/{module}.rs"),
+                    };
+                    self.files.extend(importers_of(
+                        conn,
+                        &at,
+                        ImporterRule::Update {
+                            added_or_removed: false,
+                        },
+                    )?);
+                    self.files.extend(mounted_below(conn, path, rel)?);
+                }
                 Export::Reexport { name, alias, .. } => {
                     importers_changed = true;
                     // a module-file language names the module by path, not by resolved id
@@ -1901,11 +2024,16 @@ fn go_type_files(conn: &Connection, path: &str, ty: &str) -> rusqlite::Result<Ve
 /// which rule it wants; the two differ on purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImporterRule {
-    /// What an incremental update must re-resolve so it matches a full build (EVAL-ROT
-    /// found the Java, leading-segment and package-root cases). Wider than `NamedOnly`:
+    /// Every file whose resolution the file's appearing or disappearing can change: what
+    /// an incremental update must re-resolve so it matches a full build (EVAL-ROT found
+    /// the Java, leading-segment and package-root cases; G-PLACE the mount and package
+    /// member cases). Wider than `NamedOnly`; a file too many costs a re-resolution,
+    /// never a wrong answer:
     ///
     /// - a module is also named by its stem as the first segment of an import's module
-    ///   (`app/__init__.py` decides how `app.report` resolves);
+    ///   (`app/__init__.py` decides how `app.report` resolves; a top-level package or
+    ///   crate as an import's first segment, G-PLACE);
+    /// - a Rust `#[path]` declaration names the file it mounts;
     /// - a Java package is named by its directory, not only by a wildcard import, but by
     ///   any import whose module is that package and whose class no other Java file of
     ///   the directory declares at top level: such an import links every file of the
@@ -1913,9 +2041,10 @@ pub enum ImporterRule {
     ///   or going (a file declaring the class itself is found by name);
     /// - when `added_or_removed`, an `__init__.py` decides whether the Python files
     ///   beside it are package members, which decides where their absolute imports are
-    ///   looked up, and it is what a relative import from below (`from .. import x`)
-    ///   resolves through: those files re-resolve too. Its content decides neither, so
-    ///   an edit does not.
+    ///   looked up (a package member has no script roots), and it is what a relative
+    ///   import from below (`from .. import x`) resolves through: those files re-resolve
+    ///   too, the modules beside it whether or not they import anything. Its content
+    ///   decides neither, so an edit does not.
     ///   A repository-root `__init__.py` decides no package root (a root file is never a
     ///   package member); only relative imports resolve through it (`from . import x` in
     ///   a root file, `from .. import x` one level down), and its stem is empty, so the
@@ -1925,8 +2054,9 @@ pub enum ImporterRule {
     /// `__init__.py` and `mod.rs`) as the imported name, as the whole import module, or
     /// as any segment after the first of a longer module, and its directory only through
     /// a wildcard import. (The stem as the first segment of a longer module, `pkg` in
-    /// `pkg.svc`, is `Update`'s addition.) This is the rule `detect_changes`'
-    /// `import_use` mirrors, for the old importers of a file a fresh index has dropped
+    /// `pkg.svc`, is `Update`'s addition: it names a same-named package elsewhere, never
+    /// this file.) This is the rule `detect_changes`' `import_use` mirrors, for the old
+    /// importers of a file a fresh index has dropped
     /// ([`super::reader::Snapshot::importers_of_path`]).
     NamedOnly,
 }
@@ -1968,6 +2098,7 @@ pub fn importers_of(
                 OR i.module LIKE '%::' || ?1 OR i.module LIKE '%.' || ?1 || '.%'
                 OR i.module LIKE '%::' || ?1 || '::%'
                 OR i.module LIKE ?1 || '.%' OR i.module LIKE ?1 || '::%'
+                OR (i.kind = 'mod' AND (i.name = ?5 OR substr(i.name, -length(?5) - 1) = '/' || ?5))
                 OR (i.kind = 'wildcard' AND ?2 LIKE '%' || replace(i.module, '.', '/'))
                 OR (f.lang = 'java' AND ?2 LIKE '%' || replace(i.module, '.', '/')
                     AND NOT EXISTS (
@@ -1981,10 +2112,20 @@ pub fn importers_of(
                 AND (instr(substr(f.path, length(?2) + 2), '/') = 0 OR i.module LIKE '.%'))",
     )?;
     let package_root = added_or_removed && file == "__init__.py";
-    let rows = st.query_map(params![stem, dir, package_root, path], |r| {
+    let rows = st.query_map(params![stem, dir, package_root, path, file], |r| {
         r.get::<_, i64>(0)
     })?;
-    rows.collect()
+    let mut out: BTreeSet<i64> = rows.collect::<rusqlite::Result<_>>()?;
+    if package_root {
+        // the modules beside it, with or without an import row (G-PLACE)
+        out.extend(
+            (Db { conn })
+                .files_in("python", dir)?
+                .into_iter()
+                .map(|(id, _)| id),
+        );
+    }
+    Ok(out)
 }
 
 /// Go files importing the package of the Go file at `path`, for when the file is added
@@ -2007,6 +2148,68 @@ pub fn go_importers_of(
     )?;
     let rows = st.query_map(params![import, package], |r| r.get::<_, i64>(0))?;
     rows.collect()
+}
+
+/// Files whose resolution a Rust file at `path` mounted by a `#[path = ".."] mod name;`
+/// declaration changes when it is added or removed: the importers of the declaring
+/// module's name (`a::name::item` leads into the file, or back to the declaring file)
+/// and the files mounted below it. The declaration itself is unchanged, so the
+/// declaring file's signature names none of them ([`Export::ModPath`]).
+pub fn mount_importers(conn: &Connection, path: &str) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut out = BTreeSet::new();
+    if !path.ends_with(".rs") {
+        return Ok(out);
+    }
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let decls: Vec<(String, String, String)> = conn
+        .prepare_cached(
+            "SELECT f.path, i.module, i.name FROM imports i JOIN files f ON f.id = i.file_id
+             WHERE f.lang = 'rust' AND i.kind = 'mod'
+               AND (i.name = ?1 OR substr(i.name, -length(?1) - 1) = '/' || ?1)",
+        )?
+        .query_map([file], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (decl, module, rel) in decls {
+        if imports_rust::mount_target(&decl, &rel).as_deref() != Some(path) {
+            continue;
+        }
+        let at = match decl.rsplit_once('/') {
+            None => format!("{module}.rs"),
+            Some((d, _)) => format!("{d}/{module}.rs"),
+        };
+        out.extend(importers_of(
+            conn,
+            &at,
+            ImporterRule::Update {
+                added_or_removed: true,
+            },
+        )?);
+        out.extend(mounted_below(conn, &decl, &rel)?);
+    }
+    Ok(out)
+}
+
+/// The file a `#[path = "rel"]` declaration in the file at `decl` names, and the files
+/// mounted through it in turn: their module paths follow the declaration.
+fn mounted_below(conn: &Connection, decl: &str, rel: &str) -> rusqlite::Result<BTreeSet<i64>> {
+    let db = Db { conn };
+    let mut st = conn.prepare_cached(
+        "SELECT name FROM imports WHERE file_id = ?1 AND kind = 'mod' AND name IS NOT NULL",
+    )?;
+    let mut out = BTreeSet::new();
+    let mut queue: Vec<String> = imports_rust::mount_target(decl, rel).into_iter().collect();
+    while let Some(target) = queue.pop() {
+        let Some(id) = db.file_at(&target)? else {
+            continue;
+        };
+        if !out.insert(id) {
+            continue;
+        }
+        for r in st.query_map([id], |r| r.get::<_, String>(0))? {
+            queue.extend(imports_rust::mount_target(&target, &r?));
+        }
+    }
+    Ok(out)
 }
 
 /// Name ids of the Java packages that `touched` (paths added or deleted by an update)

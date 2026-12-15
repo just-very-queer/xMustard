@@ -48,7 +48,13 @@ pub const MAX_REFS_PER_FILE: usize = 100_000;
 /// 9 (H-COMPLEX, one above main's 8): per-callable complexity (`SymbolFact::metrics`).
 ///
 /// 10 (C-TESTKIND, one above main's 9): symbols carry their declaration's test class.
-pub const EXTRACTOR_REVISION: u32 = 10;
+///
+/// 11 (G-PLACE, one above main's 10): Rust paths inside inline modules are spelled from
+/// the file's module (`super::x` two modules deep is `self::a::x`), a module-`self`
+/// qualifier is stored as [`RUST_SELF_MODULE`], and a file-level `#[path = "x.rs"] mod`
+/// keeps its file as the import row's name. The stored fact rows change; the schema,
+/// codec and CSR layout do not.
+pub const EXTRACTOR_REVISION: u32 = 11;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded
@@ -331,6 +337,8 @@ struct Counters {
     implements: bool,
     bind: bool,
     skip: bool,
+    /// The body of a Rust inline `mod name { ... }`.
+    inline_mod: bool,
 }
 
 struct Anc {
@@ -389,6 +397,9 @@ struct Walker<'a> {
     n_implements: u32,
     n_bind: u32,
     n_skip: u32,
+    /// The qualified names of the Rust inline `mod name { ... }` bodies around the
+    /// current node, outermost first.
+    inline_mods: Vec<String>,
     /// The class every symbol of the file inherits when nothing closer gives one (a
     /// Rust file that opens with `#![cfg(test)]`).
     file_test: TestClass,
@@ -524,6 +535,7 @@ impl<'a> Walker<'a> {
             n_implements: 0,
             n_bind: 0,
             n_skip: 0,
+            inline_mods: Vec::new(),
             file_test: TestClass::Prod,
         }
     }
@@ -671,6 +683,9 @@ impl<'a> Walker<'a> {
         if field == Some("trait") && parent_kind == "impl_item" {
             c.implements = true;
         }
+        if self.lang == Lang::Rust && field == Some("body") && parent_kind == "mod_item" {
+            c.inline_mod = true;
+        }
         if field == Some("bounds") && parent_kind == "trait_item" {
             c.extends = true;
         }
@@ -678,6 +693,11 @@ impl<'a> Walker<'a> {
             c.bind = true;
         }
         self.bump(c, 1);
+        if c.inline_mod {
+            // the module's own scope is the innermost: it was opened by the `mod_item`
+            let q = self.qual_prefix().to_string();
+            self.inline_mods.push(q);
+        }
         self.anc.push(Anc {
             id: node.id(),
             kind,
@@ -705,7 +725,9 @@ impl<'a> Walker<'a> {
                 node.child_by_field_name(member),
             ) && is_simple_qualifier(o)
             {
-                let q = self.qualifier_index(o);
+                let path = self.lang == Lang::Rust
+                    && matches!(kind, "scoped_identifier" | "scoped_type_identifier");
+                let q = self.qualifier_index(o, path);
                 self.quals.insert(m.id(), q);
             }
             return;
@@ -735,11 +757,23 @@ impl<'a> Walker<'a> {
     }
 
     /// The qualifier name of an access object; a Rust path is spelled with dots
-    /// (`a::b` → `a.b`), like every other language's.
-    fn qualifier_index(&mut self, object: Node<'_>) -> u32 {
+    /// (`a::b` → `a.b`), like every other language's. `module_path` marks the path of a
+    /// Rust scoped name (`x::f`), whose `self` is the module, against a field access
+    /// (`self.f`), whose `self` is the receiver: a path that is the module `self` alone
+    /// is spelled [`RUST_SELF_MODULE`], so the resolver never reads it as the receiver.
+    fn qualifier_index(&mut self, object: Node<'_>, module_path: bool) -> u32 {
         let t = self.text(object);
-        match t.contains("::") {
-            true => self.intern_owned(t.replace("::", ".")),
+        // the receiver `self` of a field access is no path
+        let respelled = match !module_path && t.trim() == "self" {
+            true => None,
+            false => self.rust_file_path(t),
+        };
+        let path = respelled.as_deref().unwrap_or(t);
+        if module_path && path.trim() == "self" {
+            return self.intern_owned(RUST_SELF_MODULE.to_string());
+        }
+        match respelled.is_some() || t.contains("::") {
+            true => self.intern_owned(path.replace("::", ".")),
             false => self.intern(t),
         }
     }
@@ -780,10 +814,17 @@ impl<'a> Walker<'a> {
 
     /// A type name as written, without whitespace (`pkg.T`, `ns.Widget`).
     fn type_text(&self, n: Node<'_>) -> String {
-        self.text(n)
-            .split_whitespace()
-            .collect::<String>()
-            .replace("::", ".")
+        let t = self.text(n).split_whitespace().collect::<String>();
+        self.rust_file_path(&t).unwrap_or(t).replace("::", ".")
+    }
+
+    /// A Rust path written inside inline `mod name { ... }` bodies, re-spelled from the
+    /// file's own module (see [`rust_module_path`]); None when it needs no change.
+    fn rust_file_path(&self, path: &str) -> Option<String> {
+        match self.lang == Lang::Rust {
+            true => rust_module_path(path, &self.inline_mods),
+            false => None,
+        }
     }
 
     /// The type an initializer constructs: `new T()`, `T{...}`, `&T{...}`, `new(T)`,
@@ -839,6 +880,9 @@ impl<'a> Walker<'a> {
             debug_assert_eq!(a.id, node.id());
             let c = a.counters;
             self.bump(c, -1);
+            if c.inline_mod {
+                self.inline_mods.pop();
+            }
         }
         while self.scopes.last().is_some_and(|s| s.node_id == node.id()) {
             self.scopes.pop();
@@ -1205,6 +1249,89 @@ fn strip_quotes(s: &str) -> String {
         .to_string()
 }
 
+/// The qualifier a Rust path that is the module `self` alone (`self::f`, or a
+/// `super::f` whose `super` an inline module absorbs) is stored as: unlike the receiver
+/// `self` (`self.f`), it names the file's module, inside an impl or trait too.
+pub const RUST_SELF_MODULE: &str = "self::";
+
+/// `path` without a leading path segment `kw` (`kw`, `kw::rest`); None when it does
+/// not start with that segment (`superb::x`).
+fn strip_segment<'p>(path: &'p str, kw: &str) -> Option<&'p str> {
+    let after = path.strip_prefix(kw)?.trim_start();
+    match after.strip_prefix("::") {
+        Some(rest) => Some(rest.trim_start()),
+        None => after.is_empty().then_some(after),
+    }
+}
+
+/// A Rust path written inside inline `mod name { ... }` bodies, re-spelled from the
+/// module of the file, which is how the resolver places paths: `mods` holds the
+/// qualified names of the enclosing inline modules, outermost first. Each leading
+/// `super` leaves one inline module, and a leading `self` stays in the innermost:
+/// - a path that leaves every inline module starts at the file's module: `self`, then
+///   a `super` per further level (`super::x` in a file-level `mod tests` is `self::x`,
+///   `super::super::x` there is `super::x`);
+/// - a path that stays inside one names that module from the file's: `self::` and its
+///   qualified name (`super::x` inside `mod a { mod b { .. } }` is `self::a::x`, and
+///   `self::x` in `mod tests` is `self::tests::x`), which the resolver finds in the file
+///   as the symbol qualified `a.x`.
+///
+/// None outside inline modules and for a path with no leading `self` or `super`.
+fn rust_module_path(path: &str, mods: &[String]) -> Option<String> {
+    if mods.is_empty() {
+        return None;
+    }
+    let mut rest = path.trim();
+    let mut supers = 0usize;
+    let anchored_self = match strip_segment(rest, "self") {
+        Some(after) => {
+            rest = after;
+            true
+        }
+        None => false,
+    };
+    if !anchored_self {
+        while let Some(after) = strip_segment(rest, "super") {
+            rest = after;
+            supers += 1;
+        }
+    }
+    if !anchored_self && supers == 0 {
+        return None;
+    }
+    let depth = mods.len();
+    let mut segs: Vec<&str> = Vec::new();
+    match supers.checked_sub(depth) {
+        Some(0) => segs.push("self"),
+        Some(left) => segs.extend(std::iter::repeat_n("super", left)),
+        None => {
+            segs.push("self");
+            segs.extend(mods[depth - supers - 1].split('.'));
+        }
+    }
+    if !rest.is_empty() {
+        segs.push(rest);
+    }
+    Some(segs.join("::"))
+}
+
+/// The file a `#[path = ...]` attribute names: a plain (`"x.rs"`) or raw (`r"x.rs"`,
+/// `r#"x.rs"#`) string literal; None for anything else, an empty value or a quote in it.
+fn path_attribute_value(literal: &str) -> Option<String> {
+    let literal = literal.trim();
+    let value = match literal.strip_prefix('r') {
+        Some(raw) => {
+            let hashes = raw.len() - raw.trim_start_matches('#').len();
+            let close = format!("\"{}", "#".repeat(hashes));
+            raw[hashes..]
+                .strip_prefix('"')?
+                .strip_suffix(close.as_str())?
+        }
+        None => literal.strip_prefix('"')?.strip_suffix('"')?,
+    };
+    (!value.is_empty() && !value.contains('"')).then(|| value.to_string())
+}
+
 /// (object field, member field) of the member-access nodes the resolver types through.
 fn member_fields(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
@@ -1371,11 +1498,18 @@ impl<'a> Walker<'a> {
             "mod_item" => {
                 let has_body = node.child_by_field_name("body").is_some();
                 if !has_body && let Some((_, name)) = self.name_of(node, "name") {
+                    // `#[path = "x.rs"] mod name;` at file level: the file, relative to
+                    // this file's directory, is kept as the row's name (G-PLACE)
+                    let at_file_level = node.parent().is_some_and(|p| p.kind() == "source_file");
+                    let path = match at_file_level && self.anc.len() <= MAX_DOC_DEPTH {
+                        true => self.rust_path_attribute(node),
+                        false => None,
+                    };
                     self.imports.push(ImportFact {
                         line: node.start_position().row as u32 + 1,
                         kind: "mod".into(),
                         module: name,
-                        name: None,
+                        name: path,
                         alias: None,
                     });
                 }
@@ -2271,7 +2405,14 @@ impl<'a> Walker<'a> {
                     "use"
                 };
                 if let Some(arg) = node.child_by_field_name("argument") {
+                    let start = self.imports.len();
                     self.rust_use_tree(arg, "", kind, line);
+                    // inside an inline module the rows are read from the file's module
+                    for i in start..self.imports.len() {
+                        if let Some(m) = self.rust_file_path(&self.imports[i].module) {
+                            self.imports[i].module = m;
+                        }
+                    }
                 }
             }
             (Lang::Rust, "extern_crate_declaration") => {
@@ -2287,6 +2428,29 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
+    }
+
+    /// The value of a `#[path = "..."]` attribute among the attributes directly above
+    /// `item` (its preceding sibling attributes and comments).
+    fn rust_path_attribute(&self, item: Node<'_>) -> Option<String> {
+        let mut prev = item.prev_sibling();
+        while let Some(p) = prev {
+            match p.kind() {
+                "attribute_item" => {
+                    let text = self.text(p);
+                    let inner = text.strip_prefix("#[")?.strip_suffix(']')?.trim();
+                    if let Some(rest) = inner.strip_prefix("path")
+                        && let Some(value) = rest.trim_start().strip_prefix('=')
+                    {
+                        return path_attribute_value(value);
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => return None,
+            }
+            prev = p.prev_sibling();
+        }
+        None
     }
 
     fn rust_use_tree(&mut self, n: Node<'_>, prefix: &str, kind: &str, line: u32) {
@@ -2684,4 +2848,142 @@ fn body_hash(lang: Lang, src: &[u8], root: Node<'_>, start: usize, end: usize) -
     }
     h.gap(src, end);
     h.h
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn inline_module_paths_are_spelled_from_the_file_module() {
+        let at = |path: &str, mods: &[&str]| {
+            let mods: Vec<String> = mods.iter().map(|m| m.to_string()).collect();
+            rust_module_path(path, &mods)
+        };
+        // a file-level `mod tests { ... }`: `super` is the file's own module
+        assert_eq!(at("super", &["tests"]).as_deref(), Some("self"));
+        assert_eq!(
+            at("super::helper", &["tests"]).as_deref(),
+            Some("self::helper")
+        );
+        assert_eq!(
+            at("super::super::origin", &["tests"]).as_deref(),
+            Some("super::origin")
+        );
+        assert_eq!(at("super :: super", &["tests"]).as_deref(), Some("super"));
+        // `self` stays in the innermost inline module
+        assert_eq!(
+            at("self::setup", &["tests"]).as_deref(),
+            Some("self::tests::setup")
+        );
+        assert_eq!(at("self", &["tests"]).as_deref(), Some("self::tests"));
+        // two inline modules deep: one `super` reaches the outer one, two the file's
+        assert_eq!(at("super::x", &["a", "a.b"]).as_deref(), Some("self::a::x"));
+        assert_eq!(at("super", &["a", "a.b"]).as_deref(), Some("self::a"));
+        assert_eq!(
+            at("self::x", &["a", "a.b"]).as_deref(),
+            Some("self::a::b::x")
+        );
+        assert_eq!(
+            at("super::super::x", &["a", "a.b"]).as_deref(),
+            Some("self::x")
+        );
+        assert_eq!(
+            at("super::super::super::x", &["a", "a.b"]).as_deref(),
+            Some("super::x")
+        );
+        // a module inside a function body keeps its qualified name
+        assert_eq!(
+            at("self::x", &["f.inner"]).as_deref(),
+            Some("self::f::inner::x")
+        );
+        // no leading `self` or `super`, or at file level: unchanged
+        assert_eq!(at("superb::x", &["tests"]), None);
+        assert_eq!(at("selfish::x", &["tests"]), None);
+        assert_eq!(at("crate::a::super_x", &["tests"]), None);
+        assert_eq!(at("super::x", &[]), None);
+        assert_eq!(at("self::x", &[]), None);
+    }
+
+    #[test]
+    fn path_attributes_take_plain_and_raw_strings() {
+        assert_eq!(
+            path_attribute_value(" \"gen/a.rs\"").as_deref(),
+            Some("gen/a.rs")
+        );
+        assert_eq!(
+            path_attribute_value("r\"gen/a.rs\"").as_deref(),
+            Some("gen/a.rs")
+        );
+        assert_eq!(
+            path_attribute_value("r#\"gen/a.rs\"#").as_deref(),
+            Some("gen/a.rs")
+        );
+        assert_eq!(path_attribute_value("r#\"gen/a.rs\""), None);
+        assert_eq!(path_attribute_value("\"\""), None);
+        assert_eq!(path_attribute_value("concat!(\"a\")"), None);
+    }
+
+    #[test]
+    fn rust_paths_inside_inline_modules_are_read_from_the_file_module() {
+        let src = "use super::outer;\n\
+                   fn helper() {}\n\
+                   #[path = r\"gen/a.rs\"]\nmod gen;\n\
+                   #[cfg(test)]\n\
+                   mod tests {\n\
+                       use super::*;\n\
+                       use super::super::origin;\n\
+                       use self::local::thing;\n\
+                       fn t() { super::helper(); super::super::origin(); self::setup(); }\n\
+                   }\n\
+                   mod imp {\n\
+                       pub struct Foo;\n\
+                       impl Foo { fn len(&self) -> usize { self.size() + super::len(self) } }\n\
+                   }\n\
+                   mod a { mod b { use super::x; fn f() { super::x(); } } }\n\
+                   impl Bar { fn g(&self) { self::helper(); } }\n";
+        let facts = extract_tree_sitter(Lang::Rust, src).expect("parsed");
+        let rows: Vec<(&str, Option<&str>)> = facts
+            .imports
+            .iter()
+            .map(|i| (i.module.as_str(), i.name.as_deref()))
+            .collect();
+        assert!(rows.contains(&("super", Some("outer"))), "{rows:?}");
+        assert!(rows.contains(&("gen", Some("gen/a.rs"))), "{rows:?}");
+        assert!(rows.contains(&("self", Some("*"))), "{rows:?}");
+        assert!(rows.contains(&("super", Some("origin"))), "{rows:?}");
+        assert!(
+            rows.contains(&("self::tests::local", Some("thing"))),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&("self::a", Some("x"))), "{rows:?}");
+        let quals: BTreeMap<&str, Vec<&str>> =
+            facts.refs.iter().fold(BTreeMap::new(), |mut m, r| {
+                if let Some(q) = r.qual_idx() {
+                    m.entry(facts.names[r.name_idx()].as_str())
+                        .or_default()
+                        .push(facts.names[q].as_str());
+                }
+                m
+            });
+        // `super::helper()` in `mod tests` and `super::len(self)` in an impl inside
+        // `mod imp` name the file's module, never the receiver; so does `self::helper()`
+        // in a file-level impl. `self.size()` is the receiver.
+        let only = |name: &str, q: &str| {
+            let got = quals.get(name).cloned().unwrap_or_default();
+            assert!(
+                !got.is_empty() && got.iter().all(|g| *g == q),
+                "{name}: {quals:?}"
+            );
+        };
+        only("helper", RUST_SELF_MODULE);
+        assert_eq!(quals["helper"].len(), 2, "{quals:?}");
+        only("len", RUST_SELF_MODULE);
+        only("size", "self");
+        only("origin", "super");
+        only("setup", "self.tests");
+        only("x", "self.a");
+    }
 }
