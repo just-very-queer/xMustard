@@ -25,6 +25,7 @@ use super::chunks;
 use super::facts::{FileFacts, ImportFact, RefFact, SymbolFact, flow, ref_kind};
 use super::lexical;
 use super::metrics::Breakdown;
+use super::testkind::{self, TestClass};
 use super::uid;
 
 /// Symbols kept per file (same bound as the legacy extractor); more sets
@@ -45,7 +46,9 @@ pub const MAX_REFS_PER_FILE: usize = 100_000;
 /// string), so `SCHEMA_VERSION`, `CODEC_VERSION` and CSR `FORMAT_VERSION` stay.
 ///
 /// 9 (H-COMPLEX, one above main's 8): per-callable complexity (`SymbolFact::metrics`).
-pub const EXTRACTOR_REVISION: u32 = 9;
+///
+/// 10 (C-TESTKIND, one above main's 9): symbols carry their declaration's test class.
+pub const EXTRACTOR_REVISION: u32 = 10;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded
@@ -296,6 +299,9 @@ fn walk_file(
     let root = tree.root_node();
     let mut w = Walker::new(lang, text.as_bytes());
     w.parse_errors = root.has_error();
+    if lang == Lang::Rust {
+        w.file_test = testkind::rust_file_class(root, text.as_bytes());
+    }
     w.walk(root.walk());
     let mut facts = w.finish();
     // complexity, before the tree drops (H-COMPLEX)
@@ -383,6 +389,9 @@ struct Walker<'a> {
     n_implements: u32,
     n_bind: u32,
     n_skip: u32,
+    /// The class every symbol of the file inherits when nothing closer gives one (a
+    /// Rust file that opens with `#![cfg(test)]`).
+    file_test: TestClass,
 }
 
 fn is_function_value(kind: &str) -> bool {
@@ -515,6 +524,7 @@ impl<'a> Walker<'a> {
             n_implements: 0,
             n_bind: 0,
             n_skip: 0,
+            file_test: TestClass::Prod,
         }
     }
 
@@ -1116,6 +1126,17 @@ impl<'a> Walker<'a> {
         let callable = matches!(kind, "Function" | "Method" | "Constructor");
         let depth = self.scopes.iter().filter(|s| s.symbol.is_some()).count() as u32;
         let end_line = decl_end_line(decl);
+        // the declaration's own attributes, else its container's class (a `#[cfg(test)]`
+        // module's items); sibling lookups walk from the root, so skipped when too deep
+        let own = if self.anc.len() > MAX_DOC_DEPTH {
+            TestClass::Prod
+        } else {
+            testkind::decl_class(self.lang, decl, self.src)
+        };
+        let inherited = self.container_symbol().map_or(self.file_test, |c| {
+            TestClass::from_u8(self.symbols[c as usize].test)
+        });
+        let test = testkind::symbol_class(inherited, own).as_u8();
         self.symbols.push(SymbolFact {
             name,
             qualified_name: qualified,
@@ -1138,6 +1159,7 @@ impl<'a> Walker<'a> {
             local: self.in_callable(),
             uid_suffix: String::new(),
             metrics: 0,
+            test,
         });
         if push_scope {
             self.scopes.push(Scope {

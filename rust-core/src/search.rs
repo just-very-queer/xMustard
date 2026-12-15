@@ -2512,8 +2512,10 @@ impl Render<'_> {
         if c.hotspot {
             reasons.push("hotspot file".to_string());
         }
-        if code_row.as_ref().is_some_and(|h| h.role == "test") {
-            reasons.push("test file".to_string());
+        match code_row.as_ref().map(|h| h.role.as_str()) {
+            Some("test") => reasons.push("test file".to_string()),
+            Some("fixture") => reasons.push("test fixture file".to_string()),
+            _ => {}
         }
         if let Some(miss) = cx.miss {
             reasons.push(format!("no snippet: {}", miss.reason()));

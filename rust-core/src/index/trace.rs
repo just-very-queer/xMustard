@@ -221,7 +221,7 @@ fn search<G: Graph + ?Sized>(
                 if l.layer != layer
                     || !q.relations.admits(Relations::of_kind(l.kind))
                     || e.confidence < min_q
-                    || (!q.include_tests && g.is_test(g.file_of(e.node)?))
+                    || (!q.include_tests && g.is_test_node(e.node)?)
                 {
                     continue;
                 }

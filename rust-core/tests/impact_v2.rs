@@ -293,6 +293,69 @@ fn typed_filters_tests_confidence_and_relation_types() {
     );
 }
 
+/// C-TESTKIND: `include_tests` is symbol-accurate. An inline Rust test lives in a
+/// production file, so a file-level filter walked it as a dependent; its symbol class
+/// leaves it out and counts it, and `include_tests=true` brings it back. Trace applies
+/// the same predicate.
+#[test]
+fn an_inline_rust_test_is_left_out_and_counted() {
+    let r = repo(&files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"inline\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn hub() -> u32 {\n    1\n}\n\npub fn caller() -> u32 {\n    hub() + 1\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    fn helper() -> u32 {\n        hub()\n    }\n\n    #[test]\n    fn hub_works() {\n        let total = hub() + helper();\n        let _ = total;\n    }\n}\n",
+        ),
+    ]));
+    build(r.path());
+    let hub = sg("impact", r.path(), &["--limit=500"], &["hub"]);
+    let got = names(&hub);
+    assert!(got.contains("caller"), "{hub:#}");
+    assert!(
+        !got.contains("hub_works") && !got.contains("helper"),
+        "test symbols are left out: {hub:#}"
+    );
+    assert!(
+        hub["counts"]["tests_excluded"].as_u64().unwrap() >= 2,
+        "{hub:#}"
+    );
+    let with_tests = sg(
+        "impact",
+        r.path(),
+        &["--limit=500", "--include-tests=true"],
+        &["hub"],
+    );
+    let got = names(&with_tests);
+    assert!(
+        got.contains("hub_works") && got.contains("helper"),
+        "{with_tests:#}"
+    );
+    assert_eq!(with_tests["counts"]["tests_excluded"], 0);
+
+    // trace walks test symbols only when asked to
+    let t = sg("trace", r.path(), &[], &["hub_works", "hub"]);
+    assert_eq!(t["found"], true, "{t:#}");
+    let t = sg(
+        "trace",
+        r.path(),
+        &["--include-tests=false"],
+        &["helper", "hub"],
+    );
+    assert_eq!(
+        t["found"], true,
+        "a direct edge into production code: {t:#}"
+    );
+    let t = sg(
+        "trace",
+        r.path(),
+        &["--include-tests=false"],
+        &["hub", "hub_works"],
+    );
+    assert_eq!(t["found"], false, "hub_works is not walked into: {t:#}");
+}
+
 #[test]
 fn a_class_is_seeded_with_its_constructor_and_file_and_downstream_with_members() {
     let r = graph_fixture();

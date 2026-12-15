@@ -1682,7 +1682,7 @@
                     "type": "string"
                   },
                   "include_tests": {
-                    "description": "walk test files (default false)",
+                    "description": "walk test code (default false)",
                     "type": "boolean"
                   },
                   "limit": {
@@ -2578,7 +2578,7 @@
                     "type": "string"
                   },
                   "include_tests": {
-                    "description": "walk test files (default false)",
+                    "description": "walk test code (default false)",
                     "type": "boolean"
                   },
                   "limit": {

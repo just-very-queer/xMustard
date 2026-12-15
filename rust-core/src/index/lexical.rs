@@ -1471,6 +1471,7 @@ pub fn extract(lang: Lang, text: &str) -> FileFacts {
                 local: false,
                 uid_suffix: String::new(),
                 metrics: 0,
+                test: 0,
             });
             symbol_lines.push(line_no);
             break;

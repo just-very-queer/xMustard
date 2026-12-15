@@ -31,6 +31,7 @@ use super::config::IndexConfig;
 use super::csr::{self, FILE_IN, FILE_OUT, FileEdge, GraphStorage, Segment};
 use super::envelope::{self, Freshness, Relation};
 use super::impact;
+use super::testkind::TestClass;
 use super::{DB_FILE, meta, scan, schema};
 use crate::symbolgraph::{
     CoverageLoss, FileCluster, FileImpact, FileRef, Hotspot, ImpactedFile, IndexCoverage,
@@ -200,8 +201,9 @@ pub fn load_segment(db: &Path, storage: GraphStorage) -> Result<(Segment, StoreM
 
 /// The per-file table every query touches, resident with its snapshot (about 50 bytes
 /// per file, so at most ~0.5 MiB inside the envelope): paths as one string heap, the
-/// structure stats of the file rows, and whether the resolver owns the file's language
-/// and whether it is a test file (impact's layer rule and test filter).
+/// structure stats of the file rows, whether the resolver owns the file's language
+/// (impact's layer rule), and the file's test class as the index stored it (impact's
+/// and trace's test filter for file nodes).
 struct Files {
     heap: String,
     off: Vec<u32>,
@@ -209,7 +211,8 @@ struct Files {
     dependents: Vec<u32>,
     symbols: Vec<u32>,
     resolved: Vec<bool>,
-    test: Vec<bool>,
+    /// `testkind::TestClass` per file, from the segment's `FileClass` section.
+    class: Vec<u8>,
 }
 
 impl Files {
@@ -224,15 +227,13 @@ impl Files {
             dependents: rows.iter().map(|r| r.dependents).collect(),
             symbols: rows.iter().map(|r| r.symbols).collect(),
             resolved: Vec::with_capacity(rows.len()),
-            test: Vec::with_capacity(rows.len()),
+            class: seg.file_classes()?,
         };
         for f in 0..rows.len() as u32 {
             let path = files.path(f);
             let resolved = super::lang::Lang::for_path(path)
                 .is_some_and(|l| super::resolve::resolves(l.name()));
-            let test = super::edges::is_test_file(path);
             files.resolved.push(resolved);
-            files.test.push(test);
         }
         Ok(files)
     }
@@ -793,6 +794,11 @@ impl QueryGraph for Snapshot {
 }
 
 impl Snapshot {
+    /// A file's stored test class (`testkind`), from the segment's `FileClass` section.
+    fn file_class(&self, file: u32) -> u8 {
+        self.files.class.get(file as usize).copied().unwrap_or(0)
+    }
+
     /// The symbols a UID names (`Label:path:Container.name#arity~suffix`).
     fn lookup_uid(&self, uid: &str) -> Result<Vec<u32>, String> {
         let Some((label, rest)) = uid.split_once(':') else {
@@ -872,21 +878,31 @@ impl impact::Graph for Snapshot {
     }
 
     fn key(&self, node: u32) -> Result<impact::NodeKey, String> {
-        Ok(match node.checked_sub(self.seg.counts().files) {
+        Ok(self.key_and_test(node)?.0)
+    }
+
+    /// One symbol-row read answers both: the row carries the symbol's test class.
+    fn key_and_test(&self, node: u32) -> Result<(impact::NodeKey, bool), String> {
+        let (key, class) = match node.checked_sub(self.seg.counts().files) {
             Some(s) => {
                 let row = self.seg.symbol(s)?;
-                impact::NodeKey {
+                let key = impact::NodeKey {
                     file: row.file,
                     line: row.line,
                     name: Some(row.name),
-                }
+                };
+                (key, row.test)
             }
-            None => impact::NodeKey {
-                file: node,
-                line: 0,
-                name: None,
-            },
-        })
+            None => {
+                let key = impact::NodeKey {
+                    file: node,
+                    line: 0,
+                    name: None,
+                };
+                (key, self.file_class(node))
+            }
+        };
+        Ok((key, TestClass::from_u8(class).is_test_like()))
     }
 
     fn symbol(&self, node: u32) -> Result<Option<impact::SymbolFacts>, String> {
@@ -924,8 +940,12 @@ impl impact::Graph for Snapshot {
             .unwrap_or(false)
     }
 
-    fn is_test(&self, file: u32) -> bool {
-        self.files.test.get(file as usize).copied().unwrap_or(false)
+    fn is_test_node(&self, node: u32) -> Result<bool, String> {
+        let class = match node.checked_sub(self.seg.counts().files) {
+            Some(s) => self.seg.symbol(s)?.test,
+            None => self.file_class(node),
+        };
+        Ok(TestClass::from_u8(class).is_test_like())
     }
 
     /// A UID, a file path, `Container.name`, or a plain name, tried in that order.

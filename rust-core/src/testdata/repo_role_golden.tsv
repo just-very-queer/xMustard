@@ -22,11 +22,18 @@ src/main.rs	code
 api-go/server.go	code
 frontend/src/app.tsx	code
 lib/util.py	code
-# --- test ---
+# --- test (a code role: source files the testkind classifier calls test or fixture) ---
 src/foo_test.go	test
 tests/test_thing.py	test
-# --- doc ---
+conftest.py	test
+web/__mocks__/api.ts	test
+src/test_utils.go	code
+# --- doc (a non-code file keeps its extension's role under test-like directories) ---
 docs/architecture.md	doc
+docs/test/strategy.md	doc
+docs/test_plan.md	doc
+tests/notes.md	doc
+pkg/parser/testdata/golden.txt	doc
 notes.rst	doc
 guide.adoc	doc
 # --- config ---
@@ -34,6 +41,8 @@ Cargo.toml	config
 package.json	config
 config.yaml	config
 settings.ini	config
+tests/fixtures/data.json	config
 # --- other ---
 image.png	other
 data.bin	other
+pkg/parser/testdata/blob.bin	other

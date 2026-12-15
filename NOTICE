@@ -98,8 +98,12 @@ This product includes software translated from codebase-memory-mcp
 
     rust-core/src/index/metrics.rs
 
-  This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
-  states the changes xMustard contributors made to it.
+  and from src/pipeline/pass_tests.c (test path and test-function conventions), into:
+
+    rust-core/src/index/testkind.rs
+
+  These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
+  state the changes xMustard contributors made to them.
 
 This product includes software translated from fallow
 (https://github.com/fallow-rs/fallow.git), licensed under the MIT License
@@ -177,6 +181,12 @@ Design references (ideas only; no code, text or tests are copied from them):
   baseline (package.json check:file-size, scripts/source-file-size-baseline.json)
   informed judging complexity by its delta in a diff rather than its absolute value
   (impact scope= complexity_rise, H-COMPLEX). No code, text or fixtures are copied, and
+  it is not an xMustard runtime dependency.
+
+  OpenHands (https://github.com/OpenHands/OpenHands.git), licensed under the MIT
+  License (Copyright © 2025 OpenHands contributors). Its production-file filter
+  (scripts/stryker-diff.mjs) informed the fixture class of
+  rust-core/src/index/testkind.rs. No code, text, prompts or fixtures are copied, and
   it is not an xMustard runtime dependency.
 
   rust-core/src/gitindex/ (WS-RT18) reads Git's on-disk index and applies Git's

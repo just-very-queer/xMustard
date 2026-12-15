@@ -43,8 +43,10 @@ use crate::symbolgraph::{
     MAX_REPO_FILE_BYTES, SourceReadFailure, SymbolGraph, read_source_beneath,
 };
 
-/// Bump when the cached graph/feature layout or extraction semantics change.
-pub const INDEX_FORMAT_VERSION: &str = "xm-index-2";
+/// Bump when the cached graph/feature layout or extraction semantics change. Version 3
+/// (C-TESTKIND): test files are classified by `index::testkind`, which moves files
+/// between the `code` and `test` roles and their edges between `calls` and `tests`.
+pub const INDEX_FORMAT_VERSION: &str = "xm-index-3";
 /// Bump when cache interpretation changes without changing the graph layout. Keep
 /// this separate from the format version so semantic invalidation is explicit.
 pub const CACHE_MANIFEST_VERSION: u32 = 1;

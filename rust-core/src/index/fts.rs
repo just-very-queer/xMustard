@@ -165,7 +165,7 @@ pub struct TextHit {
     pub loc: ChunkLoc,
     /// Code: `symbol` | `window` | `gap`; docs: `doc` | `guide` (the file's role).
     pub kind: String,
-    /// Code: the file's role (`code` | `test`).
+    /// Code: the file's role (`code` | `test` | `fixture`).
     pub role: String,
     pub decl: Option<Decl>,
     /// -bm25: higher is better.

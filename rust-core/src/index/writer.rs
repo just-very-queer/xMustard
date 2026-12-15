@@ -15,6 +15,7 @@ use super::config::ContentRetention;
 use super::facts::FileFacts;
 use super::resolve::scope::Family;
 use super::resolve::ts_config::TsModules;
+use super::testkind::{self, TestClass};
 use super::uid;
 
 /// Name-id lookups kept in memory before the map is cleared (bounded, ~200 KiB); the
@@ -26,6 +27,7 @@ const NAME_CACHE_MAX: usize = 4096;
 pub struct FileRecord {
     pub path: String,
     pub lang: String,
+    /// `code` | `test` | `fixture` (`testkind::classify_path`).
     pub role: String,
     pub size: i64,
     pub mtime_ns: i64,
@@ -150,7 +152,8 @@ impl<'c> Writer<'c> {
             }
         };
         if let Some(f) = facts {
-            self.write_facts(fid, &rec.path, f, bytes)?;
+            let class = TestClass::from_file_role(&rec.role);
+            self.write_facts(fid, &rec.path, class, f, bytes)?;
         }
         Ok(fid)
     }
@@ -159,6 +162,7 @@ impl<'c> Writer<'c> {
         &mut self,
         fid: i64,
         path: &str,
+        file_class: TestClass,
         f: &FileFacts,
         bytes: Option<&[u8]>,
     ) -> rusqlite::Result<()> {
@@ -171,8 +175,8 @@ impl<'c> Writer<'c> {
                 .prepare_cached(
                     "INSERT INTO symbols(id, file_id, ord, uid, name_id, qualified_name, kind,
                      container_id, arity, start_byte, end_byte, start_line, end_line, name_line,
-                     name_col, signature_hash, exported, depth, local, metrics)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                     name_col, signature_hash, exported, depth, local, metrics, test)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 )?
                 .execute(params![
                     sym_id(i as u32),
@@ -194,7 +198,8 @@ impl<'c> Writer<'c> {
                     s.exported,
                     s.depth,
                     s.local,
-                    (s.metrics != 0).then_some(s.metrics)
+                    (s.metrics != 0).then_some(s.metrics),
+                    testkind::symbol_class(file_class, TestClass::from_u8(s.test)).as_u8()
                 ])?;
         }
         // name table ids for this file's reference names

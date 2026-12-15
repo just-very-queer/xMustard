@@ -319,11 +319,16 @@ pub fn repo_role(path: &str) -> &'static str {
     ) {
         return "guide";
     }
-    if is_test_file(&lower) {
-        return "test";
-    }
+    // "test" is a code role: a source file that the one classifier calls test or
+    // fixture code (case-sensitive rules see the path as written). A non-code file keeps
+    // its extension's role wherever it sits, so a doc under `docs/test/` or `testdata/`
+    // stays in the docs lane and a data file is never a symbol source.
     if is_source(&lower) {
-        return "code";
+        return if crate::index::testkind::is_test_path(path) {
+            "test"
+        } else {
+            "code"
+        };
     }
     match Path::new(&lower).extension().and_then(|e| e.to_str()) {
         Some("md" | "markdown" | "mdx" | "txt" | "rst" | "adoc") => "doc",
@@ -671,27 +676,6 @@ enum Definer<'a> {
 /// every string from the feature store until the edges are materialized.
 type EdgeAgg<'a> = HashMap<(&'a str, &'a str, &'static str), (usize, BTreeSet<&'a str>)>;
 
-/// Test files reference code under test; they get "tests" edges, not "calls".
-fn is_test_file(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    lower.ends_with("_test.go")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_test.py")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".test.jsx")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.tsx")
-        || lower.ends_with(".spec.js")
-        || lower.starts_with("test_")
-        || lower.contains("/test_")
-        || lower.contains("/tests/")
-        || lower.contains("/__tests__/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test/")
-}
-
 /// Identifiers that appear on import/use lines — candidates for "imports" edges.
 fn import_candidates(content: &str) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -831,7 +815,7 @@ fn inheritance_candidates(content: &str) -> HashSet<String> {
 
 /// Classify a code-level reference edge from `from_path` to a symbol of `def_kind`.
 fn reference_edge_kind(from_path: &str, def_kind: &str) -> &'static str {
-    if is_test_file(from_path) {
+    if crate::index::testkind::is_test_path(from_path) {
         "tests"
     } else if def_kind == "function" || def_kind == "method" {
         "calls"

@@ -75,6 +75,7 @@ pub mod revision;
 pub mod scan;
 pub mod schema;
 pub mod status;
+pub mod testkind;
 pub mod trace;
 pub mod uid;
 pub mod watch;
@@ -486,11 +487,9 @@ fn record_for(cand: &Candidate, started_ns: i64) -> FileRecord {
     FileRecord {
         path: cand.path.clone(),
         lang: cand.lang.name().to_string(),
-        role: if edges::is_test_file(&cand.path) {
-            "test".into()
-        } else {
-            "code".into()
-        },
+        role: testkind::classify_path(&cand.path, Some(cand.lang))
+            .file_role()
+            .into(),
         size: cand.stat.size as i64,
         mtime_ns: cand.stat.mtime_ns,
         stat_key: stat_key_for(&cand.stat, started_ns),

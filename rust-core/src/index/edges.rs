@@ -4,10 +4,10 @@
 //!
 //! The algorithm is the legacy one: a name defined by exactly one file (≥4 bytes, not a
 //! stopword) anchors an edge from every other file that mentions it; relative imports
-//! resolve to files; supertype names become `inherits` edges; test files get `tests`
-//! edges; flow context gives the separate `returns`/`branches`/`writes` layer. Weight is
-//! the number of distinct contributing names (flow: occurrences) and `via` keeps the
-//! first eight in name order.
+//! resolve to files; supertype names become `inherits` edges; test and fixture files
+//! (`testkind`) get `tests` edges; flow context gives the separate
+//! `returns`/`branches`/`writes` layer. Weight is the number of distinct contributing
+//! names (flow: occurrences) and `via` keeps the first eight in name order.
 //!
 //! Intentional differences from the legacy graph:
 //! - the mentions are the file's references, so words inside comments and string
@@ -35,27 +35,6 @@ const DEFINER_KINDS: &str =
 
 pub const LEXICAL_CONFIDENCE: f64 = 0.5;
 pub const RELATIVE_IMPORT_CONFIDENCE: f64 = 0.9;
-
-/// Test files reference code under test; they get `tests` edges (legacy rule).
-pub fn is_test_file(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    lower.ends_with("_test.go")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_test.py")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".test.jsx")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.tsx")
-        || lower.ends_with(".spec.js")
-        || lower.starts_with("test_")
-        || lower.contains("/test_")
-        || lower.contains("/tests/")
-        || lower.contains("/__tests__/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test/")
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Def {
@@ -146,7 +125,8 @@ pub fn rebuild_file_edges(
 ) -> rusqlite::Result<usize> {
     conn.prepare_cached("DELETE FROM edges WHERE src_file = ?1 AND layer != 'symbol'")?
         .execute([fid])?;
-    let test = is_test_file(path);
+    // test and fixture files reference code under test: they get `tests` edges
+    let test = super::testkind::is_test_path(path);
     let mut structure: BTreeMap<(i64, &'static str), Agg> = BTreeMap::new();
     let mut flows: BTreeMap<(i64, &'static str), Agg> = BTreeMap::new();
 

@@ -21,7 +21,10 @@ use super::config::ContentRetention;
 
 /// Bump on any table or column change. Part of the schema fingerprint.
 /// 5: `symbols.metrics` (H-COMPLEX).
-pub const SCHEMA_VERSION: u32 = 5;
+/// 6 (C-TESTKIND, one above main's 5): `symbols.test` (0 prod, 1 test, 2 fixture: the
+/// declaration's own class, else its file's), and `files.role` (`code` | `test`) gains
+/// `fixture`.
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Table definitions. Secondary indexes are in `INDEX_DDL` so a full build can create
 /// them after the bulk insert.
@@ -72,7 +75,8 @@ CREATE TABLE symbols(
   exported INTEGER NOT NULL,
   depth INTEGER NOT NULL,
   local INTEGER NOT NULL,
-  metrics INTEGER
+  metrics INTEGER,
+  test INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE refs(

@@ -31,7 +31,7 @@ var impactTool = &Tool{
 		{Name: "relation_types", Type: typeString, List: true, Enum: workspaceops.RelationTypes, MaxLen: 128,
 			Desc: "edge kinds (default CALLS,IMPORTS,EXTENDS,IMPLEMENTS)"},
 		{Name: "min_confidence", Type: typeNumber, Min: 0, Max: 1, Desc: "skip edges below this confidence"},
-		{Name: "include_tests", Type: typeBoolean, Desc: "walk test files (default false)"},
+		{Name: "include_tests", Type: typeBoolean, Desc: "walk test code (default false)"},
 		{Name: "limit", Type: typeInteger, Min: 1, Max: 500, Desc: "items per depth tier (default 50), or per page with op="},
 		{Name: "offset", Type: typeInteger, Min: 0, Max: 50000, Desc: "items skipped per tier"},
 		{Name: "summary_only", Type: typeBoolean, Desc: "counts, risk, no items"},

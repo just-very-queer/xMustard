@@ -10,8 +10,11 @@
 //!
 //! - Files are dense ids `0..F` in path order, so sorting by id is sorting by path.
 //!   A file row is [`FileRow`] (32 B); paths are a sorted string heap (`PathOff` holds
-//!   `F + 1` offsets into `PathHeap`).
-//! - Symbols are dense ids `0..S` in `index.db` id order; a row is [`SymRow`] (16 B).
+//!   `F + 1` offsets into `PathHeap`). `FileClass` holds one byte per file, its test
+//!   class (`testkind`: 0 prod, 1 test, 2 fixture).
+//! - Symbols are dense ids `0..S` in `index.db` id order; a row is [`SymRow`] (16 B),
+//!   whose last two bytes are shared: bits 14-15 the symbol's test class, bits 0-13 a
+//!   quantized rank (zero until a footer carries a `rank` key).
 //!   Symbol names are a sorted, interned heap (`NameOff`/`NameHeap`); `NamePost` lists
 //!   each name's symbols in (path, ord) order and `FileSyms` each file's symbols.
 //! - Graph nodes are files `0..F` then symbols `F..F+S`. `Out`/`In` hold every edge of
@@ -59,8 +62,10 @@ use super::meta;
 const MAGIC: &[u8; 8] = b"XMCSR01\n";
 /// Bump on any layout change; a segment of another version does not open, and the next
 /// index update rewrites it. Version 2 (WS-35): reason and access in the edge record
-/// (weight narrowed to u16), and the drop sections.
-pub const FORMAT_VERSION: u32 = 2;
+/// (weight narrowed to u16), and the drop sections. Version 3 (C-TESTKIND): the test
+/// class in symbol-row bits 14-15 (bits 0-13 reserved for the rank), and the
+/// `FileClass` section.
+pub const FORMAT_VERSION: u32 = 3;
 const SEGMENT_PREFIX: &str = "graph.";
 const SEGMENT_SUFFIX: &str = ".csr";
 
@@ -89,8 +94,9 @@ pub(super) enum Sec {
     NameDrops,
     FileDropOff,
     FileDrops,
+    FileClass,
 }
-const SECTIONS: usize = Sec::FileDrops as usize + 1;
+const SECTIONS: usize = Sec::FileClass as usize + 1;
 
 /// One CSR direction: its per-node offsets and its records.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +148,16 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or_default())
 }
 
+impl Row for u8 {
+    const SIZE: usize = 1;
+    fn decode(b: &[u8]) -> Self {
+        b[0]
+    }
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(*self);
+    }
+}
+
 impl Row for u32 {
     const SIZE: usize = 4;
     fn decode(b: &[u8]) -> Self {
@@ -184,8 +200,9 @@ impl Row for FileRow {
     }
 }
 
-/// A symbol: interned name, file, 1-based name line, kind (footer table) and whether
-/// it is local to a function body.
+/// A symbol: interned name, file, 1-based name line, kind (footer table), whether it
+/// is local to a function body, and the shared u16 at bytes 14-15: its test class in
+/// bits 14-15 and the rank in bits 0-13.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SymRow {
     pub name: u32,
@@ -193,24 +210,37 @@ pub struct SymRow {
     pub line: u32,
     pub kind: u8,
     pub local: bool,
+    /// `testkind::TestClass` as stored: 0 prod, 1 test, 2 fixture.
+    pub test: u8,
+    /// A 14-bit log-quantized rank. Written as zero; meaningful only when the footer
+    /// carries a `rank` key (R-RANK fills it without another format bump).
+    pub rank: u16,
 }
+
+/// Mask of the rank bits of a symbol row's shared u16.
+pub const SYM_RANK_MASK: u16 = (1 << 14) - 1;
 
 impl Row for SymRow {
     const SIZE: usize = 16;
     fn decode(b: &[u8]) -> Self {
+        let shared = u16::from_le_bytes([b[14], b[15]]);
         SymRow {
             name: le32(b, 0),
             file: le32(b, 4),
             line: le32(b, 8),
             kind: b[12],
             local: b[13] != 0,
+            test: (shared >> 14) as u8,
+            rank: shared & SYM_RANK_MASK,
         }
     }
     fn encode(&self, out: &mut Vec<u8>) {
         for v in [self.name, self.file, self.line] {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        out.extend_from_slice(&[self.kind, self.local as u8, 0, 0]);
+        out.extend_from_slice(&[self.kind, self.local as u8]);
+        let shared = (u16::from(self.test & 3) << 14) | (self.rank & SYM_RANK_MASK);
+        out.extend_from_slice(&shared.to_le_bytes());
     }
 }
 
@@ -697,6 +727,11 @@ impl Segment {
         self.rows(Sec::FileRows, 0, self.footer.counts.files as usize)
     }
 
+    /// Every file's test class (`testkind`: 0 prod, 1 test, 2 fixture), in file order.
+    pub fn file_classes(&self) -> Result<Vec<u8>, String> {
+        self.rows(Sec::FileClass, 0, self.footer.counts.files as usize)
+    }
+
     pub fn symbol(&self, s: u32) -> Result<SymRow, String> {
         self.row(Sec::SymRows, s as u64)
     }
@@ -906,9 +941,11 @@ fn dense_tables(conn: &Connection) -> Result<(), String> {
            (SELECT s.name_id FROM symbols s JOIN seg_files f ON f.fid = s.file_id) ORDER BY n.name;
          CREATE TEMP TABLE seg_syms(dense INTEGER PRIMARY KEY, sid INTEGER NOT NULL UNIQUE,
            file INTEGER NOT NULL, name INTEGER NOT NULL, ord INTEGER NOT NULL,
-           line INTEGER NOT NULL, kind TEXT NOT NULL, local INTEGER NOT NULL);
-         INSERT INTO seg_syms(sid, file, name, ord, line, kind, local)
-           SELECT s.id, f.dense - 1, n.dense - 1, s.ord, max(s.name_line, 0), s.kind, s.local
+           line INTEGER NOT NULL, kind TEXT NOT NULL, local INTEGER NOT NULL,
+           test INTEGER NOT NULL);
+         INSERT INTO seg_syms(sid, file, name, ord, line, kind, local, test)
+           SELECT s.id, f.dense - 1, n.dense - 1, s.ord, max(s.name_line, 0), s.kind, s.local,
+             s.test
            FROM symbols s JOIN seg_files f ON f.fid = s.file_id JOIN seg_names n ON n.nid = s.name_id
            ORDER BY s.id;"
     ))
@@ -1111,6 +1148,16 @@ fn write_body(conn: &Connection, w: &mut SegWriter, generation: i64) -> Result<(
         Sec::PathOff,
         "SELECT f.path FROM temp.seg_files sf JOIN files f ON f.id = sf.fid ORDER BY sf.dense",
     )?;
+    // the stored role is the file's class (`testkind`), so readers never reclassify
+    w.stream::<u8>(Sec::FileClass, |push| {
+        each_row(
+            conn,
+            "SELECT CASE f.role WHEN 'test' THEN 1 WHEN 'fixture' THEN 2 ELSE 0 END
+             FROM temp.seg_files sf JOIN files f ON f.id = sf.fid ORDER BY sf.dense",
+            [],
+            |r| push(r.get::<_, i64>(0).map_err(sql)? as u8),
+        )
+    })?;
 
     // ---- symbols, the name heap and the postings ----
     let mut kinds = Table::default();
@@ -1118,10 +1165,11 @@ fn write_body(conn: &Connection, w: &mut SegWriter, generation: i64) -> Result<(
     w.stream::<SymRow>(Sec::SymRows, |push| {
         each_row(
             conn,
-            "SELECT name, file, line, kind, local FROM temp.seg_syms ORDER BY dense",
+            "SELECT name, file, line, kind, local, test FROM temp.seg_syms ORDER BY dense",
             [],
             |r| {
                 let local = r.get::<_, i64>(4).map_err(sql)? != 0;
+                let test = r.get::<_, i64>(5).map_err(sql)?.clamp(0, 3) as u8;
                 global_symbols += u32::from(!local);
                 let kind: String = r.get(3).map_err(sql)?;
                 push(SymRow {
@@ -1130,6 +1178,8 @@ fn write_body(conn: &Connection, w: &mut SegWriter, generation: i64) -> Result<(
                     line: clamp_u32(r.get(2).map_err(sql)?),
                     kind: kinds.id(&kind)?,
                     local,
+                    test,
+                    rank: 0,
                 })
             },
         )
