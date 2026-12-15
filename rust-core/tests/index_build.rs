@@ -1806,6 +1806,22 @@ fn deletes_inside_the_envelope_admit_the_next_file_like_a_full_build() {
     }
 }
 
+/// Memory bounds of the deeply nested and dense build, in MiB (see `memprobe`). On the
+/// Linux build box (2026-12-15, load average 5-12) the worker's own anonymous memory
+/// peaked at 4.7 MiB with the debug binary and 4.1 MiB with the release one, and the
+/// process tree's RSS at 25.4-26.0 MiB and 15.4-15.6 MiB.
+///
+/// - Dirty peak (Linux `RssAnon + RssShmem`), the strict bound: 6.5 MiB. macOS prints its
+///   footprint instead, as for the 5,000-file build.
+/// - RSS peak: 25 MiB, the heavy slot's line, in a release build; 32 MiB in a debug build,
+///   whose code pages count in RSS.
+const DEEP_NESTING_DIRTY_MIB: Option<f64> = if cfg!(target_os = "linux") {
+    Some(6.5)
+} else {
+    None
+};
+const DEEP_NESTING_DEBUG_RSS_MIB: f64 = 32.0;
+
 #[test]
 fn deep_nesting_is_bounded_and_reported() {
     // 4,600 nested functions in 64 KB: quadratic qualified names (measured 167 MiB) and a
@@ -1893,14 +1909,37 @@ fn deep_nesting_is_bounded_and_reported() {
         )
         .unwrap();
     assert_eq!(engine, "tree_sitter");
-    let mib = memprobe::mib(peaks.tree_rss);
-    peaks.assert_sampled("deeply nested and dense build");
-    eprintln!(
-        "deeply nested and dense build: peak RSS {mib:.1} MiB, dirty peak {:.1} MiB",
-        memprobe::mib(peaks.dirty)
+    let (dirty, mib) = (memprobe::mib(peaks.dirty), memprobe::mib(peaks.tree_rss));
+    peaks.assert_sampled_dirty("deeply nested and dense build");
+    eprintln!("deeply nested and dense build: peak RSS {mib:.1} MiB, dirty peak {dirty:.1} MiB");
+    if let Some(line) = DEEP_NESTING_DIRTY_MIB {
+        assert!(
+            dirty <= line,
+            "dirty peak {dirty:.1} MiB for nested 64 KB files exceeds the {line} MiB bound"
+        );
+    }
+    let line = memprobe::rss_line(25.0, DEEP_NESTING_DEBUG_RSS_MIB);
+    assert!(
+        mib <= line,
+        "peak RSS {mib:.1} MiB for nested 64 KB files exceeds the {line} MiB bound"
     );
-    assert!(mib <= 25.0, "peak RSS {mib:.1} MiB for nested 64 KB files");
 }
+
+/// Memory bounds of the worker on 120,000 tracked entries past the envelope, in MiB (see
+/// `memprobe`). On the Linux build box (2026-12-15, load average 5-12) the worker's own
+/// anonymous memory peaked at 2.8-2.9 MiB with the debug binary and 2.3-2.4 MiB with the
+/// release one, and its RSS at 24.7-25.3 MiB and 14.1-14.5 MiB.
+///
+/// - Dirty peak (Linux `RssAnon + RssShmem`), the strict bound: 4 MiB. macOS prints its
+///   footprint instead, as for the 5,000-file build.
+/// - RSS peak: 25 MiB, the heavy slot's line, in a release build; 32 MiB in a debug build,
+///   whose code pages count in RSS.
+const TRACKED_SETS_DIRTY_MIB: Option<f64> = if cfg!(target_os = "linux") {
+    Some(4.0)
+} else {
+    None
+};
+const TRACKED_SETS_DEBUG_RSS_MIB: f64 = 32.0;
 
 #[test]
 fn tracked_sets_far_past_the_envelope_keep_the_worker_bounded() {
@@ -1973,18 +2012,27 @@ fn tracked_sets_far_past_the_envelope_keep_the_worker_bounded() {
         .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 2000, "files past the envelope have no rows");
-    let mib = memprobe::mib(peaks.rss);
+    let (dirty, mib) = (memprobe::mib(peaks.dirty), memprobe::mib(peaks.rss));
     // `git ls-files` itself holds the whole Git index (about 28 MiB for 120k entries,
     // measured alone); it is an external child and runs while the worker is at its
     // scan-time low, so the worker's own peak is the bound asserted here.
-    peaks.assert_sampled("120,000 tracked entries past the envelope");
+    peaks.assert_sampled_dirty("120,000 tracked entries past the envelope");
     eprintln!(
         "120,000 tracked entries past the envelope: worker peak RSS {mib:.1} MiB (sampled), \
-         with children {:.1} MiB, dirty peak {:.1} MiB",
-        memprobe::mib(peaks.tree_rss),
-        memprobe::mib(peaks.dirty)
+         with children {:.1} MiB, dirty peak {dirty:.1} MiB",
+        memprobe::mib(peaks.tree_rss)
     );
-    assert!(mib <= 25.0, "worker peak RSS {mib:.1} MiB");
+    if let Some(line) = TRACKED_SETS_DIRTY_MIB {
+        assert!(
+            dirty <= line,
+            "worker dirty peak {dirty:.1} MiB exceeds the {line} MiB bound"
+        );
+    }
+    let line = memprobe::rss_line(25.0, TRACKED_SETS_DEBUG_RSS_MIB);
+    assert!(
+        mib <= line,
+        "worker peak RSS {mib:.1} MiB exceeds the {line} MiB bound"
+    );
     let up = index("update", dir.path(), &["--max-files", "2000"]);
     assert_eq!(up["mode"], "noop", "{up:#}");
 }
@@ -2079,6 +2127,22 @@ fn nested_and_untracked_ignore_files_apply() {
     );
 }
 
+/// Memory bounds of the worker on max-size ignore files, in MiB (see `memprobe`). On the
+/// Linux build box (2026-12-15, load average 5-12) the worker's own anonymous memory
+/// peaked at 2.0-2.1 MiB with the debug binary and 1.5 MiB with the release one, and its
+/// RSS at 23.9-24.5 MiB and 13.3-13.7 MiB.
+///
+/// - Dirty peak (Linux `RssAnon + RssShmem`), the strict bound: 3 MiB. macOS prints its
+///   footprint instead, as for the 5,000-file build.
+/// - RSS peak: 25 MiB, the heavy slot's line, in a release build; 32 MiB in a debug build,
+///   whose code pages count in RSS.
+const IGNORE_FILES_DIRTY_MIB: Option<f64> = if cfg!(target_os = "linux") {
+    Some(3.0)
+} else {
+    None
+};
+const IGNORE_FILES_DEBUG_RSS_MIB: f64 = 32.0;
+
 #[test]
 fn max_size_ignore_files_keep_the_worker_bounded() {
     // Ten nested .xmustardignore files at the 64 KiB cap, filled with rules that keep every
@@ -2128,13 +2192,22 @@ fn max_size_ignore_files_keep_the_worker_bounded() {
         cov["ignore_rules_dropped"].as_u64().unwrap() > 900,
         "{cov:#}"
     );
-    let mib = memprobe::mib(peaks.rss);
-    peaks.assert_sampled("max-size ignore files");
+    let (dirty, mib) = (memprobe::mib(peaks.dirty), memprobe::mib(peaks.rss));
+    peaks.assert_sampled_dirty("max-size ignore files");
     eprintln!(
-        "max-size ignore files: worker peak RSS {mib:.1} MiB, dirty peak {:.1} MiB in {elapsed:?}",
-        memprobe::mib(peaks.dirty)
+        "max-size ignore files: worker peak RSS {mib:.1} MiB, dirty peak {dirty:.1} MiB in {elapsed:?}"
     );
-    assert!(mib <= 25.0, "worker peak RSS {mib:.1} MiB");
+    if let Some(line) = IGNORE_FILES_DIRTY_MIB {
+        assert!(
+            dirty <= line,
+            "worker dirty peak {dirty:.1} MiB exceeds the {line} MiB bound"
+        );
+    }
+    let line = memprobe::rss_line(25.0, IGNORE_FILES_DEBUG_RSS_MIB);
+    assert!(
+        mib <= line,
+        "worker peak RSS {mib:.1} MiB exceeds the {line} MiB bound"
+    );
     assert!(
         elapsed < std::time::Duration::from_secs(60),
         "{elapsed:?} for 20 files"
