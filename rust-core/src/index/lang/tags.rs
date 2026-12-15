@@ -20,7 +20,9 @@ use crate::index::extract::{
     MAX_DOC_DEPTH, MAX_REFS_PER_FILE, MAX_SYMBOLS_PER_FILE, decl_end_line, doc_start_line, qualify,
     signature_hash,
 };
-use crate::index::facts::{FileFacts, ImportFact, RefFact, SymbolFact, flow, ref_kind};
+use crate::index::facts::{
+    FileFacts, ImportFact, RefFact, SCOPED_BIND, SymbolFact, flow, ref_kind,
+};
 
 /// Node kinds that put their descendants on the return path.
 const RETURN_KINDS: &[&str] = &["return_statement", "return_expression", "return"];
@@ -81,12 +83,14 @@ const MEMBER_ACCESS: &[(Lang, &str, &str, &str)] = &[
 ];
 
 /// Node kinds an access object may have to serve as a qualifier: a plain name, `this`,
-/// `super`, or a dotted chain of names (`pkg.mod`).
+/// `super`, or a dotted chain of names (`pkg.mod`, Python `self.repo`, Java
+/// `this.repo` and `Registry.INSTANCE`).
 const QUALIFIER_KINDS: &[&str] = &[
     "identifier",
     "this",
     "super",
     "attribute",
+    "field_access",
     "type_identifier",
 ];
 
@@ -95,9 +99,26 @@ const QUALIFIER_KINDS: &[&str] = &[
 const BIND_TYPES: &[(Lang, &str, usize, &str)] = &[
     (Lang::Java, "formal_parameter", 0, "type"),
     (Lang::Java, "variable_declarator", 1, "type"),
+    (Lang::Java, "enhanced_for_statement", 0, "type"),
+    (Lang::Java, "resource", 0, "type"),
+    (Lang::Java, "instanceof_expression", 0, "right"),
     (Lang::Python, "typed_parameter", 0, "type"),
     (Lang::Python, "typed_default_parameter", 0, "type"),
 ];
+
+/// `node` is the member of an access with an object (`o.name`, `o.name()`), whatever the
+/// object is.
+fn is_accessed_member(lang: Lang, node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    MEMBER_ACCESS.iter().any(|&(l, kind, object, member)| {
+        l == lang
+            && kind == parent.kind()
+            && parent.child_by_field_name(member).map(|m| m.id()) == Some(node.id())
+            && parent.child_by_field_name(object).is_some()
+    })
+}
 
 /// The qualifier of a member reference: the dotted name of its access object.
 fn qualifier(lang: Lang, node: Node<'_>, src: &[u8]) -> Option<String> {
@@ -127,9 +148,18 @@ fn type_name(t: &str) -> Option<String> {
 }
 
 /// The type a binding's declaration names, or the class its initializer constructs
-/// (`var x = new T()`, Python `x = T()` in a function).
+/// (`var x = new T()`, Python `x = T()` in a function); after [`SCOPED_BIND`] for a
+/// binding scoped to one expression or block.
 fn bind_hint(lang: Lang, node: Node<'_>, src: &[u8]) -> Option<String> {
     let parent = node.parent()?;
+    let hint = type_hint(lang, parent, node, src);
+    match scoped(lang, parent) {
+        true => Some(format!("{SCOPED_BIND}{}", hint.unwrap_or_default())),
+        false => hint,
+    }
+}
+
+fn type_hint(lang: Lang, parent: Node<'_>, node: Node<'_>, src: &[u8]) -> Option<String> {
     let declared = BIND_TYPES
         .iter()
         .find(|(l, kind, ..)| *l == lang && *kind == parent.kind())
@@ -139,7 +169,8 @@ fn bind_hint(lang: Lang, node: Node<'_>, src: &[u8]) -> Option<String> {
                 decl = decl.parent()?;
             }
             type_name(text(src, decl.child_by_field_name(field)?)).filter(|t| t != "var")
-        });
+        })
+        .or_else(|| child_type(lang, parent, node, src));
     declared.or_else(|| {
         let value = match parent.kind() {
             "variable_declarator" => parent.child_by_field_name("value")?,
@@ -156,6 +187,95 @@ fn bind_hint(lang: Lang, node: Node<'_>, src: &[u8]) -> Option<String> {
         let class = t.rsplit('.').next().unwrap_or(&t);
         (lang != Lang::Python || class.starts_with(char::is_uppercase)).then_some(t)
     })
+}
+
+/// Parents of a Java binding visible only inside one statement or expression: an
+/// enhanced-for, lambda, catch, try-with-resources or pattern variable. (A pattern
+/// variable's scope follows flow, `if (!(o instanceof T t)) return; t.m();`, but never
+/// covers the whole method either.)
+const JAVA_SCOPED_PARENTS: &[&str] = &[
+    "enhanced_for_statement",
+    "lambda_expression",
+    "inferred_parameters",
+    "catch_formal_parameter",
+    "resource",
+    "instanceof_expression",
+    "type_pattern",
+    "record_pattern_component",
+];
+
+/// A binding (by its parent) that is not visible in the whole enclosing function: a
+/// Java statement- or expression-scoped variable (a lambda's parameters typed or not),
+/// or a Python binding whose parent is a comprehension's `for` clause (directly or
+/// through a tuple of targets) or a lambda's parameters, which Python 3 scopes to that
+/// expression. A Python binding outside any function (a module- or class-level `for`,
+/// `with ... as`, `except ... as` or walrus target) is scoped too: the scope model
+/// would make it a local of every function of the file (module level) or of every
+/// method (class level, which Python does not let reach its methods), hiding the
+/// module's own declaration of the name from them.
+fn scoped(lang: Lang, parent: Node<'_>) -> bool {
+    match lang {
+        Lang::Java => {
+            JAVA_SCOPED_PARENTS.contains(&parent.kind())
+                || (parent.kind() == "formal_parameter"
+                    && parent
+                        .parent()
+                        .filter(|p| p.kind() == "formal_parameters")
+                        .and_then(|p| p.parent())
+                        .is_some_and(|l| l.kind() == "lambda_expression"))
+        }
+        Lang::Python => {
+            let owner = match parent.kind() {
+                "pattern_list" | "tuple_pattern" => parent.parent(),
+                _ => Some(parent),
+            };
+            owner.is_some_and(|n| matches!(n.kind(), "for_in_clause" | "lambda_parameters"))
+                || !in_python_function(parent)
+        }
+        _ => false,
+    }
+}
+
+/// `node` is inside a function body or signature: its nearest enclosing function or
+/// class definition is a function (a lambda counts as a function).
+fn in_python_function(node: Node<'_>) -> bool {
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        match n.kind() {
+            "function_definition" | "lambda" => return true,
+            "class_definition" => return false,
+            _ => cur = n.parent(),
+        }
+    }
+    false
+}
+
+/// The type of a Java binding whose declaration holds it in a child without a field
+/// name: a catch parameter of one type (`catch (E e)`, not `catch (A | B e)`), a type or
+/// record pattern variable (`case T t`).
+fn child_type(lang: Lang, parent: Node<'_>, node: Node<'_>, src: &[u8]) -> Option<String> {
+    let kinds = [
+        "catch_formal_parameter",
+        "type_pattern",
+        "record_pattern_component",
+    ];
+    if lang != Lang::Java || !kinds.contains(&parent.kind()) {
+        return None;
+    }
+    let mut c = parent.walk();
+    let ty = parent
+        .named_children(&mut c)
+        .find(|n| n.id() != node.id() && n.kind() != "modifiers")?;
+    let ty = match ty.kind() {
+        "catch_type" => {
+            let mut c = ty.walk();
+            let mut alternatives = ty.named_children(&mut c);
+            let one = alternatives.next()?;
+            alternatives.next().is_none().then_some(one)?
+        }
+        _ => ty,
+    };
+    type_name(text(src, ty)).filter(|t| t != "var")
 }
 
 fn text<'s>(src: &'s [u8], n: Node<'_>) -> &'s str {
@@ -418,8 +538,17 @@ fn references(
                 let qual = match kind {
                     ref_kind::BIND => bind_hint(lang, node, src),
                     _ => qualifier(lang, node, src),
-                }
-                .map_or(-1, |q| {
+                };
+                // a Java call through an object that is no qualifier (`a().b()`,
+                // `new A().b()`) is a member call: its receiver is untyped, never a bare
+                // name of the enclosing scope
+                let kind = match (kind, &qual) {
+                    (ref_kind::CALL, None) if is_accessed_member(lang, node) => {
+                        ref_kind::MEMBER_CALL
+                    }
+                    _ => kind,
+                };
+                let qual = qual.map_or(-1, |q| {
                     *name_ix.entry(q.clone()).or_insert_with(|| {
                         facts.names.push(q);
                         (facts.names.len() - 1) as u32

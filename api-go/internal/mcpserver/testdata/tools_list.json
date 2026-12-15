@@ -393,7 +393,7 @@
         "readOnlyHint": true,
         "title": "Estimate change impact"
       },
-      "description": "Blast radius. symbol= → dependents by depth (d1 breaks), risk, completeness. Go/TS edges are resolved; other languages match names: leads, not proof. path= → a file's lexical referrers. from=\u0026to= → shortest path, per-hop edges. No args → changes since baseline.",
+      "description": "Blast radius. symbol= → dependents by depth (d1 breaks), risk, completeness. Go/TS/Rust/Python/Java edges resolved; others by name: leads, not proof. path= → a file's lexical referrers. from=\u0026to= → shortest path, per-hop edges. No args → changes since baseline.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

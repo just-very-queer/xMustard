@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use super::counters::Cause;
 use super::mro::Order;
 use crate::index::edges::is_test_file;
-use crate::index::facts::ref_kind;
+use crate::index::facts::{SCOPED_BIND, ref_kind};
 
 /// Language family with its own scope rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,24 +382,117 @@ impl FileCtx {
 /// The file being resolved: its own symbols and the local bindings of each scope.
 pub struct Local {
     pub symbols: HashMap<i64, Sym>,
-    /// name → (enclosing symbol, type hint) of each binding of that name.
+    /// name → the bindings of that name, one per enclosing symbol.
     binds: HashMap<Rc<str>, Vec<Binding>>,
+    /// The expression or block of a scoped binding in a function may declare a symbol
+    /// (a Java lambda or loop body may hold a local or anonymous class); a Python
+    /// comprehension or lambda never does.
+    scoped_nest: bool,
 }
 
-/// A local binding: its enclosing symbol and type hint.
-type Binding = (Option<i64>, Option<Rc<str>>);
+/// The bindings of one name in one scope (its enclosing symbol, `None` at file scope),
+/// merged: a scope is not split into blocks, so two bindings of a name there with
+/// different hints (`for (A o : as) {..} for (B o : bs) {..}`, `catch (A e) .. catch
+/// (B e)`, a typed loop variable and an untyped lambda parameter) leave it untyped,
+/// never typed by whichever came first.
+struct Binding {
+    scope: Option<i64>,
+    hint: Option<Rc<str>>,
+    /// A binding of the whole scope is among them (a parameter, a declared local): a
+    /// bare name there is that local.
+    whole: bool,
+    /// A binding scoped to one expression or block is among them ([`SCOPED_BIND`]):
+    /// a bare name may be it or what the enclosing scopes name.
+    scoped: bool,
+}
+
+/// How a bare name relates to the local bindings visible where it is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bare {
+    /// No local binding: a name of the enclosing types or the file's scope.
+    Free,
+    /// A binding of a whole enclosing scope: the local.
+    Local,
+    /// Only bindings scoped to an expression or block (a comprehension target, a
+    /// lambda, loop or catch variable): the name is the local inside it and an outer
+    /// name elsewhere, which the resolver cannot tell apart without block positions.
+    Scoped,
+}
 
 impl Local {
-    /// `binds`: the file's binding references (`ref_kind::BIND`).
-    pub fn new(symbols: Vec<Sym>, binds_refs: Vec<Ref>) -> Local {
+    /// `binds`: the file's binding references (`ref_kind::BIND`), and for Python its
+    /// plain-name assignments inside a function (`ref_kind::WRITE`): an assignment the
+    /// extractor binds no type for (`x = self.repo`, `if c: x = T()`) still makes the
+    /// name a value of the function, whose members are untyped. Such a write is not a
+    /// local for a bare name (`global x` makes it the module's). `scoped_nest`: the
+    /// language's scoped bindings may enclose a declaration.
+    pub fn new(symbols: Vec<Sym>, binds_refs: Vec<Ref>, scoped_nest: bool) -> Local {
+        let symbols: HashMap<i64, Sym> = symbols.into_iter().map(|s| (s.id, s)).collect();
         let mut binds: HashMap<Rc<str>, Vec<Binding>> = HashMap::new();
-        for r in binds_refs {
-            binds.entry(r.name).or_default().push((r.symbol, r.qual));
+        let (writes, decls): (Vec<Ref>, Vec<Ref>) = binds_refs
+            .into_iter()
+            .partition(|r| r.kind == ref_kind::WRITE);
+        for r in decls {
+            let (scoped, hint) = match r.qual.as_deref().and_then(|q| q.strip_prefix(SCOPED_BIND)) {
+                Some(t) => (true, (!t.is_empty()).then(|| Rc::from(t))),
+                None => (false, r.qual),
+            };
+            let here = binds.entry(r.name).or_default();
+            match here.iter_mut().find(|b| b.scope == r.symbol) {
+                Some(b) => {
+                    if b.hint != hint {
+                        b.hint = None;
+                    }
+                    b.whole |= !scoped;
+                    b.scoped |= scoped;
+                }
+                None => here.push(Binding {
+                    scope: r.symbol,
+                    hint,
+                    whole: !scoped,
+                    scoped,
+                }),
+            }
+        }
+        // a write adds an untyped value where nothing else binds the name
+        for r in writes {
+            let in_function = r
+                .symbol
+                .and_then(|id| symbols.get(&id))
+                .is_some_and(Sym::is_callable);
+            if r.qual.is_some() || !in_function {
+                continue;
+            }
+            let here = binds.entry(r.name).or_default();
+            if !here.iter().any(|b| b.scope == r.symbol) {
+                here.push(Binding {
+                    scope: r.symbol,
+                    hint: None,
+                    whole: false,
+                    scoped: false,
+                });
+            }
         }
         Local {
-            symbols: symbols.into_iter().map(|s| (s.id, s)).collect(),
+            symbols,
             binds,
+            scoped_nest,
         }
+    }
+
+    /// `b`, a binding of a scope enclosing `at`, is visible at `at`. A binding scoped to
+    /// an expression or block is visible only in the code of its own scope, or in a
+    /// symbol nested in a function where the language lets that expression or block
+    /// declare one: a module-level comprehension target is not visible in a function,
+    /// nor a variable of a Java initializer block in a method.
+    fn reaches(&self, b: &Binding, at: Option<i64>) -> bool {
+        !b.scoped
+            || b.whole
+            || b.scope == at
+            || (self.scoped_nest
+                && b.scope
+                    .and_then(|id| self.symbols.get(&id))
+                    .is_some_and(Sym::is_callable))
     }
 
     /// Enclosing symbols from `at` outwards (the file scope, `None`, last).
@@ -412,12 +505,30 @@ impl Local {
         })
     }
 
-    /// The local binding `name` visible at `at`, with its type hint.
+    /// The local binding `name` visible at `at`, with its type hint: what a qualifier
+    /// `name` is.
     pub fn binding(&self, at: Option<i64>, name: &str) -> Option<Option<Rc<str>>> {
         let binds = self.binds.get(name)?;
         self.chain(at)
-            .find_map(|s| binds.iter().find(|(b, _)| *b == s))
-            .map(|(_, hint)| hint.clone())
+            .find_map(|s| binds.iter().find(|b| b.scope == s && self.reaches(b, at)))
+            .map(|b| b.hint.clone())
+    }
+
+    /// What a bare `name` at `at` is among the local bindings visible there.
+    pub fn bare(&self, at: Option<i64>, name: &str) -> Bare {
+        let Some(binds) = self.binds.get(name) else {
+            return Bare::Free;
+        };
+        let visible = || {
+            self.chain(at)
+                .flat_map(move |s| binds.iter().filter(move |b| b.scope == s))
+                .filter(|b| self.reaches(b, at))
+        };
+        match (visible().any(|b| b.whole), visible().any(|b| b.scoped)) {
+            (true, _) => Bare::Local,
+            (false, true) => Bare::Scoped,
+            (false, false) => Bare::Free,
+        }
     }
 
     /// Nearest enclosing symbol visible outside its body: the edge source.
@@ -735,6 +846,19 @@ impl Db<'_> {
             )?
             .query_row(rusqlite::params![lang, tail], |r| r.get(0))
             .optional()
+    }
+
+    /// Some `lang` file lies below a directory named `name` (any depth).
+    pub fn has_dir_named(&self, lang: &str, name: &str) -> rusqlite::Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM files WHERE lang = ?1
+                 AND (path LIKE ?2 || '/%' OR path LIKE '%/' || ?2 || '/%') LIMIT 1",
+            )?
+            .query_row(rusqlite::params![lang, name], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     /// The `lang` files directly inside a directory whose path is `tail` or ends with

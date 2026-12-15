@@ -510,7 +510,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 	{
 		name: "impact",
 		description:
-			"Blast radius. symbol= → dependents by depth (d1 breaks), risk, completeness. Go/TS edges are resolved; other languages match names: leads, not proof. path= → a file's lexical referrers. from=&to= → shortest path, per-hop edges. No args → changes since baseline.",
+			"Blast radius. symbol= → dependents by depth (d1 breaks), risk, completeness. Go/TS/Rust/Python/Java edges resolved; others by name: leads, not proof. path= → a file's lexical referrers. from=&to= → shortest path, per-hop edges. No args → changes since baseline.",
 		args: [
 			workspaceArg,
 			{ name: "symbol", type: "string", desc: "name, Container.name, UID or path" },

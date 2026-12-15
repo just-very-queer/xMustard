@@ -1,6 +1,6 @@
 engine tree_sitter parse_errors false
 symbols
-  Class Sample arity=- lines=7-27 doc_from=6 exported=true local=false depth=0
+  Class Sample arity=- lines=7-36 doc_from=6 exported=true local=false depth=0
   Property Sample.count arity=- lines=9-9 doc_from=8 exported=false local=false depth=1
   Constructor Sample.Sample arity=1 lines=11-13 doc_from=11 exported=true local=false depth=1
   Method Sample.compute arity=2 lines=15-18 doc_from=15 exported=true local=false depth=1
@@ -10,6 +10,7 @@ symbols
   Enum Sample.Mode arity=- lines=26-26 doc_from=26 exported=false local=false depth=1
   EnumMember Sample.Mode.FAST arity=- lines=26-26 doc_from=26 exported=false local=false depth=2
   EnumMember Sample.Mode.SLOW arity=- lines=26-26 doc_from=26 exported=false local=false depth=2
+  Method Sample.binds arity=2 lines=28-35 doc_from=28 exported=false local=false depth=1
 imports
   3 import java.util name=List alias=-
   4 wildcard java.lang.Math name=- alias=-
@@ -33,3 +34,32 @@ references (non-read)
   16 bind s in Sample.compute
   17 call helper in Sample.compute
   23 bind code in Sample.Listener.onEvent
+  28 type List in Sample.binds
+  28 type Sample in Sample.binds
+  28 bind items in Sample.binds
+  28 type Object in Sample.binds
+  28 bind o in Sample.binds
+  28 type Exception in Sample.binds
+  29 type Sample in Sample.binds
+  29 bind it in Sample.binds
+  29 call hidden in Sample.binds
+  30 call forEach in Sample.binds
+  30 bind x in Sample.binds
+  30 call hidden in Sample.binds
+  31 call forEach in Sample.binds
+  31 bind p in Sample.binds
+  31 bind q in Sample.binds
+  31 call hidden in Sample.binds
+  32 type Sample in Sample.binds
+  32 bind r in Sample.binds
+  32 call Sample in Sample.binds
+  32 call hidden in Sample.binds
+  32 type RuntimeException in Sample.binds
+  32 bind e in Sample.binds
+  32 call getMessage in Sample.binds
+  33 type Sample in Sample.binds
+  33 bind s2 in Sample.binds
+  33 call hidden in Sample.binds
+  34 type Sample in Sample.binds
+  34 bind t in Sample.binds
+  34 call hidden in Sample.binds

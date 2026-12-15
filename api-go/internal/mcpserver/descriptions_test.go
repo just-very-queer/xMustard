@@ -27,11 +27,11 @@ func TestToolDescriptionsStateImplementationLimits(t *testing.T) {
 		// bodies are searched by BM25 over chunks (WS-18); the trigram lane is typo
 		// tolerance, not meaning.
 		"search": {"bm25", "function bodies", "doc sections", "typo tolerance (not meaning)", "rrf (k=60)", "ast-grep"},
-		// Go/TS walk resolved symbol edges, other languages lexical name matches (WS-35);
-		// every answer states its completeness. path= is the file-level lexical walk
-		// (WS-FIX-05).
-		"impact": {"go/ts edges are resolved", "match names", "leads, not proof", "completeness", "per-hop edges",
-			"path= → a file's lexical referrers"},
+		// Go, TS/JS, Rust, Python and Java walk resolved symbol edges (WS-35, WS-39),
+		// other languages lexical name matches; every answer states its completeness.
+		// path= is the file-level lexical walk (WS-FIX-05).
+		"impact": {"go/ts/rust/python/java edges resolved", "others by name", "leads, not proof", "completeness",
+			"per-hop edges", "path= → a file's lexical referrers"},
 		// paths alone gate results; no args ranks by working-tree overlap; conflicts are
 		// labeled candidates (WS-27), so a shared path is its own tier, not a contradiction.
 		"recall": {"conflicts: claim/contradiction/path overlap", "non-matches dropped", "working-tree overlap"},
@@ -50,7 +50,8 @@ func TestToolDescriptionsStateImplementationLimits(t *testing.T) {
 	}
 	stale := map[string][]string{
 		"search": {"lexical+semantic", "not function bodies", "semantic"},
-		"impact": {"transitive dependents", "dependency path", "lexical reference graph", "undirected", "defining files"},
+		"impact": {"transitive dependents", "dependency path", "lexical reference graph", "undirected", "defining files",
+			"go/ts edges are resolved"},
 		"recall": {"recency top-n", "path overlap, not contradiction"},
 	}
 	for name, phrases := range stale {
@@ -60,6 +61,19 @@ func TestToolDescriptionsStateImplementationLimits(t *testing.T) {
 				t.Errorf("%s description still claims %q: %q", name, p, tl.Description)
 			}
 		}
+	}
+}
+
+// The explain documentation in the docs resource names the same resolved families as the
+// impact description (WS-35, WS-39), and no longer only Go and TS/JS.
+func TestExplainDocNamesTheResolvedFamilies(t *testing.T) {
+	text := toolsDoc()
+	if !strings.Contains(text, "Go, TS/JS, Rust, Python and Java edges are resolved; other languages answer "+
+		"incoming references by name") {
+		t.Errorf("explain docs must name the five resolved families")
+	}
+	if strings.Contains(text, "Go and TS/JS edges are resolved") {
+		t.Errorf("explain docs still claim only Go and TS/JS edges are resolved")
 	}
 }
 

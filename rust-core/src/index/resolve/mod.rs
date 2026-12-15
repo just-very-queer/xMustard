@@ -9,10 +9,13 @@
 //! The lexical file edges (`structure`/`flow` layers) stay as the fallback for every
 //! language.
 //!
-//! Binding order for a plain name: local binding (no edge), same file, then the
-//! language's import scope (TS named/default imports, a default one by the export
-//! named `default` first, and re-export chains, with non-relative specifiers mapped by
-//! tsconfig `paths`/`baseUrl` and workspace packages in `ts_config`; the Go
+//! Binding order for a plain name: local binding (no edge; a Java call never names one,
+//! and a binding scoped to one expression or block, such as a Python comprehension
+//! target or a Java enhanced-for variable, leaves an enclosing declaration of the name
+//! ambiguous), same file, then the language's import scope (TS named/default imports,
+//! a default one by the export named `default` first, and re-export chains, with
+//! non-relative specifiers mapped by tsconfig `paths`/`baseUrl` and workspace packages
+//! in `ts_config`; the Go
 //! package's other files and dot imports; for Rust, Python and Java the names their
 //! `use`/`import` rows bind, wildcard imports, re-exports and Java's own package), then
 //! a unique top-level definition anywhere in the family (global tier, every family but
@@ -24,7 +27,19 @@
 //! depth-first for Go, TS/JS, Rust (own impls, then implemented traits) and Java (class
 //! chain, then interfaces), C3 for Python. `self`/`this` name the enclosing type (a Rust
 //! `impl` block stands for its type); a Java bare name may be a member of an enclosing
-//! class.
+//! class. A dotted qualifier is typed through its head: member types reached from a
+//! type are static accesses (`Outer.Inner.f()`, `models.User.get()` after
+//! `from app import models`), and a Java fully qualified name binds through its package
+//! (`com.acme.Util.f()`). A qualifier whose type is not known leaves its member untyped
+//! (`receiver_untyped`, kept): its head is `self`, a parameter or a local the extractor
+//! binds (`self.repo`, `x.repo`), a field of an enclosing Java type (`repo`), or, for a
+//! dotted qualifier, any other in-repo name in scope (`Repo.instance`, a module-level
+//! `settings.db`, `config.settings.db` after `import config`). A binding scoped to an
+//! expression or block types its receiver only where no enclosing declaration names it
+//! (a Java field `o` and `for (Order o : os) {} o.ship()` leave `ship` untyped). A
+//! member reached through a head only the global tier names keeps that tier. Only a
+//! head an import binds outside the repository (`os.path`), or that nothing declares,
+//! is External.
 //!
 //! What cannot be bound exactly is counted per file, name and cause in
 //! `resolve_drops` (see `counters`): the epistemic envelope of impact queries.
@@ -56,7 +71,7 @@ use counters::{Cause, FileDrops, ResolveCounters};
 use emit::{Edges, Target, edge_kind, member_kind};
 use imports_go::{Modules, Qualifier};
 use imports_ts::Binding;
-use scope::{Bind, Db, Family, FileCtx, Found, Local, Module, Names, Ref, Scheme, Sym, Tier};
+use scope::{Bare, Bind, Db, Family, FileCtx, Found, Local, Module, Names, Ref, Scheme, Sym, Tier};
 
 use super::edges::{STOPWORD_SYMBOLS, is_test_file};
 use super::facts::ref_kind;
@@ -64,7 +79,13 @@ use super::meta;
 
 /// Bump when resolution output changes for the same facts. Part of the analyzer
 /// version, so a change forces a full rebuild.
-pub const RESOLVER_REVISION: u32 = 4;
+///
+/// 5 (G-UNTYPED, one above main's 4): a dotted or field receiver whose type is not
+/// known gives a kept `receiver_untyped` drop instead of an uncounted External, dotted
+/// qualifiers are typed through in-repo modules and Java fully qualified names, and a
+/// binding scoped to one expression or block leaves an enclosing declaration of its
+/// name ambiguous. The stored edges and drops change for the same facts.
+pub const RESOLVER_REVISION: u32 = 5;
 
 /// Global-tier names shorter than this are too common to bind by name alone.
 const MIN_GLOBAL_NAME: usize = 4;
@@ -79,6 +100,8 @@ const MAX_REEXPORT_DEPTH: usize = 6;
 /// Same-named impl methods of other types read before those of the type are picked out.
 const IMPL_CANDIDATES: usize = 16;
 const HIERARCHY_CACHE_MAX: usize = 256;
+/// Heads of Java fully qualified names cached per run before the cache is cleared.
+const JAVA_HEADS_MAX: usize = 1024;
 /// Files of one imported Go package that get a file-level IMPORTS edge.
 const MAX_PACKAGE_IMPORT_EDGES: usize = 64;
 
@@ -124,6 +147,8 @@ struct FileRun {
     lookups: HashMap<String, Found>,
     /// (type id, member name) → member.
     members: HashMap<(i64, String), Option<Member>>,
+    /// (type id, name) → the non-callable member a bare qualifier names (`value_member`).
+    values: HashMap<(i64, String), Option<Sym>>,
 }
 
 /// A member found on a type, and whether the search was ambiguous (overloads, an
@@ -132,6 +157,24 @@ struct FileRun {
 struct Member {
     sym: Sym,
     ambiguous: bool,
+}
+
+/// What an otherwise unbound qualifier names in scope (`value_head`, `module_head`).
+enum Head {
+    /// A value whose type is not known here: its members are untyped.
+    Value,
+    /// A type reached through the qualifier, with the binding's reason: a static access
+    /// through it (`Outer.Inner`, `models.User`), or a Java `Outer.this`; and the tier
+    /// that bound the qualifier's head, which caps the member's (a head only the global
+    /// tier names is a name match, and so is a member reached through it).
+    Type(Sym, &'static str, Tier),
+    /// A head the resolver could not bind exactly, for a kept cause (`Unresolved`,
+    /// `Ambiguous`, `UnresolvedModule`): the member fails with the same cause, as it
+    /// does through a one-segment qualifier.
+    Unbound(Cause),
+    /// The member itself, when the whole qualifier names a module (a Java fully
+    /// qualified package or class).
+    Found(Found),
 }
 
 /// A type's search order: itself, then its bases as the family's rules order them.
@@ -149,6 +192,12 @@ pub struct Resolver<'c> {
     schemes: Schemes,
     globals: HashMap<(Family, String), Global>,
     hierarchies: HashMap<i64, Rc<Hierarchy>>,
+    /// First segments of Java dotted qualifiers nothing binds, and whether a Java file
+    /// lies below a directory of that name: a fully qualified name is looked up as a
+    /// package only then (`module_head`), so `java.util.Objects.f()` in a repository
+    /// without a `java` directory costs one bounded query per distinct head, not one
+    /// path scan per prefix.
+    java_heads: HashMap<String, bool>,
     pub counters: ResolveCounters,
 }
 
@@ -167,6 +216,7 @@ impl<'c> Resolver<'c> {
             ]),
             globals: HashMap::new(),
             hierarchies: HashMap::new(),
+            java_heads: HashMap::new(),
             counters: ResolveCounters::default(),
         }
     }
@@ -186,14 +236,20 @@ impl<'c> Resolver<'c> {
             return Ok(0);
         }
         let mut names = Names::default();
-        let binds = self.db.file_refs(fid, &[ref_kind::BIND], &mut names)?;
+        let kinds: &[u8] = match ctx.family {
+            Family::Python => &[ref_kind::BIND, ref_kind::WRITE],
+            _ => &[ref_kind::BIND],
+        };
+        let binds = self.db.file_refs(fid, kinds, &mut names)?;
+        let scoped_nest = ctx.family == Family::Java;
         let mut f = FileRun {
             ctx,
-            local: Local::new(self.db.file_symbols(fid)?, binds),
+            local: Local::new(self.db.file_symbols(fid)?, binds, scoped_nest),
             edges: Edges::default(),
             drops: FileDrops::default(),
             lookups: HashMap::new(),
             members: HashMap::new(),
+            values: HashMap::new(),
         };
         self.declarations(&mut f)?;
         self.imports(&mut f)?;
@@ -761,13 +817,29 @@ impl<'c> Resolver<'c> {
         let found = match (&r.qual, r.kind) {
             (Some(q), _) => self.qualified(f, r, q)?,
             (None, MEMBER | MEMBER_CALL) => Found::Drop(Cause::ReceiverUntyped),
-            (None, _) if f.local.binding(r.symbol, &r.name).is_some() => {
-                self.counters.locals += 1;
-                return Ok(());
-            }
-            (None, _) => match self.implicit_member(f, r)? {
-                Some(found) => found,
-                None => self.lookup_here(f, &r.name)?,
+            // a Java call or `new` names a method or a type, never a variable: methods
+            // and variables are separate namespaces (`Runnable run; run();`)
+            (None, CALL) if f.ctx.family == Family::Java => self.bare(f, r)?,
+            (None, _) => match f.local.bare(r.symbol, &r.name) {
+                Bare::Free => self.bare(f, r)?,
+                Bare::Local => {
+                    self.counters.locals += 1;
+                    return Ok(());
+                }
+                // the binding inside its expression or block, what the enclosing scopes
+                // name elsewhere: with no block positions, a name they declare is
+                // neither bound (it may be the local) nor left local (it may be theirs),
+                // and a kept cause of the enclosing scopes (an ambiguous name, an import
+                // that does not resolve) stays as it is without the binding; only a name
+                // nothing in the repository declares is the local
+                Bare::Scoped => match self.bare(f, r)? {
+                    Found::Hit(..) => Found::Drop(Cause::Ambiguous),
+                    Found::Drop(Cause::External) | Found::Module => {
+                        self.counters.locals += 1;
+                        return Ok(());
+                    }
+                    kept @ Found::Drop(_) => kept,
+                },
             },
         };
         match found {
@@ -776,6 +848,15 @@ impl<'c> Resolver<'c> {
             Found::Drop(cause) => f.drops.note(r.name_id, cause),
         }
         Ok(())
+    }
+
+    /// A bare name that is no local: a member of an enclosing type (Java), else a name
+    /// of the file's scope.
+    fn bare(&mut self, f: &mut FileRun, r: &Ref) -> rusqlite::Result<Found> {
+        match self.implicit_member(f, r)? {
+            Some(found) => Ok(found),
+            None => self.lookup_here(f, &r.name),
+        }
     }
 
     fn bind(
@@ -833,6 +914,26 @@ impl<'c> Resolver<'c> {
         Ok(None)
     }
 
+    /// An enclosing declaration names `name` where `r` is: a field, constant or member
+    /// type of an enclosing type (Java), or a name of the file's scope. What a bare
+    /// `name` resolves to when no local binds it.
+    fn declared_outside(&mut self, f: &mut FileRun, r: &Ref, name: &str) -> rusqlite::Result<bool> {
+        let rules = f.ctx.family.rules();
+        if rules.implicit_this {
+            let enclosing: Vec<Sym> = f
+                .local
+                .classes(r.symbol, rules.self_kinds)
+                .cloned()
+                .collect();
+            for ty in enclosing {
+                if self.value_member(f, &ty, name)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(matches!(self.lookup_here(f, name)?, Found::Hit(..)))
+    }
+
     /// `q.name`: type the qualifier, then find the member.
     fn qualified(&mut self, f: &mut FileRun, r: &Ref, q: &str) -> rusqlite::Result<Found> {
         let rules = f.ctx.family.rules();
@@ -858,6 +959,16 @@ impl<'c> Resolver<'c> {
                 None => Found::Drop(Cause::ReceiverUntyped),
             },
             _ => match f.local.binding(r.symbol, q) {
+                // a binding scoped to an expression or block types its receiver only
+                // where nothing enclosing declares the name: without block positions a
+                // use outside the block (`for (Order o : os) {} o.ship();` with a field
+                // `o`) would otherwise be typed through the wrong binding
+                Some(Some(_))
+                    if f.local.bare(r.symbol, q) == Bare::Scoped
+                        && self.declared_outside(f, r, q)? =>
+                {
+                    Found::Drop(Cause::ReceiverUntyped)
+                }
                 Some(Some(hint)) => retag(self.lookup_hint(f, &hint)?, "receiver-typed"),
                 Some(None) => Found::Drop(Cause::ReceiverUntyped),
                 None => return self.through_qualifier(f, r, q),
@@ -867,13 +978,247 @@ impl<'c> Resolver<'c> {
     }
 
     /// A qualifier that is no local binding: a package or namespace import, or a
-    /// declared type or object (static access).
+    /// declared type or object (static access). A qualifier neither of those binds is a
+    /// value in scope when its head is one (see `value_head`): its member is then
+    /// untyped, never External, since External is never stored and would leave the
+    /// envelope of the member's callers `exact`.
     fn through_qualifier(&mut self, f: &mut FileRun, r: &Ref, q: &str) -> rusqlite::Result<Found> {
+        // a parameter or local shadows an import of the same name (`def f(os): os.path`),
+        // as it does for a one-segment qualifier (`qualified`); a Rust dotted qualifier
+        // is a path (`a::b::f()`), which a `let a` never shadows
+        if f.ctx.family != Family::Rust
+            && let Some((head, _)) = q.split_once('.')
+            && f.local.binding(r.symbol, head).is_some()
+        {
+            return Ok(Found::Drop(Cause::ReceiverUntyped));
+        }
         if let Some(found) = self.import_member(&f.ctx, q, &r.name)? {
-            return Ok(found);
+            // an import binds the head, but the whole qualifier names no module: the
+            // head's module may still be in the repository (`config.settings.save()`
+            // after `import config`), and then the qualifier is typed through it
+            let head = match found {
+                Found::Drop(Cause::External) if q.contains('.') => {
+                    self.module_head(f, r, q, true)?
+                }
+                _ => None,
+            };
+            return match head {
+                Some(head) => self.through_head(f, r, head),
+                None => Ok(found),
+            };
         }
         let recv = retag(self.lookup_here(f, q)?, "static-member");
+        if let Found::Drop(_) = recv
+            && let Some(head) = self.value_head(f, r, q)?
+        {
+            return self.through_head(f, r, head);
+        }
         self.member_found(f, r, recv)
+    }
+
+    /// The member `r.name` of what a qualifier's head names.
+    fn through_head(&mut self, f: &mut FileRun, r: &Ref, head: Head) -> rusqlite::Result<Found> {
+        match head {
+            Head::Value => Ok(Found::Drop(Cause::ReceiverUntyped)),
+            Head::Unbound(cause) => Ok(Found::Drop(cause)),
+            Head::Found(found) => Ok(found),
+            Head::Type(ty, reason, head) => {
+                let tier = match ty.file == f.ctx.id {
+                    true => Tier::SameFile,
+                    false => Tier::ImportScoped,
+                }
+                .min(head);
+                self.member_found(f, r, Found::Hit(ty, tier, reason))
+            }
+        }
+    }
+
+    /// What the head of a qualifier no import and no declared type binds names in the
+    /// reference's scope:
+    /// - `self`, `this`, `cls` or `super`, a parameter or a local binding (`self.repo`,
+    ///   `x.repo` in Python);
+    /// - where a bare name may name a member of an enclosing type (Java), one of its
+    ///   fields or constants, or a member type (a static access through it);
+    /// - for a dotted qualifier, a head that names anything in the repository through
+    ///   the file's scope: an imported or same-package class (`Repo.instance`,
+    ///   `Registry.INSTANCE`, `Outer.Inner`), a module-level variable (`settings.db`), a
+    ///   symbol of an in-repo Go package (`pkg.Var`); the rest of the qualifier is typed
+    ///   through it (`type_through`);
+    /// - for a Java dotted qualifier whose lower-case head nothing declares, a fully
+    ///   qualified in-repo package or class (`com.acme.Util.LIMIT`, `module_head`).
+    ///
+    /// None when the head is bound by an import to a module outside the repository, or
+    /// names nothing in scope or in the repository: External stays for those.
+    ///
+    /// The enclosing-member rule applies to Java alone: a Python, TS/JS, Rust or Go
+    /// bare name never reaches a member of its enclosing type (that takes `self.`,
+    /// `this.` or a receiver), so there a bare head is a local, a parameter or a
+    /// file-scope name, which the other rules cover.
+    fn value_head(&mut self, f: &mut FileRun, r: &Ref, q: &str) -> rusqlite::Result<Option<Head>> {
+        let rules = f.ctx.family.rules();
+        let segs: Vec<&str> = q.split('.').collect();
+        let (head, rest) = (segs[0], &segs[1..]);
+        // a Rust qualifier that reaches here is a path (`self::a::f()`, `a::b::f()`):
+        // its head is a module, never a value
+        if f.ctx.family != Family::Rust
+            && (rules.self_names.contains(&head)
+                || rules.super_names.contains(&head)
+                || f.local.binding(r.symbol, head).is_some())
+        {
+            return Ok(Some(Head::Value));
+        }
+        if rules.implicit_this {
+            let enclosing: Vec<Sym> = f
+                .local
+                .classes(r.symbol, rules.self_kinds)
+                .cloned()
+                .collect();
+            for ty in enclosing {
+                if let Some(m) = self.value_member(f, &ty, head)? {
+                    return Ok(Some(self.type_through(f, m, rest, Tier::SameFile)?));
+                }
+            }
+        }
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        // the head as a one-segment qualifier of the next segment would be resolved: an
+        // import names that segment's item, else the head is a name of the file's scope
+        let (found, after) = match self.import_member(&f.ctx, head, rest[0])? {
+            Some(found) => (found, &rest[1..]),
+            None => (self.lookup_here(f, head)?, rest),
+        };
+        Ok(match found {
+            Found::Hit(s, tier, _) => Some(self.type_through(f, s, after, tier)?),
+            Found::Module => Some(Head::Value),
+            Found::Drop(Cause::External)
+                if f.ctx.family == Family::Java && head.starts_with(|c: char| c.is_lowercase()) =>
+            {
+                self.module_head(f, r, q, false)?
+            }
+            Found::Drop(Cause::External) => None,
+            Found::Drop(cause) => Some(Head::Unbound(cause)),
+        })
+    }
+
+    /// A dotted qualifier through the longest leading run of its segments that names an
+    /// in-repo module: through the import that binds its head (`imported`; `config` of
+    /// `config.settings.db` after `import config`), else as a Java fully qualified
+    /// package or class of at least two segments (`com.acme` of `com.acme.Util.LIMIT`).
+    /// The next segment is an item of that module, and the rest is typed through it
+    /// (`type_through`); a missing item fails as Unresolved. A Java qualifier that is
+    /// itself a package or class names `r.name` directly. None when no run is in the
+    /// repository (`os.path`, `java.util.List`): External stays.
+    fn module_head(
+        &mut self,
+        f: &mut FileRun,
+        r: &Ref,
+        q: &str,
+        imported: bool,
+    ) -> rusqlite::Result<Option<Head>> {
+        let segs: Vec<&str> = q.split('.').collect();
+        if !imported && !self.java_head_in_repo(segs[0])? {
+            return Ok(None);
+        }
+        // an import already answered for the whole qualifier
+        let (last, first) = match imported {
+            true => (segs.len() - 1, 1),
+            false => (segs.len(), 2),
+        };
+        for k in (first..=last).rev() {
+            let prefix = segs[..k].join(".");
+            let path = match imported {
+                true => match self.qualifier_path(&f.ctx, &prefix)? {
+                    Some(path) => path,
+                    None => continue,
+                },
+                false => prefix,
+            };
+            if !matches!(self.module_of(&f.ctx, &path)?, Module::Files(..)) {
+                continue;
+            }
+            let item = segs.get(k).copied().unwrap_or(&*r.name);
+            let found = self.module_item(&f.ctx, &path, item, "qualified-name")?;
+            return Ok(Some(match (found, k == segs.len()) {
+                (found, true) => Head::Found(found),
+                (Found::Hit(s, tier, _), false) => self.type_through(f, s, &segs[k + 1..], tier)?,
+                (Found::Module, false) => Head::Value,
+                (Found::Drop(cause), false) => Head::Unbound(cause),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// A Java file lies below a directory named `head` (cached per run).
+    fn java_head_in_repo(&mut self, head: &str) -> rusqlite::Result<bool> {
+        if let Some(&known) = self.java_heads.get(head) {
+            return Ok(known);
+        }
+        if self.java_heads.len() >= JAVA_HEADS_MAX {
+            self.java_heads.clear();
+        }
+        let known = self.db.has_dir_named("java", head)?;
+        self.java_heads.insert(head.to_string(), known);
+        Ok(known)
+    }
+
+    /// What `sym.rest` names: through member types (`Outer.Inner`), a type is a static
+    /// access through it, and a Java `Outer.this` the enclosing instance; anything else
+    /// (a field, a variable, a member not found) is a value whose type is not known.
+    fn type_through(
+        &mut self,
+        f: &mut FileRun,
+        sym: Sym,
+        rest: &[&str],
+        tier: Tier,
+    ) -> rusqlite::Result<Head> {
+        let mut ty = sym;
+        for (i, seg) in rest.iter().enumerate() {
+            if !is_type(&ty) {
+                return Ok(Head::Value);
+            }
+            if f.ctx.family == Family::Java && *seg == "this" && i + 1 == rest.len() {
+                return Ok(Head::Type(ty, "this", tier));
+            }
+            match self.value_member(f, &ty, seg)? {
+                Some(m) => ty = m,
+                None => return Ok(Head::Value),
+            }
+        }
+        Ok(match is_type(&ty) {
+            true => Head::Type(ty, "static-member", tier),
+            false => Head::Value,
+        })
+    }
+
+    /// The non-callable member `name` of `ty` or of its bases (a field, a constant, a
+    /// member type), as a bare qualifier in a Java type body or a segment of a dotted
+    /// qualifier (`Outer.Inner`) names it: fields and methods do not shadow each other
+    /// (`int size; int size()`), and a field obscures a member type of the same name.
+    /// Cached per file.
+    fn value_member(
+        &mut self,
+        f: &mut FileRun,
+        ty: &Sym,
+        name: &str,
+    ) -> rusqlite::Result<Option<Sym>> {
+        let key = (ty.id, name.to_string());
+        if let Some(m) = f.values.get(&key) {
+            return Ok(m.clone());
+        }
+        let family = f.ctx.family;
+        let h = self.hierarchy(family, ty)?;
+        let mut found = None;
+        for t in &h.order {
+            let own = self.own_members(family, t, name)?;
+            let value = own.iter().find(|s| !s.is_callable() && !is_type(s));
+            if let Some(s) = value.or_else(|| own.iter().find(|s| !s.is_callable())) {
+                found = Some(s.clone());
+                break;
+            }
+        }
+        f.values.insert(key, found.clone());
+        Ok(found)
     }
 
     /// `q.name` where `q` is a Go package qualifier or a TS namespace import; None when
@@ -1508,6 +1853,37 @@ pub fn importers_of(conn: &Connection, path: &str) -> rusqlite::Result<BTreeSet<
     )?;
     let rows = st.query_map(params![stem, dir], |r| r.get::<_, i64>(0))?;
     rows.collect()
+}
+
+/// Name ids of the Java packages that `touched` (paths added or deleted by an update)
+/// made appear or disappear: directories whose direct Java files are now none, or only
+/// touched ones. A fully qualified name through such a package (`com.acme.sub.Helper`)
+/// names no file that changed, but each of its segments is a reference of the file that
+/// writes it, so the files referencing the package's last segment re-resolve.
+pub fn package_names(conn: &Connection, touched: &[String]) -> rusqlite::Result<BTreeSet<i64>> {
+    let touched_set: BTreeSet<&str> = touched.iter().map(String::as_str).collect();
+    let dirs: BTreeSet<&str> = touched
+        .iter()
+        .filter(|p| p.ends_with(".java"))
+        .filter_map(|p| p.rsplit_once('/').map(|(d, _)| d))
+        .collect();
+    let db = Db { conn };
+    let mut out = BTreeSet::new();
+    for dir in dirs {
+        let now: Vec<String> = conn
+            .prepare_cached("SELECT path FROM files WHERE lang = 'java' AND path LIKE ?1 || '/%'")?
+            .query_map([dir], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let appeared_or_gone = now
+            .iter()
+            .filter(|p| scope::in_dir(p, dir))
+            .all(|p| touched_set.contains(p.as_str()));
+        let last = dir.rsplit('/').next().unwrap_or(dir);
+        if appeared_or_gone && let Some(id) = db.name_id(last)? {
+            out.insert(id);
+        }
+    }
+    Ok(out)
 }
 
 /// Symbol ids by UID of a file, taken before its rows are rewritten.

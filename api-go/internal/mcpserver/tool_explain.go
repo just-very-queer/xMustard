@@ -59,6 +59,7 @@ const explainDoc = "### Outline and symbol context\n\nexplain takes one of `path
 	"IMPLEMENTS, HAS_METHOD, HAS_PROPERTY) with `layer`, `confidence` and `provenance`, `chain_depth` (0 to 3) " +
 	"further layers over resolved edges, counts by relation, `epistemic` (`completeness` exact or lower_bound, " +
 	"and why), and `memories`: served memory on the symbol's file that its name ranks. Incoming references carry " +
-	"the first line naming the symbol, and the first ten a ±1-line snippet. Go and TS/JS edges are resolved; " +
-	"other languages answer incoming references by name (`provenance: lexical`), which are leads, not proof. " +
+	"the first line naming the symbol, and the first ten a ±1-line snippet. Go, TS/JS, Rust, Python and Java " +
+	"edges are resolved; other languages answer incoming references by name (`provenance: lexical`), which are " +
+	"leads, not proof. " +
 	"An ambiguous name path answers `ambiguous` with ranked `candidates` and their UIDs.\n"

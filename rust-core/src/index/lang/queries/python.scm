@@ -82,3 +82,29 @@
       (assignment
         left: (identifier) @reference.bind
         right: (call)))))
+
+(for_statement
+  left: (identifier) @reference.bind)
+
+(for_statement
+  left: (pattern_list (identifier) @reference.bind))
+
+(for_statement
+  left: (tuple_pattern (identifier) @reference.bind))
+
+(for_in_clause
+  left: (identifier) @reference.bind)
+
+(for_in_clause
+  left: (pattern_list (identifier) @reference.bind))
+
+(for_in_clause
+  left: (tuple_pattern (identifier) @reference.bind))
+
+(as_pattern
+  alias: (as_pattern_target (identifier) @reference.bind))
+
+(named_expression
+  name: (identifier) @reference.bind)
+
+(lambda_parameters (identifier) @reference.bind)

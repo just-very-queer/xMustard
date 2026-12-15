@@ -8,7 +8,7 @@ const maxImpactDepth = 32
 
 var impactTool = &Tool{
 	Name:        "impact",
-	Description: "Blast radius. symbol= → dependents by depth (d1 breaks), risk, completeness. Go/TS edges are resolved; other languages match names: leads, not proof. path= → a file's lexical referrers. from=&to= → shortest path, per-hop edges. No args → changes since baseline.",
+	Description: "Blast radius. symbol= → dependents by depth (d1 breaks), risk, completeness. Go/TS/Rust/Python/Java edges resolved; others by name: leads, not proof. path= → a file's lexical referrers. from=&to= → shortest path, per-hop edges. No args → changes since baseline.",
 	Args: []Arg{
 		workspaceArg,
 		{Name: "symbol", Type: typeString, Desc: "name, Container.name, UID or path"},

@@ -24,4 +24,13 @@ public class Sample extends Base implements Runnable, Comparable<Sample> {
     }
 
     enum Mode { FAST, SLOW }
+
+    void binds(List<Sample> items, Object o) throws Exception {
+        for (Sample it : items) { it.hidden(); }
+        items.forEach(x -> x.hidden());
+        items.forEach((p, q) -> p.hidden());
+        try (Sample r = new Sample(1)) { r.hidden(); } catch (RuntimeException e) { e.getMessage(); }
+        if (o instanceof Sample s2) { s2.hidden(); }
+        switch (o) { case Sample t -> t.hidden(); default -> {} }
+    }
 }

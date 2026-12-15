@@ -8,6 +8,7 @@ symbols
   Class Outer.Inner arity=- lines=29-31 doc_from=29 exported=true local=false depth=1
   Method Outer.Inner.deep arity=1 lines=30-31 doc_from=30 exported=true local=false depth=2
   Function _private arity=0 lines=34-35 doc_from=34 exported=false local=false depth=0
+  Function binds arity=2 lines=38-52 doc_from=38 exported=true local=false depth=0
 imports
   1 import os name=- alias=-
   2 import os.path name=- alias=osp
@@ -38,3 +39,24 @@ references (non-read)
   27 call local_fn in Outer.method
   30 bind self in Outer.Inner.deep
   31 call top in Outer.Inner.deep
+  38 bind items in binds
+  38 bind pairs in binds
+  39 bind item in binds
+  40 member_call save in binds
+  41 bind k in binds
+  41 bind v in binds
+  42 member_call save in binds
+  43 call open in binds
+  43 bind fh in binds
+  44 member_call read in binds
+  47 bind err in binds
+  48 member_call save in binds
+  49 write names in binds
+  49 member name in binds
+  49 bind n in binds
+  50 bind m in binds
+  50 member_call first in binds
+  51 member_call save in binds
+  52 call sorted in binds
+  52 bind x in binds
+  52 member name in binds

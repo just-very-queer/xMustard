@@ -63,6 +63,28 @@
   declarator: (variable_declarator
     name: (identifier) @reference.bind))
 
+(enhanced_for_statement
+  name: (identifier) @reference.bind)
+
+(lambda_expression
+  parameters: (identifier) @reference.bind)
+
+(lambda_expression
+  parameters: (inferred_parameters (identifier) @reference.bind))
+
+(catch_formal_parameter
+  name: (identifier) @reference.bind)
+
+(resource
+  name: (identifier) @reference.bind)
+
+(instanceof_expression
+  name: (identifier) @reference.bind)
+
+(type_pattern (identifier) @reference.bind)
+
+(record_pattern_component (identifier) @reference.bind)
+
 (import_declaration
   (scoped_identifier
     scope: (_) @module

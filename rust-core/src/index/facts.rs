@@ -119,7 +119,9 @@ impl SymbolFact {
 /// The qualifier is what the scope resolver types the reference through: for a member
 /// reference (`a.b`, `pkg.F`, `ns.T`) the simple object name (`a`, `pkg`, `this`), and
 /// for a binding (`BIND`) the declared or constructed type name (`s *Server`,
-/// `x := &Server{}`, `const w = new Widget()`). Anything more complex has none.
+/// `x := &Server{}`, `const w = new Widget()`). Anything more complex has none. A
+/// binding whose scope is one expression or block has [`SCOPED_BIND`] before its type
+/// name, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefFact(
     pub u32,
@@ -131,6 +133,14 @@ pub struct RefFact(
     pub u8,
     pub i32,
 );
+
+/// The qualifier prefix of a binding visible only inside one expression or block, not
+/// in the whole enclosing function (a Python comprehension target or lambda parameter;
+/// a Java enhanced-for, lambda, catch, resource or pattern variable), followed by its
+/// type name, if any (`(scoped)Order`). It types a receiver through it, but a bare name
+/// elsewhere in the enclosing function or file may not be that binding. No type name
+/// starts this way.
+pub const SCOPED_BIND: &str = "(scoped)";
 
 impl RefFact {
     pub fn name_idx(&self) -> usize {
