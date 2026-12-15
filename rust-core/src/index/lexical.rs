@@ -1470,6 +1470,7 @@ pub fn extract(lang: Lang, text: &str) -> FileFacts {
                 depth: (indent > 0) as u32,
                 local: false,
                 uid_suffix: String::new(),
+                metrics: 0,
             });
             symbol_lines.push(line_no);
             break;

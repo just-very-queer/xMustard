@@ -417,9 +417,10 @@ fn an_older_store_answers_without_text_lanes() {
     assert_eq!(res.hits[0].name, "RetryWithBackoff");
     assert!(res.hits.iter().all(|h| !h.lanes_matched.contains(&"bm25")));
     assert!(
-        res.degradations
-            .iter()
-            .any(|d| d.contains("need index schema 4; the store is schema 3")),
+        res.degradations.iter().any(|d| d.contains(&format!(
+            "need index schema {}; the store is schema 3",
+            index::schema::SCHEMA_VERSION
+        ))),
         "{:?}",
         res.degradations
     );

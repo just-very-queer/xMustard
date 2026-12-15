@@ -99,9 +99,11 @@ const COMMANDS: &[Command] = &[
     cmd("index", Residency::OneShot, xmustard_core::index::run),
     // `changes` parses both sides of every changed file (WS-35): the grammars and parse
     // transients leave with a one-shot process instead of staying in the service.
+    // `complexity-breakdown` is the child the resident explain symbol= runs for the same
+    // reason (H-COMPLEX).
     cmd(
         "symbolgraph",
-        Residency::ResidentExcept(&["build", "blast-radius", "changes"]),
+        Residency::ResidentExcept(&["build", "blast-radius", "changes", "complexity-breakdown"]),
         run_symbolgraph_command,
     ),
     cmd("ownership", Residency::Resident, ownership),
@@ -1207,7 +1209,7 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
 
     let sub = need(
         &mut args,
-        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|plan|trace|changes|resolve|blast-radius|find-symbol|overview|context|edit-location> [--identity-key=K] [--name=value ...] ...",
+        "xmustard-core symbolgraph <build|hotspots|clusters|cluster-of|coverage|impact|impact-file|occurrences|plan|trace|changes|resolve|blast-radius|find-symbol|overview|context|edit-location|complexity-breakdown> [--identity-key=K] [--name=value ...] ...",
     )?;
     let (key, args) = identity_flag(args);
     let mut rest: Vec<String> = args.collect();
@@ -1466,6 +1468,22 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             let src = source(&root, &ws);
             let depth = flags.num("depth", 1, &u)?;
             json(&xmustard_core::index::overview::answer(&src, &ws, &path, depth).map_err(failed)?)
+        }
+        "complexity-breakdown" => {
+            // the resident explain symbol='s child (H-COMPLEX): one callable's complexity
+            // breakdown, the file's text on stdin, parsed here so the service never loads
+            // the grammar
+            let u = "xmustard-core symbolgraph complexity-breakdown <lang> <start_byte> <end_byte> (file text on stdin)";
+            let lang = need(&mut args, u)?;
+            let byte = |s: String| s.parse::<u32>().map_err(|_| CmdError::usage(u));
+            let start = byte(need(&mut args, u)?)?;
+            let end = byte(need(&mut args, u)?)?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map_err(|e| failed(format!("stdin: {e}")))?;
+            json(&xmustard_core::index::context::breakdown_wire(
+                &lang, start, end, &text,
+            ))
         }
         "context" => {
             // explain symbol= (WS-36): a symbol's references in both directions

@@ -171,8 +171,8 @@ impl<'c> Writer<'c> {
                 .prepare_cached(
                     "INSERT INTO symbols(id, file_id, ord, uid, name_id, qualified_name, kind,
                      container_id, arity, start_byte, end_byte, start_line, end_line, name_line,
-                     name_col, signature_hash, exported, depth, local)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                     name_col, signature_hash, exported, depth, local, metrics)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
                 )?
                 .execute(params![
                     sym_id(i as u32),
@@ -193,7 +193,8 @@ impl<'c> Writer<'c> {
                     (!s.signature_hash.is_empty()).then_some(s.signature_hash.as_str()),
                     s.exported,
                     s.depth,
-                    s.local
+                    s.local,
+                    (s.metrics != 0).then_some(s.metrics)
                 ])?;
         }
         // name table ids for this file's reference names

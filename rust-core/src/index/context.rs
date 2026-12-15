@@ -12,11 +12,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-use super::facts::ref_kind;
+use super::extract;
+use super::facts::{file_flag, ref_kind};
+use super::lang::Lang;
+use super::metrics::{CONTRIBUTION_KINDS, Contribution, Metrics, SQL_COGNITIVE};
 use super::namepath::{self, FindOptions, NamePath, Symbol, Texts};
 use crate::symbolgraph::QuerySource;
 
@@ -89,10 +93,59 @@ pub struct Epistemic {
     pub causes: Vec<String>,
 }
 
+/// Contributions listed in a symbol's complexity, heaviest first.
+pub const MAX_CONTRIBUTIONS: usize = 8;
+
+/// A callable's complexity (H-COMPLEX): the indexed numbers, its parameters and lines,
+/// where its cognitive complexity ranks among the callables of its language family, and
+/// the heaviest cognitive increments, recomputed from the file while it still hashes to
+/// its indexed blob.
+#[derive(Debug, Clone, Serialize)]
+pub struct Complexity {
+    pub cyclomatic: u32,
+    pub cognitive: u32,
+    pub max_nesting: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<u32>,
+    /// Lines from the name line to the end of the declaration.
+    pub loc: u32,
+    /// Share (0-100) of the indexed callables of the same language family with a lower
+    /// cognitive complexity.
+    pub cognitive_percentile: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contributions: Option<Vec<Contribution>>,
+    /// Contributions past `MAX_CONTRIBUTIONS`, not listed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub contributions_omitted: usize,
+    /// Why the contributions could not be recomputed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contributions_unavailable: Option<&'static str>,
+    /// Why the numbers are lower bounds, not measurements: the file parsed with errors,
+    /// and a branch inside an error region is not counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower_bound: Option<&'static str>,
+}
+
+/// [`Complexity::lower_bound`] of a callable in a file that parsed with errors.
+pub const PARSE_ERRORS_LOWER_BOUND: &str =
+    "the file parsed with errors: a branch inside an error region is not counted";
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// A symbol's context.
 #[derive(Debug, Clone, Serialize)]
 pub struct Context {
     pub symbol: Symbol,
+    /// Present for a callable with a body in a parsed file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<Complexity>,
+    /// Why a function, method or constructor has no `complexity` on a store that
+    /// measures complexity: its file was extracted lexically, or the index did not
+    /// measure it (a declaration without a body, or a span the walk could not place).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity_unavailable: Option<&'static str>,
     pub chain_depth: u32,
     pub incoming: Vec<Edge>,
     pub outgoing: Vec<Edge>,
@@ -133,13 +186,89 @@ const INCOMING: &str = "SELECT src_symbol, kind, access, confidence, provenance,
 const OUTGOING: &str = "SELECT dst_symbol, kind, access, confidence, provenance, weight FROM edges \
      WHERE layer = 'symbol' AND src_symbol = ?1 AND dst_symbol IS NOT NULL ORDER BY dst_symbol, kind";
 
+/// How many measured callables of each language (`files.lang`) read each cognitive
+/// value: what a percentile ranks against. At most 4,096 values per language.
+#[derive(Debug, Default)]
+pub struct CognitiveCounts(HashMap<String, BTreeMap<u32, u64>>);
+
+/// The counts of one snapshot, read once on the first explain that ranks a callable
+/// (one scan of the measured symbols) instead of on every call.
+pub type CognitiveCache = OnceLock<CognitiveCounts>;
+
+impl CognitiveCounts {
+    /// The counts of the store, and whether they are generation `generation`'s.
+    ///
+    /// The cache belongs to a snapshot while the text connection reads the store as it is
+    /// now, so a build that committed after the snapshot loaded would leave a newer
+    /// generation's counts in it (the convention of `Snapshot::exported_by_symbol`,
+    /// WS-38c-b decision r4-3). The generation check and the scan therefore run in one
+    /// deferred read transaction; counts of another generation still rank this answer,
+    /// which reads its callable from the same store, but are not cached.
+    pub fn read(conn: &Connection, generation: i64) -> rusqlite::Result<(CognitiveCounts, bool)> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        let result = (|| {
+            // the first read pins the snapshot both statements see
+            let read: String =
+                conn.query_row("SELECT value FROM meta WHERE key = 'generation'", [], |r| {
+                    r.get(0)
+                })?;
+            let counts = CognitiveCounts::scan(conn)?;
+            conn.execute_batch("COMMIT")?;
+            Ok((counts, read == generation.to_string()))
+        })();
+        if result.is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        result
+    }
+
+    fn scan(conn: &Connection) -> rusqlite::Result<CognitiveCounts> {
+        let mut out = CognitiveCounts::default();
+        let mut st = conn.prepare(&format!(
+            "SELECT f.lang, {SQL_COGNITIVE}, COUNT(*) FROM symbols s JOIN files f \
+             ON f.id = s.file_id WHERE s.metrics IS NOT NULL GROUP BY 1, 2"
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (lang, cognitive, n) = row?;
+            *out.0.entry(lang).or_default().entry(cognitive).or_default() += n;
+        }
+        Ok(out)
+    }
+
+    /// Share (0-100) of the measured callables of `lang`'s family with a lower
+    /// cognitive complexity than `cognitive`.
+    pub fn percentile(&self, lang: &str, cognitive: u32) -> u32 {
+        let (mut total, mut lower) = (0u64, 0u64);
+        for l in family(lang) {
+            for (c, n) in self.0.get(l).into_iter().flatten() {
+                total += n;
+                if *c < cognitive {
+                    lower += n;
+                }
+            }
+        }
+        (lower * 100).checked_div(total).unwrap_or(0) as u32
+    }
+}
+
 /// The context of `target`: incoming and outgoing edges to `chain_depth` extra layers.
+/// `cognitive` is the snapshot's percentile cache and generation, None when the store
+/// lacks this schema's complexity column (`symbols.metrics`): a store of an older schema
+/// is still read until its next update rebuilds it, and answers without `complexity`.
 pub fn context(
     conn: &Connection,
     root: &Path,
     mut target: Symbol,
     chain_depth: u32,
     include_content: bool,
+    cognitive: Option<(&CognitiveCache, i64)>,
 ) -> rusqlite::Result<Context> {
     let chain_depth = chain_depth.min(MAX_CHAIN_DEPTH);
     let mut texts = Texts::default();
@@ -158,6 +287,15 @@ pub fn context(
     );
     incoming.extend(lexical);
     let outgoing = layered(conn, target.row.id, OUTGOING, chain_depth, &mut truncated)?;
+    let (complexity, complexity_unavailable) = match cognitive {
+        Some((cache, generation)) => {
+            match complexity(conn, root, &mut texts, &target, cache, generation)? {
+                Ok(c) => (Some(c), None),
+                Err(why) => (None, why),
+            }
+        }
+        None => (None, None),
+    };
     reference_lines(conn, &target, &mut incoming)?;
     for e in incoming
         .iter_mut()
@@ -198,6 +336,8 @@ pub fn context(
         incoming_by_relation: by_relation(&incoming),
         outgoing_by_relation: by_relation(&outgoing),
         symbol: target,
+        complexity,
+        complexity_unavailable,
         chain_depth,
         truncated,
         epistemic: Epistemic {
@@ -215,6 +355,283 @@ pub fn context(
         incoming,
         outgoing,
     })
+}
+
+/// Language families whose callables a percentile compares (`files.lang` names).
+fn family(lang: &str) -> Vec<&'static str> {
+    match lang {
+        "typescript" | "tsx" | "javascript" => vec!["typescript", "tsx", "javascript"],
+        "c" | "cpp" => vec!["c", "cpp"],
+        other => Lang::from_name(other)
+            .map(|l| vec![l.name()])
+            .unwrap_or_default(),
+    }
+}
+
+/// The percentile of `cognitive` among the measured callables of `lang`'s family. The
+/// counts come from the snapshot's cache, filled on first use only when the store still
+/// holds the snapshot's `generation`: counts read from a newer generation rank this one
+/// answer and are dropped (a failed read is not cached either: the next explain reads
+/// again).
+fn cognitive_percentile(
+    conn: &Connection,
+    cache: &CognitiveCache,
+    generation: i64,
+    lang: &str,
+    cognitive: u32,
+) -> rusqlite::Result<u32> {
+    if let Some(c) = cache.get() {
+        return Ok(c.percentile(lang, cognitive));
+    }
+    let (counts, pinned) = CognitiveCounts::read(conn, generation)?;
+    let p = counts.percentile(lang, cognitive);
+    if pinned {
+        let _ = cache.set(counts);
+    }
+    Ok(p)
+}
+
+/// The complexity of `target` when it is a callable the index measured; otherwise
+/// why a function, method or constructor has none (None for any other symbol).
+fn complexity(
+    conn: &Connection,
+    root: &Path,
+    texts: &mut Texts,
+    target: &Symbol,
+    cache: &CognitiveCache,
+    generation: i64,
+) -> rusqlite::Result<Result<Complexity, Option<&'static str>>> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(Option<u32>, Option<u32>, String, i64)> = conn
+        .prepare_cached(
+            "SELECT s.metrics, s.arity, f.parse_status, f.flags FROM symbols s \
+             JOIN files f ON f.id = s.file_id WHERE s.id = ?1",
+        )?
+        .query_row([target.row.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((packed, params, parse_status, flags)) = row else {
+        return Ok(Err(None));
+    };
+    let Some((packed, m)) = packed.and_then(|p| Some((p, Metrics::unpack(p)?))) else {
+        let callable = matches!(target.kind.as_str(), "Function" | "Method" | "Constructor");
+        return Ok(Err(callable.then_some(if parse_status != "tree_sitter" {
+            "not measured: the file was extracted lexically (past the parse bounds, or no \
+             grammar in this build)"
+        } else {
+            "not measured: a declaration without a body, or one the complexity walk could \
+             not place"
+        })));
+    };
+    let cognitive_percentile =
+        cognitive_percentile(conn, cache, generation, &target.row.lang, m.cognitive)?;
+    let mut out = Complexity {
+        cyclomatic: m.cyclomatic,
+        cognitive: m.cognitive,
+        max_nesting: m.max_nesting,
+        params,
+        loc: target.lines[1].saturating_sub(target.row.name_line) + 1,
+        cognitive_percentile,
+        contributions: None,
+        contributions_omitted: 0,
+        contributions_unavailable: None,
+        lower_bound: (flags & file_flag::PARSE_ERRORS != 0).then_some(PARSE_ERRORS_LOWER_BOUND),
+    };
+    let breakdown = match (texts.of(root, target), Lang::from_name(&target.row.lang)) {
+        (Err(why), _) => Err(why),
+        (Ok(_), None) => Err(NO_GRAMMAR),
+        (Ok(text), Some(lang)) => {
+            let (start, end) = (target.row.start_byte, target.row.end_byte);
+            // inside the resident service the parse runs in a child, so the grammar's
+            // pages and the parse transients leave with it (the 100k RSS line)
+            if crate::serve::resident_graphs().is_some() {
+                breakdown_in_child(lang, text, start, end)
+            } else {
+                listed_breakdown(lang, text, start, end)
+            }
+        }
+    };
+    match breakdown {
+        Err(why) => out.contributions_unavailable = Some(why),
+        // the recomputed numbers are the indexed ones (saturation aside), or the
+        // contributions would explain another count
+        Ok(b) if b.metrics.pack() != packed => {
+            out.contributions_unavailable = Some("the recomputed complexity differs from the index")
+        }
+        Ok(b) => {
+            out.contributions_omitted = b.omitted;
+            out.contributions = Some(b.contributions);
+        }
+    }
+    Ok(Ok(out))
+}
+
+const NO_GRAMMAR: &str = "the language has no grammar in this build";
+const PAST_BOUNDS: &str = "the file is past the parse bounds";
+const CHILD_FAILED: &str = "the breakdown process failed";
+/// How long the breakdown child may take; a parse within the bounds takes milliseconds.
+const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A breakdown as explain lists it: the recomputed numbers, the heaviest
+/// [`MAX_CONTRIBUTIONS`] contributions (heaviest first, then by line) and how many more
+/// there are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedBreakdown {
+    pub metrics: Metrics,
+    pub contributions: Vec<Contribution>,
+    pub omitted: usize,
+}
+
+/// The breakdown of the callable declared at `start..end` of `text`, parsed in this
+/// process, or why there is none.
+pub fn listed_breakdown(
+    lang: Lang,
+    text: &str,
+    start: u32,
+    end: u32,
+) -> Result<ListedBreakdown, &'static str> {
+    let b = extract::complexity_breakdown(lang, text, start, end)?;
+    let mut list = b.contributions;
+    list.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.line.cmp(&b.line)));
+    let omitted = list.len().saturating_sub(MAX_CONTRIBUTIONS);
+    list.truncate(MAX_CONTRIBUTIONS);
+    Ok(ListedBreakdown {
+        metrics: b.metrics,
+        contributions: list,
+        omitted,
+    })
+}
+
+/// `symbolgraph complexity-breakdown <lang> <start> <end>` (file text on stdin): the
+/// one-shot side of [`breakdown_in_child`]. Prints `{metrics, contributions, omitted}`
+/// or `{unavailable}`.
+pub fn breakdown_wire(lang_name: &str, start: u32, end: u32, text: &str) -> serde_json::Value {
+    let got = match Lang::from_name(lang_name) {
+        None => Err(NO_GRAMMAR),
+        Some(lang) => listed_breakdown(lang, text, start, end),
+    };
+    match got {
+        Ok(b) => serde_json::json!({
+            "metrics": b.metrics,
+            "contributions": b.contributions,
+            "omitted": b.omitted,
+        }),
+        Err(why) => serde_json::json!({ "unavailable": why }),
+    }
+}
+
+/// Read [`breakdown_wire`]'s answer back: the reasons and kinds as the static strings
+/// this build knows, anything else a failed child.
+fn listed_from_wire(v: &serde_json::Value) -> Result<ListedBreakdown, &'static str> {
+    if let Some(why) = v.get("unavailable").and_then(|w| w.as_str()) {
+        return Err(extract::BREAKDOWN_UNAVAILABLE
+            .iter()
+            .chain([NO_GRAMMAR, PAST_BOUNDS].iter())
+            .find(|r| **r == why)
+            .copied()
+            .unwrap_or(CHILD_FAILED));
+    }
+    let num = |v: &serde_json::Value, k: &str| -> Option<u32> {
+        v.get(k)?.as_u64().and_then(|n| u32::try_from(n).ok())
+    };
+    let m = v.get("metrics").ok_or(CHILD_FAILED)?;
+    let metrics = Metrics {
+        cyclomatic: num(m, "cyclomatic").ok_or(CHILD_FAILED)?,
+        cognitive: num(m, "cognitive").ok_or(CHILD_FAILED)?,
+        max_nesting: num(m, "max_nesting").ok_or(CHILD_FAILED)?,
+    };
+    let contributions = v
+        .get("contributions")
+        .and_then(|c| c.as_array())
+        .ok_or(CHILD_FAILED)?
+        .iter()
+        .map(|c| {
+            let kind = c.get("kind")?.as_str()?;
+            Some(Contribution {
+                line: num(c, "line")?,
+                kind: CONTRIBUTION_KINDS.iter().find(|k| **k == kind).copied()?,
+                weight: num(c, "weight")?,
+                nesting: num(c, "nesting")?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(CHILD_FAILED)?;
+    let omitted = v
+        .get("omitted")
+        .and_then(|o| o.as_u64())
+        .ok_or(CHILD_FAILED)? as usize;
+    Ok(ListedBreakdown {
+        metrics,
+        contributions,
+        omitted,
+    })
+}
+
+/// [`listed_breakdown`] in a one-shot child of this executable, as `symbolgraph
+/// changes` parses outside the resident service: the grammar's pages and the parse
+/// transients leave with the child instead of staying in the service's RSS.
+fn breakdown_in_child(
+    lang: Lang,
+    text: &str,
+    start: u32,
+    end: u32,
+) -> Result<ListedBreakdown, &'static str> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    // the child would refuse it too; a file past the byte bound is not sent
+    if text.len() > extract::DEFAULT_MAX_PARSE_BYTES {
+        return Err(PAST_BOUNDS);
+    }
+    let exe = std::env::current_exe().map_err(|_| CHILD_FAILED)?;
+    let mut child = Command::new(exe)
+        .args([
+            "symbolgraph",
+            "complexity-breakdown",
+            lang.name(),
+            &start.to_string(),
+            &end.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| CHILD_FAILED)?;
+    // the child reads all of stdin before it writes, and its answer is read on its own
+    // thread, so neither pipe can stall the other
+    let mut stdout = child.stdout.take().ok_or(CHILD_FAILED)?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).map(|_| out)
+    });
+    let wrote = child
+        .stdin
+        .take()
+        .ok_or(CHILD_FAILED)
+        .and_then(|mut w| w.write_all(text.as_bytes()).map_err(|_| CHILD_FAILED));
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < CHILD_LIMIT => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().ok().and_then(Result::ok);
+    wrote?;
+    match (status, out) {
+        (Some(s), Some(out)) if s.success() => {
+            let v: serde_json::Value = serde_json::from_slice(&out).map_err(|_| CHILD_FAILED)?;
+            listed_from_wire(&v)
+        }
+        _ => Err(CHILD_FAILED),
+    }
 }
 
 fn file_of(conn: &Connection, path: &str) -> rusqlite::Result<Option<(i64, String)>> {
@@ -433,11 +850,28 @@ pub fn answer(
             })
         }
         Target::Found(s) => {
-            let ctx = snap
-                .with_text(|conn| context(conn, snap.root(), *s, chain_depth, include_content))?;
+            let schema = super::schema::SCHEMA_VERSION.to_string();
+            let measured = opened.meta.schema_version == schema;
+            let ctx = snap.with_text(|conn| {
+                context(
+                    conn,
+                    snap.root(),
+                    *s,
+                    chain_depth,
+                    include_content,
+                    measured.then(|| (snap.cognitive_cache(), snap.generation)),
+                )
+            })?;
             let mut v = serde_json::to_value(&ctx).map_err(|e| e.to_string())?;
             v["query"] = target.into();
             v["found"] = true.into();
+            if !measured {
+                v["degradations"] = serde_json::json!([format!(
+                    "complexity needs index schema {schema}; the store is schema {} until its \
+                     next update rebuilds it",
+                    opened.meta.schema_version
+                )]);
+            }
             v
         }
     };
@@ -462,4 +896,110 @@ pub fn answer(
         paths.iter().map(String::as_str),
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::schema;
+
+    // H-COMPLEX: the resident explain symbol= reads its breakdown back from the child's
+    // wire form: the same numbers, contributions, omitted count and reasons as the
+    // in-process parse, and anything this build does not know is a failed child.
+    #[test]
+    fn a_breakdown_reads_back_from_its_wire_form() {
+        let mut text = String::from("package p\n\nfunc f(a, b int) int {\n");
+        for i in 0..12 {
+            text.push_str(&format!(
+                "\tif a > {i} {{\n\t\tif b > {i} {{\n\t\t\ta--\n\t\t}}\n\t}}\n"
+            ));
+        }
+        text.push_str("\treturn a\n}\n");
+        let facts = extract::extract(Lang::Go, &text, false, extract::DEFAULT_MAX_PARSE_BYTES);
+        let f = facts.symbols.iter().find(|s| s.name == "f").unwrap();
+        let (start, end) = (f.start_byte, f.end_byte);
+        let local = listed_breakdown(Lang::Go, &text, start, end).unwrap();
+        assert_eq!(local.contributions.len(), MAX_CONTRIBUTIONS);
+        assert_eq!(local.omitted, 24 - MAX_CONTRIBUTIONS, "{local:?}");
+        let wire = breakdown_wire("go", start, end, &text);
+        assert_eq!(listed_from_wire(&wire), Ok(local));
+        // every reason comes back as itself
+        let none = breakdown_wire("go", 0, 1, "package p\n");
+        assert_eq!(
+            listed_from_wire(&none),
+            Err("no callable with a body is declared at the indexed span")
+        );
+        assert_eq!(
+            listed_from_wire(&breakdown_wire("nope", 0, 1, "")),
+            Err(NO_GRAMMAR)
+        );
+        for why in extract::BREAKDOWN_UNAVAILABLE {
+            assert_eq!(
+                listed_from_wire(&serde_json::json!({ "unavailable": why })),
+                Err(why)
+            );
+        }
+        // an unknown reason or kind, or a malformed answer, is a failed child
+        assert_eq!(
+            listed_from_wire(&serde_json::json!({ "unavailable": "other" })),
+            Err(CHILD_FAILED)
+        );
+        let mut odd = breakdown_wire("go", start, end, &text);
+        odd["contributions"][0]["kind"] = "goto".into();
+        assert_eq!(listed_from_wire(&odd), Err(CHILD_FAILED));
+        assert_eq!(listed_from_wire(&serde_json::json!({})), Err(CHILD_FAILED));
+    }
+
+    /// A store at generation 7 with three measured Go callables of cognitive 0, 2 and 4.
+    fn store() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::create(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO meta(key, value) VALUES('generation', '7');
+             INSERT INTO files(id, path, lang, role, size, mtime_ns, stat_key, content_hash,
+               parse_status, flags, symbol_count, line_count, fact_symbols)
+             VALUES(1, 'a.go', 'go', 'source', 1, 0, '', '', 'tree_sitter', 0, 3, 1, 3);",
+        )
+        .unwrap();
+        for (id, cognitive) in [(1u32, 0u32), (2, 2), (3, 4)] {
+            let packed = Metrics {
+                cyclomatic: 1,
+                cognitive,
+                max_nesting: 0,
+            }
+            .pack();
+            conn.execute(
+                "INSERT INTO symbols(id, file_id, ord, uid, name_id, qualified_name, kind,
+                   start_byte, end_byte, start_line, end_line, name_line, name_col,
+                   exported, depth, local, metrics)
+                 VALUES(?1, 1, ?1, ?1, ?1, 'f', 'Function', 0, 1, 1, 1, 1, 0, 0, 0, 0, ?2)",
+                rusqlite::params![id, packed],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    // A store that moved past the snapshot's generation still ranks the answer, but its
+    // counts are not cached for the snapshot; the snapshot's own generation fills the
+    // cache, and the cache then answers without reading the store.
+    #[test]
+    fn counts_of_another_generation_rank_the_answer_but_are_not_cached() {
+        let conn = store();
+        let cache = CognitiveCache::new();
+        // the snapshot is generation 6; the store has moved to 7
+        assert_eq!(cognitive_percentile(&conn, &cache, 6, "go", 3).unwrap(), 66);
+        assert!(
+            cache.get().is_none(),
+            "another generation's counts were cached"
+        );
+        assert_eq!(cognitive_percentile(&conn, &cache, 7, "go", 3).unwrap(), 66);
+        assert!(cache.get().is_some(), "the snapshot's generation is cached");
+        conn.execute_batch("DELETE FROM symbols").unwrap();
+        assert_eq!(
+            cognitive_percentile(&conn, &cache, 7, "go", 3).unwrap(),
+            66,
+            "the cached counts answer"
+        );
+    }
 }

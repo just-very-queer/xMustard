@@ -288,6 +288,9 @@ pub struct Snapshot {
     exported: OnceLock<Result<Vec<bool>, String>>,
     /// The import-cycle report (PAR-IMP-08), computed on first use.
     cycles: OnceLock<Result<super::cycles::CycleReport, String>>,
+    /// Measured callables per language and cognitive value (H-COMPLEX's percentile),
+    /// read on the first explain that needs it.
+    cognitive: super::context::CognitiveCache,
     /// The store this generation was read from.
     db: PathBuf,
     /// The text lanes' read-only connection (`fts`), opened on first use.
@@ -377,6 +380,7 @@ impl Snapshot {
                 clusters: OnceLock::new(),
                 exported: OnceLock::new(),
                 cycles: OnceLock::new(),
+                cognitive: OnceLock::new(),
                 db: loc.db.clone(),
                 text: Mutex::new(None),
             },
@@ -400,6 +404,11 @@ impl Snapshot {
             .get_or_init(|| super::cycles::compute(self))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The cache of the cognitive counts explain ranks a callable against.
+    pub fn cognitive_cache(&self) -> &super::context::CognitiveCache {
+        &self.cognitive
     }
 
     /// The `exported` flag of every symbol, in dense symbol order.

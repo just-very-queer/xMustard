@@ -344,12 +344,22 @@ pub fn content_digest(conn: &Connection) -> rusqlite::Result<String> {
          FROM files ORDER BY path",
         &mut h,
     )?;
+    // a store of an older schema (read until its next update rebuilds it) has no
+    // complexity column; its digest reads the column as null
+    let measured: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('symbols') WHERE name = 'metrics')",
+        [],
+        |r| r.get(0),
+    )?;
     feed(
-        "SELECT s.uid, f.path, s.ord, n.name, s.qualified_name, s.kind, c.uid, s.arity,
+        &format!(
+            "SELECT s.uid, f.path, s.ord, n.name, s.qualified_name, s.kind, c.uid, s.arity,
                 s.start_byte, s.end_byte, s.start_line, s.end_line, s.name_line, s.name_col,
-                s.signature_hash, s.exported, s.depth, s.local
+                s.signature_hash, s.exported, s.depth, s.local, {}
          FROM symbols s JOIN files f ON f.id = s.file_id JOIN names n ON n.id = s.name_id
          LEFT JOIN symbols c ON c.id = s.container_id ORDER BY s.uid",
+            if measured { "s.metrics" } else { "NULL" }
+        ),
         &mut h,
     )?;
     feed(

@@ -24,6 +24,7 @@ use super::lang::{Extractor, tags};
 use super::chunks;
 use super::facts::{FileFacts, ImportFact, RefFact, SymbolFact, flow, ref_kind};
 use super::lexical;
+use super::metrics::Breakdown;
 use super::uid;
 
 /// Symbols kept per file (same bound as the legacy extractor); more sets
@@ -42,7 +43,9 @@ pub const MAX_REFS_PER_FILE: usize = 100_000;
 /// [`crate::index::facts::SCOPED_BIND`] qualifier prefix. The stored fact rows change;
 /// the schema, the fact codec and the CSR layout do not (a qualifier is still a
 /// string), so `SCHEMA_VERSION`, `CODEC_VERSION` and CSR `FORMAT_VERSION` stay.
-pub const EXTRACTOR_REVISION: u32 = 8;
+///
+/// 9 (H-COMPLEX, one above main's 8): per-callable complexity (`SymbolFact::metrics`).
+pub const EXTRACTOR_REVISION: u32 = 9;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded
@@ -231,13 +234,57 @@ pub fn extraction_mode(lang: Lang, text: &[u8], max_parse_bytes: usize) -> &'sta
 }
 
 fn extract_tree_sitter(lang: Lang, text: &str) -> Option<FileFacts> {
+    extract_tree_sitter_with(lang, text, None).map(|(facts, _)| facts)
+}
+
+/// The tree-sitter facts, and the complexity breakdown of the callable declared at
+/// `want` (a byte range) when one is asked for.
+fn extract_tree_sitter_with(
+    lang: Lang,
+    text: &str,
+    want: Option<(u32, u32)>,
+) -> Option<(FileFacts, Option<Breakdown>)> {
     match lang.pack().extractor {
-        Extractor::Walker => walk_file(lang, text),
-        Extractor::Tags => tags::extract(lang, text),
+        Extractor::Walker => walk_file(lang, text, want),
+        Extractor::Tags => tags::extract_with(lang, text, want),
     }
 }
 
-fn walk_file(lang: Lang, text: &str) -> Option<FileFacts> {
+/// Re-extract `text` and return the complexity breakdown of the callable whose
+/// declaration spans `start..end` (`explain symbol=`, H-COMPLEX), or why there is none:
+/// the language has no grammar in this build, the text is past the default parse
+/// bounds, it did not parse, or the range declares no callable with a body.
+pub fn complexity_breakdown(
+    lang: Lang,
+    text: &str,
+    start: u32,
+    end: u32,
+) -> Result<Breakdown, &'static str> {
+    let [no_grammar, past_bounds, no_parse, no_callable] = BREAKDOWN_UNAVAILABLE;
+    match parse_refusal(lang, text.as_bytes(), DEFAULT_MAX_PARSE_BYTES) {
+        None => {}
+        Some(ParseLimit::NoGrammar) => return Err(no_grammar),
+        Some(_) => return Err(past_bounds),
+    }
+    extract_tree_sitter_with(lang, text, Some((start, end)))
+        .ok_or(no_parse)?
+        .1
+        .ok_or(no_callable)
+}
+
+/// Every reason [`complexity_breakdown`] gives for having none.
+pub const BREAKDOWN_UNAVAILABLE: [&str; 4] = [
+    "the language has no grammar in this build",
+    "the file is past the parse bounds",
+    "the file did not parse",
+    "no callable with a body is declared at the indexed span",
+];
+
+fn walk_file(
+    lang: Lang,
+    text: &str,
+    want: Option<(u32, u32)>,
+) -> Option<(FileFacts, Option<Breakdown>)> {
     // A fresh parser per file: its internal stack is freed with it, and only grammars
     // of files actually parsed are ever touched.
     let mut parser = Parser::new();
@@ -250,9 +297,11 @@ fn walk_file(lang: Lang, text: &str) -> Option<FileFacts> {
     let mut w = Walker::new(lang, text.as_bytes());
     w.parse_errors = root.has_error();
     w.walk(root.walk());
-    let facts = w.finish();
+    let mut facts = w.finish();
+    // complexity, before the tree drops (H-COMPLEX)
+    let breakdown = super::metrics::annotate(lang, root, text.as_bytes(), &mut facts, want);
     drop(tree);
-    Some(facts)
+    Some((facts, breakdown))
 }
 
 /// What a scope frame contributes to the names and containers of nested nodes. Its
@@ -1088,6 +1137,7 @@ impl<'a> Walker<'a> {
             depth,
             local: self.in_callable(),
             uid_suffix: String::new(),
+            metrics: 0,
         });
         if push_scope {
             self.scopes.push(Scope {

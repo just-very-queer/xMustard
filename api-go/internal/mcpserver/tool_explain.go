@@ -62,4 +62,14 @@ const explainDoc = "### Outline and symbol context\n\nexplain takes one of `path
 	"the first line naming the symbol, and the first ten a ±1-line snippet. Go, TS/JS, Rust, Python and Java " +
 	"edges are resolved; other languages answer incoming references by name (`provenance: lexical`), which are " +
 	"leads, not proof. " +
-	"An ambiguous name path answers `ambiguous` with ranked `candidates` and their UIDs.\n"
+	"An ambiguous name path answers `ambiguous` with ranked `candidates` and their UIDs. A function or method " +
+	"with a body in a parsed file also answers `complexity`: `cyclomatic` (1 plus branches, loops, cases, catches, ternaries and " +
+	"logical operators), `cognitive` (Campbell: structures weigh 1 plus their nesting, else and else-if 1, each " +
+	"change of logical operator 1, each direct recursive call 1), `max_nesting`, `params`, `loc`, " +
+	"`cognitive_percentile` (the share of indexed callables of the same language family with lower cognitive " +
+	"complexity) and up to eight `contributions` {line, kind, weight, nesting}, heaviest first, recomputed from " +
+	"the file while it still matches the index (`contributions_unavailable` says why not); in a file that " +
+	"parsed with errors the numbers are lower bounds and `lower_bound` says so. One the index did " +
+	"not measure (its file was extracted lexically, or it has no body) answers `complexity_unavailable` with " +
+	"the reason instead. A store built before complexity existed answers without it, with a `degradations` " +
+	"entry, until its next update rebuilds it.\n"

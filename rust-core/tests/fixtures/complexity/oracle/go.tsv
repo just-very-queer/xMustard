@@ -1,0 +1,16 @@
+# gocyclo v0.6.0 and gocognit v1.2.0 on oracle.go: name, cyclomatic, cognitive
+deep	7	8
+describe	4	4
+each	4	6
+fact	2	2
+find	5	11
+grade	4	4
+header	3	3
+kind	3	1
+logic	5	4
+nested	4	6
+pick	3	1
+plain	1	0
+previs	3	1
+run	1	0
+seq	4	2

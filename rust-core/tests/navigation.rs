@@ -385,3 +385,141 @@ fn context_groups_references_by_relation() {
             >= 1
     );
 }
+
+const ROUTE_GO: &str = "package svc\n\nfunc Route(kind string, n int) int {\n\tif kind == \"a\" {\n\t\tfor i := 0; i < n; i++ {\n\t\t\tif i%2 == 0 && i > 2 {\n\t\t\t\tn--\n\t\t\t}\n\t\t}\n\t} else {\n\t\tn++\n\t}\n\treturn n\n}\n";
+
+const BROKEN_PY: &str = "def broken(a):\n    if a:\n        return 1\n    x = 1 +\n    return x\n";
+
+// H-COMPLEX: explain symbol= reports a callable's stored complexity, its rank among
+// the callables of its language and the heaviest increments, recomputed from the file
+// while it still hashes to its indexed blob.
+#[test]
+fn context_reports_a_callables_complexity_with_its_breakdown() {
+    let r = fixture();
+    let root = r.path();
+    write(root, "svc/route.go", ROUTE_GO);
+    // a file past the parse bounds is extracted lexically: its callables are not measured
+    let mut big = String::from("package svc\n\nfunc Big(a bool) {\n\tif a {\n\t}\n}\n");
+    while big.len() <= 70_000 {
+        big.push_str("// padding past the parse bounds\n");
+    }
+    write(root, "svc/big.go", &big);
+    // a file that parsed with errors is measured from its partial tree: a lower bound
+    write(root, "svc/broken.py", BROKEN_PY);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "route"]);
+    run(&["index", "build", root.to_str().unwrap()]);
+    let ctx = nav("context", root, &[], "/Route");
+    assert_eq!(ctx["found"], true, "{ctx}");
+    assert!(ctx.get("complexity_unavailable").is_none(), "{ctx}");
+    let c = &ctx["complexity"];
+    assert!(c.get("lower_bound").is_none(), "{c}");
+    let broken = nav("context", root, &[], "/broken");
+    assert_eq!(broken["found"], true, "{broken}");
+    assert_eq!(
+        broken["complexity"]["lower_bound"],
+        "the file parsed with errors: a branch inside an error region is not counted",
+        "{broken}"
+    );
+    assert_eq!(c["cyclomatic"], 5, "{c}");
+    assert_eq!(c["cognitive"], 8, "{c}");
+    assert_eq!(c["max_nesting"], 3, "{c}");
+    assert_eq!(c["params"], 2, "{c}");
+    assert_eq!(c["loc"], 12, "{c}");
+    // Serve, NewStore, both Captures and Route: four of five Go callables are simpler
+    assert_eq!(c["cognitive_percentile"], 80, "{c}");
+    let got: Vec<(u64, String, u64)> = c["contributions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["line"].as_u64().unwrap(),
+                x["kind"].as_str().unwrap().to_string(),
+                x["weight"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let want: Vec<(u64, String, u64)> = [
+        (6, "if", 3),
+        (5, "loop", 2),
+        (4, "if", 1),
+        (6, "logical", 1),
+        (10, "else", 1),
+    ]
+    .into_iter()
+    .map(|(l, k, w)| (l, k.to_string(), w))
+    .collect();
+    assert_eq!(got, want, "{c}");
+    assert!(c.get("contributions_unavailable").is_none(), "{c}");
+    // the simplest callable ranks at 0; a type has no complexity
+    let simple = nav("context", root, &[], "/NewStore");
+    assert_eq!(simple["complexity"]["cognitive"], 0, "{simple}");
+    assert_eq!(simple["complexity"]["cognitive_percentile"], 0, "{simple}");
+    let store = nav("context", root, &[], "/Store");
+    assert!(store.get("complexity").is_none(), "{store}");
+    assert!(store.get("complexity_unavailable").is_none(), "{store}");
+    // a callable the index did not measure says why instead of going silent
+    let unmeasured = nav("context", root, &[], "/Big");
+    assert_eq!(unmeasured["found"], true, "{unmeasured}");
+    assert!(unmeasured.get("complexity").is_none(), "{unmeasured}");
+    assert_eq!(
+        unmeasured["complexity_unavailable"],
+        "not measured: the file was extracted lexically (past the parse bounds, or no grammar \
+         in this build)",
+        "{unmeasured}"
+    );
+    // an edit the index has not seen keeps the indexed numbers but withholds the
+    // breakdown, which would explain other bytes
+    write(root, "svc/route.go", &ROUTE_GO.replace("n++", "n += 2"));
+    let stale = nav("context", root, &[], "/Route");
+    assert_eq!(stale["complexity"]["cognitive"], 8, "{stale}");
+    assert!(
+        stale["complexity"].get("contributions").is_none(),
+        "{stale}"
+    );
+    assert_eq!(
+        stale["complexity"]["contributions_unavailable"],
+        "file changed since it was indexed"
+    );
+}
+
+// H-COMPLEX: a store of the previous schema (no `symbols.metrics`) is still read until
+// its next update rebuilds it. explain symbol= answers from it without `complexity`
+// and says why, and the store's content digest still reads.
+#[test]
+fn an_older_store_answers_context_without_complexity() {
+    let r = fixture();
+    let root = r.path();
+    write(root, "svc/route.go", ROUTE_GO);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "route"]);
+    run(&["index", "build", root.to_str().unwrap()]);
+    let current = nav("context", root, &[], "/Route");
+    assert_eq!(current["complexity"]["cognitive"], 8, "{current}");
+    assert!(current.get("degradations").is_none(), "{current}");
+    let stats = run(&["index", "stats", root.to_str().unwrap()]);
+    let path = stats["index_path"].as_str().unwrap().to_string();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE symbols DROP COLUMN metrics;
+         UPDATE meta SET value = '4' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(conn);
+    let old = nav("context", root, &[], "/Route");
+    assert_eq!(old["found"], true, "{old}");
+    assert!(old.get("complexity").is_none(), "{old}");
+    assert_eq!(
+        old["degradations"][0],
+        format!(
+            "complexity needs index schema {}; the store is schema 4 until its next update \
+             rebuilds it",
+            xmustard_core::index::schema::SCHEMA_VERSION
+        ),
+        "{old}"
+    );
+    assert!(old["symbol"]["name_path"].is_string(), "{old}");
+    let digest = run(&["index", "stats", root.to_str().unwrap(), "--digest"]);
+    assert!(digest["content_digest"].is_string(), "{digest}");
+}

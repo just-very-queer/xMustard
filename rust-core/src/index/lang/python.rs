@@ -21,4 +21,5 @@ pub(super) static PACK: Pack = Pack {
         ),
         (r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b", "Class"),
     ],
+    metrics: &crate::index::metrics::PYTHON,
 };

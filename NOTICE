@@ -86,6 +86,37 @@ This product includes software translated from code-review-graph
   informed the tsconfig and workspace mapping in rust-core/src/index/resolve/ts_config.rs
   (G-TSMOD); no code, text or fixtures are copied for that mapping.
 
+This product includes software translated from codebase-memory-mcp
+(https://github.com/DeusData/codebase-memory-mcp.git), licensed under the MIT License
+(third_party/codebase-memory-mcp/LICENSE).
+
+  Copyright (c) 2025 DeusData
+
+  Translated at upstream commit 96c3f41c (2026-10-02), from internal/cbm/helpers.c
+  (loop and branch node kinds, the named-node guard and the nesting penalty) and
+  internal/cbm/lang_specs.c (the per-language branching node kinds), into:
+
+    rust-core/src/index/metrics.rs
+
+  This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
+  states the changes xMustard contributors made to it.
+
+This product includes software translated from fallow
+(https://github.com/fallow-rs/fallow.git), licensed under the MIT License
+(third_party/fallow/LICENSE).
+
+  Copyright (c) 2026 Bart Waardenburg
+
+  Translated at upstream commit ca89abb (2026-10-02), from crates/extract/src/complexity.rs
+  (the per-function frame stack, per-increment contributions, the boolean-operator
+  sequence rule and the exclusion of optional chaining), re-expressed from an Oxc
+  visitor to a tree-sitter walker in:
+
+    rust-core/src/index/metrics.rs
+
+  This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
+  states the changes xMustard contributors made to it.
+
 Design references (ideas only; no code, text or tests are copied from them):
 
   SWE-bench (https://github.com/SWE-bench/SWE-bench), licensed under the MIT License.
@@ -140,6 +171,13 @@ Design references (ideas only; no code, text or tests are copied from them):
   localization protocol of scripts/bench/retrieval_nl.py (EVAL-NL): edited-file
   recall plus context cost. No code, text or data are copied, and it is not an
   xMustard runtime dependency.
+
+  letta-code (https://github.com/letta-ai/letta-code.git), licensed under the Apache
+  License, Version 2.0 (Copyright 2025, Letta authors). Its shrink-only file-size
+  baseline (package.json check:file-size, scripts/source-file-size-baseline.json)
+  informed judging complexity by its delta in a diff rather than its absolute value
+  (impact scope= complexity_rise, H-COMPLEX). No code, text or fixtures are copied, and
+  it is not an xMustard runtime dependency.
 
   rust-core/src/gitindex/ (WS-RT18) reads Git's on-disk index and applies Git's
   ignore and status rules as Git documents them. Git (https://git-scm.com) is

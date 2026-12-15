@@ -18,4 +18,5 @@ pub(super) static PACK: Pack = Pack {
         (r"^\s*function\s+([A-Za-z_][A-Za-z0-9_:.-]*)", "Function"),
         (r"^\s*([A-Za-z_][A-Za-z0-9_:.-]*)\s*\(\s*\)", "Function"),
     ],
+    metrics: &crate::index::metrics::BASH,
 };

@@ -24,4 +24,5 @@ pub(super) static PACK: Pack = Pack {
             "Class",
         ),
     ],
+    metrics: &crate::index::metrics::KOTLIN,
 };

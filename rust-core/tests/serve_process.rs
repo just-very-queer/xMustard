@@ -250,6 +250,45 @@ fn worker_output_matches_one_shot_cli() {
     );
 }
 
+// H-COMPLEX: inside the worker, explain symbol= recomputes a callable's complexity
+// breakdown in a one-shot child (the grammar never loads into the service), and its
+// complexity is exactly the one-shot CLI's, which parses in-process.
+#[test]
+fn the_resident_complexity_breakdown_matches_the_one_shot_cli() {
+    let r = repo(&[(
+        "svc/route.go",
+        "package svc\n\nfunc Route(kind string, n int) int {\n\tif kind == \"a\" {\n\t\tfor i := 0; i < n; i++ {\n\t\t\tif i%2 == 0 && i > 2 {\n\t\t\t\tn--\n\t\t\t}\n\t\t}\n\t} else {\n\t\tn++\n\t}\n\treturn n\n}\n",
+    )]);
+    let root = r.path().to_str().unwrap();
+    assert!(one_shot(&["index", "build", root]).status.success());
+    let case = ["symbolgraph", "context", root, "ws", "/Route"];
+    let cli = one_shot(&case);
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let expected: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let kinds: Vec<&str> = expected["complexity"]["contributions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{expected}"))
+        .iter()
+        .map(|c| c["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["if", "loop", "if", "logical", "else"], "{expected}");
+    let mut worker = Worker::start(&["--trim-idle-ms=0"]);
+    for pass in 0..2 {
+        let got = worker.call(case[0], &case[1..]).unwrap();
+        // the worker reads the resident index (freshness.source differs); the
+        // complexity is the same
+        assert_eq!(got["freshness"]["source"], "resident_index", "{got}");
+        assert_eq!(
+            got["complexity"], expected["complexity"],
+            "pass {pass}: worker and CLI differ"
+        );
+    }
+}
+
 #[test]
 fn failures_carry_the_cli_message_and_exit_code() {
     let r = fixture();
@@ -350,6 +389,7 @@ fn whole_repository_builds_are_left_to_one_shot_processes() {
         vec!["changetrack", "index", data_dir, root, "ws"],
         vec!["symbolgraph", "build", root, "ws"],
         vec!["symbolgraph", "blast-radius", root, "ws", "ComputeTotal"],
+        vec!["symbolgraph", "complexity-breakdown", "go", "0", "1"],
         vec!["goal", "list", data_dir, "ws"],
         vec!["lsp-hover", root, "a.go", "1", "1"],
     ] {
@@ -374,7 +414,7 @@ fn whole_repository_builds_are_left_to_one_shot_processes() {
     }
     assert_eq!(
         init["one_shot_subcommands"],
-        json!({"changetrack": ["index"], "symbolgraph": ["build", "blast-radius", "changes"]})
+        json!({"changetrack": ["index"], "symbolgraph": ["build", "blast-radius", "changes", "complexity-breakdown"]})
     );
 }
 
