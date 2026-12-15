@@ -107,6 +107,11 @@ pub struct SymbolFact {
     /// Packed complexity of a callable with a body (`metrics::Metrics::pack`); 0 for
     /// any other symbol and for lexically extracted files.
     pub metrics: u32,
+    /// The test class the declaration's own attributes, annotations or decorators give
+    /// it, inherited by everything it contains (`testkind::decl_class`): 0 prod, 1 test,
+    /// 2 fixture. Content-only, so the fact cache can hold it; the stored
+    /// `symbols.test` combines it with the file's path class.
+    pub test: u8,
 }
 
 impl SymbolFact {
@@ -258,7 +263,7 @@ impl FileFacts {
                 w.uv(v as u64);
             }
             w.str(&s.signature_hash);
-            w.0.push(u8::from(s.exported) | u8::from(s.local) << 1);
+            w.0.push(u8::from(s.exported) | u8::from(s.local) << 1 | (s.test & 3) << 2);
             w.str(&s.uid_suffix);
             w.uv(s.metrics as u64);
         }
@@ -336,6 +341,7 @@ impl FileFacts {
                 local: f & 2 != 0,
                 uid_suffix,
                 metrics,
+                test: (f >> 2) & 3,
             });
         }
         let n_refs = r.len()?;
@@ -432,7 +438,9 @@ impl FileFacts {
 
 /// Bump when the encoding changes; a cached blob of another version is re-extracted.
 /// 4: `SymbolFact::metrics` (H-COMPLEX).
-const CODEC_VERSION: u8 = 4;
+/// 5 (C-TESTKIND, one above main's 4): the symbol flag byte carries the declaration's
+/// test class in bits 2-3.
+const CODEC_VERSION: u8 = 5;
 
 struct Enc(Vec<u8>);
 
@@ -556,6 +564,7 @@ mod tests {
                 local: false,
                 uid_suffix: String::new(),
                 metrics: (3 << 20) | (5 << 8) | 2,
+                test: 2,
             }],
             refs: vec![RefFact(0, 2, 4, 20, 0, ref_kind::CALL, flow::RETURNS, 1)],
             imports: vec![ImportFact {

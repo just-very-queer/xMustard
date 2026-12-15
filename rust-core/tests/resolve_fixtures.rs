@@ -405,6 +405,60 @@ fn resolution_tiers_imports_reexports_namespaces_packages_and_receivers() {
     }
 }
 
+/// C-TESTKIND: Go package lookups skip exactly the files the Go toolchain leaves out of
+/// a package's build (`_test.go`). A `test_utils.go` is a package member and a package
+/// under `test/` is importable; the legacy path predicate dropped both.
+#[test]
+fn go_package_members_follow_the_toolchain_not_test_like_names() {
+    let r = repo(&[
+        ("go.mod", GO_MOD),
+        (
+            "pkg/calc/calc.go",
+            "package calc\n\nfunc Add(a, b int) int { return a + b }\n",
+        ),
+        (
+            "pkg/calc/test_utils.go",
+            "package calc\n\nfunc Double(x int) int { return Add(x, x) }\n",
+        ),
+        (
+            "pkg/calc/calc_test.go",
+            "package calc\n\nimport (\n\t\"testing\"\n\n\t\"example.com/app/test/helpers\"\n)\n\nfunc TestOnly() int { return 1 }\n\nfunc TestE2E(t *testing.T) { helpers.Setup() }\n",
+        ),
+        (
+            "test/helpers/helpers.go",
+            "package helpers\n\nfunc Setup() int { return 1 }\n",
+        ),
+        (
+            "cmd/main.go",
+            "package main\n\nimport \"example.com/app/pkg/calc\"\n\nfunc run() int { return calc.Double(2) + calc.TestOnly() }\n",
+        ),
+    ]);
+    let conn = db(&index("build", r.path(), &[]));
+    let e = symbol_edges(&conn);
+    let double = edge(
+        &e,
+        ("cmd/main.go", "run"),
+        "CALLS",
+        "",
+        ("pkg/calc/test_utils.go", "Double"),
+    );
+    assert_eq!(double.2, "package");
+    edge(
+        &e,
+        ("pkg/calc/calc_test.go", "TestE2E"),
+        "CALLS",
+        "",
+        ("test/helpers/helpers.go", "Setup"),
+    );
+    // a _test.go export is never an import target of another package
+    assert!(
+        !e.keys()
+            .any(|k| k.0 == "cmd/main.go" && k.4 == "pkg/calc/calc_test.go"),
+        "{:#?}",
+        e.keys()
+    );
+}
+
 #[test]
 fn names_in_strings_and_comments_never_create_symbol_edges() {
     let r = fixture();

@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row};
 
 use super::counters::Cause;
 use super::mro::Order;
-use crate::index::edges::is_test_file;
 use crate::index::facts::{SCOPED_BIND, ref_kind};
+use crate::index::testkind::go_outside_package_build;
 
 /// Language family with its own scope rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -374,8 +374,11 @@ impl FileCtx {
         self.path.rsplit_once('/').map_or("", |(d, _)| d)
     }
 
+    /// A Go `_test.go` (or `testdata/`) file, outside its package's importable build
+    /// (`testkind::go_outside_package_build`): it also sees its package's test files,
+    /// and lookups from production files never land in one.
     pub fn is_test(&self) -> bool {
-        is_test_file(&self.path)
+        go_outside_package_build(&self.path)
     }
 }
 

@@ -1225,9 +1225,9 @@ fn synthetic_store(db: &Path, head: &str, generation: i64) {
             .unwrap();
         let mut sym = conn
             .prepare(
-                // the last column is the packed complexity (cyclomatic 3, cognitive 2,
-                // nesting 1) a real callable carries
-                "INSERT INTO symbols VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 10, ?8, ?8, ?8, 0, NULL, 1, 0, 0, 3146241)",
+                // the packed complexity (cyclomatic 3, cognitive 2, nesting 1) a real
+                // callable carries, then the test class (0, production)
+                "INSERT INTO symbols VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 10, ?8, ?8, ?8, 0, NULL, 1, 0, 0, 3146241, 0)",
             )
             .unwrap();
         for f in 0..FILES {

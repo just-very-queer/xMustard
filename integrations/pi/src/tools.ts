@@ -546,7 +546,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 			{ name: "worktree", type: "string", maxLength: MAX_PATH_ARG, desc: "another checkout to diff" },
 			{ name: "relation_types", type: "string", maxLength: 128, desc: "edge kinds (default CALLS,IMPORTS,EXTENDS,IMPLEMENTS)" },
 			{ name: "min_confidence", type: "number", minimum: 0, maximum: 1, desc: "skip edges below this confidence" },
-			{ name: "include_tests", type: "boolean", desc: "walk test files (default false)" },
+			{ name: "include_tests", type: "boolean", desc: "walk test code (default false)" },
 			{ name: "limit", type: "integer", minimum: 1, maximum: BUDGET_MAX_LIMIT, desc: "items per depth tier (default 50), or per page with op=" },
 			{ name: "offset", type: "integer", minimum: 0, maximum: 50000, desc: "items skipped per tier" },
 			{ name: "summary_only", type: "boolean", desc: "counts, risk, no items" },

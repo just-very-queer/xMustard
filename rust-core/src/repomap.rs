@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 use walkdir::{DirEntry, WalkDir};
 
@@ -34,21 +34,17 @@ fn repo_map_file_role(relative_path: &str) -> Option<&'static str> {
     {
         return Some(role);
     }
-    let lowered = relative_path.to_lowercase();
-    let is_test = lowered.contains("/tests/")
-        || lowered.starts_with("tests/")
-        || PathBuf::from(&lowered)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.starts_with("test_"))
-            .unwrap_or(false);
-    if is_test {
-        return Some("test");
+    // Only scannable sources are counted; among them, test and fixture code alike is
+    // "test" (the repo map has no fixture role). A blob or golden file under
+    // `testdata/` or `tests/` is not a test file and is skipped like any other.
+    if !should_scan_file(relative_path) {
+        return None;
     }
-    if should_scan_file(relative_path) {
-        return Some("source");
+    if crate::index::testkind::is_test_path(relative_path) {
+        Some("test")
+    } else {
+        Some("source")
     }
-    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -939,9 +935,7 @@ fn rank_affected_paths(
         if score == 0 {
             continue;
         }
-        let is_test = repo_map_file_role(&path) == Some("test")
-            || path.to_lowercase().contains("test")
-            || path.to_lowercase().ends_with(".spec.ts");
+        let is_test = repo_map_file_role(&path) == Some("test");
         let record = RustImpactPathRecord {
             path,
             reason: "Rust semantic core matched path terms and changed-symbol terms.".to_string(),
@@ -1072,7 +1066,7 @@ fn build_path_explainer_hints(path: &str, role: &str) -> Vec<String> {
         "Rust semantic core owns this path explanation contract; Go delivery only forwards it."
             .to_string(),
     ];
-    if role == "test" || path.to_lowercase().contains("test") {
+    if role == "test" {
         hints.push("Treat this as verification context before modifying runtime code.".to_string());
     } else if path.ends_with(".md") || path.ends_with(".yaml") || path.ends_with(".yml") {
         hints.push(
@@ -1215,6 +1209,73 @@ mod tests {
                 .any(|item| item.path == "tests/test_export.py")
         );
         assert_eq!(report.derivation_source, "rust_semantic_core");
+    }
+
+    // C-TESTKIND: the repo map counts test code by the one classifier. A blob under
+    // `testdata/` is no file of the map, and a production file whose name merely
+    // contains "test" is ranked with the files, not the tests.
+    #[test]
+    fn repomap_and_semantic_impact_classify_tests_by_testkind() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        write(&root.join("src/app.py"), "class ExportService:\n    pass\n");
+        write(&root.join("src/test_utils.go"), "package src\n");
+        write(
+            &root.join("tests/test_app.py"),
+            "def test_ok():\n    assert True\n",
+        );
+        write(&root.join("src/testdata/blob.bin"), "bin");
+        write(&root.join("src/__snapshots__/app.snap"), "snap");
+
+        let summary = build_repo_map(root, "workspace-tk").unwrap();
+        assert_eq!(summary.total_files, 3, "{summary:?}");
+        assert_eq!(summary.source_files, 3);
+        assert_eq!(summary.test_files, 1);
+        assert!(
+            summary
+                .key_files
+                .iter()
+                .all(|item| item.role != "test" || item.path == "tests/test_app.py"),
+            "{:?}",
+            summary.key_files
+        );
+        assert_eq!(super::public_file_role("src/testdata/blob.bin"), None);
+        assert_eq!(super::public_file_role("src/test_utils.go"), Some("source"));
+        assert_eq!(
+            super::public_file_role("web/__mocks__/api.ts"),
+            Some("test")
+        );
+
+        let report = super::build_semantic_impact(
+            root,
+            "workspace-tk",
+            &[super::RustRepoChangeRecord {
+                path: "src/app.py".to_string(),
+                status: "modified".to_string(),
+                scope: "working_tree".to_string(),
+                previous_path: None,
+                staged: false,
+                unstaged: true,
+            }],
+        )
+        .unwrap();
+        assert!(
+            report
+                .likely_affected_files
+                .iter()
+                .any(|item| item.path == "src/test_utils.go"),
+            "{:?}",
+            report.likely_affected_files
+        );
+        assert!(
+            report
+                .likely_affected_tests
+                .iter()
+                .all(|item| item.path != "src/test_utils.go"),
+            "{:?}",
+            report.likely_affected_tests
+        );
     }
 
     #[test]

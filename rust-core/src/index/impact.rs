@@ -10,7 +10,8 @@
 //!
 //! - Filters: `relation_types` (default CALLS, IMPORTS, EXTENDS, IMPLEMENTS; USES,
 //!   ACCESSES, HAS_METHOD and HAS_PROPERTY on request), `min_confidence` on each edge,
-//!   and `include_tests` (test files are left out by default and counted).
+//!   and `include_tests` (test and fixture code is left out by default and counted: test
+//!   files, and test symbols in any file, such as an inline Rust `#[test]`; `testkind`).
 //! - Seeds: a UID, a file path, `Container.name` or a plain name. A type target is also
 //!   seeded upstream with its constructors and its file (callers reach a class through
 //!   `new` and its module), and downstream with its members; a file with the symbols it
@@ -388,7 +389,15 @@ pub trait Graph {
     /// Whether a file's code is walked on resolved symbol edges (its language has a
     /// resolver) rather than lexical file edges.
     fn resolved(&self, file: u32) -> bool;
-    fn is_test(&self, file: u32) -> bool;
+    /// Whether a node is test or fixture code (`testkind`): a file node by its file's
+    /// class, a symbol node by its own (an inline Rust test in a production file is
+    /// test code). What `include_tests=false` leaves out.
+    fn is_test_node(&self, node: u32) -> Result<bool, String>;
+    /// [`Graph::key`] and [`Graph::is_test_node`] of one node together, for the walk's
+    /// hot path: a graph that decodes a stored row for both answers it from one read.
+    fn key_and_test(&self, node: u32) -> Result<(NodeKey, bool), String> {
+        Ok((self.key(node)?, self.is_test_node(node)?))
+    }
     /// The nodes a target names.
     fn lookup(&self, target: &str) -> Result<Lookup, String>;
     /// The file node of a repository-relative path.
@@ -627,8 +636,8 @@ fn walk<G: Graph + ?Sized>(g: &G, q: &Query, seeds: &[Seed]) -> Result<Walk, Str
                 if !visited.insert(e.node) {
                     continue;
                 }
-                let key = g.key(e.node)?;
-                if !q.include_tests && g.is_test(key.file) {
+                let (key, test) = g.key_and_test(e.node)?;
+                if !q.include_tests && test {
                     w.tests_excluded += 1;
                     continue;
                 }
@@ -834,7 +843,7 @@ pub struct Counts {
     pub direct: usize,
     pub files: usize,
     pub modules: usize,
-    /// Test-file nodes left out (`include_tests=false`).
+    /// Test and fixture nodes left out (`include_tests=false`): files and symbols.
     pub tests_excluded: usize,
     /// Edges below `min_confidence`.
     pub below_confidence: usize,
@@ -985,7 +994,7 @@ pub fn direct_dependents<G: Graph + ?Sized>(g: &G, q: &Query, node: u32) -> Resu
         if l.layer == layer
             && q.relations.admits(Relations::of_kind(l.kind))
             && e.confidence >= min_q
-            && (q.include_tests || !g.is_test(g.file_of(e.node)?))
+            && (q.include_tests || !g.is_test_node(e.node)?)
         {
             seen.insert(e.node);
         }
@@ -1345,8 +1354,9 @@ impl Graph for LegacyGraph {
         false
     }
 
-    fn is_test(&self, file: u32) -> bool {
-        super::edges::is_test_file(self.path(file))
+    fn is_test_node(&self, node: u32) -> Result<bool, String> {
+        // file nodes only: the legacy graph has no symbols
+        Ok(super::testkind::is_test_path(self.path(node)))
     }
 
     fn file_node(&self, path: &str) -> Result<Option<u32>, String> {

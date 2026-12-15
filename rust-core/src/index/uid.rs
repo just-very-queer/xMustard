@@ -79,6 +79,7 @@ mod tests {
             local: false,
             uid_suffix: String::new(),
             metrics: 0,
+            test: 0,
         }
     }
 

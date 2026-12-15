@@ -1,0 +1,152 @@
+# The test-path golden of rust-core/src/index/testkind.rs (C-TESTKIND). Format:
+# <path>\t<class>\t<role>. class: prod | test | fixture (classify_path, with the
+# language the index gives the extension); role: code | test | fixture | example |
+# generated (role). Every row must hold: accept and reject cases of each rule.
+# --- Go: `_test.go` only; a `testing/` directory and a `test_` prefix are production ---
+src/foo_test.go	test	test
+pkg/server/handler_test.go	test	test
+vendor/github.com/acme/lib/z_test.go	test	test
+src/test_utils.go	prod	code
+internal/testing/helpers.go	prod	code
+testing/assert.go	prod	code
+pkg/foo_Test.go	prod	code
+cmd/main.go	prod	code
+pkg/contest.go	prod	code
+pkg/Test/foo.go	prod	code
+src/attestation/check.go	prod	code
+src/tests_util/x.go	prod	code
+test/e2e/framework/util.go	test	test
+pkg/parser/testdata/input.go	fixture	fixture
+pkg/parser/testdata/case_test.go	test	test
+api/v1/types.pb.go	prod	generated
+pkg/apis/zz_generated.deepcopy.go	prod	generated
+pkg/model_generated.go	prod	generated
+examples/hello/main.go	prod	example
+example/main.go	prod	example
+_examples/basic/main.go	prod	example
+# --- Rust: crate `tests/` and `benches/`, a `tests.rs` module file, `_test.rs` ---
+tests/integration.rs	test	test
+rust-core/tests/index_query.rs	test	test
+benches/throughput.rs	test	test
+src/foo/tests.rs	test	test
+src/foo/tests/mod.rs	test	test
+src/lib.rs	prod	code
+src/index/testkind.rs	prod	code
+src/foo_test.rs	test	test
+src/foo_Test.rs	prod	code
+src/latest.rs	prod	code
+src/contest.rs	prod	code
+src/testdata/sample.rs	fixture	fixture
+examples/demo.rs	prod	example
+# --- Python: `test_*.py`, `*_test.py`; `conftest.py` is a fixture ---
+tests/test_api.py	test	test
+test_main.py	test	test
+pkg/utils_test.py	test	test
+src/test_utils.py	test	test
+conftest.py	fixture	fixture
+tests/conftest.py	fixture	fixture
+tests/helpers.py	test	test
+tests/fixtures/data.py	fixture	fixture
+src/contest.py	prod	code
+src/protest.py	prod	code
+src/testing.py	prod	code
+src/Test_upper.py	prod	code
+stubs/test_stub.pyi	prod	code
+pkg/api_pb2.py	prod	generated
+pkg/api_pb2_grpc.py	prod	generated
+src/examples/tests/x.py	test	test
+# --- JS/TS: `.test.`/`.spec.` before a module extension, `__tests__/`; `__mocks__/` is a fixture ---
+src/app.test.ts	test	test
+src/app.spec.tsx	test	test
+src/util.test.js	test	test
+src/util.spec.mjs	test	test
+src/util.test.cts	test	test
+src/util.test.jsx	test	test
+src/__tests__/app.ts	test	test
+src/__mocks__/fs.js	fixture	fixture
+src/__tests__/__mocks__/x.ts	fixture	fixture
+src/__snapshots__/x.ts	fixture	fixture
+test/app.e2e-spec.ts	test	test
+src/contest.ts	prod	code
+src/testUtils.ts	prod	code
+src/test.ts	prod	code
+src/foo.Test.ts	prod	code
+src/app.e2e-spec.ts	prod	code
+src/types.d.ts	prod	code
+src/components/Button.stories.tsx	prod	code
+src/api.generated.ts	prod	generated
+src/schema.gen.ts	prod	generated
+dist/app.min.js	prod	generated
+src/__generated__/schema.ts	prod	generated
+examples/basic/index.js	prod	example
+# --- Java/Kotlin: `src/test/`, `src/androidTest/`, `*Test`, `*Tests`, `*IT`; `src/testFixtures/` is a fixture ---
+src/test/java/com/acme/FooTest.java	test	test
+src/test/java/com/acme/Helpers.java	test	test
+src/main/java/com/acme/FooTests.java	test	test
+src/main/java/com/acme/LatestTest.java	test	test
+src/it/java/com/acme/UserServiceIT.java	test	test
+src/main/java/com/acme/Foo.java	prod	code
+src/main/java/com/acme/Contest.java	prod	code
+src/main/java/com/acme/GIT.java	prod	code
+src/main/java/com/acme/Unit.java	prod	code
+src/main/java/com/acme/Testing.java	prod	code
+app/src/androidTest/java/com/acme/MainActivityTest.kt	test	test
+app/src/androidTest/java/com/acme/Robot.kt	test	test
+src/test/kotlin/ServiceSpec.kt	test	test
+src/testFixtures/java/com/acme/Builders.java	fixture	fixture
+src/main/kotlin/Service.kt	prod	code
+build.gradle.kts	prod	code
+# --- C#: `*Tests.cs`, `*Test.cs`, a `.Tests/` project ---
+MyApp.Tests/CalculatorTests.cs	test	test
+MyApp.Tests/Helpers.cs	test	test
+MyApp/OrderTest.cs	test	test
+MyApp/Calculator.cs	prod	code
+MyApp/Contest.cs	prod	code
+MyApp/Testing.cs	prod	code
+MyApp/Form1.Designer.cs	prod	generated
+tests/MyApp.UnitTests/Fixture.cs	test	test
+# --- Ruby: `_spec.rb`, `_test.rb`, `spec/` ---
+spec/models/user_spec.rb	test	test
+spec/spec_helper.rb	test	test
+spec/fixtures/files/sample.rb	test	test
+test/models/user_test.rb	test	test
+app/models/user.rb	prod	code
+app/models/contest.rb	prod	code
+lib/inspect.rb	prod	code
+# --- PHP: `*Test.php` ---
+tests/Unit/UserTest.php	test	test
+src/UserTest.php	test	test
+src/User.php	prod	code
+src/Contest.php	prod	code
+src/test.php	prod	code
+# --- Swift: `*Tests.swift`; `Contest.swift` is production ---
+Tests/AppTests/AppTests.swift	test	test
+Tests/AppTests/Helpers.swift	test	test
+Sources/App/LatestTests.swift	test	test
+Sources/App/Contest.swift	prod	code
+Contest.swift	prod	code
+Sources/App/App.swift	prod	code
+# --- Dart: `_test.dart` ---
+test/widget_test.dart	test	test
+lib/widget_test.dart	test	test
+lib/widget.dart	prod	code
+lib/contest.dart	prod	code
+lib/model.g.dart	prod	generated
+lib/model.freezed.dart	prod	generated
+# --- C/C++: `_test` and `_unittest` sources ---
+src/parser_test.cc	test	test
+src/parser_unittest.cpp	test	test
+src/parser.cc	prod	code
+src/latest.c	prod	code
+include/test_helpers.h	prod	code
+test/main.c	test	test
+src/api.pb.cc	prod	generated
+src/api.pb.h	prod	generated
+# --- no language rule: directories only ---
+tests/data.json	test	test
+tests/run.sh	test	test
+scripts/test.sh	prod	code
+testdata/sample.txt	fixture	fixture
+fixtures/users.yaml	fixture	fixture
+docs/testing.md	prod	code
+docs/generated/api.md	prod	generated

@@ -24,6 +24,7 @@ use crate::index::facts::{
     FileFacts, ImportFact, RefFact, SCOPED_BIND, SymbolFact, flow, ref_kind,
 };
 use crate::index::metrics::Breakdown;
+use crate::index::testkind::{self, TestClass};
 
 /// Node kinds that put their descendants on the return path.
 const RETURN_KINDS: &[&str] = &["return_statement", "return_expression", "return"];
@@ -454,6 +455,15 @@ fn symbols(
             .unwrap_or("");
         let pos = d.name.start_position();
         let params: Vec<Option<Node<'_>>> = d.params.iter().copied().map(Some).collect();
+        // the declaration's own annotations or decorators, else its container's class;
+        // a decorator lookup walks from the root, so it is skipped when too deep
+        let own = if open.len() > MAX_DOC_DEPTH / 4 {
+            TestClass::Prod
+        } else {
+            testkind::decl_class(lang, d.node, src)
+        };
+        let inherited = owner.map_or(TestClass::Prod, |o| TestClass::from_u8(o.test));
+        let test = testkind::symbol_class(inherited, own).as_u8();
         let idx = facts.symbols.len() as u32;
         facts.symbols.push(SymbolFact {
             qualified_name,
@@ -478,6 +488,7 @@ fn symbols(
             uid_suffix: String::new(),
             metrics: 0,
             name,
+            test,
         });
         open.push((end, idx, local || callable));
     }

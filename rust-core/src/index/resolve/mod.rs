@@ -73,9 +73,10 @@ use imports_go::{Modules, Qualifier};
 use imports_ts::Binding;
 use scope::{Bare, Bind, Db, Family, FileCtx, Found, Local, Module, Names, Ref, Scheme, Sym, Tier};
 
-use super::edges::{STOPWORD_SYMBOLS, is_test_file};
+use super::edges::STOPWORD_SYMBOLS;
 use super::facts::ref_kind;
 use super::meta;
+use super::testkind::go_outside_package_build;
 
 /// Bump when resolution output changes for the same facts. Part of the analyzer
 /// version, so a change forces a full rebuild.
@@ -85,7 +86,12 @@ use super::meta;
 /// qualifiers are typed through in-repo modules and Java fully qualified names, and a
 /// binding scoped to one expression or block leaves an enclosing declaration of its
 /// name ambiguous. The stored edges and drops change for the same facts.
-pub const RESOLVER_REVISION: u32 = 5;
+///
+/// 6 (C-TESTKIND, one above main's 5): Go package lookups skip exactly the files the
+/// Go toolchain leaves out of a package's build
+/// (`testkind::go_outside_package_build`: `_test.go` and `testdata/`), so a
+/// `test_utils.go` or a package under `test/` is an import target again.
+pub const RESOLVER_REVISION: u32 = 6;
 
 /// Global-tier names shorter than this are too common to bind by name alone.
 const MIN_GLOBAL_NAME: usize = 4;
@@ -332,7 +338,7 @@ impl<'c> Resolver<'c> {
                     let files = self.db.go_files_in(&dir)?;
                     let targets = files
                         .iter()
-                        .filter(|(_, p)| !is_test_file(p))
+                        .filter(|(_, p)| !go_outside_package_build(p))
                         .take(MAX_PACKAGE_IMPORT_EDGES);
                     for (id, _) in targets {
                         f.edges.add(
@@ -1396,7 +1402,7 @@ impl<'c> Resolver<'c> {
             .db
             .in_go_dir(ctx.dir(), name, name)?
             .into_iter()
-            .find(|(s, p)| s.file != ctx.id && (ctx.is_test() || !is_test_file(p)));
+            .find(|(s, p)| s.file != ctx.id && (ctx.is_test() || !go_outside_package_build(p)));
         if let Some((s, _)) = same_package {
             return Ok(Found::Hit(s, Tier::ImportScoped, "same-package"));
         }
@@ -1426,7 +1432,7 @@ impl<'c> Resolver<'c> {
             .db
             .in_go_dir(dir, name, name)?
             .into_iter()
-            .find(|(s, p)| s.exported && !is_test_file(p))
+            .find(|(s, p)| s.exported && !go_outside_package_build(p))
             .map(|(s, _)| s))
     }
 
