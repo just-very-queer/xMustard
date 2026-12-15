@@ -249,21 +249,50 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	admit := taskPathAdmitter(pathGlob)
 	// The identifier lane: each identifier's own name-path lookup, one symbol per
 	// identifier, so a task naming three functions yields three ranges even when the
-	// concept lane ranks a common word above them.
+	// concept lane ranks a common word above them. find-symbol answers only from the code
+	// index, so the lane brings it to the repository identity first, as SymbolSearchCtx
+	// does (the concept lane's search waits for the same refresh). The lookup takes
+	// path_glob itself, so the top match is ranked inside the scope rather than dropped
+	// after it; admit stays as a second guard.
+	var read codeIndexRead
+	if len(d.Identifiers) > 0 {
+		read = taskEnsureCodeIndex(ctx, root)
+	}
+	// unanswered groups the identifiers the core could not look up by the reason it
+	// gave (the code index not at this read's identity, for one), so the page names
+	// them once instead of reading as "no such declaration"
+	var unansweredWhy []string
+	unanswered := map[string][]string{}
 	for _, id := range d.Identifiers {
 		if len(ans.Ranges) >= limit {
 			break
 		}
-		found, ferr := taskSymbolRange(ctx, root, workspaceID, id)
+		found, res, ferr := taskSymbolRange(ctx, root, workspaceID, read, id, pathGlob)
 		if ferr != nil {
 			// report the failure rather than dropping it silently, as the concept lane does
 			ans.Degradations = append(ans.Degradations, fmt.Sprintf("identifier `%s`: its symbol lookup failed: %v", id, ferr))
 			continue
 		}
-		if found == nil || !admit(found.Path) {
+		if found == nil {
+			for _, why := range res.Degradations {
+				if _, seen := unanswered[why]; !seen {
+					unansweredWhy = append(unansweredWhy, why)
+				}
+				unanswered[why] = append(unanswered[why], "`"+id+"`")
+			}
+			continue
+		}
+		for _, why := range res.Degradations {
+			ans.Degradations = append(ans.Degradations, fmt.Sprintf("identifier `%s`: %s", id, why))
+		}
+		if !admit(found.Path) {
 			continue
 		}
 		ans.Ranges = append(ans.Ranges, *found)
+	}
+	for _, why := range unansweredWhy {
+		ans.Degradations = append(ans.Degradations, fmt.Sprintf(
+			"identifier lane: %s answered no declaration: %s", strings.Join(unanswered[why], ", "), why))
 	}
 	// The path lane: each path hint a file answers, one range per path.
 	for _, p := range d.Paths {
@@ -414,21 +443,44 @@ type taskSymbolAnswer struct {
 	Lines    []int
 }
 
+// taskSymbolLookupResult is one identifier's lookup: its top match (nil for none), how
+// many declarations the core matched, whether they name more than one symbol, and the
+// core's degradations. A nil Top with degradations is a lookup the core could not
+// answer (the code index not at this read's identity, for one), not a missing name.
+type taskSymbolLookupResult struct {
+	Top          *taskSymbolAnswer
+	Total        int
+	Ambiguous    bool
+	Degradations []string
+}
+
 // taskSymbolLookup is the identifier lane's lookup; tests replace it.
 var taskSymbolLookup = lookupTaskSymbol
 
-// lookupTaskSymbol answers one identifier through `symbolgraph find-symbol`, returning
-// its top match or nil for no match.
-func lookupTaskSymbol(ctx context.Context, root, workspaceID, name string) (*taskSymbolAnswer, error) {
+// taskEnsureCodeIndex brings the code index up for the identifier lane; tests that
+// replace taskSymbolLookup replace it too, so a stubbed lane never starts an index
+// update.
+var taskEnsureCodeIndex = ensureCodeIndex
+
+// lookupTaskSymbol answers one identifier through `symbolgraph find-symbol` at the
+// identity read carries, scoped to pathGlob, returning its top match with the core's
+// match count, ambiguity and degradations. The core reads only `--name=value` flags
+// ahead of the positionals (a bare `--max-matches 1` is refused as not a number), so
+// coreFlags builds them as SymbolSearchCtx does.
+func lookupTaskSymbol(ctx context.Context, root, workspaceID string, read codeIndexRead, name, pathGlob string) (taskSymbolLookupResult, error) {
 	args := []string{"find-symbol"}
-	args = append(args, codeIndexRead{}.flags()...)
-	args = append(args, "--max-matches", "1", root, workspaceID, name)
+	args = append(args, read.flags()...)
+	args = append(args, coreFlags("max-matches", "1", "path-glob", pathGlob)...)
+	args = append(args, root, workspaceID, name)
 	out, err := rustcore.RunSymbolgraph(ctx, args...)
 	if err != nil {
-		return nil, err
+		return taskSymbolLookupResult{}, err
 	}
 	var res struct {
-		Symbols []struct {
+		Total        int      `json:"total"`
+		Ambiguous    bool     `json:"ambiguous"`
+		Degradations []string `json:"degradations"`
+		Symbols      []struct {
 			NamePath string `json:"name_path"`
 			Name     string `json:"name"`
 			Kind     string `json:"kind"`
@@ -437,28 +489,39 @@ func lookupTaskSymbol(ctx context.Context, root, workspaceID, name string) (*tas
 			Lines    []int  `json:"lines"`
 		} `json:"symbols"`
 	}
-	if json.Unmarshal(out, &res) != nil || len(res.Symbols) == 0 {
-		return nil, nil //nolint:nilerr // no match is an empty lane, not a failure
+	if err := json.Unmarshal(out, &res); err != nil {
+		return taskSymbolLookupResult{}, fmt.Errorf("undecodable find-symbol answer: %w", err)
 	}
-	s := res.Symbols[0]
-	return &taskSymbolAnswer{Path: s.Path, NamePath: s.NamePath, Name: s.Name, Kind: s.Kind, Line: s.Line, Lines: s.Lines}, nil
+	got := taskSymbolLookupResult{Total: res.Total, Ambiguous: res.Ambiguous, Degradations: res.Degradations}
+	if len(res.Symbols) > 0 {
+		s := res.Symbols[0]
+		got.Top = &taskSymbolAnswer{Path: s.Path, NamePath: s.NamePath, Name: s.Name, Kind: s.Kind, Line: s.Line, Lines: s.Lines}
+	}
+	return got, nil
 }
 
 // taskSymbolRange answers one identifier as a symbol range: its name-path lookup's top
-// match, with line bounds and the lane's why.
-func taskSymbolRange(ctx context.Context, root, workspaceID, name string) (*TaskRange, error) {
-	s, err := taskSymbolLookup(ctx, root, workspaceID, name)
-	if err != nil || s == nil {
-		return nil, err
+// match, with line bounds and the lane's why, and the lookup itself. The why names a
+// top match that is one of several declarations, so the page never presents it as the
+// only one.
+func taskSymbolRange(ctx context.Context, root, workspaceID string, read codeIndexRead, name, pathGlob string) (*TaskRange, taskSymbolLookupResult, error) {
+	res, err := taskSymbolLookup(ctx, root, workspaceID, read, name, pathGlob)
+	if err != nil || res.Top == nil {
+		return nil, res, err
+	}
+	s := res.Top
+	why := fmt.Sprintf("identifier `%s` declares %s %s at %s:%d", name, s.Kind, s.Name, s.Path, s.Line)
+	if res.Ambiguous && res.Total > 1 {
+		why += fmt.Sprintf("; the top-ranked of %d declarations named `%s` (search mode=symbol lists them)", res.Total, name)
 	}
 	return &TaskRange{
 		Kind:  "symbol",
 		Path:  s.Path,
 		Lines: s.Lines,
 		Name:  s.NamePath,
-		Why:   fmt.Sprintf("identifier `%s` declares %s %s at %s:%d", name, s.Kind, s.Name, s.Path, s.Line),
+		Why:   why,
 		Lanes: []string{"identifier"},
-	}, nil
+	}, res, nil
 }
 
 // taskFileRange answers one path hint as a file range when the file exists in the
