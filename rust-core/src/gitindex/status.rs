@@ -932,7 +932,18 @@ mod tests {
         assert!(git(&["add", "tracked"]).status.success());
         assert!(git(&["commit", "-qm", "tracked"]).status.success());
         let source_index = std::fs::read(repo.join(".git/index")).unwrap();
-        std::fs::write(repo.join("tracked"), b"content").unwrap();
+        // Git must write a replacement index for this test to see one. Rewriting the file
+        // is not enough: Git compares whole-second stat times, so a rewrite in the second
+        // `git add` recorded, with the private index created in a later second (not racy),
+        // leaves the entry clean and Git writes nothing. Production zeroes the stat data;
+        // here an mtime an hour before the recorded one makes the stat differ every time,
+        // so Git compares content and writes the refreshed entry.
+        std::fs::File::options()
+            .write(true)
+            .open(repo.join("tracked"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
         let private = PrivateIndex::create(&source_index).unwrap();
         let index_dir = private.path.parent().unwrap().to_owned();
         let lock_path = private.path.with_file_name("index.lock");
@@ -947,11 +958,15 @@ mod tests {
             std::fs::metadata(&index_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        // Git's replacement index, written under umask 022, is group- and world-readable
+        // (not the 0600 file `PrivateIndex` wrote): only the directory protects it.
         for entry in std::fs::read_dir(&index_dir).unwrap() {
             let entry = entry.unwrap();
             assert_eq!(
                 entry.metadata().unwrap().permissions().mode() & 0o777,
-                0o644
+                0o644,
+                "{}",
+                entry.path().display()
             );
         }
         assert!(private.path.exists());
