@@ -84,7 +84,11 @@ This product includes software translated from code-review-graph
   same upstream: bounded cached history reads, and its TS/JS specifier resolution
   rules (tsconfig `paths` and `baseUrl`, relative and non-relative specifiers), which
   informed the tsconfig and workspace mapping in rust-core/src/index/resolve/ts_config.rs
-  (G-TSMOD); no code, text or fixtures are copied for that mapping.
+  (G-TSMOD); no code, text or fixtures are copied for that mapping. Its
+  incremental-fidelity edit kinds and known-failure list, as ideas only, shaped the
+  generative incremental-equals-rebuild oracle in rust-core/tests/index_fidelity.rs
+  (EVAL-ROT); that upstream file was not opened and no code, text or fixtures are
+  copied from it.
 
 This product includes software translated from codebase-memory-mcp
 (https://github.com/DeusData/codebase-memory-mcp.git), licensed under the MIT License

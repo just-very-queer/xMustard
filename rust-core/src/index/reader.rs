@@ -1042,8 +1042,10 @@ impl impact::Graph for Snapshot {
     }
 
     /// JS/TS: the rows whose relative target key resolves to `path`; Rust, Python and
-    /// Java: the rows naming its module stem (`resolve::importers_of`); Go: the rows
-    /// importing its directory's package. Other languages have no module-path rule.
+    /// Java: the rows naming its module stem, and a Java package directory only through
+    /// a wildcard import (`resolve::importers_of` with `ImporterRule::NamedOnly`, the
+    /// rule `detect_changes`' `import_use` mirrors; not the update's wider rule); Go: the
+    /// rows importing its directory's package. Other languages have no module-path rule.
     fn importers_of_path(&self, path: &str) -> Result<Option<Vec<String>>, String> {
         use super::lang::Lang;
         let Some(lang) = Lang::for_path(path) else {
@@ -1081,7 +1083,13 @@ impl impact::Graph for Snapshot {
                     ids.insert(id?);
                 }
             } else {
-                ids = super::resolve::importers_of(conn, path)?;
+                // name-only, as `import_use` reads the imports: the update's leading-segment
+                // and Java package rules would count importers of a sibling module
+                ids = super::resolve::importers_of(
+                    conn,
+                    path,
+                    super::resolve::ImporterRule::NamedOnly,
+                )?;
             }
             let mut name = conn.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
             let mut paths = Vec::new();
