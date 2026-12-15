@@ -79,6 +79,35 @@ impl Modules {
         Ok(found)
     }
 
+    /// The import path naming the package in the repo directory `dir` ("" for the root),
+    /// through the innermost module holding it; `None` outside every module.
+    pub fn import_path(
+        &mut self,
+        conn: &Connection,
+        dir: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        if self.by_path.is_none() {
+            self.by_path = Some(self.discover(conn)?);
+        }
+        let innermost = self
+            .by_path
+            .iter()
+            .flatten()
+            .filter_map(|(module, mdir)| {
+                let rest = match mdir.as_str() {
+                    "" => dir,
+                    m if m == dir => "",
+                    m => dir.strip_prefix(m)?.strip_prefix('/')?,
+                };
+                Some((mdir.len(), module, rest))
+            })
+            .max_by_key(|(len, ..)| *len);
+        Ok(innermost.map(|(_, module, rest)| match rest {
+            "" => module.clone(),
+            r => format!("{module}/{r}"),
+        }))
+    }
+
     /// `go.mod` files in the directories of indexed Go files and their ancestors.
     fn discover(&self, conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
         let mut dirs: BTreeSet<String> = BTreeSet::new();

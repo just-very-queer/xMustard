@@ -1628,6 +1628,81 @@ fn a_file_rename_lists_every_caller_file_outside_the_diff_in_five_languages() {
     }
 }
 
+// A fresh index reads a dropped file's old importers by the import table's name-only
+// rule, the one `import_use` mirrors: an import of a sibling class from the same Java
+// package, or of a submodule of a removed Python package, does not import the old file.
+// (An incremental update re-resolves those importers by a wider rule; that rule must
+// not leak into the old-importer lookup.) This guards lead decision 4 on
+// `resolve::ImporterRule`, not an oracle divergence: `detect_changes`' old importers are
+// read at query time and are not in the index digest `index_fidelity` compares, so no
+// oracle sequence can express it, and it lives with the other `detect_changes` tests.
+#[test]
+fn a_fresh_index_move_does_not_count_importers_of_a_sibling_module_as_old_importers() {
+    // Java: Calc moves out of package demo; Main imports demo.Util only
+    let main_java = "package main;\n\nimport demo.Util;\n\npublic class Main {\n  public static int go() {\n    return Util.one();\n  }\n}\n";
+    let r = repo(&files(&[
+        (
+            "src/demo/Calc.java",
+            "package demo;\n\npublic class Calc {\n  /** Adds. */\n  public static int add(int a, int b) {\n    return a + b;\n  }\n}\n",
+        ),
+        (
+            "src/demo/App.java",
+            "package demo;\n\npublic class App {\n  public static int run() {\n    return Calc.add(1, 2);\n  }\n}\n",
+        ),
+        ("src/demo/Util.java", JAVA_UTIL),
+        ("src/main/Main.java", main_java),
+    ]));
+    build(r.path());
+    let text = fs::read_to_string(r.path().join("src/demo/Calc.java")).unwrap();
+    fs::remove_file(r.path().join("src/demo/Calc.java")).unwrap();
+    write(r.path(), "src/demo2/Calc.java", &text);
+    let v = changes(r.path(), &["--scope=all"]);
+    let s = changed_symbol(&v, "Calc.add");
+    assert!(
+        !old_importer_paths(s).contains("src/main/Main.java"),
+        "stale index: {v:#}"
+    );
+    commit(r.path(), "move Calc");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let s = changed_symbol(&v, "Calc.add");
+    assert_eq!(move_verdict(s), (Some("moved"), "unknown", true), "{v:#}");
+    let listed = s["old_importers"]["paths"]
+        .as_array()
+        .is_some_and(|ps| ps.iter().any(|p| p == "src/main/Main.java"));
+    assert!(!listed, "fresh index: {v:#}");
+    assert_eq!(v["contract_breaks"], 0, "{v:#}");
+
+    // Python: greet moves out of a removed `pkg/__init__.py`; app imports `pkg.svc`
+    let r = repo(&files(&[
+        (
+            "pkg/__init__.py",
+            "def greet(name):\n    return 'hi ' + name\n",
+        ),
+        ("pkg/svc.py", "def other():\n    return 2\n"),
+        (
+            "app.py",
+            "from pkg.svc import other\n\n\ndef main():\n    return other()\n",
+        ),
+    ]));
+    fs::remove_file(r.path().join("pkg/__init__.py")).unwrap();
+    write(
+        r.path(),
+        "util.py",
+        "def greet(name):\n    return 'hi ' + name\n",
+    );
+    commit(r.path(), "move greet");
+    build(r.path());
+    let v = changes(r.path(), &["--scope=commit"]);
+    let s = changed_symbol(&v, "greet");
+    assert_eq!(s["old_importers"]["source"], "imports_table", "{v:#}");
+    assert!(
+        !old_importer_paths(s).contains("app.py"),
+        "fresh index: {v:#}"
+    );
+    assert_eq!(move_verdict(s), (Some("moved"), "false", false), "{v:#}");
+}
+
 /// The contract_break_unknown cause of `greet` in `v` (empty when it has none).
 fn greet_cause(v: &Value) -> String {
     changed_symbol(v, "greet")["contract_break_unknown"]

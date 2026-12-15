@@ -1625,8 +1625,22 @@ fn incremental(
             }
         }
     }
+    // Go module roots, discovered once for the update's Go paths
+    let mut go_modules = resolve::imports_go::Modules::new(&scan.root);
     for p in &touched_paths {
-        affected.extend(resolve::importers_of(conn, p).map_err(sql_err)?);
+        affected.extend(
+            resolve::importers_of(
+                conn,
+                p,
+                resolve::ImporterRule::Update {
+                    added_or_removed: true,
+                },
+            )
+            .map_err(sql_err)?,
+        );
+        if p.ends_with(".go") {
+            affected.extend(resolve::go_importers_of(conn, &mut go_modules, p).map_err(sql_err)?);
+        }
     }
     // alias keys move with the configs, and, where a key depends on which files exist
     // (`baseUrl`, several or fall-through `paths` targets, workspace packages), with an
@@ -1679,6 +1693,7 @@ fn incremental(
     // rewrote is resolved again
     affected.extend(resolve::forwarding_importers(conn, &forwards_moved).map_err(sql_err)?);
     deps.after_resolve(conn).map_err(sql_err)?;
+    deps.finish(conn).map_err(sql_err)?;
     deps.names
         .extend(resolve::package_names(conn, &touched_paths).map_err(sql_err)?);
     affected.extend(edges::files_referencing(conn, &deps.names).map_err(sql_err)?);

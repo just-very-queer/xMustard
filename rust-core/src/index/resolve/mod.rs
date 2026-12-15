@@ -61,7 +61,7 @@ pub mod mro;
 pub mod scope;
 pub mod ts_config;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -91,7 +91,12 @@ use super::testkind::go_outside_package_build;
 /// Go toolchain leaves out of a package's build
 /// (`testkind::go_outside_package_build`: `_test.go` and `testdata/`), so a
 /// `test_utils.go` or a package under `test/` is an import target again.
-pub const RESOLVER_REVISION: u32 = 6;
+///
+/// 7 (EVAL-ROT, one above main's 6): an incremental update re-resolves what a full
+/// build would (Go importers by import path, Java and leading-segment importers of an
+/// added module, calls typed through a renamed type), so an index updated in place
+/// matches its rebuild; indexes written by revision 6 updates may not.
+pub const RESOLVER_REVISION: u32 = 7;
 
 /// Global-tier names shorter than this are too common to bind by name alone.
 const MIN_GLOBAL_NAME: usize = 4;
@@ -129,11 +134,20 @@ pub fn resolves(lang: &str) -> bool {
     Family::of(lang).is_some()
 }
 
+/// Symbol kinds that name a type.
+const TYPE_KINDS: &[&str] = &[
+    "Class",
+    "Struct",
+    "Interface",
+    "Enum",
+    "TypeAlias",
+    "Namespace",
+    "Trait",
+    "Impl",
+];
+
 fn is_type(s: &Sym) -> bool {
-    matches!(
-        s.kind.as_str(),
-        "Class" | "Struct" | "Interface" | "Enum" | "TypeAlias" | "Namespace" | "Trait" | "Impl"
-    )
+    TYPE_KINDS.contains(&s.kind.as_str())
 }
 
 fn retag(found: Found, reason: &'static str) -> Found {
@@ -1607,6 +1621,10 @@ pub struct Dependents {
     pub names: BTreeSet<i64>,
     /// Files that depend on a changed export without naming it.
     pub files: BTreeSet<i64>,
+    /// Type names whose members, and their bases' members, may rebind: folded into
+    /// `names` once per update by `finish`, so a batch of many types costs a few scans
+    /// of the store rather than a few per type.
+    types: BTreeSet<String>,
     /// (file, export) pairs of JS/TS modules whose export changed: their importers
     /// through renaming barrels are walked again once the batch's imports are resolved
     /// ([`Dependents::after_resolve`]).
@@ -1635,6 +1653,12 @@ impl Dependents {
                     ..
                 } => {
                     self.names.insert(*name_id);
+                    // a type renamed or removed while its members stay (Go methods
+                    // declared beside it): calls typed through it rebind by member name,
+                    // which the caller may name without naming the type (EVAL-ROT).
+                    if TYPE_KINDS.contains(&kind.as_str()) {
+                        self.types.insert(qname.clone());
+                    }
                     // importers that bind this export without naming it: a default
                     // import binds the export named `default` before its local alias,
                     // and a barrel can forward the export under another name
@@ -1655,13 +1679,20 @@ impl Dependents {
                 // members bound through the old or the new bases may rebind: every
                 // member name of either hierarchy
                 Export::Bases { bases, .. } => {
-                    self.names.extend(hierarchy_member_names(conn, bases)?);
+                    self.types.extend(bases.iter().cloned());
                 }
                 Export::EsModule => importers_changed = true,
                 Export::Reexport { name, alias, .. } => {
                     importers_changed = true;
                     // a module-file language names the module by path, not by resolved id
-                    self.files.extend(importers_of(conn, path)?);
+                    // (the file stays: what only its existence decides is not re-read)
+                    self.files.extend(importers_of(
+                        conn,
+                        path,
+                        ImporterRule::Update {
+                            added_or_removed: false,
+                        },
+                    )?);
                     for n in [name, alias].into_iter().flatten() {
                         if let Some(id) = (Db { conn }).name_id(n)? {
                             self.names.insert(id);
@@ -1679,6 +1710,15 @@ impl Dependents {
                 self.files.insert(f?);
             }
         }
+        Ok(())
+    }
+
+    /// Fold the member names of the noted types' hierarchies into `names`. Call once,
+    /// after every changed file is written, so the hierarchies are read in their new
+    /// state (the old state's members were noted with their own files).
+    pub fn finish(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        let types = std::mem::take(&mut self.types);
+        self.names.extend(hierarchy_member_names(conn, &types)?);
         Ok(())
     }
 
@@ -1787,41 +1827,60 @@ fn renamed_importers(conn: &Connection, fid: i64, name: &str) -> rusqlite::Resul
 /// Name ids of the members of the types named `bases` and of their own bases, up to
 /// `MAX_INHERITANCE_DEPTH`. Types are matched by name across the repository (and an
 /// aliased named import by its original name): an over-approximation, so a rebinding
-/// through a base is never missed.
-fn hierarchy_member_names(conn: &Connection, bases: &[String]) -> rusqlite::Result<Vec<i64>> {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut level: Vec<String> = bases.to_vec();
-    let mut out = Vec::new();
+/// through a base is never missed. Each level is one pass over the aliased imports and
+/// two over the symbols, however many types it holds.
+fn hierarchy_member_names(
+    conn: &Connection,
+    bases: &BTreeSet<String>,
+) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut out = BTreeSet::new();
+    if bases.is_empty() {
+        return Ok(out);
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut level: Vec<String> = bases.iter().cloned().collect();
     let mut original = conn.prepare_cached(
-        "SELECT DISTINCT name FROM imports WHERE alias = ?1 AND name IS NOT NULL",
+        "SELECT DISTINCT name FROM imports
+         WHERE alias IN (SELECT value FROM json_each(?1)) AND name IS NOT NULL",
     )?;
     let mut types = conn.prepare_cached(&format!(
         "SELECT {} FROM symbols s JOIN names n ON n.id = s.name_id
-         WHERE s.qualified_name = ?1 AND s.local = 0",
+         WHERE s.qualified_name IN (SELECT value FROM json_each(?1)) AND s.local = 0",
         scope::SYM_COLS
     ))?;
     let mut members = conn.prepare_cached(
-        "SELECT DISTINCT name_id FROM symbols
-         WHERE local = 0 AND substr(qualified_name, 1, length(?1) + 1) = ?1 || '.'",
+        "SELECT name_id, qualified_name FROM symbols
+         WHERE local = 0 AND instr(qualified_name, '.') > 0",
     )?;
+    let json = |names: &[String]| serde_json::Value::from(names.to_vec()).to_string();
     let db = Db { conn };
     for _ in 0..=MAX_INHERITANCE_DEPTH {
-        let mut next = Vec::new();
-        for name in std::mem::take(&mut level) {
-            let aliased = original
-                .query_map([&name], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for ty in std::iter::once(name).chain(aliased) {
-                if !seen.insert(ty.clone()) {
-                    continue;
-                }
-                for m in members.query_map([&ty], |r| r.get::<_, i64>(0))? {
-                    out.push(m?);
-                }
-                for s in types.query_map([&ty], scope::sym)? {
-                    next.extend(db.bases(&s?)?);
-                }
+        let aliased = original
+            .query_map([json(&level)], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let fresh: Vec<String> = level
+            .into_iter()
+            .chain(aliased)
+            .filter(|t| seen.insert(t.clone()))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        let wanted: HashSet<&str> = fresh.iter().map(String::as_str).collect();
+        // a member of `ty` is any symbol whose qualified name starts with `ty.`
+        let mut rows = members.query([])?;
+        while let Some(r) = rows.next()? {
+            let qname: String = r.get(1)?;
+            let is_member = qname
+                .match_indices('.')
+                .any(|(i, _)| wanted.contains(&qname[..i]));
+            if is_member {
+                out.insert(r.get::<_, i64>(0)?);
             }
+        }
+        let mut next = Vec::new();
+        for s in types.query_map([json(&fresh)], scope::sym)? {
+            next.extend(db.bases(&s?)?);
         }
         level = next;
     }
@@ -1838,26 +1897,115 @@ fn go_type_files(conn: &Connection, path: &str, ty: &str) -> rusqlite::Result<Ve
         .collect())
 }
 
+/// Which imports [`importers_of`] counts as naming a module file. Each caller says
+/// which rule it wants; the two differ on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImporterRule {
+    /// What an incremental update must re-resolve so it matches a full build (EVAL-ROT
+    /// found the Java, leading-segment and package-root cases). Wider than `NamedOnly`:
+    ///
+    /// - a module is also named by its stem as the first segment of an import's module
+    ///   (`app/__init__.py` decides how `app.report` resolves);
+    /// - a Java package is named by its directory, not only by a wildcard import, but by
+    ///   any import whose module is that package and whose class no other Java file of
+    ///   the directory declares at top level: such an import links every file of the
+    ///   package, while one bound to a declared class is unmoved by a sibling's coming
+    ///   or going (a file declaring the class itself is found by name);
+    /// - when `added_or_removed`, an `__init__.py` decides whether the Python files
+    ///   beside it are package members, which decides where their absolute imports are
+    ///   looked up, and it is what a relative import from below (`from .. import x`)
+    ///   resolves through: those files re-resolve too. Its content decides neither, so
+    ///   an edit does not.
+    ///   A repository-root `__init__.py` decides no package root (a root file is never a
+    ///   package member); only relative imports resolve through it (`from . import x` in
+    ///   a root file, `from .. import x` one level down), and its stem is empty, so the
+    ///   first-segment clause (`'' || '.%'`) already names every relative import.
+    Update { added_or_removed: bool },
+    /// The imports that name the module itself: its stem (the directory for
+    /// `__init__.py` and `mod.rs`) as the imported name, as the whole import module, or
+    /// as any segment after the first of a longer module, and its directory only through
+    /// a wildcard import. (The stem as the first segment of a longer module, `pkg` in
+    /// `pkg.svc`, is `Update`'s addition.) This is the rule `detect_changes`'
+    /// `import_use` mirrors, for the old importers of a file a fresh index has dropped
+    /// ([`super::reader::Snapshot::importers_of_path`]).
+    NamedOnly,
+}
+
 /// Files of the module-file languages (Rust, Python, Java) with an import that may name
-/// the file at `path`, for when it is added or removed: a module is named by its stem
-/// (the directory for `__init__.py` and `mod.rs`) as the last segment of an import's
-/// module or as its imported name, and a Java package by its directory.
-pub fn importers_of(conn: &Connection, path: &str) -> rusqlite::Result<BTreeSet<i64>> {
+/// the file at `path`, by `rule`. Both rules match a module named by its stem as the
+/// imported name, as the whole import module or as a later segment of a longer one, and
+/// a package directory named by a wildcard import; [`ImporterRule::Update`] adds the rest.
+pub fn importers_of(
+    conn: &Connection,
+    path: &str,
+    rule: ImporterRule,
+) -> rusqlite::Result<BTreeSet<i64>> {
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
     let stem = match stem {
         "__init__" | "mod" => dir.rsplit('/').next().unwrap_or(dir),
         s => s,
     };
+    let added_or_removed = match rule {
+        ImporterRule::NamedOnly => {
+            let mut st = conn.prepare_cached(
+                "SELECT DISTINCT i.file_id FROM imports i JOIN files f ON f.id = i.file_id
+                 WHERE f.lang IN ('rust', 'python', 'java')
+                   AND (i.name = ?1 OR i.module = ?1 OR i.module LIKE '%.' || ?1
+                        OR i.module LIKE '%::' || ?1 OR i.module LIKE '%.' || ?1 || '.%'
+                        OR i.module LIKE '%::' || ?1 || '::%'
+                        OR (i.kind = 'wildcard' AND ?2 LIKE '%' || replace(i.module, '.', '/')))",
+            )?;
+            let rows = st.query_map(params![stem, dir], |r| r.get::<_, i64>(0))?;
+            return rows.collect();
+        }
+        ImporterRule::Update { added_or_removed } => added_or_removed,
+    };
     let mut st = conn.prepare_cached(
         "SELECT DISTINCT i.file_id FROM imports i JOIN files f ON f.id = i.file_id
-         WHERE f.lang IN ('rust', 'python', 'java')
+         WHERE (f.lang IN ('rust', 'python', 'java')
            AND (i.name = ?1 OR i.module = ?1 OR i.module LIKE '%.' || ?1
                 OR i.module LIKE '%::' || ?1 OR i.module LIKE '%.' || ?1 || '.%'
                 OR i.module LIKE '%::' || ?1 || '::%'
-                OR (i.kind = 'wildcard' AND ?2 LIKE '%' || replace(i.module, '.', '/')))",
+                OR i.module LIKE ?1 || '.%' OR i.module LIKE ?1 || '::%'
+                OR (i.kind = 'wildcard' AND ?2 LIKE '%' || replace(i.module, '.', '/'))
+                OR (f.lang = 'java' AND ?2 LIKE '%' || replace(i.module, '.', '/')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM names n JOIN symbols s ON s.name_id = n.id
+                        JOIN files g ON g.id = s.file_id
+                        WHERE n.name = i.name AND s.qualified_name = i.name AND s.local = 0
+                          AND g.lang = 'java' AND g.path != ?4
+                          AND substr(g.path, 1, length(?2) + 1) = ?2 || '/'
+                          AND instr(substr(g.path, length(?2) + 2), '/') = 0))))
+            OR (?3 AND f.lang = 'python' AND substr(f.path, 1, length(?2) + 1) = ?2 || '/'
+                AND (instr(substr(f.path, length(?2) + 2), '/') = 0 OR i.module LIKE '.%'))",
     )?;
-    let rows = st.query_map(params![stem, dir], |r| r.get::<_, i64>(0))?;
+    let package_root = added_or_removed && file == "__init__.py";
+    let rows = st.query_map(params![stem, dir, package_root, path], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    rows.collect()
+}
+
+/// Go files importing the package of the Go file at `path`, for when the file is added
+/// or removed: a Go import binds every file of the package, so its importers re-link.
+/// The package is named by its import path, from the innermost module holding its
+/// directory (a module-root package by the module path itself), and, for a package no
+/// module was found for, by its directory as the import path's last element.
+pub fn go_importers_of(
+    conn: &Connection,
+    modules: &mut Modules,
+    path: &str,
+) -> rusqlite::Result<BTreeSet<i64>> {
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let package = dir.rsplit('/').next().unwrap_or(dir);
+    let import = modules.import_path(conn, dir)?;
+    let mut st = conn.prepare_cached(
+        "SELECT DISTINCT i.file_id FROM imports i JOIN files f ON f.id = i.file_id
+         WHERE f.lang = 'go'
+           AND (i.module = ?1 OR (?2 != '' AND (i.module = ?2 OR i.module LIKE '%/' || ?2)))",
+    )?;
+    let rows = st.query_map(params![import, package], |r| r.get::<_, i64>(0))?;
     rows.collect()
 }
 

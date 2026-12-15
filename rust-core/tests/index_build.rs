@@ -881,6 +881,404 @@ fn delete_rename_and_create_sequences_match_a_full_build() {
     assert_eq!(up["counters"]["reparsed"], 0);
 }
 
+/// Files with a symbol-layer `IMPORTS` edge to `to`.
+fn import_edges_into(conn: &Connection, to: &str) -> BTreeSet<String> {
+    let mut st = conn
+        .prepare(
+            "SELECT DISTINCT a.path FROM edges e JOIN files a ON a.id = e.src_file
+             JOIN files b ON b.id = e.dst_file
+             WHERE e.kind = 'IMPORTS' AND e.layer = 'symbol' AND b.path = ?1",
+        )
+        .unwrap();
+    st.query_map([to], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// EVAL-ROT regression (shrunk: `(add, exact, 0x9f892e7e0289c28d)`, one step, replayed in
+/// `index_fidelity::shrunk_sequences_replay_equal_to_a_rebuild`). A Go import links its
+/// importer to every file of the package, so a file added to an imported package must
+/// re-resolve the package's importers; the update left them linked to the old files.
+#[test]
+fn a_go_file_added_to_an_imported_package_links_its_importers() {
+    let r = repo(&[
+        ("go.mod", "module example.com/fid\n\ngo 1.22\n"),
+        (
+            "util/math.go",
+            "package util\n\n// Clamp keeps n non-negative.\nfunc Clamp(n int) int {\n\tif n < 0 {\n\t\treturn 0\n\t}\n\treturn n\n}\n",
+        ),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/fid/util\"\n\nfunc main() {\n\t_ = util.Clamp(1)\n}\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    // a plain update, then a watcher batch naming the new file
+    for (file, args) in [
+        ("util/gen.go", &[][..]),
+        ("util/gen2.go", &["--paths", "util/gen2.go"][..]),
+    ] {
+        write(
+            r.path(),
+            file,
+            "package util\n\nfunc gen() int {\n\treturn Clamp(2)\n}\n",
+        );
+        git(r.path(), &["add", file]);
+        let up = index("update", r.path(), args);
+        assert_eq!(up["mode"], "incremental", "{file}: {up:#}");
+        let importers = import_edges_into(&db(&up), file);
+        assert!(importers.contains("main.go"), "{file}: {importers:?}");
+        assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]), "{file}");
+    }
+}
+
+/// EVAL-ROT regression (shrunk: `(java_package_move, exact, 0xda8036a85b7c95db)`,
+/// `(java_package_move, partial, 0x399128000462deff)`, replayed in `index_fidelity`):
+/// an import of a class its package does not hold (`import com.fid.Config;`) links the
+/// importer to every file of the package `com.fid`, so a class moved into that package
+/// must re-resolve the importer; the update left it linked to the old files only.
+#[test]
+fn a_java_class_moved_into_an_imported_package_links_its_importers() {
+    let j = "src/main/java/com/fid";
+    let (app, summary, math) = (
+        format!("{j}/App.java"),
+        format!("{j}/report/Summary.java"),
+        format!("{j}/util/MathUtil.java"),
+    );
+    let r = repo(&[
+        (
+            app.as_str(),
+            "package com.fid;\n\npublic class App {\n    public static void main(String[] args) {\n    }\n}\n",
+        ),
+        (
+            summary.as_str(),
+            "package com.fid.report;\n\nimport com.fid.Config;\n\npublic class Summary {\n    public static String of() {\n        return \"ok\";\n    }\n}\n",
+        ),
+        (
+            math.as_str(),
+            "package com.fid.util;\n\npublic class MathUtil {\n    public static long clamp(long n) {\n        return n < 0 ? 0 : n;\n    }\n}\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    let (from, to) = (math, format!("{j}/MathUtil.java"));
+    git(r.path(), &["mv", &from, &to]);
+    let moved = fs::read_to_string(r.path().join(&to))
+        .unwrap()
+        .replace("package com.fid.util;", "package com.fid;");
+    write(r.path(), &to, &moved);
+    let up = index("update", r.path(), &["--paths", &from, &to]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    let importers = import_edges_into(&db(&up), &to);
+    assert!(importers.contains(&summary), "{importers:?}");
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+}
+
+/// EVAL-ROT regression (found by `delete` with a partial batch: seed 0x2, step 343; the
+/// shrinker's 180 s budget left 20 steps, so this is the bug reduced by hand). An
+/// `__init__.py` makes its directory a package, and a package file's absolute imports
+/// are looked up from the package root rather than from the file's ancestors, so
+/// removing one changes how every file below it resolves; the update re-resolved none
+/// of them.
+#[test]
+fn removing_an_init_py_re_resolves_the_files_below_it() {
+    let r = repo(&[
+        ("py/base.py", "def helper():\n    return 1\n"),
+        ("py/app/helpers/__init__.py", ""),
+        (
+            "py/app/helpers/gen.py",
+            "from base import helper\n\n\ndef gen():\n    return helper()\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    fs::remove_file(r.path().join("py/app/helpers/__init__.py")).unwrap();
+    let up = index(
+        "update",
+        r.path(),
+        &["--paths", "py/app/helpers/__init__.py"],
+    );
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+    // and back: the file is a package member again
+    git(r.path(), &["checkout", "--", "py/app/helpers/__init__.py"]);
+    index("update", r.path(), &[]);
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+}
+
+/// EVAL-ROT review regression: a repository-root `__init__.py` is what a root file's
+/// `from . import x` (and a subdirectory file's `from .. import x`) resolves through, so
+/// adding or removing it must re-resolve those files, though its directory is the empty
+/// path.
+#[test]
+fn adding_or_removing_a_root_init_py_re_resolves_relative_importers() {
+    let r = repo(&[
+        ("x.py", "def go():\n    return 1\n"),
+        (
+            "a.py",
+            "from . import x\n\n\ndef run():\n    return x.go()\n",
+        ),
+        (
+            "sub/b.py",
+            "from .. import x\n\n\ndef walk():\n    return x.go()\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    let before = digest(r.path(), &[]);
+    // a watcher batch naming the file, then a plain update for the removal
+    write(r.path(), "__init__.py", "");
+    git(r.path(), &["add", "__init__.py"]);
+    let up = index("update", r.path(), &["--paths", "__init__.py"]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    let added = digest(r.path(), &[]);
+    assert_eq!(added, fresh_digest(r.path(), &[]), "added");
+    assert_ne!(
+        added, before,
+        "the root package changes how the imports resolve"
+    );
+    fs::remove_file(r.path().join("__init__.py")).unwrap();
+    git(r.path(), &["add", "-A"]);
+    let up = index("update", r.path(), &[]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    assert_eq!(
+        digest(r.path(), &[]),
+        fresh_digest(r.path(), &[]),
+        "removed"
+    );
+}
+
+/// EVAL-ROT regression (found by a same-size edit that renamed a Go type in a survey
+/// run; reduced by hand, as seed 0x2 does not reach it in 400 steps). Renaming a
+/// type whose methods stay put leaves `l.Add()` in another file without a receiver type
+/// (`NewLedger` still returns `*Ledger`), though that file names neither the type nor
+/// anything that changed; the update kept its old call edge.
+#[test]
+fn renaming_a_type_re_resolves_calls_typed_through_it() {
+    let r = repo(&[
+        ("go.mod", "module example.com/fid\n\ngo 1.22\n"),
+        (
+            "ledger/ledger.go",
+            "package ledger\n\ntype Ledger struct{}\n\nfunc NewLedger() *Ledger {\n\treturn &Ledger{}\n}\n\nfunc (l *Ledger) Add(n int) {}\n",
+        ),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/fid/ledger\"\n\nfunc main() {\n\tl := ledger.NewLedger()\n\tl.Add(1)\n}\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    let text = fs::read_to_string(r.path().join("ledger/ledger.go")).unwrap();
+    write(
+        r.path(),
+        "ledger/ledger.go",
+        &text.replace("type Ledger struct", "type LedgEr struct"),
+    );
+    let up = index("update", r.path(), &[]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+}
+
+/// EVAL-ROT review regression: a Go package is named by its import path, and a package
+/// at a module root by the module path itself, whose last element need not be the
+/// directory's name (`svc/` is `example.com/tools`, the repo root `.../widget`). A file
+/// added to or removed from such a package must re-link the package's importers.
+#[test]
+fn a_go_file_added_to_a_module_root_package_links_its_importers() {
+    for (gomod, module, pkg) in [
+        ("go.mod", "github.com/acme/widget", ""),
+        ("svc/go.mod", "example.com/tools", "svc/"),
+    ] {
+        let name = module.rsplit('/').next().unwrap();
+        let lib = format!("{pkg}lib.go");
+        let main = format!("{pkg}cmd/w/main.go");
+        let r = repo_owned(&[
+            (gomod.to_string(), format!("module {module}\n\ngo 1.22\n")),
+            (
+                lib.clone(),
+                format!("package {name}\n\nfunc Hello() int {{\n\treturn 1\n}}\n"),
+            ),
+            (
+                main.clone(),
+                format!(
+                    "package main\n\nimport \"{module}\"\n\nfunc main() {{\n\t_ = {name}.Hello()\n}}\n"
+                ),
+            ),
+        ]);
+        index("build", r.path(), &[]);
+        assert!(
+            import_edges_into(&db(&index("stats", r.path(), &[])), &lib).contains(&main),
+            "{module}: the fixture's import resolves"
+        );
+        let extra = format!("{pkg}extra.go");
+        let extra2 = format!("{pkg}extra2.go");
+        // a plain update, then a watcher batch naming the new file
+        for (file, args) in [
+            (extra.as_str(), vec![]),
+            (extra2.as_str(), vec!["--paths", extra2.as_str()]),
+        ] {
+            write(
+                r.path(),
+                file,
+                &format!("package {name}\n\nfunc gen() int {{\n\treturn Hello()\n}}\n"),
+            );
+            git(r.path(), &["add", file]);
+            let up = index("update", r.path(), &args);
+            assert_eq!(up["mode"], "incremental", "{module} {file}: {up:#}");
+            let importers = import_edges_into(&db(&up), file);
+            assert!(importers.contains(&main), "{module} {file}: {importers:?}");
+            assert_eq!(
+                digest(r.path(), &[]),
+                fresh_digest(r.path(), &[]),
+                "{module} {file}"
+            );
+        }
+    }
+}
+
+/// EVAL-ROT review regression: a module named as the first segment of an import's
+/// module. `import app.util` binds `app`, so a `py/app.py` added beside the package
+/// `py/app/` (which it shadows for this resolver) changes what `app.setup()` calls in a
+/// file whose only import row is `app.util`; the update must re-resolve that file.
+#[test]
+fn a_module_shadowing_the_first_segment_of_an_import_re_resolves_its_importers() {
+    let r = repo(&[
+        ("py/app/__init__.py", "def setup():\n    return 1\n"),
+        ("py/app/util.py", "def fmt():\n    return 2\n"),
+        (
+            "py/main.py",
+            "import app.util\n\n\ndef run():\n    return app.setup()\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    write(r.path(), "py/app.py", "def other():\n    return 3\n");
+    git(r.path(), &["add", "py/app.py"]);
+    let up = index("update", r.path(), &["--paths", "py/app.py"]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+    // and back
+    fs::remove_file(r.path().join("py/app.py")).unwrap();
+    git(r.path(), &["add", "-A"]);
+    let up = index("update", r.path(), &["--paths", "py/app.py"]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+}
+
+/// EVAL-ROT review regression: whether `__init__.py` exists decides the package root
+/// of the files below it, but its content does not, so an edit to its imports (a Python
+/// import counts as a re-export) re-resolves the file and its importers, not every file
+/// of the package.
+#[test]
+fn editing_an_init_py_does_not_re_resolve_the_files_below_it() {
+    let mut files: Vec<(String, String)> = vec![
+        ("py/base.py".into(), "def helper():\n    return 1\n".into()),
+        ("py/pkg/__init__.py".into(), "import os\n".into()),
+    ];
+    for i in 0..5 {
+        files.push((
+            format!("py/pkg/m{i}.py"),
+            format!("from base import helper\n\n\ndef f{i}():\n    return helper()\n"),
+        ));
+    }
+    let r = repo_owned(&files);
+    index("build", r.path(), &[]);
+    write(r.path(), "py/pkg/__init__.py", "import os\nimport sys\n");
+    let up = index("update", r.path(), &["--paths", "py/pkg/__init__.py"]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    assert_eq!(up["counters"]["reresolved"], 1, "{:#}", up["counters"]);
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+}
+
+/// EVAL-ROT review regression (cost): a class added to a Java package re-resolves the
+/// importers of classes the package does not declare (those link every file of it), not
+/// the importers of a class it declares, whichever file declares it. Adding the class
+/// one of them was missing, or deleting the file that declared one, still re-resolves.
+#[test]
+fn a_class_added_to_a_java_package_re_resolves_only_importers_of_undeclared_classes() {
+    let j = "src/main/java/com/fid";
+    let importer = |name: &str, class: &str| {
+        (
+            format!("{j}/app/{name}.java"),
+            format!(
+                "package com.fid.app;\n\nimport com.fid.{class};\n\npublic class {name} {{\n    public static int run() {{\n        return 1;\n    }}\n}}\n"
+            ),
+        )
+    };
+    let r = repo_owned(&[
+        (
+            format!("{j}/Base.java"),
+            "package com.fid;\n\npublic class Base {\n    public int v() {\n        return 1;\n    }\n}\n"
+                .to_string(),
+        ),
+        (
+            format!("{j}/Helpers.java"),
+            "package com.fid;\n\npublic class Helpers {\n}\n\nclass Config {\n}\n".to_string(),
+        ),
+        importer("UsesBase", "Base"),
+        importer("UsesMissing", "Missing"),
+        importer("UsesConfig", "Config"),
+    ]);
+    index("build", r.path(), &[]);
+    let step = |r: &TempDir, paths: &[&str], resolved: u64, what: &str| {
+        git(r.path(), &["add", "-A"]);
+        let up = index("update", r.path(), &[&["--paths"][..], paths].concat());
+        assert_eq!(up["mode"], "incremental", "{what}: {up:#}");
+        assert_eq!(
+            up["counters"]["reresolved"], resolved,
+            "{what}: {:#}",
+            up["counters"]
+        );
+        assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]), "{what}");
+    };
+    // the new class and UsesMissing; not UsesBase (Base.java) or UsesConfig (Helpers.java)
+    let extra = format!("{j}/Extra.java");
+    write(
+        r.path(),
+        &extra,
+        "package com.fid;\n\npublic class Extra {\n}\n",
+    );
+    step(&r, &[&extra], 2, "Extra added");
+    // a file declaring the missing class under another name binds UsesMissing
+    let defs = format!("{j}/Defs.java");
+    write(r.path(), &defs, "package com.fid;\n\nclass Missing {\n}\n");
+    step(&r, &[&defs], 2, "Missing declared");
+    // the file declaring Config goes: UsesConfig links every file of the package again
+    let helpers = format!("{j}/Helpers.java");
+    fs::remove_file(r.path().join(&helpers)).unwrap();
+    step(&r, &[&helpers], 1, "Config's file deleted");
+}
+
+/// EVAL-ROT review regression (cost): an added `__init__.py` re-resolves the Python files
+/// beside it (now package members, so their absolute imports are looked up from the
+/// package root) and the relative importers below it, not every file below it.
+#[test]
+fn an_added_init_py_re_resolves_its_members_and_relative_importers_only() {
+    let r = repo(&[
+        (
+            "py/pkg/top.py",
+            "import json\n\n\ndef top():\n    return json\n",
+        ),
+        (
+            "py/pkg/sub/deep.py",
+            "import json\n\n\ndef deep():\n    return json\n",
+        ),
+        (
+            "py/pkg/sub/rel.py",
+            "from .. import top\n\n\ndef rel():\n    return top.top()\n",
+        ),
+    ]);
+    index("build", r.path(), &[]);
+    write(r.path(), "py/pkg/__init__.py", "");
+    git(r.path(), &["add", "-A"]);
+    let up = index("update", r.path(), &["--paths", "py/pkg/__init__.py"]);
+    assert_eq!(up["mode"], "incremental", "{up:#}");
+    // __init__.py, top.py and rel.py; not deep.py
+    assert_eq!(up["counters"]["reresolved"], 3, "{:#}", up["counters"]);
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+    fs::remove_file(r.path().join("py/pkg/__init__.py")).unwrap();
+    git(r.path(), &["add", "-A"]);
+    let up = index("update", r.path(), &["--paths", "py/pkg/__init__.py"]);
+    assert_eq!(up["counters"]["reresolved"], 2, "{:#}", up["counters"]);
+    assert_eq!(digest(r.path(), &[]), fresh_digest(r.path(), &[]));
+}
+
 #[test]
 fn untracked_files_are_indexed_only_when_configured() {
     let r = repo(&[("a.ts", "export function tracked() {}\n")]);

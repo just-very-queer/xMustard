@@ -303,6 +303,82 @@ pub fn coverage(conn: &Connection, cfg: &IndexConfig) -> rusqlite::Result<Covera
     Ok(c)
 }
 
+/// The tables `content_digest` covers, in its order: a name and the query whose rows
+/// are hashed (the query text is hashed too, so editing one changes every digest).
+/// Public so a test can compare two indexes table by table (`tests/index_fidelity.rs`).
+/// On a store of an older schema without `symbols.metrics`, `content_digest` reads
+/// that column as `NULL`.
+pub const DIGEST_TABLES: &[(&str, &str)] = &[
+    (
+        "meta",
+        "SELECT key, value FROM meta WHERE key IN
+         ('schema_version','schema_fingerprint','analyzer_version','content_retention','config','last_commit','repo_mode')
+         ORDER BY key",
+    ),
+    (
+        "files",
+        "SELECT path, lang, role, size, content_hash, parse_status, flags, symbol_count, line_count
+         FROM files ORDER BY path",
+    ),
+    (
+        "symbols",
+        "SELECT s.uid, f.path, s.ord, n.name, s.qualified_name, s.kind, c.uid, s.arity,
+                s.start_byte, s.end_byte, s.start_line, s.end_line, s.name_line, s.name_col,
+                s.signature_hash, s.exported, s.depth, s.local, s.metrics
+         FROM symbols s JOIN files f ON f.id = s.file_id JOIN names n ON n.id = s.name_id
+         LEFT JOIN symbols c ON c.id = s.container_id ORDER BY s.uid",
+    ),
+    (
+        "refs",
+        "SELECT f.path, r.start_byte, n.name, r.kind, r.flow, r.line, r.col, s.uid, q.name
+         FROM refs r JOIN files f ON f.id = r.file_id JOIN names n ON n.id = r.name_id
+         LEFT JOIN symbols s ON s.id = r.symbol_id LEFT JOIN names q ON q.id = r.qual_id
+         ORDER BY f.path, r.start_byte, n.name, r.kind",
+    ),
+    (
+        "imports",
+        "SELECT f.path, i.ord, i.line, i.kind, i.module, i.name, i.alias, i.target_key, t.path
+         FROM imports i JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
+         ORDER BY f.path, i.ord",
+    ),
+    (
+        "chunks",
+        "SELECT f.path, c.ord, c.kind, c.start_line, c.end_line, c.start_byte, c.end_byte,
+                c.content_hash, s.uid, t.text
+         FROM chunks c JOIN files f ON f.id = c.file_id LEFT JOIN symbols s ON s.id = c.symbol_id
+         LEFT JOIN chunk_text t ON t.chunk_id = c.id ORDER BY f.path, c.ord",
+    ),
+    (
+        "edges",
+        "SELECT a.path, b.path, e.kind, e.layer, e.weight, e.confidence, e.provenance, e.via,
+                e.reason, e.access, s.uid, d.uid
+         FROM edges e JOIN files a ON a.id = e.src_file JOIN files b ON b.id = e.dst_file
+         LEFT JOIN symbols s ON s.id = e.src_symbol LEFT JOIN symbols d ON d.id = e.dst_symbol
+         ORDER BY a.path, b.path, e.layer, e.kind, s.uid, d.uid",
+    ),
+    (
+        "resolve_drops",
+        "SELECT f.path, n.name, r.cause, r.count
+         FROM resolve_drops r JOIN files f ON f.id = r.file_id JOIN names n ON n.id = r.name_id
+         ORDER BY f.path, n.name, r.cause",
+    ),
+    (
+        "docs",
+        "SELECT path, role, content_hash, status, line_count FROM docs ORDER BY path",
+    ),
+    (
+        "doc_chunks",
+        "SELECT d.path, c.ord, c.start_line, c.end_line, c.start_byte, c.end_byte, c.content_hash
+         FROM doc_chunks c JOIN docs d ON d.id = c.doc_id ORDER BY d.path, c.ord",
+    ),
+];
+
+/// The FTS5 tables whose term statistics `content_digest` hashes after `DIGEST_TABLES`,
+/// each read with `DIGEST_VOCAB_QUERY` through a temporary `fts5vocab` table.
+pub const DIGEST_FTS_TABLES: &[&str] = &["chunk_fts", "doc_fts"];
+pub const DIGEST_VOCAB_QUERY: &str =
+    "SELECT term, col, doc, cnt FROM temp.vocab ORDER BY term, col";
+
 /// SHA-256 over the index content in a rowid-independent order: files by path, symbols
 /// by UID, references, imports, chunks, chunk text, edges (by paths), docs and their
 /// chunks, the FTS5 term statistics of both tables, and the stable meta keys. Two
@@ -333,17 +409,6 @@ pub fn content_digest(conn: &Connection) -> rusqlite::Result<String> {
         }
         Ok(())
     };
-    feed(
-        "SELECT key, value FROM meta WHERE key IN
-         ('schema_version','schema_fingerprint','analyzer_version','content_retention','config','last_commit','repo_mode')
-         ORDER BY key",
-        &mut h,
-    )?;
-    feed(
-        "SELECT path, lang, role, size, content_hash, parse_status, flags, symbol_count, line_count
-         FROM files ORDER BY path",
-        &mut h,
-    )?;
     // a store of an older schema (read until its next update rebuilds it) has no
     // complexity column; its digest reads the column as null
     let measured: bool = conn.query_row(
@@ -351,68 +416,18 @@ pub fn content_digest(conn: &Connection) -> rusqlite::Result<String> {
         [],
         |r| r.get(0),
     )?;
-    feed(
-        &format!(
-            "SELECT s.uid, f.path, s.ord, n.name, s.qualified_name, s.kind, c.uid, s.arity,
-                s.start_byte, s.end_byte, s.start_line, s.end_line, s.name_line, s.name_col,
-                s.signature_hash, s.exported, s.depth, s.local, {}
-         FROM symbols s JOIN files f ON f.id = s.file_id JOIN names n ON n.id = s.name_id
-         LEFT JOIN symbols c ON c.id = s.container_id ORDER BY s.uid",
-            if measured { "s.metrics" } else { "NULL" }
-        ),
-        &mut h,
-    )?;
-    feed(
-        "SELECT f.path, r.start_byte, n.name, r.kind, r.flow, r.line, r.col, s.uid, q.name
-         FROM refs r JOIN files f ON f.id = r.file_id JOIN names n ON n.id = r.name_id
-         LEFT JOIN symbols s ON s.id = r.symbol_id LEFT JOIN names q ON q.id = r.qual_id
-         ORDER BY f.path, r.start_byte, n.name, r.kind",
-        &mut h,
-    )?;
-    feed(
-        "SELECT f.path, i.ord, i.line, i.kind, i.module, i.name, i.alias, i.target_key, t.path
-         FROM imports i JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
-         ORDER BY f.path, i.ord",
-        &mut h,
-    )?;
-    feed(
-        "SELECT f.path, c.ord, c.kind, c.start_line, c.end_line, c.start_byte, c.end_byte,
-                c.content_hash, s.uid, t.text
-         FROM chunks c JOIN files f ON f.id = c.file_id LEFT JOIN symbols s ON s.id = c.symbol_id
-         LEFT JOIN chunk_text t ON t.chunk_id = c.id ORDER BY f.path, c.ord",
-        &mut h,
-    )?;
-    feed(
-        "SELECT a.path, b.path, e.kind, e.layer, e.weight, e.confidence, e.provenance, e.via,
-                e.reason, e.access, s.uid, d.uid
-         FROM edges e JOIN files a ON a.id = e.src_file JOIN files b ON b.id = e.dst_file
-         LEFT JOIN symbols s ON s.id = e.src_symbol LEFT JOIN symbols d ON d.id = e.dst_symbol
-         ORDER BY a.path, b.path, e.layer, e.kind, s.uid, d.uid",
-        &mut h,
-    )?;
-    feed(
-        "SELECT f.path, n.name, r.cause, r.count
-         FROM resolve_drops r JOIN files f ON f.id = r.file_id JOIN names n ON n.id = r.name_id
-         ORDER BY f.path, n.name, r.cause",
-        &mut h,
-    )?;
-    feed(
-        "SELECT path, role, content_hash, status, line_count FROM docs ORDER BY path",
-        &mut h,
-    )?;
-    feed(
-        "SELECT d.path, c.ord, c.start_line, c.end_line, c.start_byte, c.end_byte, c.content_hash
-         FROM doc_chunks c JOIN docs d ON d.id = c.doc_id ORDER BY d.path, c.ord",
-        &mut h,
-    )?;
-    for table in ["chunk_fts", "doc_fts"] {
+    for (name, sql) in DIGEST_TABLES {
+        if *name == "symbols" && !measured {
+            feed(&sql.replace("s.metrics", "NULL"), &mut h)?;
+        } else {
+            feed(sql, &mut h)?;
+        }
+    }
+    for table in DIGEST_FTS_TABLES {
         conn.execute_batch(&format!(
             "CREATE VIRTUAL TABLE IF NOT EXISTS temp.vocab USING fts5vocab(main, {table}, col);"
         ))?;
-        feed(
-            "SELECT term, col, doc, cnt FROM temp.vocab ORDER BY term, col",
-            &mut h,
-        )?;
+        feed(DIGEST_VOCAB_QUERY, &mut h)?;
         conn.execute_batch("DROP TABLE IF EXISTS temp.vocab;")?;
     }
     Ok(format!("{:x}", h.finalize()))
