@@ -82,8 +82,24 @@ fn ok_json(args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// Index `root` and store its flow index, as a workspace is once the supervisor's
+/// background flows build has run (C-FLOWS).
 fn build(root: &Path) {
+    build_without_flows(root);
+    flow_index(root, &[]);
+}
+
+/// Index `root` only: its queries answer that the flows are pending.
+fn build_without_flows(root: &Path) {
     ok_json(&["index", "build", root.to_str().unwrap()]);
+}
+
+/// `index flow-index <root> [flags]`: build and store the flow index of the current
+/// generation, as the supervisor runs it (C-FLOWS).
+fn flow_index(root: &Path, flags: &[&str]) -> Value {
+    let mut args = vec!["index", "flow-index", root.to_str().unwrap()];
+    args.extend_from_slice(flags);
+    ok_json(&args)
 }
 
 /// `symbolgraph <sub> [flags] <root> ws [positional]`.
@@ -2341,6 +2357,688 @@ fn impact_lists_cycles_past_the_listed_files_and_components() {
         !comp["files"].to_string().contains("m20.ts"),
         "the target's file is past the listed ones"
     );
+}
+
+// --- execution flows in impact (C-FLOWS) --------------------------------------
+
+/// `n` entry points, each a three-step chain `EntryX -> StepX1 -> StepX2 -> Shared`, so each
+/// is one flow through `Shared` and `Shared` has `n` direct callers in one module.
+fn flows_fixture(n: usize) -> TempDir {
+    let r = flows_fixture_unbuilt(n);
+    flow_index(r.path(), &[]);
+    r
+}
+
+/// [`flows_fixture`] indexed, with no flow index stored yet.
+fn flows_fixture_unbuilt(n: usize) -> TempDir {
+    flows_fixture_unbuilt_with(n, "")
+}
+
+/// [`flows_fixture_unbuilt`] with `extra` Go source appended to the same file.
+fn flows_fixture_unbuilt_with(n: usize, extra: &str) -> TempDir {
+    let mut src = String::from("package pkg\n\n");
+    for i in 0..n {
+        let x = (b'A' + i as u8) as char;
+        src.push_str(&format!(
+            "func Entry{x}() {{ Step{x}1() }}\nfunc Step{x}1() {{ Step{x}2() }}\nfunc Step{x}2() {{ Shared() }}\n"
+        ));
+    }
+    src.push_str("func Shared() {}\n");
+    src.push_str(extra);
+    let r = repo(&files(&[
+        ("go.mod", "module example\n\ngo 1.21\n"),
+        ("pkg/flows.go", &src),
+    ]));
+    build_without_flows(r.path());
+    r
+}
+
+fn flow_labels(v: &Value) -> Vec<String> {
+    v["affected_flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("affected_flows is a list: {v:#}"))
+        .iter()
+        .map(|f| f["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Three flows through a symbol with three direct callers in one module: every other
+/// threshold reads LOW, so HIGH is the flow rule's, and the note names the flows.
+#[test]
+fn three_affected_flows_raise_the_risk_to_high_and_the_note_names_them() {
+    let r = flows_fixture(3);
+    let v = sg("impact", r.path(), &[], &["Shared"]);
+    assert_eq!(v["counts"]["direct"], 3, "{v:#}");
+    assert_eq!(v["counts"]["modules"], 1, "{v:#}");
+    assert!(v["counts"]["total"].as_u64().unwrap() < 30, "{v:#}");
+    assert_eq!(v["affected_flows_total"], 3, "{v:#}");
+    let labels = flow_labels(&v);
+    assert_eq!(
+        labels.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["EntryA", "EntryB", "EntryC"]),
+        "{v:#}"
+    );
+    // All three are touched at depth 0, so the order is cross before intra, then label.
+    let key = |f: &Value| {
+        (
+            f["class"].as_str() != Some("cross"),
+            f["label"].as_str().unwrap().to_string(),
+        )
+    };
+    let listed = v["affected_flows"].as_array().unwrap();
+    let mut sorted = listed.clone();
+    sorted.sort_by_key(key);
+    assert_eq!(listed, &sorted, "{v:#}");
+    for f in listed {
+        // Shared itself is a step of each: touched at depth 0, with its three callers
+        // and the entry, four members in all.
+        assert_eq!(f["first_touch_depth"], 0, "{f:#}");
+        assert_eq!(f["touched_steps"], 4, "{f:#}");
+        assert_eq!(f["entry"]["path"], "pkg/flows.go", "{f:#}");
+        assert_eq!(f["entry"]["name"], f["label"], "{f:#}");
+    }
+    assert_eq!(v["risk"], "HIGH", "{v:#}");
+    let note = v["risk_note"].as_str().unwrap_or_else(|| panic!("{v:#}"));
+    assert!(
+        note.starts_with("HIGH from 3 affected execution flows")
+            && note.contains(&labels.join(", ")),
+        "{note}"
+    );
+    assert_eq!(v["epistemic"]["completeness"], "exact", "{v:#}");
+    // No bound bit in this build, so the count is not marked as a lower bound.
+    assert!(
+        v["epistemic"]["causes"]
+            .as_object()
+            .is_none_or(|c| c.keys().all(|k| !k.starts_with("flows_truncated"))),
+        "{v:#}"
+    );
+    // A flow's entry shaped the answer, so its file is part of the freshness input.
+    assert_eq!(v["freshness"]["status"], "current", "{v:#}");
+}
+
+/// `n` flows through `Shared`, each entry in its own file (`pkg/entry_<letter>.go`), the
+/// steps and `Shared` in `pkg/steps.go`.
+fn entries_in_their_own_files(n: u8) -> Vec<(String, String)> {
+    let mut list = vec![(
+        "go.mod".to_string(),
+        "module example\n\ngo 1.21\n".to_string(),
+    )];
+    let mut steps = String::from("package pkg\n\n");
+    for i in 0..n {
+        let x = (b'A' + i) as char;
+        list.push((
+            format!("pkg/entry_{x}.go"),
+            format!("package pkg\n\nfunc Entry{x}() {{ Step{x}1() }}\n"),
+        ));
+        steps.push_str(&format!(
+            "func Step{x}1() {{ Step{x}2() }}\nfunc Step{x}2() {{ Shared() }}\n"
+        ));
+    }
+    steps.push_str("func Shared() {}\n");
+    list.push(("pkg/steps.go".to_string(), steps));
+    list
+}
+
+/// The paths a later edit marks dirty in `v`'s freshness.
+fn dirty_paths(v: &Value) -> Vec<String> {
+    v["freshness"]["dirty_paths_touching_result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v:#}"))
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// scope= takes the same freshness input for its flows as symbol= does: every affected
+/// flow's entry, listed or past the cut, shaped the flow risk of `affected`, so an edit to
+/// the entry of a flow the answer counted but did not list marks it stale, though that
+/// file is not in the diff. Here the commit changes `Shared` only.
+#[test]
+fn an_unlisted_affected_flows_entry_file_is_part_of_the_changes_freshness_input() {
+    let r = repo(&entries_in_their_own_files(12));
+    let steps = fs::read_to_string(r.path().join("pkg/steps.go")).unwrap();
+    write(
+        r.path(),
+        "pkg/steps.go",
+        &steps.replace("func Shared() {}", "func Shared() { _ = 1 }"),
+    );
+    commit(r.path(), "change Shared");
+    build_without_flows(r.path());
+    let built = flow_index(r.path(), &[]);
+    assert_eq!(built["outcome"], "built", "{built:#}");
+    let v = changes(r.path(), &["--scope=commit"]);
+    let affected = &v["affected"];
+    assert_eq!(affected["affected_flows_total"], 12, "{v:#}");
+    let listed: BTreeSet<String> = affected["affected_flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v:#}"))
+        .iter()
+        .map(|f| f["entry"]["path"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(listed.len(), 10, "the list stops at the cut: {v:#}");
+    assert_eq!(v["freshness"]["status"], "current", "{v:#}");
+    let unlisted = (0..12u8)
+        .map(|i| format!("pkg/entry_{}.go", (b'A' + i) as char))
+        .find(|p| !listed.contains(p))
+        .expect("two entries are past the cut");
+    write(
+        r.path(),
+        &unlisted,
+        &format!(
+            "{}// edited\n",
+            fs::read_to_string(r.path().join(&unlisted)).unwrap()
+        ),
+    );
+    let after = changes(r.path(), &["--scope=commit"]);
+    assert!(
+        dirty_paths(&after).contains(&unlisted),
+        "the unlisted flow's entry {unlisted} shaped the risk, so its edit is named: {after:#}"
+    );
+}
+
+/// Every affected flow counts toward the flow risk thresholds, listed or past the
+/// `MAX_AFFECTED_FLOWS` cut, so every one's entry file is part of the freshness input: an
+/// edit to the entry of a flow the answer counted but did not list marks it stale. Twelve
+/// flows through `Shared`, each entry in its own file; a walk one call deep never reaches
+/// the entries, so only the flows can put their files in the input.
+#[test]
+fn an_unlisted_affected_flows_entry_file_is_part_of_the_freshness_input() {
+    let r = repo(&entries_in_their_own_files(12));
+    build_without_flows(r.path());
+    let built = flow_index(r.path(), &[]);
+    assert_eq!(built["outcome"], "built", "{built:#}");
+    let impact = |r: &Path| sg("impact", r, &["--max-depth=1"], &["Shared"]);
+    let v = impact(r.path());
+    assert_eq!(v["affected_flows_total"], 12, "{v:#}");
+    let listed: BTreeSet<String> = v["affected_flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v:#}"))
+        .iter()
+        .map(|f| f["entry"]["path"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(listed.len(), 10, "the list stops at the cut: {v:#}");
+    assert!(
+        items(&v).iter().all(|(_, i)| i["path"] == "pkg/steps.go"),
+        "the walk reaches no entry file: {v:#}"
+    );
+    assert_eq!(v["freshness"]["status"], "current", "{v:#}");
+    let unlisted = (0..12u8)
+        .map(|i| format!("pkg/entry_{}.go", (b'A' + i) as char))
+        .find(|p| !listed.contains(p))
+        .expect("two entries are past the cut");
+    write(
+        r.path(),
+        &unlisted,
+        &format!(
+            "{}// edited\n",
+            fs::read_to_string(r.path().join(&unlisted)).unwrap()
+        ),
+    );
+    let after = impact(r.path());
+    let dirty: Vec<&str> = after["freshness"]["dirty_paths_touching_result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{after:#}"))
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        dirty.contains(&unlisted.as_str()),
+        "the unlisted flow's entry {unlisted} shaped the risk, so its edit is named: {after:#}"
+    );
+}
+
+/// A chain twelve calls deep from `Deep`: its walk stops at the depth cap (10), so the
+/// flows build reports a bound that bit.
+const DEEP_CHAIN: &str = "func Deep() { Deep1() }\nfunc Deep1() { Deep2() }\n\
+func Deep2() { Deep3() }\nfunc Deep3() { Deep4() }\nfunc Deep4() { Deep5() }\n\
+func Deep5() { Deep6() }\nfunc Deep6() { Deep7() }\nfunc Deep7() { Deep8() }\n\
+func Deep8() { Deep9() }\nfunc Deep9() { Deep10() }\nfunc Deep10() { Deep11() }\n\
+func Deep11() { Deep12() }\nfunc Deep12() {}\n";
+
+/// A bound that bit in the generation's flows build can keep a symbol out of a flow it runs
+/// in, so the flows an answer counts are a lower bound: the answer names each such bound as
+/// a `flows_truncated:*` cause with its count, completeness stays about the dependents, and
+/// the level the flows raised reads "at least". The stored index carries the bounds, so the
+/// answer is the same from the stored file as from the build.
+#[test]
+fn a_bound_that_shaped_the_flows_is_a_cause_and_the_flow_level_reads_at_least() {
+    let r = flows_fixture_unbuilt_with(3, DEEP_CHAIN);
+    let built = flow_index(r.path(), &[]);
+    assert_eq!(built["outcome"], "built", "{built:#}");
+    let v = sg("impact", r.path(), &[], &["Shared"]);
+    assert_eq!(v["affected_flows_total"], 3, "{v:#}");
+    assert_eq!(v["risk"], "HIGH", "{v:#}");
+    let depth = v["epistemic"]["causes"]["flows_truncated:depth"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the depth cap that bit is a cause: {v:#}"));
+    assert!(depth >= 1, "{v:#}");
+    assert_eq!(
+        v["epistemic"]["completeness"], "exact",
+        "a flows bound is not a dependent bound: {v:#}"
+    );
+    let note = v["risk_note"].as_str().unwrap_or_else(|| panic!("{v:#}"));
+    assert!(
+        note.contains("at least HIGH from 3 affected execution flows")
+            && note.contains("flows_truncated:depth"),
+        "{note}"
+    );
+    // The bound is read from the stored file: a second build reuses it and the answer
+    // does not change.
+    let again = flow_index(r.path(), &[]);
+    assert_eq!(again["reused"], true, "{again:#}");
+    let w = sg("impact", r.path(), &[], &["Shared"]);
+    assert_eq!(w["epistemic"]["causes"], v["epistemic"]["causes"], "{w:#}");
+    assert_eq!(w["risk_note"], v["risk_note"], "{w:#}");
+}
+
+/// Five flows reach CRITICAL whatever the other thresholds read.
+#[test]
+fn five_affected_flows_are_critical() {
+    let r = flows_fixture(5);
+    let v = sg("impact", r.path(), &[], &["Shared"]);
+    assert_eq!(v["affected_flows_total"], 5, "{v:#}");
+    assert_eq!(v["risk"], "CRITICAL", "{v:#}");
+    assert!(
+        v["risk_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("5 affected execution flows")),
+        "{v:#}"
+    );
+}
+
+/// An entry point has no dependents, so it stays UNKNOWN although it starts a flow; and a
+/// downstream answer carries no flows and reports no flow build.
+#[test]
+fn an_entry_without_dependents_stays_unknown_and_downstream_lists_no_flows() {
+    let r = flows_fixture(3);
+    let v = sg("impact", r.path(), &[], &["EntryA"]);
+    assert_eq!(v["risk"], "UNKNOWN", "no dependents: {v:#}");
+    assert_eq!(flow_labels(&v), ["EntryA"], "{v:#}");
+    let island = sg("impact", r.path(), &["--direction=downstream"], &["Shared"]);
+    assert!(
+        island["affected_flows"].is_null(),
+        "flows are scored upstream: {island:#}"
+    );
+    assert!(
+        island["epistemic"]["causes"]
+            .as_object()
+            .is_none_or(|c| c.keys().all(|k| !k.starts_with("flows_unavailable"))),
+        "a downstream answer does not report a flow build: {island:#}"
+    );
+}
+
+/// An entry point has no dependents, so its risk is UNKNOWN; while its generation's flows
+/// are pending (or a build ran out) the risk note still says the flows were not counted,
+/// as it does for a target with dependents, not only the machine-readable cause.
+#[test]
+fn an_entry_without_dependents_under_pending_flows_notes_they_were_not_counted() {
+    let r = flows_fixture_unbuilt(3);
+    let v = sg("impact", r.path(), &[], &["EntryA"]);
+    assert_eq!(v["risk"], "UNKNOWN", "no dependents: {v:#}");
+    assert!(v["affected_flows"].is_null(), "{v:#}");
+    assert_eq!(
+        v["epistemic"]["causes"]["flows_unavailable:pending"], 1,
+        "{v:#}"
+    );
+    let note = v["risk_note"].as_str().unwrap_or_else(|| panic!("{v:#}"));
+    assert!(
+        note.starts_with("no dependents found")
+            && note.contains("execution flows were not counted (flows_unavailable:pending)"),
+        "{note}"
+    );
+}
+
+/// A flows cause (`flows_unavailable:*`, `flows_truncated:*`) is about the affected flows
+/// and the risk, never the dependents, so an answer can be exact with only flows causes
+/// beside it: `completeness` alone says whether a dependent can be missing. Pinned here
+/// because every other cause makes the answer a lower bound, so a client reading "a cause
+/// means lower_bound" must skip the `flows_` ones (the docs resource says so too).
+#[test]
+fn completeness_stays_exact_beside_causes_that_are_only_about_the_flows() {
+    let r = flows_fixture_unbuilt_with(3, DEEP_CHAIN);
+    let pending = sg("impact", r.path(), &[], &["Shared"]);
+    let built = flow_index(r.path(), &[]);
+    assert_eq!(built["outcome"], "built", "{built:#}");
+    let bounded = sg("impact", r.path(), &[], &["Shared"]);
+    for (v, cause) in [
+        (&pending, "flows_unavailable:pending"),
+        (&bounded, "flows_truncated:depth"),
+    ] {
+        let causes = v["epistemic"]["causes"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{v:#}"));
+        assert!(causes.contains_key(cause), "{v:#}");
+        assert!(
+            causes.keys().all(|k| k.starts_with("flows_")),
+            "only flows causes: {v:#}"
+        );
+        assert_eq!(v["epistemic"]["completeness"], "exact", "{v:#}");
+    }
+}
+
+/// scope=: a symbol moved to another file lists the flows it runs in, read where the
+/// graph has it (its old place, before the index sees the move), the same ids the
+/// affected walk lists.
+#[test]
+fn a_moved_symbol_lists_the_flow_ids_read_at_its_old_place() {
+    let r = flows_fixture(3);
+    let path = r.path().join("pkg/flows.go");
+    let src = fs::read_to_string(&path).unwrap();
+    write(
+        r.path(),
+        "pkg/flows.go",
+        &src.replace("func Shared() {}\n", ""),
+    );
+    write(
+        r.path(),
+        "pkg/shared.go",
+        "package pkg\n\nfunc Shared() {}\n",
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let shared = changed_symbol(&v, "Shared");
+    assert_eq!(shared["change"], "moved", "{v:#}");
+    assert_eq!(shared["from_path"], "pkg/flows.go", "{v:#}");
+    assert_eq!(shared["path"], "pkg/shared.go", "{v:#}");
+    assert_eq!(shared["graph_match"], "from_path", "{v:#}");
+    let ids: BTreeSet<u64> = shared["flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a moved symbol lists its flows: {shared:#}"))
+        .iter()
+        .map(|i| i.as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "{shared:#}");
+    assert_eq!(shared["flows_total"], 3, "{shared:#}");
+    let listed: BTreeSet<u64> = v["affected"]["affected_flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v:#}"))
+        .iter()
+        .map(|f| f["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, listed, "{v:#}");
+}
+
+/// The budget surface: a build that ran out answers `affected_flows: null` with its cause,
+/// and the risk note says the flows were not counted. Completeness is about the dependents,
+/// which the walk still found in full, so it stays exact. The outcome is stored for the
+/// generation: a later build under the default budget does not retry it.
+#[test]
+fn a_flow_build_out_of_steps_gives_null_and_its_cause() {
+    let r = flows_fixture_unbuilt(3);
+    let zero = flow_index(r.path(), &["--steps=0"]);
+    assert_eq!(zero["outcome"], "flows_unavailable:steps", "{zero:#}");
+    assert_eq!(zero["reused"], false, "{zero:#}");
+    let v = sg("impact", r.path(), &[], &["Shared"]);
+    assert!(v["affected_flows"].is_null(), "{v:#}");
+    assert!(v.get("affected_flows_total").is_none(), "{v:#}");
+    assert_eq!(
+        v["epistemic"]["causes"]["flows_unavailable:steps"], 1,
+        "{v:#}"
+    );
+    assert_eq!(v["epistemic"]["completeness"], "exact", "{v:#}");
+    // Without the flows the level is the other thresholds' own, and says it is a floor.
+    assert_eq!(v["risk"], "LOW", "{v:#}");
+    assert!(
+        v["risk_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("flows_unavailable:steps")),
+        "{v:#}"
+    );
+    let again = flow_index(r.path(), &[]);
+    assert_eq!(
+        again["reused"], true,
+        "no retry within the generation: {again:#}"
+    );
+    assert_eq!(again["outcome"], "flows_unavailable:steps", "{again:#}");
+    // The time net reports its own cause.
+    let r = flows_fixture_unbuilt(3);
+    let late = flow_index(r.path(), &["--time-ms=0"]);
+    assert_eq!(late["outcome"], "flows_unavailable:time", "{late:#}");
+    let v = sg("impact", r.path(), &[], &["Shared"]);
+    assert_eq!(
+        v["epistemic"]["causes"]["flows_unavailable:time"], 1,
+        "{v:#}"
+    );
+}
+
+/// scope=: each changed symbol lists the ids of the flows it runs in, the same ids the
+/// affected walk lists, and the flows raise the walk's risk.
+#[test]
+fn changed_symbols_list_their_flow_ids_and_the_walk_lists_the_flows() {
+    let r = flows_fixture(3);
+    let path = r.path().join("pkg/flows.go");
+    let src = fs::read_to_string(&path).unwrap();
+    write(
+        r.path(),
+        "pkg/flows.go",
+        &src.replace("func Shared() {}", "func Shared() { _ = 1 }"),
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let shared = v["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Shared")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    let ids: BTreeSet<u64> = shared["flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("flows is a list: {shared:#}"))
+        .iter()
+        .map(|i| i.as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "{shared:#}");
+    assert_eq!(shared["flows_total"], 3, "{shared:#}");
+    let affected = &v["affected"];
+    let listed: BTreeSet<u64> = affected["affected_flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{affected:#}"))
+        .iter()
+        .map(|f| f["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, listed, "{v:#}");
+    assert_eq!(affected["risk"], "HIGH", "{affected:#}");
+}
+
+/// A changed symbol lists at most ten of its flows, by id, and counts them all, so a hub
+/// symbol in hundreds of flows does not list hundreds of ids per changed symbol.
+#[test]
+fn a_changed_symbol_lists_at_most_ten_flow_ids_and_counts_them_all() {
+    let r = flows_fixture(12);
+    let path = r.path().join("pkg/flows.go");
+    let src = fs::read_to_string(&path).unwrap();
+    write(
+        r.path(),
+        "pkg/flows.go",
+        &src.replace("func Shared() {}", "func Shared() { _ = 1 }"),
+    );
+    let v = changes(r.path(), &["--scope=all"]);
+    let shared = v["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Shared")
+        .unwrap_or_else(|| panic!("{v:#}"));
+    let ids: Vec<u64> = shared["flows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("flows is a list: {shared:#}"))
+        .iter()
+        .map(|i| i.as_u64().unwrap())
+        .collect();
+    assert_eq!(shared["flows_total"], 12, "{shared:#}");
+    assert_eq!(ids.len(), 10, "{shared:#}");
+    assert!(ids.is_sorted(), "by id: {ids:?}");
+    assert_eq!(v["affected"]["affected_flows_total"], 12, "{v:#}");
+}
+
+/// Flows are built over resolved calls only, so a target in a language without a resolver
+/// has none to count: `affected_flows` is null, not an empty list that would claim no flow
+/// is affected, and no flows_unavailable cause is reported because nothing ran out.
+#[test]
+fn a_lexical_only_target_has_null_flows_not_an_empty_list() {
+    let r = repo(&files(&[
+        ("lib/a.rb", "class Alpha\n  def run\n    1\n  end\nend\n"),
+        (
+            "lib/b.rb",
+            "class Beta\n  def use\n    Alpha.new\n  end\nend\n",
+        ),
+    ]));
+    build(r.path());
+    let v = sg("impact", r.path(), &[], &["Alpha"]);
+    assert_eq!(v["graph"], "lexical", "{v:#}");
+    assert!(v["affected_flows"].is_null(), "{v:#}");
+    assert!(v.get("affected_flows_total").is_none(), "{v:#}");
+    assert!(
+        v["epistemic"]["causes"]
+            .as_object()
+            .is_none_or(|c| c.keys().all(|k| !k.starts_with("flows_unavailable"))),
+        "{v:#}"
+    );
+    // scope=: a changed symbol placed only by its file has no symbol node, so no flow ids.
+    write(
+        r.path(),
+        "lib/a.rb",
+        "class Alpha\n  def run\n    1 + 2\n  end\nend\n",
+    );
+    let c = changes(r.path(), &["--scope=all"]);
+    let changed = c["changed_symbols"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{c:#}"));
+    assert!(
+        changed.iter().any(|s| s["graph_match"] == "file"),
+        "the fixture maps a changed symbol by its file: {c:#}"
+    );
+    for s in changed {
+        assert!(s.get("flows").is_none(), "{s:#}");
+    }
+}
+
+/// The resident service as its supervisor runs it, over stdio.
+struct Serve {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+    next: i64,
+}
+
+impl Serve {
+    fn start() -> Serve {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--max-inflight=2", "--trim-idle-ms=0"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut s = Serve {
+            child,
+            stdin,
+            stdout,
+            next: 0,
+        };
+        s.call("initialize", &[]);
+        s
+    }
+
+    /// One request's answer: its result, or its error object.
+    fn call(&mut self, method: &str, args: &[&str]) -> Value {
+        use std::io::Read;
+        self.next += 1;
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": self.next, "method": method,
+            "params": {"args": args}});
+        xmustard_core::serve::write_frame(
+            &mut self.stdin,
+            Some(self.next),
+            &[body.to_string().as_bytes()],
+        )
+        .unwrap();
+        let header = xmustard_core::serve::read_header(&mut self.stdout).unwrap();
+        let mut buf = vec![0; header.len];
+        self.stdout.read_exact(&mut buf).unwrap();
+        let v: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v["id"], self.next, "{v}");
+        v.get("result")
+            .cloned()
+            .unwrap_or_else(|| v["error"].clone())
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn no_flows_cause(v: &Value) -> bool {
+    v["epistemic"]["causes"]
+        .as_object()
+        .is_none_or(|c| c.keys().all(|k| !k.starts_with("flows_unavailable")))
+}
+
+/// C-FLOWS, the production path: no query builds flows, resident or one-shot, symbol= or
+/// scope=. Before the generation's flow index is stored, each answers null with the pending
+/// cause (completeness stays about the dependents, and the risk note says the flows were
+/// not counted). Once `index flow-index` has stored it, the resident service (whose pending
+/// answer was not cached) and a one-shot process read the same index and answer the same
+/// affected flows, HIGH risk and note. A second build of the generation reuses the stored
+/// one.
+#[test]
+fn no_query_builds_flows_and_every_reader_reads_the_stored_index() {
+    let r = flows_fixture_unbuilt(3);
+    let root = r.path().to_str().unwrap();
+    let pending = |v: &Value| {
+        assert!(v["affected_flows"].is_null(), "{v:#}");
+        assert_eq!(
+            v["epistemic"]["causes"]["flows_unavailable:pending"], 1,
+            "{v:#}"
+        );
+        assert_eq!(v["epistemic"]["completeness"], "exact", "{v:#}");
+        assert!(
+            v["risk_note"].as_str().is_some_and(
+                |n| n.contains("execution flows were not counted (flows_unavailable:pending)")
+            ),
+            "{v:#}"
+        );
+    };
+    let one_shot = sg("impact", r.path(), &[], &["Shared"]);
+    pending(&one_shot);
+    let mut s = Serve::start();
+    let v = s.call("symbolgraph", &["impact", root, "ws", "Shared"]);
+    pending(&v);
+    let generation = v["freshness"]["snapshot_generation"].clone();
+    // scope= (a one-shot `changes`) reads the same stored index, so it is pending too
+    let src = fs::read_to_string(r.path().join("pkg/flows.go")).unwrap();
+    write(
+        r.path(),
+        "pkg/flows.go",
+        &src.replace("func Shared() {}", "func Shared() { _ = 1 }"),
+    );
+    let c = changes(r.path(), &["--scope=all"]);
+    pending(&c["affected"]);
+
+    let built = flow_index(r.path(), &[]);
+    assert_eq!(built["outcome"], "built", "{built:#}");
+    assert_eq!(built["reused"], false, "{built:#}");
+    assert_eq!(built["flows"], 3, "{built:#}");
+    assert_eq!(built["generation"], generation, "{built:#}");
+
+    let resident = s.call("symbolgraph", &["impact", root, "ws", "Shared"]);
+    let one_shot = sg("impact", r.path(), &[], &["Shared"]);
+    for v in [&resident, &one_shot] {
+        assert_eq!(v["risk"], "HIGH", "{v:#}");
+        assert_eq!(v["affected_flows_total"], 3, "{v:#}");
+        assert!(no_flows_cause(v), "{v:#}");
+    }
+    assert_eq!(resident["affected_flows"], one_shot["affected_flows"]);
+    assert_eq!(resident["risk_note"], one_shot["risk_note"]);
+    let c = changes(r.path(), &["--scope=all"]);
+    assert_eq!(c["affected"]["affected_flows_total"], 3, "{c:#}");
+
+    // one build per generation: the next run reuses the stored index
+    let again = flow_index(r.path(), &[]);
+    assert_eq!(again["reused"], true, "{again:#}");
+    assert_eq!(again["build_steps"], built["build_steps"], "{again:#}");
 }
 
 const CX_BEFORE: &str = "package p\n\nfunc Check(a, b int) int {\n\tif a > 0 {\n\t\treturn 1\n\t}\n\treturn 0\n}\n\nfunc Grow(xs [][]int) int {\n\treturn len(xs)\n}\n\nfunc Same(a int) int {\n\treturn a\n}\n";

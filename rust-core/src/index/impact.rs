@@ -20,13 +20,16 @@
 //!   (downstream: DIRECT and TRANSITIVE dependencies), each paged by `limit`/`offset`
 //!   in (path, line, name) order.
 //! - Risk ([`RISK_RULES`]): scored on upstream dependents only. UNKNOWN when the walk
-//!   finds none. Affected flows are not computed yet (WS-38), so the flow thresholds
-//!   never fire.
+//!   finds none. The flow thresholds read the execution flows the target or a dependent
+//!   is a member of ([`AffectedFlow`], C-FLOWS), and a level they raise names the flows.
 //! - Completeness: `exact` only when nothing could hide a dependent (upstream: no
 //!   resolver drop on the name of any symbol in the result; downstream: none in the
 //!   files walked), the graph is resolved, the index lost no file, the seed set was
 //!   not cut short by [`MAX_TARGETS`] and the walk was not cut short. Otherwise
-//!   `lower_bound`, with machine-readable `causes` and the first `boundaries`.
+//!   `lower_bound`, with machine-readable `causes` and the first `boundaries`. The
+//!   `flows_unavailable:*` and `flows_truncated:*` causes are the ones that leave
+//!   completeness as it is: they bound the affected flows and the risk (the risk note
+//!   says so), not the dependents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -34,6 +37,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::csr::{self, Edge};
+use super::flows::{FlowClass, FlowEntry, FlowIndex, Unavailable};
 
 // ---------------------------------------------------------------------------
 // The query
@@ -418,6 +422,12 @@ pub trait Graph {
     fn import_cycles(&self) -> Option<&super::cycles::CycleReport> {
         None
     }
+    /// The execution flows of this graph (C-FLOWS): None when it has none to offer (the
+    /// legacy file graph), an error when their build ran out of budget or failed.
+    fn flow_index(&self) -> Option<Result<&FlowIndex, &Unavailable>> {
+        None
+    }
+
     /// The indexed files whose import rows name the module at `path` (a file the index
     /// may no longer hold), read from the store's import table by module path: the
     /// changeset's fallback for a moved symbol whose old file is gone from a fresh index
@@ -707,7 +717,7 @@ impl Risk {
 pub struct Metrics {
     /// Dependents at depth 1.
     pub direct: usize,
-    /// Affected execution flows; None until flows exist (WS-38).
+    /// Affected execution flows; None when the graph has none to count.
     pub flows: Option<usize>,
     pub modules: usize,
     pub impacted: usize,
@@ -849,6 +859,26 @@ pub struct Counts {
     pub below_confidence: usize,
 }
 
+/// Execution flows one answer lists at most (`affected_flows_total` keeps the count).
+pub const MAX_AFFECTED_FLOWS: usize = 10;
+
+/// One execution flow the target or a dependent is a member of (C-FLOWS).
+#[derive(Debug, Clone, Serialize)]
+pub struct AffectedFlow {
+    /// The flow's position in `index flows` for the same generation; a changed symbol's
+    /// `flows` (scope=) lists the same ids.
+    pub id: u32,
+    pub label: String,
+    /// `cross` when the flow spans two or more communities.
+    pub class: FlowClass,
+    /// The flow's best-scoring entry point.
+    pub entry: FlowEntry,
+    /// The flow's members this answer reaches: the targets and their dependents.
+    pub touched_steps: usize,
+    /// The walk depth of the nearest of them: 0 for a target itself.
+    pub first_touch_depth: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleCount {
     pub module: String,
@@ -858,9 +888,11 @@ pub struct ModuleCount {
 /// The epistemic completeness envelope (PAR-IMP-05).
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Epistemic {
-    /// `exact` | `lower_bound`
+    /// `exact` | `lower_bound`, about the dependents.
     pub completeness: &'static str,
-    /// Occurrences by cause; coverage losses appear as `coverage:<reason>`.
+    /// Occurrences by cause; coverage losses appear as `coverage:<reason>`. A
+    /// `flows_unavailable:*` or `flows_truncated:*` cause is about the affected flows only
+    /// and does not make the completeness a lower bound.
     pub causes: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub boundaries: Vec<Boundary>,
@@ -895,8 +927,21 @@ pub struct Impact {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk_note: Option<String>,
     pub affected_modules: Vec<ModuleCount>,
-    /// Execution flows (WS-38) are not computed yet: always null.
-    pub affected_flows: Option<Vec<String>>,
+    /// Execution flows the targets or their dependents are members of, nearest first,
+    /// at most [`MAX_AFFECTED_FLOWS`]. Null downstream, on a graph without flows, for a
+    /// walk that reached no resolver-backed file (flows exist only over resolved calls),
+    /// or when the generation's flow index is not built yet or its build ran out of budget
+    /// (a `flows_unavailable:*` cause says so). When a bound shaped the generation's flows
+    /// (a `flows_truncated:*` cause per bound), the list is a lower bound.
+    pub affected_flows: Option<Vec<AffectedFlow>>,
+    /// Every affected flow, listed or not: the figure the flow risk thresholds read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected_flows_total: Option<usize>,
+    /// The entry path of every affected flow, listed or not, each once: a flow past the
+    /// [`MAX_AFFECTED_FLOWS`] cut still counted toward the risk, so its entry is part of
+    /// the freshness input the caller builds (not serialized).
+    #[serde(skip)]
+    pub affected_flow_entry_paths: Vec<String>,
     pub epistemic: Epistemic,
     /// Import cycles (PAR-IMP-08) through a target's file.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1094,8 +1139,46 @@ fn run_lookup<G: Graph + ?Sized>(
     // expands to more than MAX_TARGETS seeds (a file walking with what it declares, a type
     // with its members) keeps every one of them, so the listed-seed cap below is a display
     // cap and must not make the answer a lower bound.
-    let epistemic = envelope(g, q, lookup.truncated, &seeds, &w, losses)?;
-    let (risk, risk_note) = score(q, &lookup, &counts, &epistemic);
+    let mut epistemic = envelope(g, q, lookup.truncated, &seeds, &w, losses)?;
+    // Flows are scored upstream, like risk, and only for a target that resolved. They are
+    // built over resolved calls alone, so a walk that never reached a resolver-backed file
+    // (a lexical-only language) has no flows to count: null, not an empty list that would
+    // read as "no flow affected".
+    let flows = match (q.direction, lookup.nodes.is_empty(), w.resolved) {
+        (Direction::Upstream, false, true) => g.flow_index(),
+        _ => None,
+    };
+    let affected_flows = match flows {
+        None => None,
+        Some(Ok(index)) => {
+            // A bound that bit in the build can keep a symbol out of a flow it runs in, so
+            // the list is a lower bound; each such bound is a cause, which, like a build
+            // that ran out, leaves completeness about the dependents.
+            for (cause, n) in index.truncation.membership_bounds() {
+                epistemic.causes.insert(cause.to_string(), n);
+            }
+            Some(affected_flows(index, &seeds, &w))
+        }
+        Some(Err(why)) => {
+            // The cause is reported, but completeness stays about the dependents: a flow
+            // build that ran out bounds the flows and the risk, which `score` notes, and
+            // leaves every dependent in the answer found.
+            epistemic.causes.insert(why.cause().to_string(), 1);
+            None
+        }
+    };
+    let (risk, risk_note) = score(q, &lookup, &counts, &epistemic, affected_flows.as_deref());
+    let affected_flows_total = affected_flows.as_ref().map(Vec::len);
+    let mut affected_flow_entry_paths: Vec<String> = Vec::new();
+    for f in affected_flows.iter().flatten() {
+        if !affected_flow_entry_paths.contains(&f.entry.path) {
+            affected_flow_entry_paths.push(f.entry.path.clone());
+        }
+    }
+    let affected_flows = affected_flows.map(|mut list| {
+        list.truncate(MAX_AFFECTED_FLOWS);
+        list
+    });
     let import_cycles = cycles_through(g, &seeds)?;
 
     Ok(Impact {
@@ -1120,7 +1203,9 @@ fn run_lookup<G: Graph + ?Sized>(
         risk,
         risk_note,
         affected_modules: affected,
-        affected_flows: None,
+        affected_flows,
+        affected_flows_total,
+        affected_flow_entry_paths,
         epistemic,
         import_cycles,
         truncated: w.truncated,
@@ -1129,8 +1214,68 @@ fn run_lookup<G: Graph + ?Sized>(
     })
 }
 
+/// Every flow the walk's seeds (depth 0) or reached nodes are members of, ordered nearest
+/// touch first, then `cross` before `intra` (a change that crosses a community boundary is
+/// the riskier), then label, then id.
+fn affected_flows(index: &FlowIndex, seeds: &[Seed], w: &Walk) -> Vec<AffectedFlow> {
+    let mut touched: BTreeMap<u16, (usize, usize)> = BTreeMap::new();
+    let reached = seeds
+        .iter()
+        .map(|s| (s.node, 0))
+        .chain(w.reached.iter().map(|r| (r.node, r.depth)));
+    for (node, depth) in reached {
+        for m in index.of_node(node) {
+            let t = touched.entry(m.flow).or_insert((0, depth));
+            t.0 += 1;
+            t.1 = t.1.min(depth);
+        }
+    }
+    let mut out: Vec<AffectedFlow> = touched
+        .into_iter()
+        .filter_map(|(flow, (steps, depth))| {
+            let h = index.header(flow)?;
+            Some(AffectedFlow {
+                id: h.id,
+                label: h.label.clone(),
+                class: h.class,
+                entry: h.entry.clone(),
+                touched_steps: steps,
+                first_touch_depth: depth,
+            })
+        })
+        .collect();
+    let cross_first = |c: FlowClass| match c {
+        FlowClass::Cross => 0,
+        FlowClass::Intra => 1,
+    };
+    out.sort_by(|a, b| {
+        a.first_touch_depth
+            .cmp(&b.first_touch_depth)
+            .then_with(|| cross_first(a.class).cmp(&cross_first(b.class)))
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// The prefix of the causes a flow build that gave no index reports.
+const FLOWS_UNAVAILABLE: &str = "flows_unavailable:";
+
+/// The prefix of the causes of a flow index a bound shaped
+/// ([`super::flows::Truncation::membership_bounds`]).
+const FLOWS_TRUNCATED: &str = "flows_truncated:";
+
+/// Flow labels a risk note names at most.
+const NOTE_FLOWS: usize = 5;
+
 /// Risk is scored upstream; a missing target is UNKNOWN for either direction.
-fn score(q: &Query, lookup: &Lookup, c: &Counts, e: &Epistemic) -> (Option<Risk>, Option<String>) {
+fn score(
+    q: &Query,
+    lookup: &Lookup,
+    c: &Counts,
+    e: &Epistemic,
+    flows: Option<&[AffectedFlow]>,
+) -> (Option<Risk>, Option<String>) {
     if lookup.nodes.is_empty() {
         return (
             Some(Risk::Unknown),
@@ -1143,8 +1288,28 @@ fn score(q: &Query, lookup: &Lookup, c: &Counts, e: &Epistemic) -> (Option<Risk>
     if q.direction == Direction::Downstream {
         return (None, None);
     }
-    let bounded = e.completeness != "exact";
-    let causes = || e.causes.keys().cloned().collect::<Vec<_>>().join(", ");
+    // A flow build that ran out, or one a bound shaped, bounds the risk, not the
+    // dependents, so its causes are read apart from the walk's own.
+    let (flow_causes, walk_causes): (Vec<&String>, Vec<&String>) = e
+        .causes
+        .keys()
+        .partition(|k| k.starts_with(FLOWS_UNAVAILABLE) || k.starts_with(FLOWS_TRUNCATED));
+    let (truncated, flow_causes): (Vec<&String>, Vec<&String>) = flow_causes
+        .into_iter()
+        .partition(|k| k.starts_with(FLOWS_TRUNCATED));
+    let truncated = truncated
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bounded = !walk_causes.is_empty();
+    let causes = || {
+        walk_causes
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if c.direct == 0 {
         let mut note = "no dependents found: the symbol may be unused, an entry point, or reached \
                         only through dynamic dispatch, reflection or code outside the graph"
@@ -1152,22 +1317,94 @@ fn score(q: &Query, lookup: &Lookup, c: &Counts, e: &Epistemic) -> (Option<Risk>
         if bounded {
             note.push_str(&format!("; the graph is a lower bound here ({})", causes()));
         }
+        // An entry point has no dependents but can start flows: an answer that could not
+        // count them says so here too, not only in its causes.
+        if let Some(cause) = flow_causes.first() {
+            note.push_str(&format!("; execution flows were not counted ({cause})"));
+        } else if flows.is_some_and(|list| !list.is_empty()) && !truncated.is_empty() {
+            // the flows it lists beside the note are a lower bound, as with dependents
+            note.push_str(&format!(
+                "; the execution flows listed are a lower bound ({truncated})"
+            ));
+        }
         return (Some(Risk::Unknown), Some(note));
     }
-    let level = risk_level(Metrics {
+    let metrics = Metrics {
         direct: c.direct,
-        flows: None,
+        flows: flows.map(<[AffectedFlow]>::len),
         modules: c.modules,
         impacted: c.total,
-    });
-    let note = bounded.then(|| {
-        format!(
+    };
+    let level = risk_level(metrics);
+    let mut notes = Vec::new();
+    if bounded {
+        notes.push(format!(
             "at least {}: the dependents found are a lower bound ({})",
             level.as_str(),
             causes()
-        )
-    });
-    (Some(level), note)
+        ));
+    }
+    if let Some(cause) = flow_causes.first() {
+        notes.push(format!(
+            "at least {}: execution flows were not counted ({cause})",
+            level.as_str()
+        ));
+    }
+    // A level the flow thresholds raised names the flows responsible, so the figure that
+    // moved it can be checked rather than taken on trust. Under a bound that shaped the
+    // flows the count is a lower bound, and so is the level it gives.
+    let raised = flows.is_some()
+        && level
+            != risk_level(Metrics {
+                flows: None,
+                ..metrics
+            });
+    if let Some(list) = flows
+        && raised
+    {
+        let mut labels: Vec<&str> = list
+            .iter()
+            .take(NOTE_FLOWS)
+            .map(|f| f.label.as_str())
+            .collect();
+        if list.len() > NOTE_FLOWS {
+            labels.push("...");
+        }
+        let at_least = if truncated.is_empty() || level == Risk::Critical {
+            ""
+        } else {
+            "at least "
+        };
+        let mut note = format!(
+            "{at_least}{} from {} affected execution flows: {}",
+            level.as_str(),
+            list.len(),
+            labels.join(", ")
+        );
+        if !truncated.is_empty() {
+            note.push_str(&format!(" (the flows are a lower bound: {truncated})"));
+        }
+        notes.push(note);
+    } else if let Some(list) = flows
+        && !list.is_empty()
+        && !truncated.is_empty()
+        && level != Risk::Critical
+    {
+        // Below CRITICAL a flow the bound kept out could raise the level (3 flows give
+        // HIGH, 5 CRITICAL, and the unseen flows have no count), so the level is a lower
+        // bound; at CRITICAL no further flow can move it. The note is kept for an answer
+        // that touches a flow: a bound of the generation's build (the 4-callee branching
+        // and 10-call depth caps bite on most real repositories) would otherwise qualify
+        // nearly every answer, the ones that touch no flow included, and stop singling out
+        // those where a hidden flow sits beside counted ones. The causes still name the
+        // bound on every answer.
+        notes.push(format!(
+            "at least {}: the {} affected execution flows counted are a lower bound ({truncated})",
+            level.as_str(),
+            list.len()
+        ));
+    }
+    (Some(level), (!notes.is_empty()).then(|| notes.join("; ")))
 }
 
 /// The completeness envelope of a walk.
@@ -1411,6 +1648,87 @@ mod tests {
         assert!(!LegacyGraph::new(&graph).has_symbol_snapshot());
     }
 
+    /// The risk note of an upstream answer with `direct` and `impacted` dependents in one
+    /// module, listing `listed` flows, when a bound shaped the generation's flows.
+    fn note_under_a_flows_bound(direct: usize, impacted: usize, listed: usize) -> (Risk, String) {
+        let q = Query::new("T");
+        let lookup = Lookup {
+            nodes: vec![0],
+            matched: "name",
+            truncated: false,
+        };
+        let counts = Counts {
+            total: impacted,
+            direct,
+            modules: 1,
+            ..Default::default()
+        };
+        let e = Epistemic {
+            completeness: "exact",
+            causes: BTreeMap::from([("flows_truncated:depth".to_string(), 2)]),
+            boundaries: Vec::new(),
+        };
+        let flows: Vec<AffectedFlow> = (0..listed)
+            .map(|i| AffectedFlow {
+                id: i as u32,
+                label: format!("F{i}"),
+                class: FlowClass::Intra,
+                entry: FlowEntry {
+                    name: format!("E{i}"),
+                    path: "pkg/a.go".into(),
+                    line: 1,
+                },
+                touched_steps: 1,
+                first_touch_depth: 1,
+            })
+            .collect();
+        let (risk, note) = score(&q, &lookup, &counts, &e, Some(&flows));
+        (risk.unwrap(), note.unwrap_or_default())
+    }
+
+    /// C-FLOWS: an entry point with no dependents lists the flows it starts, so a bound
+    /// that shaped them is in its note too, as in the note of a target with dependents; one
+    /// that lists none leaves the bound to the causes.
+    #[test]
+    fn a_target_without_dependents_notes_its_listed_flows_are_a_lower_bound() {
+        let (risk, note) = note_under_a_flows_bound(0, 0, 1);
+        assert_eq!(risk, Risk::Unknown);
+        assert!(
+            note.starts_with("no dependents found")
+                && note.ends_with(
+                    "; the execution flows listed are a lower bound (flows_truncated:depth)"
+                ),
+            "{note}"
+        );
+        let (_, note) = note_under_a_flows_bound(0, 0, 0);
+        assert!(!note.contains("lower bound"), "{note}");
+    }
+
+    /// C-FLOWS: a level below CRITICAL reads "at least" under a flows bound when the answer
+    /// touches a flow, since a flow the bound kept out could sit beside the counted ones and
+    /// raise it; at CRITICAL no flow can. An answer that touches no flow is not qualified:
+    /// the build's caps bite on most real repositories, so the note would otherwise be on
+    /// nearly every answer. The causes still name the bound either way.
+    #[test]
+    fn a_flows_bound_qualifies_the_level_only_below_critical() {
+        let (risk, note) = note_under_a_flows_bound(1, 1, 2);
+        assert_eq!(risk, Risk::Low);
+        assert_eq!(
+            note,
+            "at least LOW: the 2 affected execution flows counted are a lower bound \
+             (flows_truncated:depth)"
+        );
+        let (risk, note) = note_under_a_flows_bound(1, 1, 0);
+        assert_eq!(risk, Risk::Low);
+        assert_eq!(note, "", "an answer that touches no flow is not qualified");
+        let (risk, note) = note_under_a_flows_bound(30, 40, 2);
+        assert_eq!(risk, Risk::Critical);
+        assert_eq!(
+            note, "",
+            "nothing qualifies a CRITICAL level the flows did not raise"
+        );
+    }
+
     fn m(direct: usize, modules: usize, impacted: usize) -> Metrics {
         Metrics {
             direct,
@@ -1447,6 +1765,69 @@ mod tests {
         assert_eq!(risk_level(flows(5)), Risk::Critical);
         assert_eq!(risk_level(flows(3)), Risk::High);
         assert_eq!(risk_level(flows(2)), Risk::Low);
+    }
+
+    // C-FLOWS: affected flows sort by their nearest touch, then cross before intra, then
+    // label, and count every member the answer reaches.
+    #[test]
+    fn affected_flows_sort_by_depth_then_cross_then_label() {
+        use super::super::flows::{FlowHeader, Member};
+        let header = |id: u32, label: &str, class| FlowHeader {
+            id,
+            label: label.into(),
+            class,
+            entry: FlowEntry {
+                name: label.into(),
+                path: "p.go".into(),
+                line: 1,
+            },
+        };
+        let member = |node, flow| Member {
+            node,
+            flow,
+            position: 1,
+        };
+        let index = FlowIndex::from_parts(
+            vec![
+                header(0, "b", FlowClass::Intra),
+                header(1, "a", FlowClass::Intra),
+                header(2, "z", FlowClass::Cross),
+                header(3, "c", FlowClass::Cross),
+                header(4, "a", FlowClass::Intra),
+            ],
+            vec![
+                member(10, 0),
+                member(10, 1),
+                member(20, 0),
+                member(20, 2),
+                member(20, 3),
+                member(20, 4),
+            ],
+        );
+        let seeds = [Seed { node: 10, by: None }];
+        let w = Walk {
+            reached: vec![Reached {
+                node: 20,
+                key: NodeKey {
+                    file: 0,
+                    line: 1,
+                    name: None,
+                },
+                depth: 1,
+                parent: 10,
+                edge: Edge::default(),
+                confidence: 1.0,
+                scoped: true,
+            }],
+            ..Walk::default()
+        };
+        let got = affected_flows(&index, &seeds, &w);
+        let order: Vec<u32> = got.iter().map(|f| f.id).collect();
+        assert_eq!(order, [1, 0, 3, 2, 4]);
+        let b = got.iter().find(|f| f.id == 0).unwrap();
+        assert_eq!((b.touched_steps, b.first_touch_depth), (2, 0));
+        let c = got.iter().find(|f| f.id == 3).unwrap();
+        assert_eq!((c.touched_steps, c.first_touch_depth), (1, 1));
     }
 
     #[test]

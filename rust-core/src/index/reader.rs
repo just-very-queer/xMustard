@@ -171,6 +171,12 @@ fn open_store(db: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// The file name of the store's current graph segment, read from its meta (empty before
+/// the first segment is written).
+pub fn current_segment(db: &Path) -> Result<String, String> {
+    Ok(read_meta(&open_store(db)?)?.graph_segment)
+}
+
 /// The graph segment of the store's current generation, opened, and that generation's
 /// meta. Readers never write: a store without a segment (built before WS-14) is an
 /// error until its next update writes one. A segment removed by a newer update between
@@ -289,6 +295,13 @@ pub struct Snapshot {
     exported: OnceLock<Result<Vec<bool>, String>>,
     /// The import-cycle report (PAR-IMP-08), computed on first use.
     cycles: OnceLock<Result<super::cycles::CycleReport, String>>,
+    /// The flow index impact reads (C-FLOWS): the outcome `index flow-index` stored for
+    /// this generation's segment, read on first use once stored and kept until a newer
+    /// generation replaces the snapshot. A build that ran out is kept as such: there is no
+    /// retry within a generation.
+    flows: OnceLock<Result<super::flows::FlowIndex, super::flows::Unavailable>>,
+    /// The file name of this generation's graph segment, which names its stored flows.
+    segment: String,
     /// Measured callables per language and cognitive value (H-COMPLEX's percentile),
     /// read on the first explain that needs it.
     cognitive: super::context::CognitiveCache,
@@ -381,6 +394,8 @@ impl Snapshot {
                 clusters: OnceLock::new(),
                 exported: OnceLock::new(),
                 cycles: OnceLock::new(),
+                flows: OnceLock::new(),
+                segment: m.graph_segment.clone(),
                 cognitive: OnceLock::new(),
                 db: loc.db.clone(),
                 text: Mutex::new(None),
@@ -397,6 +412,33 @@ impl Snapshot {
     /// (WS-38b's `areas` projects over exactly those).
     pub fn resolved_files(&self) -> &[bool] {
         &self.files.resolved
+    }
+
+    /// The store this generation was read from.
+    pub fn db_path(&self) -> &Path {
+        &self.db
+    }
+
+    /// The file name of this generation's graph segment.
+    pub fn segment_name(&self) -> &str {
+        &self.segment
+    }
+
+    /// The flow index of this generation: the outcome `index flow-index` stored for its
+    /// segment ([`super::flows::load_stored`]), read once and kept beside the snapshot.
+    ///
+    /// No query builds it. Until it is stored the answer is [`super::flows::PENDING`],
+    /// which is not cached, so the first call after the build reads the stored index; the
+    /// supervisor starts the build (under its heavy slot) when an answer carries that cause.
+    pub fn flow_index(&self) -> Result<&super::flows::FlowIndex, &super::flows::Unavailable> {
+        if let Some(done) = self.flows.get() {
+            return done.as_ref();
+        }
+        let dir = self.db.parent().unwrap_or(Path::new("."));
+        match super::flows::load_stored(dir, &self.segment, self.generation) {
+            Ok(outcome) => self.flows.get_or_init(|| outcome).as_ref(),
+            Err(_) => Err(&super::flows::PENDING),
+        }
     }
 
     /// The import-cycle report of this generation, computed once.
@@ -454,6 +496,27 @@ impl Snapshot {
             })
             .as_deref()
             .map_err(Clone::clone)
+    }
+
+    /// [`Self::exported_by_symbol`]'s flags, read under the same generation pin but on a
+    /// query-local connection and not cached: the flows build reads them once per
+    /// generation and keeps only its own index, so neither the flag vector nor the pages
+    /// the read pulled stay resident (C-FLOWS).
+    ///
+    /// The two failures are kept apart, because the flows build stores one and not the
+    /// other: the outer Err is a read that failed (the store did not open, SQLite I/O or
+    /// busy), which may succeed on the next try; the inner Err is a store that disagrees
+    /// with the segment (another generation, or rows the segment does not number), which
+    /// fails the same way on every try.
+    pub fn exported_flags_uncached(&self) -> Result<Result<Vec<bool>, String>, String> {
+        self.with_unshared_text(|conn: &rusqlite::Connection| {
+            read_exported_flags(
+                conn,
+                self.generation,
+                self.seg.counts().symbols as usize,
+                || {},
+            )
+        })
     }
 
     /// Run `f` on this snapshot's text connection (the BM25 lanes and chunk rows of
@@ -1041,6 +1104,14 @@ impl impact::Graph for Snapshot {
             .ok()
     }
 
+    fn flow_index(&self) -> Option<Result<&super::flows::FlowIndex, &super::flows::Unavailable>> {
+        Some(Snapshot::flow_index(self).inspect_err(|e| {
+            if let super::flows::Unavailable::Failed(e) = e {
+                eprintln!("index: flows: {e}");
+            }
+        }))
+    }
+
     /// JS/TS: the rows whose relative target key resolves to `path`; Rust, Python and
     /// Java: the rows naming its module stem, and a Java package directory only through
     /// a wildcard import (`resolve::importers_of` with `ImporterRule::NamedOnly`, the
@@ -1583,6 +1654,117 @@ pub fn resident() -> Option<&'static Snapshots> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A committed Go repository with two flows through `Shared`, indexed.
+    fn flows_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("go.mod"), "module example\n\ngo 1.21\n").unwrap();
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(
+            root.join("pkg/flows.go"),
+            "package pkg\n\nfunc EntryA() { StepA1() }\nfunc StepA1() { StepA2() }\n\
+             func StepA2() { Shared() }\nfunc EntryB() { StepB1() }\nfunc StepB1() { StepB2() }\n\
+             func StepB2() { Shared() }\nfunc Shared() {}\n",
+        )
+        .unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@t"],
+            &["config", "user.name", "t"],
+            &["add", "-A"],
+            &["commit", "-qm", "c"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        let cfg = IndexConfig::default();
+        super::super::build(root, &cfg).unwrap();
+        let db = super::super::stats(root, &cfg, false).unwrap()["index_path"]
+            .as_str()
+            .unwrap()
+            .into();
+        (dir, db)
+    }
+
+    /// C-FLOWS: no query builds the flow index. Before `index flow-index` has stored it a
+    /// call answers pending, which is not cached, so the first call after the build reads
+    /// the stored index; a stored index is read once and kept for the generation.
+    #[test]
+    fn flows_are_pending_until_stored_and_then_read_once() {
+        let (dir, db) = flows_repo();
+        let snapshot = open_at(dir.path(), &db, GraphStorage::from_env())
+            .unwrap()
+            .snapshot;
+        let err = snapshot.flow_index().unwrap_err();
+        assert_eq!(*err, super::super::flows::Unavailable::Pending);
+        assert_eq!(err.cause(), "flows_unavailable:pending");
+        let stored = super::super::flow_index(
+            dir.path(),
+            &IndexConfig::default(),
+            super::super::flows::BuildBudget::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(stored["outcome"], "built", "{stored}");
+        assert_eq!(stored["reused"], false, "{stored}");
+        assert_eq!(stored["segment"], snapshot.segment_name(), "{stored}");
+        let index = snapshot
+            .flow_index()
+            .expect("the next call reads it: pending was not cached");
+        assert_eq!(index.headers().len(), 2);
+        // read once: the stored file going away does not take the kept index with it
+        let path = super::super::flows::stored_path(db.parent().unwrap(), snapshot.segment_name());
+        fs::remove_file(&path).unwrap();
+        let again: *const super::super::flows::FlowIndex = snapshot.flow_index().unwrap();
+        assert!(std::ptr::eq(index, again));
+    }
+
+    /// C-FLOWS: the flows path retains no communities on the snapshot. The build's
+    /// community layer (the symbol areas) is computed inside the build and freed with it,
+    /// in the one-shot `index flow-index` process the supervisor runs, and the snapshot
+    /// keeps only the stored headers and membership. Neither the build, nor reading the
+    /// stored index, nor an upstream impact that lists flows fills the file-level
+    /// `clusters` cache: only `clusters` and `cluster_of` answers do, as before.
+    #[test]
+    fn the_flows_path_retains_no_clusters_on_the_snapshot() {
+        let (dir, db) = flows_repo();
+        let snapshot = open_at(dir.path(), &db, GraphStorage::from_env())
+            .unwrap()
+            .snapshot;
+        let built = super::super::flows::FlowIndex::build(
+            &snapshot,
+            super::super::flows::BuildBudget::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(built.headers().len(), 2);
+        assert!(snapshot.clusters.get().is_none(), "the build kept clusters");
+        let stored = super::super::flow_index(
+            dir.path(),
+            &IndexConfig::default(),
+            super::super::flows::BuildBudget::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(stored["outcome"], "built", "{stored}");
+        let out = impact::run(&*snapshot, &impact::Query::new("Shared"), &BTreeMap::new()).unwrap();
+        assert_eq!(
+            out.affected_flows_total,
+            Some(2),
+            "the impact read the flows"
+        );
+        assert!(
+            snapshot.clusters.get().is_none(),
+            "reading the flows kept clusters on the snapshot"
+        );
+        // the cache is still the clusters answers' own
+        assert!(!snapshot.clusters().unwrap().is_empty());
+        assert!(snapshot.clusters.get().is_some());
+    }
 
     #[test]
     fn refusal_recorded_for_a_root_is_taken_through_its_symlink() {

@@ -29,6 +29,7 @@ called goal ledger
 called goal list
 called goal status
 called index
+called index flow-index
 called link-diagnostic-symbol
 called lsp-document-symbols
 called normalize-diagnostics

@@ -27,6 +27,11 @@ import (
 // a cold build peaked at 20.8-21.0 MiB ps RSS on pi-mono and 23.0-23.1 on cline, an
 // update at 18.3-18.8. `index stats` is a read and never takes the slot.
 //
+// The flows build (`index flow-index`, C-FLOWS) declares its measured peak
+// (heavyFlowsBytes, flows.go). flows.go starts it as optional work when an impact answer
+// says its flow index is not stored yet, so it never waits for the slot and never asks
+// the worker to give memory back.
+//
 // Captures never take the slot (they stream to the spool in O(window)), and neither
 // do the graph queries (impact, trace, clusters, hotspots, blast-radius): they are
 // query paths bounded by the child limit.
@@ -38,7 +43,7 @@ const (
 var heavyCoreOps = map[string]map[string]int64{
 	"symbolgraph": {"build": heavyBuildBytes},
 	"changetrack": {"index": heavyBuildBytes},
-	"index":       {"build": heavyIndexBytes, "update": heavyIndexBytes, "path-status": heavyIndexBytes},
+	"index":       {"build": heavyIndexBytes, "update": heavyIndexBytes, "path-status": heavyIndexBytes, flowIndexSub: heavyFlowsBytes},
 }
 
 // heavyCoreOp reports whether sub with args is heavy work, with its heavy-slot owner

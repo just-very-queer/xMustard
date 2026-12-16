@@ -18,15 +18,16 @@ import (
 // healthBudget is the /api/health "budget" block (PAR-OPS-01): per-component reserved
 // and used memory, the heavy slot's owner and queue, the RSS watchdog and reclaim
 // requests, the byte pool and child limit, Go GC and heap stats, the data-movement
-// counters (PAR-EVAL-04), the resident Rust worker (WS-06B), plus the API's own body
-// admission.
+// counters (PAR-EVAL-04), the resident Rust worker (WS-06B), the flows builds the
+// supervisor ran (C-FLOWS), plus the API's own body admission.
 type healthBudget struct {
 	budget.Snapshot
-	CoreWorker          rustcore.WorkerHealth `json:"core_worker"`
-	RequestBodyCapBytes int64                 `json:"request_body_cap_bytes"`
-	CaptureBodyCapBytes int64                 `json:"capture_body_cap_bytes"`
-	InFlightBodies      slotStatus            `json:"in_flight_bodies"`
-	Shims               shimHealth            `json:"shims"`
+	CoreWorker          rustcore.WorkerHealth    `json:"core_worker"`
+	FlowsBuilds         rustcore.FlowsBuildStats `json:"flows_builds"`
+	RequestBodyCapBytes int64                    `json:"request_body_cap_bytes"`
+	CaptureBodyCapBytes int64                    `json:"capture_body_cap_bytes"`
+	InFlightBodies      slotStatus               `json:"in_flight_bodies"`
+	Shims               shimHealth               `json:"shims"`
 }
 
 type shimHealth struct {
@@ -142,6 +143,7 @@ func healthBudgetBlock(c config) healthBudget {
 	return healthBudget{
 		Snapshot:            budget.Status(),
 		CoreWorker:          rustcore.CoreWorkerHealth(),
+		FlowsBuilds:         rustcore.FlowsBuilds(),
 		RequestBodyCapBytes: c.limits.ordinary,
 		CaptureBodyCapBytes: c.limits.capture,
 		InFlightBodies:      slotStatus{Cap: cap(c.limits.slots), InUse: len(c.limits.slots)},

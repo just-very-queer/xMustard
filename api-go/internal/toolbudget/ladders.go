@@ -358,7 +358,8 @@ var impactLadders = []*Ladder{
 		// impact v2 (WS-35) scope=: the symbols a diff touches and their dependents
 		Shape: "diff scope (changed_symbols)", Match: "changed_symbols",
 		Lists: []List{
-			{Member: "changed_files", GroupBy: "change"}, {Member: "unmapped_files"}, {Member: "affected.affected_modules"}, {Member: "affected.by_depth"},
+			{Member: "changed_files", GroupBy: "change"}, {Member: "unmapped_files"}, {Member: "affected.affected_modules"},
+			{Member: "affected.affected_flows"}, {Member: "affected.by_depth"},
 			{Member: "changed_symbols", GroupBy: "path"},
 		},
 		Signals: envelope,
@@ -370,6 +371,7 @@ var impactLadders = []*Ladder{
 			{Name: "unmapped_trimmed", Op: opFit, List: "unmapped_files", Doc: "fewer changed source files without mapped symbols (unmapped_files_total keeps the count)"},
 			{Name: "unmapped_total", Op: opTotal, List: "unmapped_files", Doc: "only unmapped_files_total remains"},
 			{Name: "modules_trimmed", Op: opFit, List: "affected.affected_modules", Doc: "fewer affected modules"},
+			{Name: "flows_trimmed", Op: opFit, List: "affected.affected_flows", Doc: "fewer affected flows, nearest first (affected_flows_total keeps the count)"},
 			{Name: "tiers_trimmed", Op: opFitEach, List: "affected.by_depth", Each: "items", Doc: "each dependent tier keeps its first items (total keeps the count)"},
 			{Name: "files_counts", Op: opCount, List: "changed_files", Doc: "changed files become changed_files_by_change"},
 			{Name: "tiers_total", Op: opTotal, List: "affected.by_depth", Doc: "only affected.counts remain"},
@@ -414,14 +416,18 @@ var impactLadders = []*Ladder{
 	{
 		// impact v2 (WS-35) groups dependents by depth tier; its limit and offset page a tier
 		Shape: "by depth tier (by_depth)", Match: "by_depth",
-		Lists:   []List{{Member: "memories"}, {Member: "affected_modules"}, {Member: "by_depth"}},
+		Lists:   []List{{Member: "memories"}, {Member: "affected_modules"}, {Member: "affected_flows"}, {Member: "by_depth"}},
 		Signals: append([]string{"epistemic", "counts"}, envelope...),
-		Keep:    envelopeKeep,
+		// epistemic.causes is the only record of a flows_truncated:* bound once the risk is
+		// CRITICAL (risk_note then names none), so signal_flags keeps it: a trimmed
+		// affected_flows list must still say when the flows are a lower bound (C-FLOWS)
+		Keep: append([]string{"epistemic.causes"}, envelopeKeep...),
 		Rungs: []Rung{
 			signalCounts,
 			signalFlags,
 			{Name: "memories_trimmed", Op: opFit, List: "memories", Doc: "fewer attached memories, best first"},
 			{Name: "modules_trimmed", Op: opFit, List: "affected_modules", Doc: "fewer affected modules, largest first"},
+			{Name: "flows_trimmed", Op: opFit, List: "affected_flows", Doc: "fewer affected flows, nearest first (affected_flows_total keeps the count)"},
 			{Name: "tiers_trimmed", Op: opFitEach, List: "by_depth", Each: "items", Doc: "each depth tier keeps its first items (total keeps the count)"},
 			{Name: "tiers_total", Op: opTotal, List: "by_depth", Doc: "only counts remain"},
 		},

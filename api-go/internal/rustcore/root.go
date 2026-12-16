@@ -74,10 +74,14 @@ func (r *RevisionNotFound) Error() string { return "rust-core " + r.Sub + " foun
 // reservation kills the child and returns budget.ErrOverloaded. Whole-repository
 // builds first take the governor's heavy slot (heavy.go). Every call counts in the health
 // block's core_passes, and a result's pass counters are added to it (passes.go); a failed
-// call has no result, so it counts as a call with nothing reported.
+// call has no result, so it counts as a call with nothing reported. An impact answer whose
+// flow index is not stored yet starts that build in the background (flows.go).
 func runCoreCtx(parent context.Context, sub string, args ...string) ([]byte, error) {
 	out, err := runCoreUncounted(parent, sub, args...)
 	notePasses(out)
+	if err == nil {
+		noteFlowsPending(sub, args, out)
+	}
 	return out, err
 }
 

@@ -92,6 +92,9 @@ This product includes software translated from code-review-graph
   as ideas only, shaped the generative incremental-equals-rebuild oracle in
   rust-core/tests/index_fidelity.rs (EVAL-ROT); that upstream file was not opened and
   no code, text or fixtures are copied from it.
+  Also ideas only: flow membership as a risk input, which informed the execution
+  flows impact counts toward its risk level in rust-core/src/index/impact.rs and
+  rust-core/src/index/flows.rs (C-FLOWS); no code, text or fixtures are copied for it.
 
 This product includes software translated from codebase-memory-mcp
 (https://github.com/DeusData/codebase-memory-mcp.git), licensed under the MIT License

@@ -139,3 +139,56 @@ func TestImpactAdvancedArgumentsAreListedOnlyInTheFullProfile(t *testing.T) {
 		t.Fatal("the docs resource does not document impact v2")
 	}
 }
+
+// C-FLOWS: the docs resource states the affected-flows contract impact now answers: the
+// flow thresholds, the members of an affected flow, every flows_unavailable cause, what
+// the causes leave alone, and when the list is null rather than empty.
+func TestImpactDocsStateTheAffectedFlowsContract(t *testing.T) {
+	s := newSession(t, &fakeAPI{}, Options{}, nil, LatestProtocolVersion)
+	res, rerr := s.Handle(t.Context(), "resources/read", json.RawMessage(`{"uri":"`+DocsURI+`"}`))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	text := res.(map[string]any)["contents"].([]map[string]any)[0]["text"].(string)
+	for _, want := range []string{
+		"affected execution flows >= 5",
+		"HIGH at 15, 3, 3, 100",
+		"names the flows",
+		"affected_flows_total",
+		"{id, label, class, entry, touched_steps, first_touch_depth}",
+		"flows_unavailable:steps",
+		"flows_unavailable:time",
+		"flows_unavailable:pending",
+		"flows_truncated:depth",
+		"flows_truncated:step_lists",
+		"the risk_note reads at least below CRITICAL",
+		"when the answer lists at least one affected flow, the risk_note reads at least",
+		"that lists flows notes that they are a lower bound",
+		"leaves completeness as is: completeness can be exact beside such causes",
+		"failed on its segment (the store's rows disagree with the graph segment)",
+		"until the next generation or a restart of the API",
+		"do not follow timeout_ms",
+		"no call waits for that build, with or without the resident worker, for symbol= and scope= alike",
+		"whenever affected.affected_flows is null",
+		"for a cosmetic change (it is not walked)",
+		"reaches at least 3 steps",
+		"the 200 best-scoring candidates outside test and fixture code",
+		"at most 10 calls deep and 4 callees per symbol",
+		"no flow of that shape touches the answer",
+		"affected_flows is null downstream",
+		"resolver-backed language",
+		"the ids affected.affected_flows uses",
+		"at most 10 by id, with flows_total counting them all",
+		"fewer affected flows",
+		"an entry point with no dependents stays UNKNOWN whatever its flows",
+		"so when a bound of the generation's flows build bit the count is a lower bound",
+		"flows_unavailable:error",
+		"flows_unavailable:size",
+		"A build that ran is not repeated within the generation",
+		"while the heavy slot refuses it",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the docs resource must state %q", want)
+		}
+	}
+}

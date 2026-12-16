@@ -85,7 +85,9 @@
     ],
     "direction": "upstream",
     "epistemic": {
-      "causes": {},
+      "causes": {
+        "flows_unavailable:pending": 1
+      },
       "completeness": "exact"
     },
     "freshness": {
@@ -118,6 +120,7 @@
       "IMPLEMENTS"
     ],
     "risk": "LOW",
+    "risk_note": "at least LOW: execution flows were not counted (flows_unavailable:pending)",
     "symbol": "Add",
     "targets": [
       {

@@ -1954,6 +1954,90 @@ fn open_read_only(
     Ok((root, path, Some(conn)))
 }
 
+/// `index flow-index`: build the flow index of the store's current graph segment under
+/// `budget` and store it beside the segment ([`flows::Stored`]) for every reader of that
+/// segment, resident or one-shot (C-FLOWS). Whole-repository work (the call graph and the
+/// areas propagation over it): the supervisor runs it one-shot inside its heavy slot when a
+/// query answered `flows_unavailable:pending`, so its transient leaves with this process.
+///
+/// A segment whose outcome is already stored is not built again (`reused`): one build per
+/// generation, and a build that ran into a bound, or failed in a way that repeats on the
+/// segment (its store disagrees with it), keeps that outcome for the generation
+/// (`flows_unavailable:steps|time|size|error`). A read that failed (the store did not open,
+/// I/O, a busy store) and a file that was not written are errors here, with nothing stored:
+/// a later build may succeed.
+///
+/// An index update that replaced the segment while this built it has swept the store
+/// already (`csr::sweep_segments`), so the file stored here would be left behind until the
+/// next update. After storing, the store's meta is read again, and a file whose segment is
+/// no longer current is removed (`superseded`); an update that commits after that read
+/// sweeps it itself.
+pub fn flow_index(
+    root: &Path,
+    cfg: &IndexConfig,
+    budget: flows::BuildBudget,
+) -> Result<serde_json::Value, String> {
+    let started = Instant::now();
+    let (root, path, conn) = open_read_only(root, cfg)?;
+    if conn.is_none() {
+        return Err(format!(
+            "no index at {} (run `index build` first)",
+            path.display()
+        ));
+    }
+    drop(conn);
+    let dir = path.parent().ok_or("index store has no directory")?;
+    let opened = reader::open_at(&root, &path, csr::GraphStorage::from_env())?;
+    let snapshot = &opened.snapshot;
+    let segment = snapshot.segment_name();
+    let mut superseded = false;
+    let (outcome, reused) = match flows::load_stored(dir, segment, snapshot.generation) {
+        Ok(stored) => (stored, true),
+        Err(_) => {
+            let built = flows::FlowIndex::build(snapshot, budget);
+            let stored = flows::Stored::of(segment, snapshot.generation, built)?;
+            let file = flows::store(dir, &stored)?;
+            superseded = drop_if_superseded(&path, segment, &file);
+            (stored.into_outcome(segment, snapshot.generation)?, false)
+        }
+    };
+    let mut v = serde_json::json!({
+        "command": "flow-index",
+        "generation": snapshot.generation,
+        "segment": segment,
+        "reused": reused,
+        "took_ms": started.elapsed().as_millis() as u64,
+    });
+    if superseded {
+        v["superseded"] = true.into();
+    }
+    match outcome {
+        Ok(index) => {
+            v["outcome"] = "built".into();
+            v["flows"] = index.headers().len().into();
+            v["members"] = index.member_count().into();
+            v["build_steps"] = index.build_steps.into();
+        }
+        Err(why) => {
+            v["outcome"] = why.cause().into();
+            if let flows::Unavailable::Failed(e) = why {
+                v["error"] = e.into();
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Remove the flow index `file` stored for `segment` when the store `db` has moved to
+/// another segment since (see [`flow_index`]). Returns whether it was removed. A meta that
+/// cannot be read leaves the file: the next update's sweep takes it if it is stale.
+pub fn drop_if_superseded(db: &Path, segment: &str, file: &Path) -> bool {
+    match reader::current_segment(db) {
+        Ok(current) if current != segment => fs::remove_file(file).is_ok(),
+        _ => false,
+    }
+}
+
 /// `index flows`: execution flows of one stored generation (WS-38c, PAR-SYM-09) — the
 /// scored entry points and the bounded reachability sets seeded from them, over the
 /// resolved CALLS projection. Read-only, like `impact`.
@@ -2036,6 +2120,9 @@ pub fn impact(
                 .iter()
                 .flat_map(|t| t.items.iter().flatten().map(|i| i.path.clone())),
         )
+        // every affected flow's entry, listed or past the cut, shaped the flow risk
+        // threshold
+        .chain(result.affected_flow_entry_paths.iter().cloned())
         .collect();
     let mut v = serde_json::to_value(result).map_err(|e| e.to_string())?;
     v["freshness"] = serde_json::to_value(opened.freshness(paths.iter().map(String::as_str)))
@@ -2296,14 +2383,15 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
     Ok(v)
 }
 
-const USAGE: &str = "xmustard-core index <build|update|stats|path-status|impact|areas|flows> <root> \
+const USAGE: &str = "xmustard-core index <build|update|stats|path-status|impact|areas|flows|flow-index> <root> \
     [--path RELATIVE_PATH] [--content-retention full|symbol|none] [--max-file-size N] [--max-files N] \
     [--max-symbols N] [--max-total-bytes N] [--max-parse-bytes N] [--index-dir DIR] \
     [--allow-non-git] [--include-untracked] [--no-cache] [--paths P ...] [--digest] \
     [--identity-key KEY [--identity-limitations N]] [--symbol NAME|QUALIFIED|UID|PATH] [--depth N] [--direction=D] \
     [--relation-types=A,B] [--min-confidence=C] [--include-tests=B] [--limit=N] [--offset=N] \
-    [--summary-only=B] [--timeout-ms=N] [--seed=N]\n\
-    index flows takes --limit; index areas takes --seed. Neither takes the other's.";
+    [--summary-only=B] [--timeout-ms=N] [--seed=N] [--steps=N] [--time-ms=N]\n\
+    index flows takes --limit; index areas takes --seed. Neither takes the other's. \
+    index flow-index takes --steps and --time-ms.";
 
 /// The repository identity a build or update was run for: its key and, when the
 /// caller says, how many limitations it carried.
@@ -2368,6 +2456,8 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
     let mut impact_flags: Vec<String> = Vec::new();
     let mut flow_limit = flows::MAX_CANDIDATES;
     let mut seed: u64 = areas::DEFAULT_SEED;
+    // flow-index: the stored flows build (C-FLOWS); the bounds are for tests
+    let mut flow_budget = flows::BuildBudget::DEFAULT;
     let mut i = 2;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2438,6 +2528,19 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
                     .map_err(|_| CmdError::new(2, "index areas: --seed needs a number"))?;
                 1
             }
+            a if sub.as_str() == "flow-index" && a.starts_with("--steps=") => {
+                flow_budget.steps = a["--steps=".len()..]
+                    .parse()
+                    .map_err(|_| CmdError::new(2, "index flow-index: --steps needs a number"))?;
+                1
+            }
+            a if sub.as_str() == "flow-index" && a.starts_with("--time-ms=") => {
+                let ms: u64 = a["--time-ms=".len()..]
+                    .parse()
+                    .map_err(|_| CmdError::new(2, "index flow-index: --time-ms needs a number"))?;
+                flow_budget.time = Some(std::time::Duration::from_millis(ms));
+                1
+            }
             // impact v2's `--name=value` flags (validated by impact::Query)
             _ if sub.as_str() == "impact" && a.starts_with("--") && a.contains('=') => {
                 impact_flags.push(a.to_string());
@@ -2485,6 +2588,7 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
         }
         "areas" => areas(&root, &cfg, seed),
         "flows" => flows(&root, &cfg, flow_limit),
+        "flow-index" => flow_index(&root, &cfg, flow_budget),
         _ => return Err(CmdError::usage(USAGE)),
     };
     out.map(|v| Output::Json(v.to_string()))

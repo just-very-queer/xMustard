@@ -21,8 +21,10 @@
 //! seeds were visited in.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use super::csr::{self, Segment};
@@ -81,7 +83,7 @@ pub enum LabelRule {
 pub const LABEL_RULES: [&str; 2] = ["name_stem", "seed_name"];
 
 /// Whether a flow stays inside one community or crosses into another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowClass {
     /// Every step sits in one community.
@@ -109,16 +111,16 @@ pub struct NameRule {
 
 /// The name-multiplier table, most specific first. `main` is matched exactly, because a
 /// symbol that merely contains "main" is not a program entry point.
+///
+/// There is no `test` row (C-FLOWS). A test function is the start of a test run, not of
+/// anything the program does, and doubling it made test drivers outrank the program's own
+/// entry points. Symbols of test files are not seeds at all (`Node::test`); a `TestXxx` name
+/// outside a test file is scored like any other name.
 pub const NAME_RULES: &[NameRule] = &[
     NameRule {
         class: "main",
         multiplier: 2.0,
         prefix: None,
-    },
-    NameRule {
-        class: "test",
-        multiplier: 2.0,
-        prefix: Some("test"),
     },
     NameRule {
         class: "handler",
@@ -181,14 +183,21 @@ struct Node {
     /// The index's node id for the symbol (`files + symbol id`).
     graph_node: u32,
     name: String,
-    path: String,
+    /// Shared by every node of one file: a 100k-symbol build otherwise allocated a path
+    /// string per node, a third of its small allocations (C-FLOWS).
+    path: Rc<str>,
     line: u32,
-    kind: String,
+    /// Shared by every node of one kind, for the same reason.
+    kind: Rc<str>,
     /// The symbol-granularity area this symbol belongs to, which is the partition the
     /// intra/cross classification reads.
     area: u32,
     /// PAR-SYM-09's exported doubling, read from the store rather than the segment.
     exported: bool,
+    /// Test or fixture code by its stored class (`testkind`, impact's `is_test_node` rule:
+    /// the declaration's own class, else its file's), so never an entry point: a test
+    /// drives the program from outside, and its calls still count as callers.
+    test: bool,
 }
 
 /// One scored entry-point candidate.
@@ -242,8 +251,10 @@ pub struct Flow {
 }
 
 /// How many of each bound stopped something, so a short answer is never read as a
-/// complete one.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+/// complete one. The flow index keeps it too ([`FlowIndex::truncation`]), so an impact
+/// answer whose flows a bound shaped says so ([`Truncation::membership_bounds`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Truncation {
     /// Callees the branching cap cut off.
     pub truncated_at_branching: u64,
@@ -271,6 +282,27 @@ impl Truncation {
             || self.dropped_flows > 0
             || self.truncated_step_lists > 0
             || self.dropped_retained > 0
+    }
+
+    /// The bounds that bit and can keep a symbol out of a flow it runs in, as the
+    /// `flows_truncated:*` cause impact reports for each, with its count. A flow that was
+    /// never built (a candidate past [`MAX_CANDIDATES`], a flow past [`MAX_FLOWS`], a walk
+    /// the retention cap dropped) has no members at all, and a step past a walk's depth or
+    /// branching cap or past [`MAX_STEPS_LISTED`] is not a member of the flow that reached
+    /// it, so under any of these the flows a change touches are a lower bound. A seed whose
+    /// reach is under [`MIN_STEPS`] is not among them: that is what a flow is, not a cap on
+    /// which flows exist.
+    pub fn membership_bounds(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        [
+            ("flows_truncated:candidates", self.dropped_candidates),
+            ("flows_truncated:flows", self.dropped_flows),
+            ("flows_truncated:retained", self.dropped_retained),
+            ("flows_truncated:depth", self.truncated_at_depth),
+            ("flows_truncated:branching", self.truncated_at_branching),
+            ("flows_truncated:step_lists", self.truncated_step_lists),
+        ]
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
     }
 }
 
@@ -365,6 +397,624 @@ impl Default for Limits {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The build budget (C-FLOWS)
+// ---------------------------------------------------------------------------
+
+/// Visits one flows build may make before it gives up (C-FLOWS). A deterministic count:
+/// symbols read back from the store, the areas projection's a-priori pass bound
+/// ([`areas_cost`]), each admitted symbol and edge read into the call graph, and each walk
+/// expansion and callee scanned. An index inside the default envelope costs a few million:
+/// the resident test's 100k-symbol store with two resolved calls per symbol (200k CALLS,
+/// 500k edges in all) spends 3,437,831, 17% of this, and the same store at three
+/// (`MAX_PROJECTED_RECORDS`, the densest graph the build takes on) 17,664,879, most of it
+/// in the walks. Real repositories spend far less: pi-mono (49,746 symbols, 113,471 edges)
+/// 532,523 and cline (51,274 symbols, 118,743 edges) 557,686 (release, Linux build box,
+/// 2026-12-16; the areas charge reads each admitted symbol's records once and charges each
+/// propagation pass the projection's pairs only, [`super::areas::ProjectionBound`]). The
+/// cap bites only on a graph past the envelope rather than on a large repository that
+/// fits it.
+pub const FLOW_BUILD_STEPS: u64 = 20_000_000;
+
+/// The resolved call graph one flows build takes on: at most this many records for the
+/// areas projection ([`super::areas::projected_records`]), read before the projection runs.
+/// The step budget bounds the build's work, not its memory: the projection and the call
+/// graph are allocated before the walks spend most of the steps, and they grow with the
+/// resolved calls. The index envelope caps the symbols (100k), so this caps the rest, and
+/// the heavy slot's declaration for the build (api-go `heavyFlowsBytes`, 36 MiB) holds at
+/// any density it admits. Measured on the Linux build box (release, 2026-12-15) on the
+/// 100k-symbol synthetic store (three runs each): two resolved calls per symbol peak at
+/// 32.2-32.6 MiB RSS (21.6 MiB dirty), three (300k records, this bound) at 34.0-34.3 MiB
+/// (23.5 MiB dirty); five went to 38.6 MiB before the step budget ran out (46.4 MiB before
+/// the projection merged its records flat), and are now refused at the start, at 12.7 MiB.
+pub const MAX_PROJECTED_RECORDS: u64 = 300_000;
+
+/// The wall-clock safety net over [`FLOW_BUILD_STEPS`]: a machine slow enough to spend this
+/// long inside the step budget gives up rather than holding the heavy slot it was admitted
+/// to.
+pub const FLOW_BUILD_TIME: Duration = Duration::from_secs(5);
+
+/// What one flows build may spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildBudget {
+    pub steps: u64,
+    /// None: no wall-clock net (the `index flows` command).
+    pub time: Option<Duration>,
+}
+
+impl BuildBudget {
+    /// The budget `index flow-index` builds a [`FlowIndex`] under.
+    pub const DEFAULT: BuildBudget = BuildBudget {
+        steps: FLOW_BUILD_STEPS,
+        time: Some(FLOW_BUILD_TIME),
+    };
+
+    /// No bound: the `index flows` command answers whatever the repository costs.
+    pub fn unlimited() -> BuildBudget {
+        BuildBudget {
+            steps: u64::MAX,
+            time: None,
+        }
+    }
+}
+
+impl Default for BuildBudget {
+    fn default() -> Self {
+        BuildBudget::DEFAULT
+    }
+}
+
+/// Why a flows build gave no answer. Each bound reports its own cause, so a reader can tell
+/// a graph too large for the step budget (deterministic: it fails again on the same index)
+/// from a machine too slow for the time net (it may not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unavailable {
+    /// [`BuildBudget::steps`] ran out.
+    Steps,
+    /// [`BuildBudget::time`] ran out.
+    Time,
+    /// The resolved call graph is larger than [`MAX_PROJECTED_RECORDS`], so the build was
+    /// refused before it allocated the projection.
+    Size,
+    /// The build failed in a way that fails again on the same segment: the store's rows
+    /// disagree with the segment it was built from, or the answer numbers more flows or
+    /// steps than the index can. A read that failed (I/O, a busy or unreadable store) is
+    /// not this: it may succeed on the next try, so it is [`FlowError::Failed`], and no
+    /// outcome is stored for it.
+    Failed(String),
+    /// This generation's index is not stored yet: `index flow-index` has not built it, or
+    /// is building it now. Not cached: the first call after the build is stored reads it.
+    Pending,
+}
+
+/// The answer a caller gets while its generation's index is not stored yet (C-FLOWS): no
+/// query builds it, so none waits on a build.
+pub static PENDING: Unavailable = Unavailable::Pending;
+
+impl Unavailable {
+    /// The impact envelope's cause.
+    pub fn cause(&self) -> &'static str {
+        match self {
+            Unavailable::Steps => "flows_unavailable:steps",
+            Unavailable::Time => "flows_unavailable:time",
+            Unavailable::Size => "flows_unavailable:size",
+            Unavailable::Failed(_) => "flows_unavailable:error",
+            Unavailable::Pending => "flows_unavailable:pending",
+        }
+    }
+}
+
+/// A flows build's error: an outcome that holds for the segment ([`Unavailable`]: a bound,
+/// or a failure that repeats on it), or a read that failed underneath it and may not fail
+/// again (`Failed`: a segment or store read, I/O, a busy store), which is never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowError {
+    Unavailable(Unavailable),
+    Failed(String),
+}
+
+impl From<String> for FlowError {
+    fn from(e: String) -> Self {
+        FlowError::Failed(e)
+    }
+}
+
+impl From<Unavailable> for FlowError {
+    fn from(u: Unavailable) -> Self {
+        FlowError::Unavailable(u)
+    }
+}
+
+impl From<FlowError> for Unavailable {
+    fn from(e: FlowError) -> Self {
+        match e {
+            FlowError::Unavailable(u) => u,
+            FlowError::Failed(e) => Unavailable::Failed(e),
+        }
+    }
+}
+
+/// The running count against a [`BuildBudget`].
+pub struct Meter {
+    left: u64,
+    used: u64,
+    deadline: Option<Instant>,
+    charges: u32,
+}
+
+impl Meter {
+    pub fn new(budget: BuildBudget) -> Meter {
+        Meter {
+            left: budget.steps,
+            used: 0,
+            deadline: budget.time.and_then(|t| Instant::now().checked_add(t)),
+            charges: 0,
+        }
+    }
+
+    /// Spend `n` steps. The step bound is checked on every charge; the clock every 1024
+    /// charges, so the net costs one clock read per thousand expansions.
+    pub fn charge(&mut self, n: u64) -> Result<(), Unavailable> {
+        if n > self.left {
+            self.left = 0;
+            return Err(Unavailable::Steps);
+        }
+        self.left -= n;
+        self.used += n;
+        self.charges = self.charges.wrapping_add(1);
+        if self.charges.is_multiple_of(1024) {
+            self.check_time()?;
+        }
+        Ok(())
+    }
+
+    /// The wall-clock net, checked now.
+    pub fn check_time(&self) -> Result<(), Unavailable> {
+        match self.deadline {
+            Some(d) if Instant::now() >= d => Err(Unavailable::Time),
+            _ => Ok(()),
+        }
+    }
+
+    /// Steps spent so far.
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The flow index impact reads (C-FLOWS)
+// ---------------------------------------------------------------------------
+
+/// The entry point a flow is listed under: its best-scoring seed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowEntry {
+    pub name: String,
+    pub path: String,
+    pub line: u32,
+}
+
+/// One flow, as impact names it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowHeader {
+    /// The flow's position in the `index flows` answer of the same generation.
+    pub id: u32,
+    pub label: String,
+    pub class: FlowClass,
+    pub entry: FlowEntry,
+}
+
+/// One symbol's place in one flow: position 0 is an entry (a seed of the flow), 1 and up
+/// its listed steps in walk order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Member {
+    pub node: u32,
+    pub flow: u16,
+    pub position: u16,
+}
+
+/// Rows of membership at most: every listed step of every retained walk plus every seed,
+/// 10,000 + 200 = 10,200. The plan's "about 10k rows" is the step half of this: the listed
+/// steps are capped by [`MAX_RETAINED_STEPS`] (the `index flows` answer's own global cap,
+/// which this index must not cut below, or a step the answer lists would not be a member),
+/// and each of the at most [`MAX_CANDIDATES`] seeds is a row at position 0 on top. At eight
+/// bytes a row the cap is 81.6 KB.
+pub const MAX_INDEX_MEMBERS: usize = MAX_RETAINED_STEPS as usize + MAX_CANDIDATES;
+
+/// The flows of one generation, kept small enough to hold beside the snapshot: at most
+/// [`MAX_FLOWS`] headers and [`MAX_INDEX_MEMBERS`] membership rows of eight bytes, sorted by
+/// node, so "which flows run this symbol" is a binary search. Built once per generation from
+/// the full answer, which is dropped once this is taken from it.
+///
+/// Membership is each flow's LISTED steps ([`MAX_STEPS_LISTED`] per flow) and its seeds, so
+/// a symbol a walk reaches only past the listing cap is not a member: the flows a change
+/// touches are a lower bound, like the walk caps that shape them.
+#[derive(Debug, Clone)]
+pub struct FlowIndex {
+    headers: Vec<FlowHeader>,
+    members: Vec<Member>,
+    /// Steps the build spent against its budget.
+    pub build_steps: u64,
+    /// The bounds the build's answer ran into: kept with the index, so a reader can tell
+    /// an index a cap shaped from a complete one.
+    pub truncation: Truncation,
+}
+
+impl FlowIndex {
+    /// The index of a finished answer. A flow id or listed position past `u16` (an
+    /// answer built under limits far past [`MAX_FLOWS`] and [`MAX_STEPS_LISTED`]) is a
+    /// failed build, not a silently shorter index.
+    pub fn of(flows: &Flows, build_steps: u64) -> Result<FlowIndex, Unavailable> {
+        let too_many = |what: &str| {
+            Unavailable::Failed(format!(
+                "flows: more {what} than the index can number (65,535)"
+            ))
+        };
+        let mut headers = Vec::with_capacity(flows.flows.len());
+        let mut members = Vec::new();
+        for (id, flow) in flows.flows.iter().enumerate() {
+            let fid = u16::try_from(id).map_err(|_| too_many("flows"))?;
+            let entry = flow.seeds.first();
+            headers.push(FlowHeader {
+                id: id as u32,
+                label: flow.label.clone(),
+                class: flow.class,
+                entry: FlowEntry {
+                    name: entry.map(|s| s.name.clone()).unwrap_or_default(),
+                    path: entry.map(|s| s.path.clone()).unwrap_or_default(),
+                    line: entry.map_or(0, |s| s.line),
+                },
+            });
+            for seed in &flow.seeds {
+                members.push(Member {
+                    node: seed.node,
+                    flow: fid,
+                    position: 0,
+                });
+            }
+            for (k, step) in flow.steps.iter().enumerate() {
+                members.push(Member {
+                    node: step.node,
+                    flow: fid,
+                    position: u16::try_from(k + 1).map_err(|_| too_many("steps in a flow"))?,
+                });
+            }
+        }
+        // One row per (node, flow), at its earliest position.
+        members.sort_unstable();
+        members.dedup_by(|b, a| a.node == b.node && a.flow == b.flow);
+        members.shrink_to_fit();
+        headers.shrink_to_fit();
+        Ok(FlowIndex {
+            headers,
+            members,
+            build_steps,
+            truncation: flows.truncation,
+        })
+    }
+
+    /// Build the index of `snapshot` under `budget`, in this process. The full answer, the
+    /// call graph and the areas projection are transient: only the returned index outlives
+    /// the call. `index flow-index` runs it (one-shot, inside the supervisor's heavy slot)
+    /// and stores the outcome for every reader of the segment ([`Stored`]).
+    ///
+    /// Err([`FlowError::Unavailable`]) is the segment's outcome, stored for every reader of
+    /// the generation; Err([`FlowError::Failed`]) is a read that failed and may succeed on
+    /// the next try, so its caller stores nothing ([`Stored::of`] refuses it).
+    pub fn build(
+        snapshot: &super::reader::Snapshot,
+        budget: BuildBudget,
+    ) -> Result<FlowIndex, FlowError> {
+        // The projection and the call graph grow with the resolved calls. A graph too dense
+        // for the build's memory line is refused before either is allocated, so it costs
+        // one read of the records. `index flows` (no budget) is not bounded this way.
+        let seg = &snapshot.seg;
+        let records = super::areas::projected_records(seg, snapshot.resolved_files())?;
+        if records > MAX_PROJECTED_RECORDS {
+            return Err(Unavailable::Size.into());
+        }
+        let mut meter = Meter::new(budget);
+        let flows = flows_metered(snapshot, Limits::default(), &mut meter)?;
+        Ok(FlowIndex::of(&flows, meter.used())?)
+    }
+
+    /// An index of given rows, for a test that needs a shape no fixture builds.
+    #[cfg(test)]
+    pub(crate) fn from_parts(headers: Vec<FlowHeader>, mut members: Vec<Member>) -> FlowIndex {
+        members.sort_unstable();
+        FlowIndex {
+            headers,
+            members,
+            build_steps: 0,
+            truncation: Truncation::default(),
+        }
+    }
+
+    /// Every flow, in `index flows` order.
+    pub fn headers(&self) -> &[FlowHeader] {
+        &self.headers
+    }
+
+    /// One flow's header.
+    pub fn header(&self, flow: u16) -> Option<&FlowHeader> {
+        self.headers.get(flow as usize)
+    }
+
+    /// The flows `node` is a member of, by flow id.
+    pub fn of_node(&self, node: u32) -> &[Member] {
+        let start = self.members.partition_point(|m| m.node < node);
+        let end = self.members.partition_point(|m| m.node <= node);
+        &self.members[start..end]
+    }
+
+    /// Membership rows held.
+    pub fn member_count(&self) -> usize {
+        self.members.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The stored flow index: built one-shot under the supervisor's heavy slot, read back by
+// every query of the same graph segment (C-FLOWS)
+// ---------------------------------------------------------------------------
+//
+// A flows build reads the whole call graph and runs the areas propagation over it: a
+// whole-repository pass in the class of `index update`. So no query runs it. Measured in
+// the resident service, its transient stays dirty in a single-arena heap after it is freed
+// (+30 MiB after one build at 100k symbols and two resolved calls each, +55 MiB at the swap
+// that builds the next, against PAR-IMP-02's 12 MiB line), and in a one-shot query it would
+// be paid again by every call. Instead `index flow-index` builds the index of the store's
+// current graph segment in its own process, which the supervisor starts inside its heavy
+// slot (declared at that process's measured peak), and stores it beside the segment. Every
+// reader of that segment, resident or one-shot, reads the stored index (tens of KB) and
+// never builds: until it is stored, a query answers [`Unavailable::Pending`], and the
+// supervisor, seeing that cause, starts the build.
+
+/// The stored index's file name suffix: `<graph segment><STORED_SUFFIX>` beside the segment
+/// it was built from. A segment's name carries its generation and a per-write nonce, so the
+/// file names one segment exactly, and it is swept with that segment.
+pub const STORED_SUFFIX: &str = ".flows";
+
+/// The stored index's format. A file of another format is not read: the next build
+/// replaces it. 2: the build's [`Truncation`] is stored with the index, so a file without
+/// it (format 1) is not read as an index no bound shaped. 3: a failed build is stored as
+/// `error` and a graph past [`MAX_PROJECTED_RECORDS`] as `size` (a format-2 reader would
+/// refuse both and build again), and the entry-point filter reads each symbol's stored
+/// `testkind` class instead of its file's test flag. 4: only a failure that repeats on
+/// the segment is stored as `error` (a format-3 file may hold a failed read, latched), and
+/// the step charge of the areas pass reads lexical records once, so a format-3 `steps`
+/// outcome may be one this build admits.
+///
+/// A stored file is read whenever this and the package version match, and a segment is
+/// not rewritten when only the core changes, so this is also the flows build's revision:
+/// bump it with any change to what the build produces (`NAME_RULES`, the entry-point
+/// filter, [`Limits`], the label or class rules, the membership layout), as an extractor
+/// change bumps `EXTRACTOR_REVISION`, or a rebuilt core of the same version keeps reading
+/// the old build's flows for the segment's lifetime.
+pub const STORED_FORMAT: u32 = 4;
+
+/// The largest stored file read back. [`MAX_INDEX_MEMBERS`] rows and [`MAX_FLOWS`] headers
+/// are well under 1 MiB of JSON; a larger file is not one this binary wrote.
+const STORED_MAX_BYTES: u64 = 4 << 20;
+
+/// Where the flow index of graph segment `segment` in store directory `dir` is stored.
+pub fn stored_path(dir: &std::path::Path, segment: &str) -> std::path::PathBuf {
+    dir.join(format!("{segment}{STORED_SUFFIX}"))
+}
+
+/// The stored outcome of one graph segment's flows build: the index, the bound the build
+/// ran into, or a failure that repeats on the segment ([`Unavailable::Failed`]: the store's
+/// rows disagree with the segment, or the answer numbers more than the index can). Such an
+/// outcome is kept for the segment's life, so readers answer `flows_unavailable:error`
+/// rather than `pending` for a build that would never finish. A read that failed
+/// ([`FlowError::Failed`]) has no stored form: `index flow-index` exits non-zero, the
+/// supervisor does not ask again within the generation, and a restarted supervisor does.
+#[derive(Debug, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Stored {
+    pub format: u32,
+    /// The version of the binary that built it: another version's flows may differ, so its
+    /// file is not read.
+    pub version: String,
+    /// The graph segment the index was built from, and its generation.
+    pub segment: String,
+    pub generation: i64,
+    #[serde(default)]
+    pub build_steps: u64,
+    #[serde(default)]
+    pub headers: Vec<FlowHeader>,
+    /// Membership as flat `(node, flow, position)` triples, in index order.
+    #[serde(default)]
+    pub members: Vec<u32>,
+    /// The bounds the build ran into ([`FlowIndex::truncation`]).
+    #[serde(default)]
+    pub truncation: Truncation,
+    /// `steps`, `time` or `size` when a bound refused the build, `error` when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// The failure, when `unavailable` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Stored {
+    /// The stored form of `built`, the outcome of a build of `segment` at `generation`.
+    /// [`Unavailable::Pending`] has none: it is the answer while no build has run. Nor has a
+    /// read that failed ([`FlowError::Failed`]): it may not fail again, so storing it would
+    /// deny the whole generation its flows for one failed read.
+    pub fn of(
+        segment: &str,
+        generation: i64,
+        built: Result<FlowIndex, FlowError>,
+    ) -> Result<Stored, String> {
+        let mut stored = Stored {
+            format: STORED_FORMAT,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            segment: segment.to_string(),
+            generation,
+            build_steps: 0,
+            headers: Vec::new(),
+            members: Vec::new(),
+            truncation: Truncation::default(),
+            unavailable: None,
+            error: None,
+        };
+        let built = match built {
+            Err(FlowError::Failed(e)) => {
+                return Err(format!(
+                    "flows build of {segment}: {e} (not stored: the read may succeed on the next \
+                     try)"
+                ));
+            }
+            Err(FlowError::Unavailable(u)) => Err(u),
+            Ok(index) => Ok(index),
+        };
+        match built {
+            Ok(index) => {
+                stored.build_steps = index.build_steps;
+                stored.truncation = index.truncation;
+                stored.members = index
+                    .members
+                    .iter()
+                    .flat_map(|m| [m.node, u32::from(m.flow), u32::from(m.position)])
+                    .collect();
+                stored.headers = index.headers;
+            }
+            Err(Unavailable::Steps) => stored.unavailable = Some("steps".into()),
+            Err(Unavailable::Time) => stored.unavailable = Some("time".into()),
+            Err(Unavailable::Size) => stored.unavailable = Some("size".into()),
+            Err(Unavailable::Pending) => return Err("flows: no build ran".into()),
+            Err(Unavailable::Failed(e)) => {
+                stored.unavailable = Some("error".into());
+                stored.error = Some(e);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The outcome stored for `segment` at `generation`, checked. Err says why the file is
+    /// not usable (another segment, generation, format or version, or malformed rows); a
+    /// reader treats that as not built yet, and the next build replaces the file.
+    pub fn into_outcome(
+        self,
+        segment: &str,
+        generation: i64,
+    ) -> Result<Result<FlowIndex, Unavailable>, String> {
+        if self.format != STORED_FORMAT || self.version != env!("CARGO_PKG_VERSION") {
+            return Err(format!(
+                "flows: stored by format {} of version {}, not this binary's",
+                self.format, self.version
+            ));
+        }
+        if self.segment != segment || self.generation != generation {
+            return Err(format!(
+                "flows: stored for segment {} (generation {}), not {segment} ({generation})",
+                self.segment, self.generation
+            ));
+        }
+        match self.unavailable.as_deref() {
+            None => {}
+            Some("steps") => return Ok(Err(Unavailable::Steps)),
+            Some("time") => return Ok(Err(Unavailable::Time)),
+            Some("size") => return Ok(Err(Unavailable::Size)),
+            Some("error") => {
+                return Ok(Err(Unavailable::Failed(
+                    self.error
+                        .unwrap_or_else(|| "flows: the build failed".into()),
+                )));
+            }
+            Some(other) => return Err(format!("flows: stored outcome {other}")),
+        }
+        if !self.members.len().is_multiple_of(3) || self.members.len() / 3 > MAX_INDEX_MEMBERS {
+            return Err("flows: malformed membership".into());
+        }
+        if self.headers.len() > MAX_FLOWS {
+            return Err("flows: more flows than a build lists".into());
+        }
+        let mut members = Vec::with_capacity(self.members.len() / 3);
+        for row in self.members.as_chunks::<3>().0 {
+            let (Ok(flow), Ok(position)) = (u16::try_from(row[1]), u16::try_from(row[2])) else {
+                return Err("flows: malformed membership".into());
+            };
+            if usize::from(flow) >= self.headers.len() {
+                return Err("flows: a member names no flow".into());
+            }
+            members.push(Member {
+                node: row[0],
+                flow,
+                position,
+            });
+        }
+        if !members.is_sorted() {
+            return Err("flows: membership out of order".into());
+        }
+        let mut headers = self.headers;
+        headers.shrink_to_fit();
+        Ok(Ok(FlowIndex {
+            headers,
+            members,
+            build_steps: self.build_steps,
+            truncation: self.truncation,
+        }))
+    }
+}
+
+/// The outcome stored for `segment` (at `generation`) in store directory `dir`. Err says
+/// why there is none to read: no file yet, or one this reader cannot use.
+pub fn load_stored(
+    dir: &std::path::Path,
+    segment: &str,
+    generation: i64,
+) -> Result<Result<FlowIndex, Unavailable>, String> {
+    use std::io::Read;
+    let path = stored_path(dir, segment);
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(STORED_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > STORED_MAX_BYTES {
+        return Err(format!("{}: larger than a stored index", path.display()));
+    }
+    let stored: Stored =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    drop(bytes);
+    stored.into_outcome(segment, generation)
+}
+
+/// Store `stored` beside its segment in `dir`: written owner-only to a temporary file of
+/// this process, synced, and renamed over any earlier file, so a reader sees a whole file
+/// or none. Returns its path.
+pub fn store(dir: &std::path::Path, stored: &Stored) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    let path = stored_path(dir, &stored.segment);
+    let tmp = dir.join(format!(
+        "{}{STORED_SUFFIX}.{}.tmp",
+        stored.segment,
+        std::process::id()
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = std::io::BufWriter::new(o.open(&tmp)?);
+        serde_json::to_writer(&mut f, stored)?;
+        f.flush()?;
+        f.get_ref().sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })?;
+    Ok(path)
+}
+
 /// The admitted symbols and their resolved CALLS adjacency: a CSR of callees over
 /// [`Node`]s, plus the caller count derived from the same CSR.
 struct Graph {
@@ -382,6 +1032,13 @@ struct Graph {
     callees: Vec<u32>,
     /// Distinct resolved callers per node, counted in the same pass that built the CSR.
     callers: Vec<u32>,
+    /// Admitted symbols (not local, in a resolved file), including the ones no resolved
+    /// call touches and that therefore have no [`Node`].
+    admitted: u64,
+    /// Admitted symbols the community projection did not place.
+    unclassified: u64,
+    /// Admitted symbols whose `exported` flag was true.
+    exported: u64,
 }
 
 impl Graph {
@@ -444,19 +1101,76 @@ impl RetainedWalks {
     }
 }
 
-/// The flows of an opened snapshot, read-only like `impact`.
+/// The flows of an opened snapshot, read-only like `impact`, with no build budget: the
+/// `index flows` command answers whatever the repository costs.
 pub fn flows_for(snapshot: &super::reader::Snapshot, limits: Limits) -> Result<Flows, String> {
-    let exported = snapshot.exported_by_symbol()?;
+    flows_with(snapshot, limits, BuildBudget::unlimited()).map_err(|e| match e {
+        FlowError::Failed(e) => e,
+        FlowError::Unavailable(u) => u.cause().to_string(),
+    })
+}
+
+/// The flows of an opened snapshot under `budget`.
+///
+/// Nothing this reads is cached on the snapshot: the exported flags come from a
+/// query-local connection and the areas projection is dropped on return, so the only
+/// thing a flows build can leave resident is what its caller keeps ([`FlowIndex`]).
+pub fn flows_with(
+    snapshot: &super::reader::Snapshot,
+    limits: Limits,
+    budget: BuildBudget,
+) -> Result<Flows, FlowError> {
+    flows_metered(snapshot, limits, &mut Meter::new(budget))
+}
+
+fn flows_metered(
+    snapshot: &super::reader::Snapshot,
+    limits: Limits,
+    meter: &mut Meter,
+) -> Result<Flows, FlowError> {
+    let seg = &snapshot.seg;
+    let counts = seg.counts();
+    // One row per symbol is read back from the store.
+    meter.charge(u64::from(counts.symbols))?;
+    // A store that disagrees with the segment fails the same way on every try, so it is the
+    // segment's outcome; a read that failed is not.
+    let exported = snapshot
+        .exported_flags_uncached()?
+        .map_err(Unavailable::Failed)?;
+    // The areas projection is not metered inside, so the clock is read before it starts as
+    // well as after it: a build already past its time net does not begin the heaviest pass.
+    meter.check_time()?;
+    meter.charge(areas_cost(seg, snapshot.resolved_files())?)?;
+    let areas = area_by_symbol(snapshot)?;
+    meter.check_time()?;
     flows_of(
-        &snapshot.seg,
+        seg,
         snapshot.resolved_files(),
-        &area_by_symbol(snapshot)?,
+        &areas,
         limits,
         Some(&|s| exported.get(s as usize).copied()),
+        meter,
     )
 }
 
-/// Each admitted symbol's area id, keyed by the index's node id.
+/// The visits the areas projection can make, charged before it runs
+/// ([`super::areas::ProjectionBound::visits`]): one scan of every symbol row, then the
+/// admitted symbols (the global symbols of resolver-backed files) and the edge records
+/// incident to them, once to project them and once per propagation pass the mode allows.
+/// An upper bound read off the segment before the work, so it is deterministic and a budget
+/// that cannot afford it refuses before the work starts rather than part-way in.
+///
+/// The projection's part is charged, not the segment's: a repository that is mostly
+/// unresolved languages (or locals) with a small resolver-backed part runs the standard
+/// mode's 20 passes over that small part only, and charging every symbol and edge of the
+/// segment 21 times refused such a repository its flows for a graph the build handles in
+/// milliseconds. The mode is the projection's own ([`super::areas::is_large`]).
+pub fn areas_cost(seg: &Segment, resolved: &[bool]) -> Result<u64, String> {
+    Ok(super::areas::projection_bound(seg, resolved)?.visits())
+}
+
+/// Each symbol's area id, indexed by symbol id; [`UNCLASSIFIED`] where the projection placed
+/// none.
 ///
 /// PAR-SYM-09 classifies a flow against the *community* layer, and WS-38b's areas are that
 /// layer at symbol granularity. The file-level communities the reader computes cannot serve
@@ -465,38 +1179,47 @@ pub fn flows_for(snapshot: &super::reader::Snapshot, limits: Limits) -> Result<F
 /// Every flow would therefore be `intra` and the classification would carry no information.
 /// Areas are communities over resolved symbol edges, so a call from one subsystem into
 /// another really does cross one.
-fn area_by_symbol(snapshot: &super::reader::Snapshot) -> Result<BTreeMap<u32, u32>, String> {
-    let areas = super::areas::areas_for(snapshot, super::areas::DEFAULT_SEED)?;
-    let mut out = BTreeMap::new();
-    // `member_nodes`, not `members`: the listed rows are capped at MAX_MEMBERS, and a
-    // partition read from them leaves every symbol past the cap with no area at all — which
-    // on a large repository is most of them, and turns `cross` into an artefact of the cap.
-    // `member_nodes` is every member the propagation found, listed or not.
-    for (rank, area) in areas.areas.iter().enumerate() {
-        for node in &area.member_nodes {
-            out.insert(*node, rank as u32);
-        }
-    }
-    Ok(out)
+///
+/// The ids come from [`super::areas::communities`], the same projection and propagation as
+/// `index areas` without its ranked answer: a flow only compares ids (its community count
+/// and class), so the labels and per-member strings of the answer were pure transient
+/// (C-FLOWS measured them at most of a 100k-symbol build's peak). Every member the
+/// propagation placed has an id, listed in the answer or not.
+///
+/// A dense vector rather than a map: four bytes per symbol, in one allocation the build
+/// frees whole, where a tree map of the same entries is several times that in small nodes.
+fn area_by_symbol(snapshot: &super::reader::Snapshot) -> Result<Vec<u32>, String> {
+    let communities = super::areas::communities(
+        &snapshot.seg,
+        snapshot.resolved_files(),
+        super::areas::DEFAULT_SEED,
+    )?;
+    Ok(communities
+        .into_iter()
+        .map(|c| c.unwrap_or(UNCLASSIFIED))
+        .collect())
 }
 
 /// The flows of one stored generation's graph segment.
 ///
 /// `resolved` is the snapshot's per-file table of which files have a scope resolver, so a
-/// symbol whose file cannot resolve a call is not admitted at all. `areas_of` maps an index
-/// node id to the symbol-granularity area that holds it, which is the partition the
-/// intra/cross classification reads; it comes from WS-38b's `areas.rs` and not from the
-/// file-level communities in the reader, which cannot separate the two ends of a resolved
-/// call. `exported` is read from the store, keyed by symbol id, because the CSR segment
-/// does not carry the flag and PAR-SYM-09's ×2 needs it.
+/// symbol whose file cannot resolve a call is not admitted at all. A test or fixture symbol
+/// (the class `testkind` stored on its row: its own, or its file's) is never a seed.
+/// `areas_of` holds, per symbol id,
+/// the symbol-granularity area that holds it, which is the partition the intra/cross
+/// classification reads; it comes from WS-38b's `areas.rs` and not from the file-level
+/// communities in the reader, which cannot separate the two ends of a resolved call.
+/// `exported` is read from the store, keyed by symbol id, because the CSR segment does not
+/// carry the flag and PAR-SYM-09's ×2 needs it. `meter` is the build budget.
 pub fn flows_of(
     seg: &Segment,
     resolved: &[bool],
-    areas_of: &BTreeMap<u32, u32>,
+    areas_of: &[u32],
     limits: Limits,
     exported: Option<&dyn Fn(u32) -> Option<bool>>,
-) -> Result<Flows, String> {
-    let graph = build_graph(seg, resolved, areas_of, exported)?;
+    meter: &mut Meter,
+) -> Result<Flows, FlowError> {
+    let graph = build_graph(seg, resolved, areas_of, exported, meter)?;
     let (ranked, pool, candidates, mut truncation) = rank_seeds(&graph, limits);
     let mut seeds: Vec<Seed> = ranked.iter().map(|&i| seed_of(&graph, i)).collect();
     seeds.sort_by(|a, b| {
@@ -519,7 +1242,7 @@ pub fn flows_of(
     let seed_areas = ranked_seed_areas(&graph, &ranked);
     let mut retained = RetainedWalks::default();
     for (rank, &seed) in ranked.iter().enumerate() {
-        let mut walk = walk(&graph, seed, &limits, &mut truncation);
+        let mut walk = walk(&graph, seed, &limits, &mut truncation, meter)?;
         walk.full_len = walk.visited.len();
         let (area_count, areas) = area_summary(&graph, &walk.visited, &seed_areas);
         walk.area_count = area_count;
@@ -587,13 +1310,9 @@ pub fn flows_of(
         entry_points: seeds,
         flows,
         candidate_paths: candidates,
-        symbols_considered: graph.nodes.len() as u64,
-        unclassified_symbols: graph
-            .nodes
-            .iter()
-            .filter(|n| n.area == UNCLASSIFIED)
-            .count() as u64,
-        exported_symbols: graph.nodes.iter().filter(|n| n.exported).count() as u64,
+        symbols_considered: graph.admitted,
+        unclassified_symbols: graph.unclassified,
+        exported_symbols: graph.exported,
         candidates: pool,
         call_edges: graph.dst.len() as u64,
         caps: Caps {
@@ -636,62 +1355,65 @@ fn publish_name_classes() -> Vec<NameClass> {
 /// would score zero callers and zero callees forever. An edge is admitted only when its
 /// layer is `symbol` and its kind is `CALLS`, which is PAR-SYM-09's "only built on
 /// resolved edges"; the lexical `structure` and `flow` layers are a different graph.
+///
+/// Only an admitted symbol at one end of an admitted call becomes a [`Node`]. A symbol no
+/// resolved call touches can be neither a seed (it has no callee) nor a step (nothing
+/// calls it), so materialising its name, path and kind would only be resident transient:
+/// on a 100k-symbol index that was most of the build's peak. It is still counted in the
+/// admitted, unclassified and exported totals. Nodes keep symbol order, so every index
+/// order below — callee slices, caller slices, tie-breaks — is what it was when every
+/// admitted symbol had a node.
 fn build_graph(
     seg: &Segment,
     resolved: &[bool],
-    areas_of: &BTreeMap<u32, u32>,
+    areas_of: &[u32],
     exported: Option<&dyn Fn(u32) -> Option<bool>>,
-) -> Result<Graph, String> {
+    meter: &mut Meter,
+) -> Result<Graph, FlowError> {
     let symbols = seg.counts().symbols;
     let files = seg.counts().files;
-    let mut slot = vec![u32::MAX; symbols as usize];
-    let mut nodes: Vec<Node> = Vec::new();
+    let area_of = |s: u32| areas_of.get(s as usize).copied().unwrap_or(UNCLASSIFIED);
+    let is_exported = |s: u32| exported.and_then(|f| f(s)).unwrap_or(false);
+
+    // Pass 1: admit, count, and read each admitted symbol's outgoing CALLS once, as
+    // (caller, callee) symbol ids.
+    let mut admitted = vec![false; symbols as usize];
+    let (mut n_admitted, mut unclassified, mut n_exported) = (0u64, 0u64, 0u64);
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
     for s in 0..symbols {
         let row = seg.symbol(s)?;
         if row.local || !resolved.get(row.file as usize).copied().unwrap_or(false) {
             continue;
         }
-        slot[s as usize] = nodes.len() as u32;
-        nodes.push(Node {
-            graph_node: seg.symbol_node(s),
-            name: seg.name(row.name).unwrap_or_default(),
-            path: seg.file_path(row.file).unwrap_or_default(),
-            line: row.line,
-            kind: seg.symbol_kind(row.kind).to_string(),
-            // The areas projection is the community layer, and it does not cover every admitted
-            // symbol: in large-graph mode a node of degree below MIN_DEGREE is dropped, and
-            // an edge below the confidence floor never enters the CSR. A symbol with no area
-            // is UNCLASSIFIED, and giving it a sentinel that then counts as a community
-            // would report a flow as `cross` because the propagation declined to place one
-            // of its steps — an artefact of the admission rule dressed up as a finding. So
-            // the sentinel is dropped from the count, and the answer reports how many
-            // symbols the partition did not cover.
-            area: areas_of
-                .get(&seg.symbol_node(s))
-                .copied()
-                .unwrap_or(UNCLASSIFIED),
-            exported: exported.and_then(|f| f(s)).unwrap_or(false),
-        });
-    }
-
-    // Read each node's outgoing CALLS once and keep each pair once, so the CSR holds a
-    // call once rather than once per direction.
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    let mut seen: std::collections::BTreeSet<(u32, u32)> = Default::default();
-    for (i, node) in nodes.iter().enumerate() {
-        for edge in
-            seg.neighbours::<csr::Edge>(Direction::Downstream.adjacency(), node.graph_node)?
-        {
+        admitted[s as usize] = true;
+        n_admitted += 1;
+        // The areas projection is the community layer, and it does not cover every admitted
+        // symbol: in large-graph mode a node of degree below MIN_DEGREE is dropped, and
+        // an edge below the confidence floor never enters the CSR. A symbol with no area
+        // is UNCLASSIFIED, and giving it a sentinel that then counts as a community
+        // would report a flow as `cross` because the propagation declined to place one
+        // of its steps — an artefact of the admission rule dressed up as a finding. So
+        // the sentinel is dropped from the count, and the answer reports how many
+        // symbols the partition did not cover.
+        if area_of(s) == UNCLASSIFIED {
+            unclassified += 1;
+        }
+        if is_exported(s) {
+            n_exported += 1;
+        }
+        let edges =
+            seg.neighbours::<csr::Edge>(Direction::Downstream.adjacency(), seg.symbol_node(s))?;
+        meter.charge(1 + edges.len() as u64)?;
+        for edge in edges {
             if seg.layer(edge.layer) != "symbol" || seg.edge_kind(edge.kind) != "CALLS" {
                 continue;
             }
             let Some(other) = edge.node.checked_sub(files) else {
                 continue;
             };
-            // `other` is a graph node id, not a symbol-row index, and the slot map is sized
-            // by the segment's symbol count — so a node past it is not an admitted symbol
-            // and must be skipped rather than indexed. `areas.rs` guards the same lookup
-            // for the same reason.
+            // `other` is a graph node id, not a symbol-row index, so a node past the
+            // segment's symbol count is not an admitted symbol and is skipped rather than
+            // indexed. `areas.rs` guards the same lookup for the same reason.
             //
             // Mutation row M3 replaced this guard with an unchecked index and nothing
             // failed, which is the correct outcome: `csr::edge_query` joins BOTH endpoints
@@ -701,18 +1423,66 @@ fn build_graph(
             // a bounds check that costs one comparison and turns a future CSR change into
             // a wrong answer rather than a panic — but it is recorded unreachable rather
             // than claimed as covered, and the arithmetic is on `csr.rs` rather than here.
-            let Some(&j) = slot.get(other as usize) else {
-                continue;
-            };
-            if j == u32::MAX || j == i as u32 {
+            if other >= symbols || other == s {
                 continue;
             }
-            if seen.insert((i as u32, j)) {
-                pairs.push((i as u32, j));
-            }
+            pairs.push((s, other));
         }
     }
+    // A callee is admitted on the same rule as a caller, and it may come later in symbol
+    // order than the call that reached it, so the filter runs once every symbol is known.
+    pairs.retain(|&(_, callee)| admitted[callee as usize]);
+    // Sorting then deduplicating keeps each call once without a set the size of the edge
+    // list beside it.
     pairs.sort_unstable();
+    pairs.dedup();
+
+    // Pass 2: a node per symbol at either end of a call, in symbol order.
+    let mut slot = vec![u32::MAX; symbols as usize];
+    for &(a, b) in &pairs {
+        slot[a as usize] = 0;
+        slot[b as usize] = 0;
+    }
+    drop(admitted);
+    let mut nodes: Vec<Node> = Vec::new();
+    // Symbols are numbered file by file, so the previous node's path is the one to share.
+    let mut file_path: Option<(u32, Rc<str>)> = None;
+    let mut kinds: BTreeMap<u8, Rc<str>> = BTreeMap::new();
+    for s in 0..symbols {
+        if slot[s as usize] == u32::MAX {
+            continue;
+        }
+        slot[s as usize] = nodes.len() as u32;
+        let row = seg.symbol(s)?;
+        let path = match &file_path {
+            Some((f, p)) if *f == row.file => p.clone(),
+            _ => {
+                let p: Rc<str> = seg.file_path(row.file).unwrap_or_default().into();
+                file_path = Some((row.file, p.clone()));
+                p
+            }
+        };
+        let kind = kinds
+            .entry(row.kind)
+            .or_insert_with(|| seg.symbol_kind(row.kind).into())
+            .clone();
+        nodes.push(Node {
+            graph_node: seg.symbol_node(s),
+            name: seg.name(row.name).unwrap_or_default(),
+            path,
+            line: row.line,
+            kind,
+            area: area_of(s),
+            exported: is_exported(s),
+            test: super::testkind::TestClass::from_u8(row.test).is_test_like(),
+        });
+    }
+    nodes.shrink_to_fit();
+    // The slot map is monotone in symbol order, so the remapped pairs stay sorted.
+    for pair in &mut pairs {
+        *pair = (slot[pair.0 as usize], slot[pair.1 as usize]);
+    }
+    drop(slot);
 
     let mut off = vec![0u32; nodes.len() + 1];
     let mut dst: Vec<u32> = Vec::with_capacity(pairs.len());
@@ -760,6 +1530,9 @@ fn build_graph(
         callers_dst,
         callees,
         callers,
+        admitted: n_admitted,
+        unclassified,
+        exported: n_exported,
     })
 }
 
@@ -804,6 +1577,12 @@ fn rank_seeds(graph: &Graph, limits: Limits) -> (Vec<u32>, u64, Vec<String>, Tru
             continue;
         }
         let node = &graph.nodes[i];
+        // A test is not where the program's execution starts (C-FLOWS): left unscored, it
+        // is neither a seed nor a candidate, while its calls still count as callers of
+        // what it drives.
+        if node.test {
+            continue;
+        }
         let callers = graph.callers[i] as f64;
         let callees = graph.callees[i] as f64;
         let ratio = callees / (callers + 1.0);
@@ -830,7 +1609,7 @@ fn rank_seeds(graph: &Graph, limits: Limits) -> (Vec<u32>, u64, Vec<String>, Tru
     let mut candidate_paths = Vec::new();
     let mut seen_paths = BTreeSet::new();
     for (_, i) in &scored {
-        let path = graph.nodes[*i as usize].path.clone();
+        let path = graph.nodes[*i as usize].path.to_string();
         if seen_paths.insert(path.clone()) {
             candidate_paths.push(path);
         }
@@ -838,7 +1617,7 @@ fn rank_seeds(graph: &Graph, limits: Limits) -> (Vec<u32>, u64, Vec<String>, Tru
     let mut dependencies = BTreeSet::new();
     for (_, i) in &scored {
         for &node in graph.callers_of(*i).iter().chain(graph.callee_slice(*i)) {
-            let path = graph.nodes[node as usize].path.clone();
+            let path = graph.nodes[node as usize].path.to_string();
             if !seen_paths.contains(&path) {
                 dependencies.insert(path);
             }
@@ -868,9 +1647,9 @@ fn seed_of(graph: &Graph, i: u32) -> Seed {
     Seed {
         node: node.graph_node,
         name: node.name.clone(),
-        path: node.path.clone(),
+        path: node.path.to_string(),
         line: node.line,
-        kind: node.kind.clone(),
+        kind: node.kind.to_string(),
         callers,
         callees,
         callees_ratio: ratio,
@@ -929,7 +1708,16 @@ struct Walk {
 /// `a_symbol_first_reached_down_the_long_route_is_queued_again_by_the_short_one` in
 /// `tests/flows.rs` is the fixture: a hub nine hops out on one route and two on another
 /// loses the leaf beneath it.
-fn walk(graph: &Graph, seed: u32, limits: &Limits, truncation: &mut Truncation) -> Walk {
+///
+/// Every expansion is charged to `meter`: one step for the node and one per callee it
+/// scans, so a walk's cost is the visits it makes rather than the steps it lists.
+fn walk(
+    graph: &Graph,
+    seed: u32,
+    limits: &Limits,
+    truncation: &mut Truncation,
+    meter: &mut Meter,
+) -> Result<Walk, Unavailable> {
     let mut expanded_at: Vec<u32> = vec![u32::MAX; graph.nodes.len()];
     let mut in_answer = vec![false; graph.nodes.len()];
     let mut visited = Vec::with_capacity(limits.min_steps);
@@ -952,6 +1740,7 @@ fn walk(graph: &Graph, seed: u32, limits: &Limits, truncation: &mut Truncation) 
             continue;
         }
         expanded_at[node] = depth;
+        meter.charge(1 + graph.callee_slice(node as u32).len() as u64)?;
         // `taken` counts the callees actually descended into, not the position in the
         // neighbour list: the branching cap is about how much of the fan a walk explores,
         // and a callee already visited is not exploration.
@@ -1003,7 +1792,7 @@ fn walk(graph: &Graph, seed: u32, limits: &Limits, truncation: &mut Truncation) 
         truncation.truncated_at_branching += stopped_branching;
         truncation.truncated_at_depth += stopped_depth;
     }
-    Walk {
+    Ok(Walk {
         visited,
         origins: vec![seed as usize],
         depth: deepest,
@@ -1011,7 +1800,7 @@ fn walk(graph: &Graph, seed: u32, limits: &Limits, truncation: &mut Truncation) 
         areas: BTreeSet::new(),
         label_stem: None,
         full_len: 0,
-    }
+    })
 }
 
 /// One flow's reported rows, from one walk.
@@ -1024,7 +1813,7 @@ fn flow(graph: &Graph, seeds: Vec<Seed>, walk: Walk, limits: Limits) -> Flow {
             Step {
                 node: node.graph_node,
                 name: node.name.clone(),
-                path: node.path.clone(),
+                path: node.path.to_string(),
                 line: node.line,
             }
         })
@@ -1095,6 +1884,222 @@ fn shared_stem(steps: &[Step]) -> Option<String> {
 }
 
 #[cfg(test)]
+mod stored_tests {
+    use super::{
+        FlowClass, FlowEntry, FlowError, FlowHeader, FlowIndex, Member, Stored, Unavailable,
+        load_stored, store, stored_path,
+    };
+
+    fn index() -> FlowIndex {
+        let header = |id: u32| FlowHeader {
+            id,
+            label: format!("F{id}"),
+            class: FlowClass::Cross,
+            entry: FlowEntry {
+                name: format!("F{id}"),
+                path: "a.go".into(),
+                line: 3,
+            },
+        };
+        let member = |node, flow, position| Member {
+            node,
+            flow,
+            position,
+        };
+        let mut index = FlowIndex::from_parts(
+            vec![header(0), header(1)],
+            vec![member(7, 1, 2), member(4, 0, 0), member(7, 0, 1)],
+        );
+        index.build_steps = 42;
+        index.truncation.dropped_flows = 3;
+        index.truncation.truncated_step_lists = 11;
+        index
+    }
+
+    const SEG: &str = "graph.9.0123456789abcdef.csr";
+
+    fn stored_of(built: Result<FlowIndex, Unavailable>) -> Stored {
+        Stored::of(SEG, 9, built.map_err(FlowError::from)).unwrap()
+    }
+
+    // C-FLOWS: a reader gets back exactly the index the build stored, for the segment and
+    // generation it reads, through the file.
+    #[test]
+    fn a_stored_index_round_trips_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = index();
+        let path = store(dir.path(), &stored_of(Ok(built.clone()))).unwrap();
+        assert_eq!(path, stored_path(dir.path(), SEG));
+        let back = load_stored(dir.path(), SEG, 9).unwrap().unwrap();
+        assert_eq!(back.members, built.members);
+        assert_eq!(back.build_steps, 42);
+        // the bounds the build ran into come back with it, so a reader can say so
+        assert_eq!(back.truncation, built.truncation);
+        assert_eq!(
+            back.truncation.membership_bounds().collect::<Vec<_>>(),
+            [
+                ("flows_truncated:flows", 3),
+                ("flows_truncated:step_lists", 11)
+            ]
+        );
+        assert_eq!(back.headers.len(), 2);
+        assert_eq!(back.headers[1].label, "F1");
+        assert_eq!(back.headers[1].class, FlowClass::Cross);
+        assert_eq!(back.headers[1].entry, built.headers[1].entry);
+        assert_eq!(back.of_node(7).len(), 2);
+        // nothing but the stored file is left behind
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [format!("{SEG}.flows")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "owner-only, like the store");
+        }
+    }
+
+    // Every outcome of a build that ran is stored as itself, a failure that repeats on the
+    // segment included, so no build is retried within the generation; pending (no build
+    // ran) has no stored form, and neither has a read that failed, which may not fail again.
+    #[test]
+    fn every_outcome_of_a_build_that_ran_is_stored_and_pending_is_not() {
+        for (out, want) in [
+            (Unavailable::Steps, "steps"),
+            (Unavailable::Time, "time"),
+            (Unavailable::Size, "size"),
+            (Unavailable::Failed("store has 5 rows".into()), "error"),
+        ] {
+            let s = stored_of(Err(out.clone()));
+            assert_eq!(s.unavailable.as_deref(), Some(want));
+            assert_eq!(s.into_outcome(SEG, 9).unwrap().unwrap_err(), out);
+        }
+        let failed = stored_of(Err(Unavailable::Failed("more flows than 65,535".into())));
+        assert_eq!(failed.error.as_deref(), Some("more flows than 65,535"));
+        assert_eq!(
+            failed.into_outcome(SEG, 9).unwrap().unwrap_err().cause(),
+            "flows_unavailable:error"
+        );
+        assert!(Stored::of(SEG, 9, Err(Unavailable::Pending.into())).is_err());
+        let read = Stored::of(SEG, 9, Err(FlowError::Failed("disk I/O error".into())))
+            .expect_err("a failed read has no stored form");
+        assert!(read.contains("disk I/O error"), "{read}");
+    }
+
+    // A file that does not fit what the reader reads is not used: another segment or
+    // generation, another format or version, or malformed rows.
+    #[test]
+    fn a_stored_file_that_does_not_fit_is_not_read() {
+        let s = || stored_of(Ok(index()));
+        assert!(s().into_outcome(SEG, 10).is_err(), "another generation");
+        assert!(
+            s().into_outcome("graph.9.ffffffffffffffff.csr", 9).is_err(),
+            "another segment of the same generation"
+        );
+        let mut other = s();
+        other.format += 1;
+        assert!(other.into_outcome(SEG, 9).is_err(), "another format");
+        let mut other = s();
+        other.version = "0.0.0-other".into();
+        assert!(other.into_outcome(SEG, 9).is_err(), "another version");
+        let mut short = s();
+        short.members.pop();
+        assert!(short.into_outcome(SEG, 9).is_err());
+        let mut stray = s();
+        stray.members[1] = 5;
+        assert!(stray.into_outcome(SEG, 9).is_err());
+        let mut unsorted = s();
+        unsorted.members.swap(0, 3);
+        assert!(unsorted.into_outcome(SEG, 9).is_err());
+        let mut odd = s();
+        odd.unavailable = Some("later".into());
+        assert!(odd.into_outcome(SEG, 9).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_stored(dir.path(), SEG, 9).is_err(), "no file yet");
+        std::fs::write(stored_path(dir.path(), SEG), b"not json").unwrap();
+        assert!(load_stored(dir.path(), SEG, 9).is_err(), "garbled");
+    }
+
+    // A stored index goes with its segment: the sweep after a new segment is written
+    // removes the older segments' flow indexes and keeps the new one's.
+    #[test]
+    fn the_segment_sweep_takes_the_older_segments_flow_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "graph.1.aaaaaaaaaaaaaaaa.csr",
+            "graph.1.aaaaaaaaaaaaaaaa.csr.flows",
+            "graph.2.bbbbbbbbbbbbbbbb.csr",
+            "graph.2.bbbbbbbbbbbbbbbb.csr.flows",
+            "index.db",
+        ];
+        for n in names {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        super::csr::sweep_segments(dir.path(), "graph.2.bbbbbbbbbbbbbbbb.csr");
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "graph.2.bbbbbbbbbbbbbbbb.csr",
+                "graph.2.bbbbbbbbbbbbbbbb.csr.flows",
+                "index.db"
+            ]
+        );
+    }
+
+    // C-FLOWS review: an id past u16 fails the build instead of dropping flows.
+    #[test]
+    fn more_flows_than_the_index_can_number_fail_the_build() {
+        use super::{Caps, Flow, Flows, LabelRule, Truncation};
+        let flow = |i: usize| Flow {
+            label: format!("F{i}"),
+            label_rule: LabelRule::SeedName,
+            class: FlowClass::Intra,
+            seeds: Vec::new(),
+            steps: Vec::new(),
+            steps_omitted: 0,
+            depth: 0,
+            communities: 0,
+        };
+        let flows_of = |n: usize| Flows {
+            command: "flows",
+            entry_points: Vec::new(),
+            flows: (0..n).map(flow).collect(),
+            candidate_paths: Vec::new(),
+            symbols_considered: 0,
+            unclassified_symbols: 0,
+            exported_symbols: 0,
+            candidates: 0,
+            call_edges: 0,
+            caps: Caps {
+                max_candidates: 0,
+                max_depth: 0,
+                max_branching: 0,
+                min_steps: 0,
+                max_flows: n,
+                max_steps_listed: 0,
+                max_retained_steps: 0,
+            },
+            truncated: false,
+            truncation: Truncation::default(),
+            name_classes: Vec::new(),
+        };
+        assert!(matches!(
+            FlowIndex::of(&flows_of(usize::from(u16::MAX) + 2), 0),
+            Err(Unavailable::Failed(e)) if e.contains("65,535")
+        ));
+        assert_eq!(FlowIndex::of(&flows_of(3), 0).unwrap().headers().len(), 3);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         Graph, Limits, Node, RetainedWalks, Walk, area_summary, exceeds_retention_limit,
@@ -1108,11 +2113,12 @@ mod tests {
                 .map(|i| Node {
                     graph_node: i,
                     name: format!("N{i}"),
-                    path: format!("p{i}.go"),
+                    path: format!("p{i}.go").into(),
                     line: 1,
-                    kind: "function".to_string(),
+                    kind: "function".into(),
                     area: i,
                     exported: false,
+                    test: false,
                 })
                 .collect(),
             off: vec![0; 20_001],
@@ -1121,6 +2127,9 @@ mod tests {
             callers_dst: Vec::new(),
             callees: vec![0; 20_000],
             callers: vec![0; 20_000],
+            admitted: 0,
+            unclassified: 0,
+            exported: 0,
         };
         let seed_areas = ranked_seed_areas(&graph, &[19_999]);
         assert_eq!(seed_areas, [19_999].into_iter().collect());
@@ -1209,20 +2218,22 @@ mod tests {
         let mut nodes = vec![Node {
             graph_node: 0,
             name: "Root".to_string(),
-            path: "root.go".to_string(),
+            path: "root.go".into(),
             line: 1,
-            kind: "function".to_string(),
+            kind: "function".into(),
             area: 0,
             exported: false,
+            test: false,
         }];
         nodes.extend((0..6).map(|i| Node {
             graph_node: i + 1,
             name: format!("Leaf{i}"),
-            path: format!("leaf{i}.go"),
+            path: format!("leaf{i}.go").into(),
             line: 1,
-            kind: "function".to_string(),
+            kind: "function".into(),
             area: 0,
             exported: false,
+            test: false,
         }));
         let graph = Graph {
             nodes,
@@ -1232,6 +2243,9 @@ mod tests {
             callers_dst: vec![0; 6],
             callees: vec![6, 0, 0, 0, 0, 0, 0],
             callers: vec![0, 1, 1, 1, 1, 1, 1],
+            admitted: 0,
+            unclassified: 0,
+            exported: 0,
         };
         let (_, _, paths, _) = rank_seeds(&graph, Limits::default());
         for i in 0..6 {
@@ -1244,11 +2258,12 @@ mod tests {
         let node = |name: &str, path: &str| Node {
             graph_node: 0,
             name: name.to_string(),
-            path: path.to_string(),
+            path: path.into(),
             line: 1,
-            kind: "function".to_string(),
+            kind: "function".into(),
             area: 0,
             exported: false,
+            test: false,
         };
         let graph = Graph {
             nodes: vec![
@@ -1266,6 +2281,9 @@ mod tests {
             callers_dst: vec![0, 2, 2, 2, 2],
             callees: vec![1, 0, 4, 0, 0, 0, 0],
             callers: vec![0, 1, 0, 1, 1, 1, 1],
+            admitted: 0,
+            unclassified: 0,
+            exported: 0,
         };
 
         let limits = Limits {
