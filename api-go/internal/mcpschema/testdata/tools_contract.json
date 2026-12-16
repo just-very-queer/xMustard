@@ -1682,11 +1682,11 @@
                     "type": "string"
                   },
                   "include_tests": {
-                    "description": "walk test code (default false)",
+                    "description": "walk tests (default false)",
                     "type": "boolean"
                   },
                   "limit": {
-                    "description": "items per depth tier (default 50), or per page with op=",
+                    "description": "per tier (default 50), or per op= page",
                     "maximum": 500,
                     "minimum": 1,
                     "type": "integer"
@@ -1704,30 +1704,38 @@
                     "type": "integer"
                   },
                   "min_confidence": {
-                    "description": "skip edges below this confidence",
+                    "description": "min edge confidence",
                     "maximum": 1,
                     "minimum": 0,
                     "type": "number"
                   },
                   "new_name": {
-                    "description": "op=rename: the name the plan writes",
+                    "description": "op=rename: the new name",
                     "maxLength": 256,
                     "type": "string"
                   },
                   "offset": {
-                    "description": "items skipped per tier",
+                    "description": "skipped per tier",
                     "maximum": 50000,
                     "minimum": 0,
                     "type": "integer"
                   },
                   "op": {
-                    "description": "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
+                    "description": "occurrences or a read-only plan instead of the tiers; rename: planned edits, delete: blocking refs",
                     "enum": [
                       "refs",
                       "definition",
                       "implementations",
                       "rename",
                       "delete"
+                    ],
+                    "type": "string"
+                  },
+                  "order": {
+                    "description": "sort tiers: path (default), score",
+                    "enum": [
+                      "path",
+                      "score"
                     ],
                     "type": "string"
                   },
@@ -1742,7 +1750,7 @@
                     "type": "string"
                   },
                   "scope": {
-                    "description": "symbols a diff touches, and dependents",
+                    "description": "diff symbols and dependents",
                     "enum": [
                       "unstaged",
                       "staged",
@@ -2578,11 +2586,11 @@
                     "type": "string"
                   },
                   "include_tests": {
-                    "description": "walk test code (default false)",
+                    "description": "walk tests (default false)",
                     "type": "boolean"
                   },
                   "limit": {
-                    "description": "items per depth tier (default 50), or per page with op=",
+                    "description": "per tier (default 50), or per op= page",
                     "maximum": 500,
                     "minimum": 1,
                     "type": "integer"
@@ -2600,30 +2608,38 @@
                     "type": "integer"
                   },
                   "min_confidence": {
-                    "description": "skip edges below this confidence",
+                    "description": "min edge confidence",
                     "maximum": 1,
                     "minimum": 0,
                     "type": "number"
                   },
                   "new_name": {
-                    "description": "op=rename: the name the plan writes",
+                    "description": "op=rename: the new name",
                     "maxLength": 256,
                     "type": "string"
                   },
                   "offset": {
-                    "description": "items skipped per tier",
+                    "description": "skipped per tier",
                     "maximum": 50000,
                     "minimum": 0,
                     "type": "integer"
                   },
                   "op": {
-                    "description": "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
+                    "description": "occurrences or a read-only plan instead of the tiers; rename: planned edits, delete: blocking refs",
                     "enum": [
                       "refs",
                       "definition",
                       "implementations",
                       "rename",
                       "delete"
+                    ],
+                    "type": "string"
+                  },
+                  "order": {
+                    "description": "sort tiers: path (default), score",
+                    "enum": [
+                      "path",
+                      "score"
                     ],
                     "type": "string"
                   },
@@ -2638,7 +2654,7 @@
                     "type": "string"
                   },
                   "scope": {
-                    "description": "symbols a diff touches, and dependents",
+                    "description": "diff symbols and dependents",
                     "enum": [
                       "unstaged",
                       "staged",

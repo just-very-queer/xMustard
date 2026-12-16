@@ -35,6 +35,7 @@ func TestImpactCursorsAreBoundToTheirTierPage(t *testing.T) {
 		"other scope":      func() (int, error) { return DecodeImpactCursor("ws", with(q, "scope", "workspace"), c) },
 		"other timeout":    func() (int, error) { return DecodeImpactCursor("ws", with(q, "timeout_ms", "5000"), c) },
 		"other summary":    func() (int, error) { return DecodeImpactCursor("ws", with(q, "summary_only", "true"), c) },
+		"other order":      func() (int, error) { return DecodeImpactCursor("ws", with(q, "order", "score"), c) },
 		"other workspace":  func() (int, error) { return DecodeImpactCursor("ws2", q, c) },
 		"search cursor": func() (int, error) {
 			return DecodeImpactCursor("ws", q, SearchCursor("ws", url.Values{"q": {"Serve"}}, "")(4))
@@ -63,6 +64,25 @@ func TestImpactCursorsAreBoundToTheirTierPage(t *testing.T) {
 	// after the last item returned, so offset 0 signs nothing.
 	if got := ImpactCursor("ws", q)(0); got != "" {
 		t.Errorf("the first page signs no cursor, got %q", got)
+	}
+}
+
+// C-WEIGHTED: the signature names the ranking version, so a cursor signed for the
+// first-visit ranking (the same arguments, no version) is refused rather than continuing
+// at an offset that now names another item.
+func TestImpactCursorsSignedBeforeTheWeightedRankingAreRefused(t *testing.T) {
+	q := url.Values{"symbol": {"Serve"}, "limit": {"2"}}
+	full := impactRanking("ws", q)
+	var fields []string
+	if err := json.Unmarshal(full, &fields); err != nil || fields[0] != impactRankingVersion {
+		t.Fatalf("the ranking starts with its version: %s %v", full, err)
+	}
+	old, _ := json.Marshal(fields[1:])
+	if _, err := DecodeImpactCursor("ws", q, impactCursors.encode(old, 4)); !IsInvalidInput(err) {
+		t.Fatalf("a cursor of the earlier ranking: want invalid input, got %v", err)
+	}
+	if n, err := DecodeImpactCursor("ws", q, impactCursors.encode(full, 4)); err != nil || n != 4 {
+		t.Fatalf("a cursor of this ranking: %d %v", n, err)
 	}
 }
 
@@ -301,6 +321,8 @@ func nextValue(check func(string) error, current string) string {
 	// walked beside the others rather than hand-copied: a parameter with no value here is
 	// reported as unproven, which is how this row's op was first caught.
 	values = append(values, OccurrenceOps...)
+	// order= (C-WEIGHTED) is the same kind of closed set.
+	values = append(values, ImpactOrders...)
 	values = append(values, "7", "1", "true", "false", "go", "/tmp/x", "0.5", "50", "2")
 	for _, v := range values {
 		if v != current && check(v) == nil {

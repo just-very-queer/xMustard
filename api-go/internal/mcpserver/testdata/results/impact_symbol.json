@@ -20,6 +20,7 @@
         "depth": 1,
         "items": [
           {
+            "break_kind": "call",
             "confidence": 0.9,
             "edge": "CALLS",
             "kind": "Function",
@@ -28,9 +29,11 @@
             "path": "main.go",
             "provenance": "scope",
             "reason": "package",
+            "score": 0.54,
             "via": "Add"
           },
           {
+            "break_kind": "call",
             "confidence": 0.95,
             "edge": "CALLS",
             "kind": "Function",
@@ -39,6 +42,7 @@
             "path": "pkg/calc/calc.go",
             "provenance": "scope",
             "reason": "same-file",
+            "score": 0.57,
             "via": "Add"
           }
         ],
@@ -53,7 +57,9 @@
         2
       ],
       "direct": 2,
+      "direct_calls": 2,
       "files": 2,
+      "importers": 0,
       "modules": 2,
       "tests_excluded": 0,
       "total": 2

@@ -1,0 +1,1788 @@
+{
+  " Widget": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/make.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "Widget"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "makeWidget",
+            "path": "src/make.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "Widget"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 2
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        2
+      ],
+      "direct": 2,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 2
+    },
+    "defined_in": [
+      "src/widget.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 2,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "symbol": "Widget",
+    "targets": [
+      {
+        "kind": "Class",
+        "line": 1,
+        "name": "Widget",
+        "path": "src/widget.ts"
+      },
+      {
+        "kind": "Constructor",
+        "line": 3,
+        "name": "Widget.constructor",
+        "path": "src/widget.ts",
+        "seeded_by": "constructor"
+      },
+      {
+        "kind": "File",
+        "path": "src/widget.ts",
+        "seeded_by": "file"
+      }
+    ]
+  },
+  " compute_total": {
+    "affected_flows": null,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "c"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.5,
+            "edge": "calls",
+            "kind": "File",
+            "path": "c/user.c",
+            "provenance": "lexical",
+            "reason": "unique-name",
+            "via": "c/total.c"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        1
+      ],
+      "direct": 1,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 1
+    },
+    "defined_in": [
+      "c/total.c"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {
+        "lexical_graph": 1
+      },
+      "completeness": "lower_bound"
+    },
+    "graph": "lexical",
+    "impacted_count": 1,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "risk_note": "at least LOW: the dependents found are a lower bound (lexical_graph)",
+    "symbol": "compute_total",
+    "targets": [
+      {
+        "kind": "File",
+        "path": "c/total.c"
+      }
+    ]
+  },
+  " globalOnly": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.5,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 1,
+            "name": "usesGlobal",
+            "path": "src/uses_global.ts",
+            "provenance": "lexical",
+            "reason": "global-unique-name",
+            "via": "globalOnly"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        1
+      ],
+      "direct": 1,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 1
+    },
+    "defined_in": [
+      "src/globals.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 1,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "symbol": "globalOnly",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "globalOnly",
+        "path": "src/globals.ts"
+      }
+    ]
+  },
+  " helper_total": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "py"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "py/app.py",
+            "provenance": "scope",
+            "reason": "py-import",
+            "via": "helper_total"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 4,
+            "name": "run_app",
+            "path": "py/app.py",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "helper_total"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 2
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        2
+      ],
+      "direct": 2,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 2
+    },
+    "defined_in": [
+      "py/util.py"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 2,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "symbol": "helper_total",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "helper_total",
+        "path": "py/util.py"
+      }
+    ]
+  },
+  " src/widget.ts": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/make.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "Widget"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "makeWidget",
+            "path": "src/make.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "Widget"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 2
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        2
+      ],
+      "direct": 2,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 2
+    },
+    "defined_in": [
+      "src/widget.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 2,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "symbol": "src/widget.ts",
+    "targets": [
+      {
+        "kind": "File",
+        "path": "src/widget.ts"
+      },
+      {
+        "kind": "Class",
+        "line": 1,
+        "name": "Widget",
+        "path": "src/widget.ts",
+        "seeded_by": "declared"
+      },
+      {
+        "kind": "Property",
+        "line": 2,
+        "name": "Widget.count",
+        "path": "src/widget.ts",
+        "seeded_by": "declared"
+      },
+      {
+        "kind": "Constructor",
+        "line": 3,
+        "name": "Widget.constructor",
+        "path": "src/widget.ts",
+        "seeded_by": "declared"
+      },
+      {
+        "kind": "Method",
+        "line": 4,
+        "name": "Widget.bump",
+        "path": "src/widget.ts",
+        "seeded_by": "declared"
+      }
+    ]
+  },
+  "--direction=downstream --max-depth=3 start": {
+    "affected_flows": null,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.95,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "middle",
+            "path": "src/chain.ts",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "start"
+          }
+        ],
+        "label": "DIRECT DEPENDENCY",
+        "offset": 0,
+        "total": 1
+      },
+      {
+        "depth": 2,
+        "items": [
+          {
+            "confidence": 0.903,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 1,
+            "name": "end",
+            "path": "src/chain.ts",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "middle"
+          }
+        ],
+        "label": "TRANSITIVE DEPENDENCY",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        1,
+        1
+      ],
+      "direct": 1,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 2
+    },
+    "defined_in": [
+      "src/chain.ts"
+    ],
+    "direction": "downstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 2,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 1,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "symbol": "start",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 3,
+        "name": "start",
+        "path": "src/chain.ts"
+      }
+    ]
+  },
+  "--direction=downstream Widget": {
+    "affected_flows": null,
+    "affected_modules": [],
+    "by_depth": [],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [],
+      "direct": 0,
+      "files": 0,
+      "modules": 0,
+      "tests_excluded": 0,
+      "total": 0
+    },
+    "defined_in": [
+      "src/widget.ts"
+    ],
+    "direction": "downstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 0,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 1,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "symbol": "Widget",
+    "targets": [
+      {
+        "kind": "Class",
+        "line": 1,
+        "name": "Widget",
+        "path": "src/widget.ts"
+      },
+      {
+        "kind": "Property",
+        "line": 2,
+        "name": "Widget.count",
+        "path": "src/widget.ts",
+        "seeded_by": "member"
+      },
+      {
+        "kind": "Constructor",
+        "line": 3,
+        "name": "Widget.constructor",
+        "path": "src/widget.ts",
+        "seeded_by": "member"
+      },
+      {
+        "kind": "Method",
+        "line": 4,
+        "name": "Widget.bump",
+        "path": "src/widget.ts",
+        "seeded_by": "member"
+      }
+    ]
+  },
+  "--include-tests=true --limit=500 hub": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 12,
+        "module": "src/callers"
+      },
+      {
+        "count": 1,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c00.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller00",
+            "path": "src/callers/c00.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c01.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller01",
+            "path": "src/callers/c01.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c02.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller02",
+            "path": "src/callers/c02.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c03.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller03",
+            "path": "src/callers/c03.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c04.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller04",
+            "path": "src/callers/c04.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c05.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller05",
+            "path": "src/callers/c05.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c06.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller06",
+            "path": "src/callers/c06.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c07.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller07",
+            "path": "src/callers/c07.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c08.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller08",
+            "path": "src/callers/c08.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c09.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller09",
+            "path": "src/callers/c09.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c10.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller10",
+            "path": "src/callers/c10.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c11.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller11",
+            "path": "src/callers/c11.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/hub.test.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "testsHub",
+            "path": "src/hub.test.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 26
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        26
+      ],
+      "direct": 26,
+      "files": 13,
+      "modules": 2,
+      "tests_excluded": 0,
+      "total": 26
+    },
+    "defined_in": [
+      "src/hub.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 26,
+    "include_tests": true,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 14,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "HIGH",
+    "symbol": "hub",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "hub",
+        "path": "src/hub.ts"
+      }
+    ]
+  },
+  "--limit=5 --offset=5 hub": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 12,
+        "module": "src/callers"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller02",
+            "path": "src/callers/c02.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c03.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller03",
+            "path": "src/callers/c03.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c04.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller04",
+            "path": "src/callers/c04.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          }
+        ],
+        "label": "WILL BREAK",
+        "next_offset": 10,
+        "offset": 5,
+        "total": 24
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        24
+      ],
+      "direct": 24,
+      "files": 12,
+      "modules": 1,
+      "tests_excluded": 2,
+      "total": 24
+    },
+    "defined_in": [
+      "src/hub.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 24,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 4,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "HIGH",
+    "symbol": "hub",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "hub",
+        "path": "src/hub.ts"
+      }
+    ]
+  },
+  "--limit=5 hub": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 12,
+        "module": "src/callers"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c00.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller00",
+            "path": "src/callers/c00.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c01.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "caller01",
+            "path": "src/callers/c01.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          },
+          {
+            "confidence": 0.9,
+            "edge": "IMPORTS",
+            "kind": "File",
+            "path": "src/callers/c02.ts",
+            "provenance": "scope",
+            "reason": "import",
+            "via": "hub"
+          }
+        ],
+        "label": "WILL BREAK",
+        "next_offset": 5,
+        "offset": 0,
+        "total": 24
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        24
+      ],
+      "direct": 24,
+      "files": 12,
+      "modules": 1,
+      "tests_excluded": 2,
+      "total": 24
+    },
+    "defined_in": [
+      "src/hub.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 24,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 4,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "HIGH",
+    "symbol": "hub",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "hub",
+        "path": "src/hub.ts"
+      }
+    ]
+  },
+  "--max-depth=3 --relation-types=CALLS,IMPORTS,USES,ACCESSES Base": {
+    "affected_flows": [
+      {
+        "class": "intra",
+        "entry": {
+          "line": 6,
+          "name": "Top",
+          "path": "d/d.go"
+        },
+        "first_touch_depth": 0,
+        "id": 0,
+        "label": "Top",
+        "touched_steps": 4
+      },
+      {
+        "class": "intra",
+        "entry": {
+          "line": 5,
+          "name": "main",
+          "path": "cmd/app/main.go"
+        },
+        "first_touch_depth": 0,
+        "id": 1,
+        "label": "main",
+        "touched_steps": 5
+      }
+    ],
+    "affected_flows_total": 2,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "cmd/app"
+      },
+      {
+        "count": 1,
+        "module": "d"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.95,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 4,
+            "name": "Left",
+            "path": "d/d.go",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "Base"
+          },
+          {
+            "confidence": 0.95,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 5,
+            "name": "Right",
+            "path": "d/d.go",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "Base"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 2
+      },
+      {
+        "depth": 2,
+        "items": [
+          {
+            "confidence": 0.903,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 6,
+            "name": "Top",
+            "path": "d/d.go",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "Left"
+          }
+        ],
+        "label": "LIKELY AFFECTED",
+        "offset": 0,
+        "total": 1
+      },
+      {
+        "depth": 3,
+        "items": [
+          {
+            "confidence": 0.812,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 5,
+            "name": "main",
+            "path": "cmd/app/main.go",
+            "provenance": "scope",
+            "reason": "package",
+            "via": "Top"
+          }
+        ],
+        "label": "MAY NEED TESTING",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        2,
+        1,
+        1
+      ],
+      "direct": 2,
+      "files": 2,
+      "modules": 2,
+      "tests_excluded": 0,
+      "total": 4
+    },
+    "defined_in": [
+      "d/d.go"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 4,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "USES",
+      "ACCESSES"
+    ],
+    "risk": "LOW",
+    "symbol": "Base",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 3,
+        "name": "Base",
+        "path": "d/d.go"
+      }
+    ]
+  },
+  "--max-depth=3 Base": {
+    "affected_flows": [
+      {
+        "class": "intra",
+        "entry": {
+          "line": 6,
+          "name": "Top",
+          "path": "d/d.go"
+        },
+        "first_touch_depth": 0,
+        "id": 0,
+        "label": "Top",
+        "touched_steps": 4
+      },
+      {
+        "class": "intra",
+        "entry": {
+          "line": 5,
+          "name": "main",
+          "path": "cmd/app/main.go"
+        },
+        "first_touch_depth": 0,
+        "id": 1,
+        "label": "main",
+        "touched_steps": 5
+      }
+    ],
+    "affected_flows_total": 2,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "cmd/app"
+      },
+      {
+        "count": 1,
+        "module": "d"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.95,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 4,
+            "name": "Left",
+            "path": "d/d.go",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "Base"
+          },
+          {
+            "confidence": 0.95,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 5,
+            "name": "Right",
+            "path": "d/d.go",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "Base"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 2
+      },
+      {
+        "depth": 2,
+        "items": [
+          {
+            "confidence": 0.903,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 6,
+            "name": "Top",
+            "path": "d/d.go",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "Left"
+          }
+        ],
+        "label": "LIKELY AFFECTED",
+        "offset": 0,
+        "total": 1
+      },
+      {
+        "depth": 3,
+        "items": [
+          {
+            "confidence": 0.812,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 5,
+            "name": "main",
+            "path": "cmd/app/main.go",
+            "provenance": "scope",
+            "reason": "package",
+            "via": "Top"
+          }
+        ],
+        "label": "MAY NEED TESTING",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        2,
+        1,
+        1
+      ],
+      "direct": 2,
+      "files": 2,
+      "modules": 2,
+      "tests_excluded": 0,
+      "total": 4
+    },
+    "defined_in": [
+      "d/d.go"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 4,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "symbol": "Base",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 3,
+        "name": "Base",
+        "path": "d/d.go"
+      }
+    ]
+  },
+  "--max-depth=3 end": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 1,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "confidence": 0.95,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "middle",
+            "path": "src/chain.ts",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "end"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 1
+      },
+      {
+        "depth": 2,
+        "items": [
+          {
+            "confidence": 0.903,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 3,
+            "name": "start",
+            "path": "src/chain.ts",
+            "provenance": "scope",
+            "reason": "same-file",
+            "via": "middle"
+          }
+        ],
+        "label": "LIKELY AFFECTED",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        1,
+        1
+      ],
+      "direct": 1,
+      "files": 1,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 2
+    },
+    "defined_in": [
+      "src/chain.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 2,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 1,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "LOW",
+    "symbol": "end",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "end",
+        "path": "src/chain.ts"
+      }
+    ]
+  },
+  "--relation-types=CALLS,ACCESSES Widget.count": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 2,
+        "module": "src"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "items": [
+          {
+            "access": "read",
+            "confidence": 0.9,
+            "edge": "ACCESSES",
+            "kind": "Function",
+            "line": 3,
+            "name": "readCount",
+            "path": "src/make.ts",
+            "provenance": "scope",
+            "reason": "receiver-typed",
+            "via": "Widget.count"
+          },
+          {
+            "access": "write",
+            "confidence": 0.95,
+            "edge": "ACCESSES",
+            "kind": "Constructor",
+            "line": 3,
+            "name": "Widget.constructor",
+            "path": "src/widget.ts",
+            "provenance": "scope",
+            "reason": "this",
+            "via": "Widget.count"
+          },
+          {
+            "access": "read",
+            "confidence": 0.95,
+            "edge": "ACCESSES",
+            "kind": "Method",
+            "line": 4,
+            "name": "Widget.bump",
+            "path": "src/widget.ts",
+            "provenance": "scope",
+            "reason": "this",
+            "via": "Widget.count"
+          }
+        ],
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 3
+      },
+      {
+        "depth": 2,
+        "items": [
+          {
+            "confidence": 0.855,
+            "edge": "CALLS",
+            "kind": "Function",
+            "line": 2,
+            "name": "makeWidget",
+            "path": "src/make.ts",
+            "provenance": "scope",
+            "reason": "receiver-typed",
+            "via": "Widget.bump"
+          }
+        ],
+        "label": "LIKELY AFFECTED",
+        "offset": 0,
+        "total": 1
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        3,
+        1
+      ],
+      "direct": 3,
+      "files": 2,
+      "modules": 1,
+      "tests_excluded": 0,
+      "total": 4
+    },
+    "defined_in": [
+      "src/widget.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 4,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 2,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "ACCESSES"
+    ],
+    "risk": "LOW",
+    "symbol": "Widget.count",
+    "targets": [
+      {
+        "kind": "Property",
+        "line": 2,
+        "name": "Widget.count",
+        "path": "src/widget.ts"
+      }
+    ]
+  },
+  "--summary-only=true hub": {
+    "affected_flows": [],
+    "affected_flows_total": 0,
+    "affected_modules": [
+      {
+        "count": 12,
+        "module": "src/callers"
+      }
+    ],
+    "by_depth": [
+      {
+        "depth": 1,
+        "label": "WILL BREAK",
+        "offset": 0,
+        "total": 24
+      }
+    ],
+    "counts": {
+      "below_confidence": 0,
+      "by_depth": [
+        24
+      ],
+      "direct": 24,
+      "files": 12,
+      "modules": 1,
+      "tests_excluded": 2,
+      "total": 24
+    },
+    "defined_in": [
+      "src/hub.ts"
+    ],
+    "direction": "upstream",
+    "epistemic": {
+      "causes": {},
+      "completeness": "exact"
+    },
+    "graph": "resolved",
+    "impacted_count": 24,
+    "include_tests": false,
+    "max_depth": 3,
+    "pass_counters": {
+      "bytes_hashed": 0,
+      "files_hashed": 0,
+      "files_listed": 0,
+      "files_statted": 1,
+      "git_spawns": 2,
+      "rows_loaded": 25
+    },
+    "relation_types": [
+      "CALLS",
+      "IMPORTS",
+      "EXTENDS",
+      "IMPLEMENTS"
+    ],
+    "risk": "HIGH",
+    "symbol": "hub",
+    "targets": [
+      {
+        "kind": "Function",
+        "line": 1,
+        "name": "hub",
+        "path": "src/hub.ts"
+      }
+    ]
+  }
+}

@@ -79,8 +79,13 @@ This product includes software translated from code-review-graph
 
     scripts/bench/cochange.py
 
-  This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
-  states the changes xMustard contributors made to it. Ideas only, no code, from the
+  and from code_review_graph/constants.py and code_review_graph/graph.py (the impact
+  relation weights, the per-hop decay and the score floor), into:
+
+    rust-core/src/index/impact_weights.rs
+
+  These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
+  state the changes xMustard contributors made to them. Ideas only, no code, from the
   same upstream: bounded cached history reads, and its TS/JS specifier resolution
   rules (tsconfig `paths` and `baseUrl`, relative and non-relative specifiers), which
   informed the tsconfig and workspace mapping in rust-core/src/index/resolve/ts_config.rs
