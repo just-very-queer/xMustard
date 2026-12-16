@@ -125,7 +125,7 @@ const explainQueryArgs: readonly string[] = ["path", "symbol", "uid", "depth", "
 const impactQuery: readonly string[] = [
 	"path", "symbol", "from", "to", "direction", "scope", "base", "head", "worktree",
 	"op", "new_name", "relation_types", "min_confidence", "include_tests", "max_depth", "limit", "offset",
-	"summary_only", "timeout_ms", "cursor",
+	"summary_only", "timeout_ms", "order", "cursor",
 ];
 
 // How one member of a JSON request body travels: as the string the argument carries, as a
@@ -529,28 +529,30 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
 				name: "op",
 				type: "string",
 				enum: ["refs", "definition", "implementations", "rename", "delete"],
-				desc: "occurrences or a read-only plan instead of the depth tiers: refs, definition, implementations; rename (planned edits), delete (blocking refs)",
+				desc: "occurrences or a read-only plan instead of the tiers; rename: planned edits, delete: blocking refs",
 			},
 			// WS-59f: rename's own argument, the name a plan writes. Advanced like the
 			// rest, documented at xmustard://docs/tools.
-			{ name: "new_name", type: "string", maxLength: 256, desc: "op=rename: the name the plan writes" },
+			{ name: "new_name", type: "string", maxLength: 256, desc: "op=rename: the new name" },
 			{ name: "direction", type: "string", enum: ["upstream", "downstream"], desc: "dependents (default) or dependencies" },
 			{
 				name: "scope",
 				type: "string",
 				enum: ["unstaged", "staged", "all", "workspace", "compare", "commit", "range"],
-				desc: "symbols a diff touches, and dependents",
+				desc: "diff symbols and dependents",
 			},
 			{ name: "base", type: "string", maxLength: 256, desc: "scope=compare|range: base" },
 			{ name: "head", type: "string", maxLength: 256, desc: "scope=compare|commit|range: head" },
 			{ name: "worktree", type: "string", maxLength: MAX_PATH_ARG, desc: "another checkout to diff" },
 			{ name: "relation_types", type: "string", maxLength: 128, desc: "edge kinds (default CALLS,IMPORTS,EXTENDS,IMPLEMENTS)" },
-			{ name: "min_confidence", type: "number", minimum: 0, maximum: 1, desc: "skip edges below this confidence" },
-			{ name: "include_tests", type: "boolean", desc: "walk test code (default false)" },
-			{ name: "limit", type: "integer", minimum: 1, maximum: BUDGET_MAX_LIMIT, desc: "items per depth tier (default 50), or per page with op=" },
-			{ name: "offset", type: "integer", minimum: 0, maximum: 50000, desc: "items skipped per tier" },
+			{ name: "min_confidence", type: "number", minimum: 0, maximum: 1, desc: "min edge confidence" },
+			{ name: "include_tests", type: "boolean", desc: "walk tests (default false)" },
+			{ name: "limit", type: "integer", minimum: 1, maximum: BUDGET_MAX_LIMIT, desc: "per tier (default 50), or per op= page" },
+			{ name: "offset", type: "integer", minimum: 0, maximum: 50000, desc: "skipped per tier" },
 			{ name: "summary_only", type: "boolean", desc: "counts, risk, no items" },
 			{ name: "timeout_ms", type: "integer", minimum: 1, maximum: 60000, desc: "walk budget (default 10000)" },
+			// C-WEIGHTED: the tier order, Advanced like the rest (the default stays path).
+			{ name: "order", type: "string", enum: ["path", "score"], desc: "sort tiers: path (default), score" },
 			// WS-59e: the tier cursor, Advanced like the rest and documented at
 			// xmustard://docs/tools. The budget layer does not page impact's tiers, so
 			// it is declared here rather than coming from maxCharsArg's set.

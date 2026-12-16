@@ -16,9 +16,19 @@
 //!   seeded upstream with its constructors and its file (callers reach a class through
 //!   `new` and its module), and downstream with its members; a file with the symbols it
 //!   declares.
+//! - Walk: level-synchronous, without re-entry (a node keeps the depth it was first
+//!   reached at). Each node scores the best, over every admitted edge from the previous
+//!   level, of its parent's score times the edge's confidence, its relation weight and a
+//!   per-hop decay ([`super::impact_weights`], C-WEIGHTED). The item reports that score,
+//!   the best parent (`via`, `edge`) and what breaks (`break_kind`); the best parent of
+//!   equal scores is the first one the walk met, so `order=path` lists what the
+//!   first-visit walk listed.
+//! - Cross-layer bridge (upstream): a resolved node's file also takes the `structure`
+//!   in-edges from files of unresolved languages (a Kotlin file naming a Java class), at
+//!   `LEXICAL_CONFIDENCE`; each dependent found so is a `lexical_dependents` cause.
 //! - Tiers: depth 1 WILL BREAK, 2 LIKELY AFFECTED, 3 and deeper MAY NEED TESTING
 //!   (downstream: DIRECT and TRANSITIVE dependencies), each paged by `limit`/`offset`
-//!   in (path, line, name) order.
+//!   in (path, line, name) order, or with `order=score` by score first.
 //! - Risk ([`RISK_RULES`]): scored on upstream dependents only. UNKNOWN when the walk
 //!   finds none. The flow thresholds read the execution flows the target or a dependent
 //!   is a member of ([`AffectedFlow`], C-FLOWS), and a level they raise names the flows.
@@ -31,13 +41,14 @@
 //!   completeness as it is: they bound the affected flows and the risk (the risk note
 //!   says so), not the dependents.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use super::csr::{self, Edge};
 use super::flows::{FlowClass, FlowEntry, FlowIndex, Unavailable};
+use super::impact_weights::{self as weights, BreakKind};
 
 // ---------------------------------------------------------------------------
 // The query
@@ -74,6 +85,32 @@ impl Direction {
             Direction::Upstream => csr::IN,
             Direction::Downstream => csr::OUT,
         }
+    }
+}
+
+/// How each depth tier is sorted (C-WEIGHTED).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Order {
+    /// (path, line, name): the first-visit walk's pages.
+    #[default]
+    Path,
+    /// Score, highest first, then (path, line, name).
+    Score,
+}
+
+impl Order {
+    pub fn parse(v: &str) -> Option<Order> {
+        match v {
+            "path" => Some(Order::Path),
+            "score" => Some(Order::Score),
+            _ => None,
+        }
+    }
+
+    fn is_path(&self) -> bool {
+        *self == Order::Path
     }
 }
 
@@ -188,6 +225,8 @@ pub struct Query {
     pub offset: usize,
     pub summary_only: bool,
     pub timeout: Duration,
+    /// How each tier is sorted.
+    pub order: Order,
 }
 
 impl Query {
@@ -203,6 +242,7 @@ impl Query {
             offset: 0,
             summary_only: false,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
+            order: Order::Path,
         }
     }
 
@@ -237,6 +277,7 @@ const QUERY_FLAGS: &[(&str, Setter)] = &[
     ("offset", set_offset),
     ("summary-only", set_summary_only),
     ("timeout-ms", set_timeout),
+    ("order", set_order),
 ];
 
 fn set_direction(q: &mut Query, v: &str) -> Result<(), String> {
@@ -285,6 +326,11 @@ fn set_summary_only(q: &mut Query, v: &str) -> Result<(), String> {
 
 fn set_timeout(q: &mut Query, v: &str) -> Result<(), String> {
     q.timeout = Duration::from_millis(bounded(v, 1, MAX_TIMEOUT_MS)?);
+    Ok(())
+}
+
+fn set_order(q: &mut Query, v: &str) -> Result<(), String> {
+    q.order = Order::parse(v).ok_or("use path or score")?;
     Ok(())
 }
 
@@ -578,13 +624,40 @@ struct Reached {
     node: u32,
     key: NodeKey,
     depth: usize,
-    /// The node it was reached from.
+    /// The best parent: the node at the previous depth it scores highest from (the
+    /// resolved file, for a dependent the cross-layer bridge found).
+    parent: u32,
+    /// The edge from the best parent.
+    edge: Edge,
+    /// Product of the edge confidences along the best parent's path.
+    confidence: f64,
+    /// Every hop of that path scope-proven.
+    scoped: bool,
+    /// The best score over every admitted edge from the previous depth (C-WEIGHTED).
+    score: f64,
+    /// What those edges break, as [`BreakKind`] bits.
+    breaks: u8,
+}
+
+/// A frontier node: what its children score from.
+#[derive(Debug, Clone, Copy)]
+struct Step {
+    node: u32,
+    confidence: f64,
+    scoped: bool,
+    score: f64,
+}
+
+/// An admitted edge from a frontier node: a candidate best parent of `edge.node`.
+struct Offer<'a> {
+    from: Step,
+    /// The parent the item names (`from.node`, or the file the bridge read).
     parent: u32,
     edge: Edge,
-    /// Product of the edge confidences along the path.
+    kind: &'a str,
     confidence: f64,
-    /// Every hop scope-proven.
-    scoped: bool,
+    scope: bool,
+    bridged: bool,
 }
 
 #[derive(Default)]
@@ -596,6 +669,8 @@ struct Walk {
     timed_out: bool,
     lexical: bool,
     resolved: bool,
+    /// Dependents the cross-layer bridge found.
+    lexical_dependents: usize,
 }
 
 struct Visited(Vec<u64>);
@@ -610,73 +685,228 @@ impl Visited {
         self.0[w] |= b;
         fresh
     }
+
+    fn contains(&self, n: u32) -> bool {
+        self.0
+            .get((n / 64) as usize)
+            .is_some_and(|w| w & (1u64 << (n % 64)) != 0)
+    }
 }
 
-/// Breadth-first from `seeds` in `dir`, depth by depth, within the query's filters and
-/// the visit and time caps.
+/// Scores closer than this are equal: one product of the same factors taken in another
+/// order can differ in its last bits, and that must not pick a different parent.
+const SCORE_EPSILON: f64 = 1e-12;
+
+/// The cross-layer bridge into a resolved `file` (upstream): its `structure` in-edges
+/// from files of languages without a resolver, within `q`'s relation types, each admitted
+/// at `LEXICAL_CONFIDENCE`; and how many of them `min_confidence` refused.
+fn bridge_edges<G: Graph + ?Sized>(
+    g: &G,
+    q: &Query,
+    file: u32,
+) -> Result<(Vec<Edge>, usize), String> {
+    let admitted = csr::quantize_confidence(super::edges::LEXICAL_CONFIDENCE)
+        >= csr::quantize_confidence(q.min_confidence);
+    let (mut out, mut below) = (Vec::new(), 0);
+    for e in g.edges(file, Direction::Upstream)? {
+        let l = g.labels(&e);
+        if l.layer != "structure"
+            || !q.relations.admits(Relations::of_kind(l.kind))
+            || g.resolved(g.file_of(e.node)?)
+        {
+            continue;
+        }
+        match admitted {
+            true => out.push(e),
+            false => below += 1,
+        }
+    }
+    Ok((out, below))
+}
+
+/// A walk in progress.
+struct Walker {
+    w: Walk,
+    visited: Visited,
+    /// Nodes admitted, seeds included (the visit cap's count).
+    seen_count: usize,
+}
+
+impl Walker {
+    /// Offer one candidate parent to this level (`level`: node → its row in
+    /// `w.reached`). A node already met at this level keeps the best parent (the first
+    /// met on equal scores); a node of an earlier level, or test code left out, is not
+    /// re-entered. False when the visit cap is hit.
+    fn offer<G: Graph + ?Sized>(
+        &mut self,
+        g: &G,
+        q: &Query,
+        level: &mut HashMap<u32, usize>,
+        depth: usize,
+        o: Offer<'_>,
+    ) -> Result<bool, String> {
+        let w = &mut self.w;
+        let node = o.edge.node;
+        let score = weights::hop(o.from.score, o.confidence, o.kind, q.direction);
+        let breaks = weights::break_kind(o.kind).bit();
+        let confidence = o.from.confidence * o.confidence;
+        let scoped = o.from.scoped && o.scope;
+        if let Some(&i) = level.get(&node) {
+            let r = &mut w.reached[i];
+            r.breaks |= breaks;
+            if score > r.score + SCORE_EPSILON {
+                r.parent = o.parent;
+                r.edge = o.edge;
+                r.confidence = confidence;
+                r.scoped = scoped;
+                r.score = score;
+            }
+            return Ok(true);
+        }
+        if !self.visited.insert(node) {
+            return Ok(true);
+        }
+        let (key, test) = g.key_and_test(node)?;
+        if !q.include_tests && test {
+            w.tests_excluded += 1;
+            return Ok(true);
+        }
+        self.seen_count += 1;
+        if self.seen_count > MAX_VISITED {
+            w.truncated = true;
+            return Ok(false);
+        }
+        note_layer(g, w, key.file);
+        if o.bridged {
+            w.lexical_dependents += 1;
+        }
+        level.insert(node, w.reached.len());
+        w.reached.push(Reached {
+            node,
+            key,
+            depth,
+            parent: o.parent,
+            edge: o.edge,
+            confidence,
+            scoped,
+            score,
+            breaks,
+        });
+        Ok(true)
+    }
+}
+
+/// Breadth-first from `seeds` in `dir`, level by level, within the query's filters and
+/// the visit and time caps. Each level is complete before the next starts, so a node's
+/// score is the best over every parent at the previous level, whatever order the edges
+/// come in; the nodes and depths are the first-visit walk's.
 fn walk<G: Graph + ?Sized>(g: &G, q: &Query, seeds: &[Seed]) -> Result<Walk, String> {
     let started = Instant::now();
     let min_q = csr::quantize_confidence(q.min_confidence);
-    let mut w = Walk::default();
-    let mut visited = Visited(Vec::new());
-    let mut frontier: Vec<(u32, f64, bool)> = Vec::new();
+    let mut walker = Walker {
+        w: Walk::default(),
+        visited: Visited(Vec::new()),
+        seen_count: seeds.len(),
+    };
+    // resolved files whose structure in-edges the bridge has read (once per walk)
+    let mut bridged_files = Visited(Vec::new());
+    let mut frontier: Vec<Step> = Vec::new();
     for s in seeds {
-        visited.insert(s.node);
-        frontier.push((s.node, 1.0, true));
-        note_layer(g, &mut w, g.file_of(s.node)?);
+        walker.visited.insert(s.node);
+        frontier.push(Step {
+            node: s.node,
+            confidence: 1.0,
+            scoped: true,
+            score: 1.0,
+        });
+        note_layer(g, &mut walker.w, g.file_of(s.node)?);
     }
-    let mut seen_count = seeds.len();
     'depths: for depth in 1..=q.max_depth {
-        let mut next = Vec::new();
-        for &(node, conf, scoped) in &frontier {
+        let start = walker.w.reached.len();
+        let mut level: HashMap<u32, usize> = HashMap::new();
+        // the best frontier node of each resolved file this level expands: what the
+        // dependents the bridge finds there score from
+        let mut bridge: BTreeMap<u32, Step> = BTreeMap::new();
+        for &from in &frontier {
             if started.elapsed() > q.timeout {
-                w.timed_out = true;
+                walker.w.timed_out = true;
                 break 'depths;
             }
-            let layer = layer_for(g, g.file_of(node)?);
-            for e in g.edges(node, q.direction)? {
+            let file = g.file_of(from.node)?;
+            let layer = layer_for(g, file);
+            if q.direction == Direction::Upstream
+                && layer == "symbol"
+                && !bridged_files.contains(file)
+            {
+                bridge
+                    .entry(file)
+                    .and_modify(|b| {
+                        if from.score > b.score + SCORE_EPSILON {
+                            *b = from;
+                        }
+                    })
+                    .or_insert(from);
+            }
+            for e in g.edges(from.node, q.direction)? {
                 let l = g.labels(&e);
                 if l.layer != layer || !q.relations.admits(Relations::of_kind(l.kind)) {
                     continue;
                 }
                 if e.confidence < min_q {
-                    w.below_confidence += 1;
+                    walker.w.below_confidence += 1;
                     continue;
                 }
-                if !visited.insert(e.node) {
-                    continue;
-                }
-                let (key, test) = g.key_and_test(e.node)?;
-                if !q.include_tests && test {
-                    w.tests_excluded += 1;
-                    continue;
-                }
-                seen_count += 1;
-                if seen_count > MAX_VISITED {
-                    w.truncated = true;
+                let o = Offer {
+                    from,
+                    parent: from.node,
+                    edge: e,
+                    kind: l.kind,
+                    confidence: csr::confidence_of(e.confidence),
+                    scope: l.provenance == "scope",
+                    bridged: false,
+                };
+                if !walker.offer(g, q, &mut level, depth, o)? {
                     break 'depths;
                 }
-                note_layer(g, &mut w, key.file);
-                let c = conf * csr::confidence_of(e.confidence);
-                let s = scoped && l.provenance == "scope";
-                w.reached.push(Reached {
-                    node: e.node,
-                    key,
-                    depth,
-                    parent: node,
-                    edge: e,
-                    confidence: c,
-                    scoped: s,
-                });
-                next.push((e.node, c, s));
             }
         }
-        if next.is_empty() {
+        for (file, from) in bridge {
+            if started.elapsed() > q.timeout {
+                walker.w.timed_out = true;
+                break 'depths;
+            }
+            bridged_files.insert(file);
+            let (edges, below) = bridge_edges(g, q, file)?;
+            walker.w.below_confidence += below;
+            for e in edges {
+                let o = Offer {
+                    from,
+                    parent: file,
+                    edge: e,
+                    kind: g.labels(&e).kind,
+                    confidence: super::edges::LEXICAL_CONFIDENCE,
+                    scope: false,
+                    bridged: true,
+                };
+                if !walker.offer(g, q, &mut level, depth, o)? {
+                    break 'depths;
+                }
+            }
+        }
+        if walker.w.reached.len() == start {
             break;
         }
-        frontier = next;
+        frontier = walker.w.reached[start..]
+            .iter()
+            .map(|r| Step {
+                node: r.node,
+                confidence: r.confidence,
+                scoped: r.scoped,
+                score: r.score,
+            })
+            .collect();
     }
-    Ok(w)
+    Ok(walker.w)
 }
 
 fn note_layer<G: Graph + ?Sized>(g: &G, w: &mut Walk, file: u32) {
@@ -806,16 +1036,23 @@ pub struct Item {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
-    /// The kind of the edge that reached it.
+    /// The kind of the edge from its best parent (`via`).
     pub edge: String,
-    /// Product of the edge confidences along the path.
+    /// Product of the edge confidences along the best parent's path.
     pub confidence: f64,
+    /// How strongly it is coupled to the target, in [0, 1], four decimal places: the
+    /// best over its parents of the parent's score × edge confidence × relation weight ×
+    /// 0.6, and 0 under 0.05 ([`super::impact_weights`], C-WEIGHTED).
+    pub score: f64,
+    /// What the edge from its best parent breaks: `call`, `type`, `import` or `use`.
+    pub break_kind: &'static str,
     /// `scope` when every hop is scope-proven, else `lexical`.
     pub provenance: &'static str,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
-    /// The node it was reached from.
+    /// Its best parent: the node it scores highest from at the previous depth (the
+    /// file, for a dependent the cross-layer bridge found).
     pub via: String,
 }
 
@@ -851,6 +1088,11 @@ pub struct Counts {
     /// Nodes per depth, from depth 1.
     pub by_depth: Vec<usize>,
     pub direct: usize,
+    /// Dependents at depth 1 with a call edge into a target (C-WEIGHTED); `direct`, the
+    /// risk metric, is unchanged.
+    pub direct_calls: usize,
+    /// Dependents at depth 1 with an import edge into a target.
+    pub importers: usize,
     pub files: usize,
     pub modules: usize,
     /// Test and fixture nodes left out (`include_tests=false`): files and symbols.
@@ -915,6 +1157,9 @@ pub struct Impact {
     #[serde(skip_serializing_if = "is_zero")]
     pub min_confidence: f64,
     pub include_tests: bool,
+    /// How each tier is sorted; absent for `path`, the default.
+    #[serde(skip_serializing_if = "Order::is_path")]
+    pub order: Order,
     /// `resolved` (symbol edges), `lexical` (file edges), `mixed`, or `none` when no
     /// target was found.
     pub graph: &'static str,
@@ -997,6 +1242,8 @@ fn item<G: Graph + ?Sized>(g: &G, r: &Reached) -> Result<Item, String> {
         line: line_of(g, r.node)?,
         edge: l.kind.to_string(),
         confidence: (r.confidence * 1000.0).round() / 1000.0,
+        score: weights::reported(r.score),
+        break_kind: weights::break_kind(l.kind).as_str(),
         provenance: if r.scoped { "scope" } else { "lexical" },
         reason: l.reason.to_string(),
         access: (!l.access.is_empty()).then(|| l.access.to_string()),
@@ -1029,9 +1276,11 @@ pub fn run_nodes<G: Graph + ?Sized>(
     run_lookup(g, q, lookup, losses)
 }
 
-/// Dependents one hop upstream of `node` within `q`'s filters.
+/// Dependents one hop upstream of `node` within `q`'s filters, the cross-layer bridge's
+/// included (as the walk's depth 1 counts them).
 pub fn direct_dependents<G: Graph + ?Sized>(g: &G, q: &Query, node: u32) -> Result<usize, String> {
-    let layer = layer_for(g, g.file_of(node)?);
+    let file = g.file_of(node)?;
+    let layer = layer_for(g, file);
     let min_q = csr::quantize_confidence(q.min_confidence);
     let mut seen = BTreeSet::new();
     for e in g.edges(node, Direction::Upstream)? {
@@ -1042,6 +1291,13 @@ pub fn direct_dependents<G: Graph + ?Sized>(g: &G, q: &Query, node: u32) -> Resu
             && (q.include_tests || !g.is_test_node(e.node)?)
         {
             seen.insert(e.node);
+        }
+    }
+    if layer == "symbol" {
+        for e in bridge_edges(g, q, file)?.0 {
+            if q.include_tests || !g.is_test_node(e.node)? {
+                seen.insert(e.node);
+            }
         }
     }
     Ok(seen.len())
@@ -1073,13 +1329,18 @@ fn run_lookup<G: Graph + ?Sized>(
         });
     }
 
-    // tiers, each in (path, line, name) order: ids are ranks in path and name order
-    let mut per_depth: Vec<Vec<(NodeKey, usize)>> = Vec::new();
+    // tiers, each in (path, line, name) order (ids are ranks in path and name order),
+    // or with order=score by the reported score first
+    let mut per_depth: Vec<Vec<(u32, NodeKey, usize)>> = Vec::new();
     for (i, r) in w.reached.iter().enumerate() {
         if per_depth.len() < r.depth {
             per_depth.resize(r.depth, Vec::new());
         }
-        per_depth[r.depth - 1].push((r.key, i));
+        let rank = match q.order {
+            Order::Path => 0,
+            Order::Score => 10_000 - (weights::reported(r.score) * 10_000.0).round() as u32,
+        };
+        per_depth[r.depth - 1].push((rank, r.key, i));
     }
     let mut files: Vec<u32> = w.reached.iter().map(|r| r.key.file).collect();
     files.sort_unstable();
@@ -1096,7 +1357,7 @@ fn run_lookup<G: Graph + ?Sized>(
             .iter()
             .skip(q.offset)
             .take(q.limit)
-            .map(|r| r.1)
+            .map(|r| r.2)
             .collect();
         let end = q.offset + page.len();
         let items = match q.summary_only {
@@ -1116,10 +1377,18 @@ fn run_lookup<G: Graph + ?Sized>(
             next_offset: (end < total).then_some(end),
         });
     }
+    let depth1 = w.reached.iter().filter(|r| r.depth == 1);
     let counts = Counts {
         total: w.reached.len(),
         by_depth: by_depth.iter().map(|t| t.total).collect(),
         direct: by_depth.first().map_or(0, |t| t.total),
+        direct_calls: depth1
+            .clone()
+            .filter(|r| r.breaks & BreakKind::Call.bit() != 0)
+            .count(),
+        importers: depth1
+            .filter(|r| r.breaks & BreakKind::Import.bit() != 0)
+            .count(),
         files: files.len(),
         modules: modules.len(),
         tests_excluded: w.tests_excluded,
@@ -1191,6 +1460,7 @@ fn run_lookup<G: Graph + ?Sized>(
         relation_types: q.relations.names(),
         min_confidence: q.min_confidence,
         include_tests: q.include_tests,
+        order: q.order,
         graph: match (w.resolved, w.lexical) {
             (true, true) => "mixed",
             (true, false) => "resolved",
@@ -1440,6 +1710,11 @@ fn envelope<G: Graph + ?Sized>(
     ];
     for (_, cause) in flags.iter().filter(|(on, _)| *on) {
         causes.insert(cause.to_string(), 1);
+    }
+    // dependents of a resolved target found only by name, from a language without a
+    // resolver: leads that the resolved graph cannot confirm
+    if w.lexical_dependents > 0 {
+        causes.insert("lexical_dependents".into(), w.lexical_dependents as u64);
     }
     for (reason, n) in losses {
         *causes.entry(format!("coverage:{reason}")).or_default() += *n as u64;
@@ -1818,6 +2093,8 @@ mod tests {
                 edge: Edge::default(),
                 confidence: 1.0,
                 scoped: true,
+                score: 0.6,
+                breaks: BreakKind::Call.bit(),
             }],
             ..Walk::default()
         };
@@ -1828,6 +2105,169 @@ mod tests {
         assert_eq!((b.touched_steps, b.first_touch_depth), (2, 0));
         let c = got.iter().find(|f| f.id == 3).unwrap();
         assert_eq!((c.touched_steps, c.first_touch_depth), (1, 1));
+    }
+
+    /// A graph of hand-written edges for the walk's own tests: file 0 (`a.go`) is
+    /// resolved, file 1 (`b.kt`) is not, and nodes from 2 are symbols of file 0.
+    struct Hand {
+        /// (from, to, kind, confidence, layer): `from` depends on `to`.
+        edges: Vec<(u32, u32, &'static str, f64, &'static str)>,
+        symbols: u32,
+    }
+
+    const HAND_KINDS: &[&str] = &["CALLS", "IMPORTS", "USES", "calls", "references"];
+    const HAND_LAYERS: &[&str] = &["symbol", "structure"];
+
+    impl Graph for Hand {
+        fn file_count(&self) -> u32 {
+            2
+        }
+        fn path(&self, file: u32) -> &str {
+            ["a.go", "b.kt"][file as usize]
+        }
+        fn file_of(&self, node: u32) -> Result<u32, String> {
+            Ok(if node < 2 { node } else { 0 })
+        }
+        fn symbol(&self, node: u32) -> Result<Option<SymbolFacts>, String> {
+            Ok((2..2 + self.symbols).contains(&node).then(|| SymbolFacts {
+                name: format!("s{node}"),
+                name_id: node,
+                kind: "Function".into(),
+                line: node,
+            }))
+        }
+        fn edges(&self, node: u32, dir: Direction) -> Result<Vec<Edge>, String> {
+            Ok(self
+                .edges
+                .iter()
+                .filter_map(|&(from, to, kind, c, layer)| {
+                    let other = match dir {
+                        Direction::Upstream if to == node => from,
+                        Direction::Downstream if from == node => to,
+                        _ => return None,
+                    };
+                    Some(Edge {
+                        node: other,
+                        kind: HAND_KINDS.iter().position(|k| *k == kind).unwrap() as u8,
+                        layer: HAND_LAYERS.iter().position(|l| *l == layer).unwrap() as u8,
+                        confidence: csr::quantize_confidence(c),
+                        ..Default::default()
+                    })
+                })
+                .collect())
+        }
+        fn labels(&self, e: &Edge) -> Labels<'_> {
+            Labels {
+                kind: HAND_KINDS[e.kind as usize],
+                layer: HAND_LAYERS[e.layer as usize],
+                provenance: "scope",
+                reason: "test",
+                access: "",
+            }
+        }
+        fn resolved(&self, file: u32) -> bool {
+            file == 0
+        }
+        fn is_test_node(&self, _node: u32) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn lookup(&self, _target: &str) -> Result<Lookup, String> {
+            Ok(Lookup::default())
+        }
+        fn file_node(&self, _path: &str) -> Result<Option<u32>, String> {
+            Ok(None)
+        }
+        fn file_symbols(&self, _file: u32) -> Result<Vec<u32>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// node → (depth, reported score, best parent), of a walk from node 2 upstream.
+    fn hand_walk(edges: Vec<(u32, u32, &'static str, f64, &'static str)>) -> Walk {
+        let g = Hand { edges, symbols: 10 };
+        let mut q = Query::new("t");
+        q.relations = Relations::parse("CALLS,IMPORTS,USES").unwrap();
+        walk(&g, &q, &[Seed { node: 2, by: None }]).unwrap()
+    }
+
+    fn scored(w: &Walk) -> BTreeMap<u32, (usize, f64, u32)> {
+        w.reached
+            .iter()
+            .map(|r| (r.node, (r.depth, weights::reported(r.score), r.parent)))
+            .collect()
+    }
+
+    /// C-WEIGHTED: a diamond scores each node from its best parent at the previous depth,
+    /// whatever order its edges come in. The target 2 is called by 3 and imported by 4;
+    /// 5 calls both (its best parent is the caller 3); 6 imports 3 and calls 4 (its best
+    /// parent is 4, met second); 7 calls 5 and is never re-entered at a deeper depth.
+    #[test]
+    fn a_diamond_with_shuffled_edges_gives_the_same_scores() {
+        let edges = vec![
+            (3, 2, "CALLS", 0.9, "symbol"),
+            (4, 2, "IMPORTS", 1.0, "symbol"),
+            (5, 3, "CALLS", 1.0, "symbol"),
+            (5, 4, "CALLS", 1.0, "symbol"),
+            (6, 3, "IMPORTS", 1.0, "symbol"),
+            (6, 4, "CALLS", 1.0, "symbol"),
+            (7, 5, "CALLS", 1.0, "symbol"),
+            (7, 3, "USES", 0.5, "symbol"),
+        ];
+        let want: BTreeMap<u32, (usize, f64, u32)> = BTreeMap::from([
+            (3, (1, 0.54, 2)),
+            (4, (1, 0.3, 2)),
+            (5, (2, 0.324, 3)),
+            (6, (2, 0.18, 4)),
+            // 0.324 × 0.6 = 0.1944 through 5 at depth 3; the USES edge from 3 meets it
+            // first, at depth 2, where it scores 0.54 × 0.5 × 0.6 × 0.6 = 0.0972
+            (7, (2, 0.0972, 3)),
+        ]);
+        // every rotation and the reverse of the edge list
+        let n = edges.len();
+        for turn in 0..n {
+            for reverse in [false, true] {
+                let mut list = edges.clone();
+                list.rotate_left(turn);
+                if reverse {
+                    list.reverse();
+                }
+                let w = hand_walk(list.clone());
+                assert_eq!(scored(&w), want, "{list:?}");
+                let d1 = w.reached.iter().find(|r| r.node == 6).unwrap();
+                assert_eq!(
+                    d1.breaks,
+                    BreakKind::Import.bit() | BreakKind::Call.bit(),
+                    "6 keeps the break kinds of both its edges"
+                );
+            }
+        }
+    }
+
+    /// C-WEIGHTED: a resolved target's file takes the structure in-edges of a file of an
+    /// unresolved language: one more dependent at depth 1, from the file, at the lexical
+    /// confidence, counted as a lexical dependent and making the graph lexical too.
+    #[test]
+    fn the_bridge_admits_an_unresolved_files_structure_edges_once() {
+        let w = hand_walk(vec![
+            (3, 2, "CALLS", 0.95, "symbol"),
+            (1, 0, "calls", 0.5, "structure"),
+            (1, 0, "references", 0.5, "structure"),
+            // a structure edge between resolved files is never bridged
+            (0, 0, "calls", 0.5, "structure"),
+        ]);
+        let kt = w
+            .reached
+            .iter()
+            .find(|r| r.node == 1)
+            .expect("b.kt reached");
+        assert_eq!(
+            (kt.depth, weights::reported(kt.score), kt.parent),
+            (1, 0.3, 0),
+            "from a.go, at 0.6 × 0.5 × 1.0"
+        );
+        assert_eq!(w.lexical_dependents, 1);
+        assert!(w.lexical && w.resolved);
+        assert_eq!(w.reached.len(), 2);
     }
 
     #[test]
@@ -1883,6 +2323,7 @@ mod tests {
                 "--offset=3",
                 "--summary-only=true",
                 "--timeout-ms=500",
+                "--order=score",
             ]
             .map(String::from),
         )
@@ -1890,11 +2331,13 @@ mod tests {
         assert_eq!(q.direction, Direction::Downstream);
         assert_eq!((q.max_depth, q.limit, q.offset), (5, 7, 3));
         assert!(q.include_tests && q.summary_only);
+        assert_eq!(q.order, Order::Score);
         for bad in [
             "--max-depth=0",
             "--max-depth=33",
             "--min-confidence=1.5",
             "--direction=both",
+            "--order=rank",
             "--nope=1",
             "--limit",
         ] {

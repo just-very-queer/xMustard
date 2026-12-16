@@ -3449,3 +3449,369 @@ fn a_diff_past_the_listing_cap_marks_the_severed_total_not_exact() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// C-WEIGHTED: best-score impact, relation-aware ranking, the cross-layer bridge
+// ---------------------------------------------------------------------------
+
+/// The first visit's pages of [`path_golden_fixture`], recorded with the core of main
+/// before C-WEIGHTED (a84e4bcc): `IMPACT_PATH_GOLDEN_BIN=<that core>
+/// IMPACT_PATH_GOLDEN_WRITE=1 cargo test --test impact_v2 order_path` rewrites it.
+const PATH_GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/testdata/impact_path_golden.json"
+);
+
+/// TS (a hub with twelve callers and a test, a class with its constructor, a call chain,
+/// a global-tier call), a Go diamond whose top has two equal parents, a Python import and
+/// a lexical-only C pair: none of it has a dependent with a better parent than its first.
+fn path_golden_fixture() -> TempDir {
+    let mut list = files(&[
+        (
+            "src/hub.ts",
+            "export function hub(): number { return 1; }\n",
+        ),
+        (
+            "src/hub.test.ts",
+            "import { hub } from './hub';\nexport function testsHub(): number { return hub(); }\n",
+        ),
+        (
+            "src/globals.ts",
+            "function globalOnly(): number { return 3; }\n",
+        ),
+        (
+            "src/uses_global.ts",
+            "export function usesGlobal(): number { return globalOnly(); }\n",
+        ),
+        (
+            "src/widget.ts",
+            "export class Widget {\n  count: number = 0;\n  constructor(n: number) { this.count = n; }\n  bump(): void { this.count = this.count + 1; }\n}\n",
+        ),
+        (
+            "src/make.ts",
+            "import { Widget } from './widget';\nexport function makeWidget(): Widget { const w = new Widget(1); w.bump(); return w; }\nexport function readCount(w: Widget): number { return w.count; }\n",
+        ),
+        (
+            "src/chain.ts",
+            "export function end(): number { return 1; }\nexport function middle(): number { return end(); }\nexport function start(): number { return middle(); }\n",
+        ),
+        ("go.mod", "module example.com/d\n\ngo 1.21\n"),
+        (
+            "d/d.go",
+            "package d\n\nfunc Base() int { return 1 }\nfunc Left() int { return Base() }\nfunc Right() int { return Base() }\nfunc Top() int { return Left() + Right() }\n",
+        ),
+        (
+            "cmd/app/main.go",
+            "package main\n\nimport \"example.com/d/d\"\n\nfunc main() { _ = d.Top() }\n",
+        ),
+        ("py/util.py", "def helper_total(a):\n    return a + 1\n"),
+        (
+            "py/app.py",
+            "from util import helper_total\n\n\ndef run_app():\n    return helper_total(2)\n",
+        ),
+        ("c/total.c", "int compute_total(int a) { return a + 1; }\n"),
+        (
+            "c/user.c",
+            "int apply_total(void) { return compute_total(1); }\n",
+        ),
+    ]);
+    for i in 0..12 {
+        list.push((
+            format!("src/callers/c{i:02}.ts"),
+            format!("import {{ hub }} from '../hub';\nexport function caller{i:02}(): number {{ return hub(); }}\n"),
+        ));
+    }
+    let r = repo(&list);
+    build(r.path());
+    r
+}
+
+/// The golden's queries: flags and target.
+const PATH_GOLDEN_QUERIES: &[(&[&str], &str)] = &[
+    (&["--limit=5"], "hub"),
+    (&["--limit=5", "--offset=5"], "hub"),
+    (&["--include-tests=true", "--limit=500"], "hub"),
+    (&["--summary-only=true"], "hub"),
+    (&[], "Widget"),
+    (&["--direction=downstream"], "Widget"),
+    (&["--relation-types=CALLS,ACCESSES"], "Widget.count"),
+    (&["--max-depth=3"], "end"),
+    (&["--direction=downstream", "--max-depth=3"], "start"),
+    (&[], "globalOnly"),
+    (&["--max-depth=3"], "Base"),
+    (
+        &[
+            "--max-depth=3",
+            "--relation-types=CALLS,IMPORTS,USES,ACCESSES",
+        ],
+        "Base",
+    ),
+    (&[], "helper_total"),
+    (&[], "compute_total"),
+    (&[], "src/widget.ts"),
+];
+
+/// An answer less what varies between runs (the time, the freshness and coverage
+/// reads) and what C-WEIGHTED added (each item's `score` and `break_kind`, the counts'
+/// `direct_calls` and `importers`, and `order`).
+fn first_visit_page(mut v: Value) -> Value {
+    let o = v.as_object_mut().unwrap();
+    for k in ["generated_at", "freshness", "coverage", "order"] {
+        o.remove(k);
+    }
+    if let Some(c) = o.get_mut("counts").and_then(Value::as_object_mut) {
+        c.remove("direct_calls");
+        c.remove("importers");
+    }
+    for tier in o
+        .get_mut("by_depth")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for item in tier
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let item = item.as_object_mut().unwrap();
+            item.remove("score");
+            item.remove("break_kind");
+        }
+    }
+    v
+}
+
+/// C-WEIGHTED: `order=path` (and the default, which is path) reproduces the pages the
+/// first-visit walk gave, byte for byte, the members C-WEIGHTED added aside: the same
+/// dependents in the same tiers and order, the same parents, edges and confidences, the
+/// same counts, risk and envelope.
+#[test]
+fn order_path_reproduces_the_first_visit_pages_byte_for_byte() {
+    let r = path_golden_fixture();
+    let root = r.path().to_str().unwrap();
+    let writing = std::env::var_os("IMPACT_PATH_GOLDEN_WRITE").is_some();
+    let bin = std::env::var("IMPACT_PATH_GOLDEN_BIN").unwrap_or_else(|_| BIN.to_string());
+    let page = |extra: &[&str], flags: &[&str], target: &str| -> Value {
+        let mut args = vec!["symbolgraph", "impact"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(extra);
+        args.extend([root, "ws", target]);
+        let out = Command::new(&bin).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        first_visit_page(serde_json::from_slice(&out.stdout).unwrap())
+    };
+    let key = |flags: &[&str], target: &str| format!("{} {target}", flags.join(" "));
+    if writing {
+        let mut golden = serde_json::Map::new();
+        for (flags, target) in PATH_GOLDEN_QUERIES {
+            golden.insert(key(flags, target), page(&[], flags, target));
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(golden)).unwrap();
+        fs::write(PATH_GOLDEN, text + "\n").unwrap();
+        return;
+    }
+    let golden: Value = serde_json::from_str(&fs::read_to_string(PATH_GOLDEN).unwrap()).unwrap();
+    assert_eq!(
+        golden.as_object().unwrap().len(),
+        PATH_GOLDEN_QUERIES.len(),
+        "the golden holds every query"
+    );
+    for (flags, target) in PATH_GOLDEN_QUERIES {
+        let want = serde_json::to_string(&golden[key(flags, target)]).unwrap();
+        for extra in [&[][..], &["--order=path"][..]] {
+            let got = serde_json::to_string(&page(extra, flags, target)).unwrap();
+            assert_eq!(got, want, "{flags:?} {extra:?} {target}");
+        }
+    }
+}
+
+/// A target called from one file and only imported by another (TS).
+fn importer_fixture() -> TempDir {
+    let r = repo(&files(&[
+        (
+            "src/target.ts",
+            "export function target(): number { return 1; }\n",
+        ),
+        (
+            "src/caller.ts",
+            "import { target } from './target';\nexport function callsIt(): number { return target(); }\n",
+        ),
+        (
+            "src/importer.ts",
+            "import { target } from './target';\nexport const alias = target;\n",
+        ),
+    ]));
+    build(r.path());
+    r
+}
+
+fn item<'a>(v: &'a Value, name_or_path: &str) -> &'a Value {
+    v["by_depth"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| t["items"].as_array().into_iter().flatten())
+        .find(|i| {
+            i["name"] == name_or_path || (i.get("name").is_none() && i["path"] == name_or_path)
+        })
+        .unwrap_or_else(|| panic!("no item {name_or_path}: {v:#}"))
+}
+
+/// C-WEIGHTED: `direct_calls` counts the depth-1 dependents with a call edge into the
+/// target and `importers` those with an import edge; a file that only imports it is an
+/// importer and never a direct call, and `direct`, the risk metric, still counts both.
+#[test]
+fn a_depth_one_importer_is_not_counted_in_direct_calls() {
+    let r = importer_fixture();
+    let v = sg("impact", r.path(), &[], &["target"]);
+    let importer = item(&v, "src/importer.ts");
+    assert_eq!(importer["break_kind"], "import", "{v:#}");
+    assert_eq!(item(&v, "callsIt")["break_kind"], "call", "{v:#}");
+    let c = &v["counts"];
+    let calls = items(&v)
+        .iter()
+        .filter(|(d, i)| *d == 1 && i["break_kind"] == "call")
+        .count() as u64;
+    assert_eq!(c["direct_calls"].as_u64(), Some(calls), "{v:#}");
+    assert_eq!(calls, 1, "only callsIt calls the target: {v:#}");
+    assert!(
+        c["importers"].as_u64().unwrap() >= 1 && c["direct"].as_u64().unwrap() > calls,
+        "{v:#}"
+    );
+}
+
+/// C-WEIGHTED: `order=score` sorts each tier by score, highest first, then by path; the
+/// answer says so, and the default leaves `order` out.
+#[test]
+fn order_score_sorts_each_tier_by_score_then_path() {
+    let r = importer_fixture();
+    let v = sg("impact", r.path(), &["--order=score"], &["target"]);
+    assert_eq!(v["order"], "score", "{v:#}");
+    let tier: Vec<(f64, String)> = v["by_depth"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["score"].as_f64().unwrap(),
+                format!("{}:{}", i["path"].as_str().unwrap(), i["line"]),
+            )
+        })
+        .collect();
+    assert_eq!(item(&v, "callsIt"), &v["by_depth"][0]["items"][0], "{v:#}");
+    for pair in tier.windows(2) {
+        let ((a, pa), (b, pb)) = (&pair[0], &pair[1]);
+        assert!(a > b || (a == b && pa <= pb), "{tier:?}");
+    }
+    let path = sg("impact", r.path(), &[], &["target"]);
+    assert!(path.get("order").is_none(), "{path:#}");
+    assert_eq!(
+        path["counts"], v["counts"],
+        "the order sorts, it never filters"
+    );
+    // a bad value is refused
+    let bad = run(&[
+        "symbolgraph",
+        "impact",
+        "--order=rank",
+        r.path().to_str().unwrap(),
+        "ws",
+        "target",
+    ]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+/// C-WEIGHTED: the score floor stops a call chain's score at its sixth hop (0.6 per hop
+/// times the same-file confidence falls under 0.05), and the hops past it score 0 too;
+/// every hop is still listed, at its depth: the floor ranks, it never prunes.
+#[test]
+fn the_floor_stops_a_six_hop_chain() {
+    let mut src = String::from("package chain\n\nfunc Step0() int { return 0 }\n");
+    for i in 1..=7 {
+        src.push_str(&format!(
+            "func Step{i}() int {{ return Step{}() }}\n",
+            i - 1
+        ));
+    }
+    let r = repo(&files(&[
+        ("go.mod", "module example.com/chain\n\ngo 1.21\n"),
+        ("chain/chain.go", &src),
+    ]));
+    build(r.path());
+    let v = sg("impact", r.path(), &["--max-depth=7"], &["Step0"]);
+    let by_hop: Vec<(u64, f64)> = items(&v)
+        .into_iter()
+        .map(|(d, i)| (d, i["score"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(by_hop.len(), 7, "every hop is listed: {v:#}");
+    for (d, s) in &by_hop {
+        match d {
+            1..=5 => assert!(*s >= 0.05, "hop {d} keeps its score: {by_hop:?}"),
+            _ => assert_eq!(*s, 0.0, "hop {d} is under the floor: {by_hop:?}"),
+        }
+    }
+    assert!(
+        by_hop.windows(2).all(|w| w[0].1 > w[1].1 || w[1].1 == 0.0),
+        "{by_hop:?}"
+    );
+}
+
+/// C-WEIGHTED: a Kotlin file that extends and calls a Java class has no resolved edge to
+/// it (Kotlin has no resolver), so the walk on resolved edges missed it while the answer
+/// could still read exact. The bridge reads the Java file's structure in-edges from the
+/// Kotlin file: it is a depth-1 dependent by name, the `lexical_dependents` cause counts
+/// it, and the answer is a lower bound.
+#[test]
+fn a_kotlin_file_referencing_a_java_class_is_a_lexical_dependent() {
+    let r = repo(&files(&[
+        (
+            "src/main/java/com/acme/Widget.java",
+            "package com.acme;\n\npublic class Widget {\n    public int spinWheel() { return 1; }\n}\n",
+        ),
+        (
+            "src/main/java/com/acme/Shop.java",
+            "package com.acme;\n\npublic class Shop {\n    public int sell() { return new Widget().spinWheel(); }\n}\n",
+        ),
+        (
+            "app/Main.kt",
+            "package app\n\nimport com.acme.Widget\n\nclass Fancy : Widget() {\n    fun twirl(): Int = spinWheel()\n}\n",
+        ),
+    ]));
+    build(r.path());
+    let v = sg("impact", r.path(), &[], &["Widget"]);
+    let kt = item(&v, "app/Main.kt");
+    assert_eq!(kt["provenance"], "lexical", "{v:#}");
+    assert_eq!(kt["via"], "src/main/java/com/acme/Widget.java", "{v:#}");
+    assert!(kt["score"].as_f64().unwrap() > 0.0, "{v:#}");
+    let depth = items(&v)
+        .into_iter()
+        .find(|(_, i)| i["path"] == "app/Main.kt")
+        .unwrap()
+        .0;
+    assert_eq!(depth, 1, "{v:#}");
+    assert_eq!(v["epistemic"]["causes"]["lexical_dependents"], 1, "{v:#}");
+    assert_eq!(v["epistemic"]["completeness"], "lower_bound", "{v:#}");
+    assert_eq!(v["graph"], "mixed", "{v:#}");
+    // the method reaches it through its file too
+    let m = sg("impact", r.path(), &[], &["Widget.spinWheel"]);
+    assert_eq!(item(&m, "app/Main.kt")["provenance"], "lexical", "{m:#}");
+    // and a min_confidence over the lexical confidence refuses it, counted
+    let strict = sg("impact", r.path(), &["--min-confidence=0.6"], &["Widget"]);
+    assert!(
+        items(&strict)
+            .iter()
+            .all(|(_, i)| i["path"] != "app/Main.kt"),
+        "{strict:#}"
+    );
+    assert!(
+        strict["epistemic"]["causes"]
+            .get("lexical_dependents")
+            .is_none()
+    );
+}

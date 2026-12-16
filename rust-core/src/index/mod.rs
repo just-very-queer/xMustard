@@ -56,6 +56,7 @@ pub mod flows;
 pub mod fts;
 pub mod ignore;
 pub mod impact;
+pub mod impact_weights;
 pub mod lang;
 pub mod lexical;
 pub mod meta;
@@ -2389,7 +2390,7 @@ const USAGE: &str = "xmustard-core index <build|update|stats|path-status|impact|
     [--allow-non-git] [--include-untracked] [--no-cache] [--paths P ...] [--digest] \
     [--identity-key KEY [--identity-limitations N]] [--symbol NAME|QUALIFIED|UID|PATH] [--depth N] [--direction=D] \
     [--relation-types=A,B] [--min-confidence=C] [--include-tests=B] [--limit=N] [--offset=N] \
-    [--summary-only=B] [--timeout-ms=N] [--seed=N] [--steps=N] [--time-ms=N]\n\
+    [--summary-only=B] [--timeout-ms=N] [--order=path|score] [--seed=N] [--steps=N] [--time-ms=N]\n\
     index flows takes --limit; index areas takes --seed. Neither takes the other's. \
     index flow-index takes --steps and --time-ms.";
 

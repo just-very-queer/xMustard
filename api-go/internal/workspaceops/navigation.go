@@ -459,6 +459,12 @@ func DecodeExplainCursor(workspaceID string, q url.Values, cursor string) (int, 
 	return nums[0], nil
 }
 
+// impactRankingVersion names how the core ranks a tier page; it is part of every
+// impact cursor's signature, so a cursor signed for an earlier ranking is refused
+// cleanly instead of continuing at an offset that now names another item. w1 is
+// C-WEIGHTED's best-score walk, whose items carry a score and a best parent.
+const impactRankingVersion = "impact-ranking-w1"
+
 // impactRanking names the tier page an impact cursor pages: the workspace and every
 // argument that selects or shapes it. A blast tier and a diff-scope tier page
 // differently, so the form's own target is part of the key, and every parameter
@@ -470,7 +476,7 @@ func DecodeExplainCursor(workspaceID string, q url.Values, cursor string) (int, 
 // reading max_depth would be empty on the wire and depth would never be bound.
 func impactRanking(workspaceID string, q url.Values) []byte {
 	b, _ := json.Marshal([]string{
-		workspaceID, q.Get("symbol"), q.Get("path"), q.Get("from"), q.Get("to"), q.Get("scope"),
+		impactRankingVersion, workspaceID, q.Get("symbol"), q.Get("path"), q.Get("from"), q.Get("to"), q.Get("scope"),
 		q.Get("base"), q.Get("head"), q.Get("worktree"), q.Get("direction"), q.Get("depth"),
 		q.Get("relation_types"), q.Get("min_confidence"), q.Get("include_tests"), q.Get("limit"),
 		q.Get("timeout_ms"), q.Get("summary_only"), q.Get("symbols"),
@@ -478,6 +484,9 @@ func impactRanking(workspaceID string, q url.Values) []byte {
 		// cursor from one must not page the other. The occurrence list has its own key
 		// and codec, so this only binds a tier cursor to the walk it was signed for.
 		q.Get("op"),
+		// order= (C-WEIGHTED) sorts each tier, so a path page's offset names another
+		// item in a score page.
+		q.Get("order"),
 		// new_name (WS-59f) shapes a rename plan's edits without changing which rows the
 		// page is over, so it is not a ranking key for the tier cursor; the plan's own
 		// cursor is bound to the operation (OccurrenceCursor), which is what stops a

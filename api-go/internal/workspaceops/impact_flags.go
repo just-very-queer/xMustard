@@ -33,6 +33,10 @@ const (
 	ImpactSinceIndex ImpactForm = "since_index"
 )
 
+// ImpactOrders are the tier orders impact takes (C-WEIGHTED): path, the default, sorts
+// each tier by (path, line, name); score sorts it by the walk's score first.
+var ImpactOrders = []string{"path", "score"}
+
 // RelationTypes are the relation types impact walks (PAR-IMP-01's edge kinds).
 var RelationTypes = []string{"CALLS", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES", "ACCESSES", "HAS_METHOD", "HAS_PROPERTY"}
 
@@ -174,6 +178,8 @@ var (
 		{"offset", "offset", intIn(0, MaxImpactOffset)},
 		{"summary_only", "summary-only", boolean},
 		{"timeout_ms", "timeout-ms", intIn(1, 60_000)},
+		// order (C-WEIGHTED) sorts each depth tier: path (the default) or score.
+		{"order", "order", oneOf(ImpactOrders...)},
 	}
 	// occurrenceParams (PAR-IMP-03): op= refines the blast form and the cursor pages
 	// the occurrence list it returns. Neither reaches the tier walk, and both come
