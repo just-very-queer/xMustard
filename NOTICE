@@ -153,6 +153,9 @@ Design references (ideas only; no code, text or tests are copied from them):
   `symbolgraph edit-location` design: a candidate is a file, an owning symbol when the
   index has one, and a line span. No Agentless code, prompts, fixtures or data are
   copied, and Agentless is not an xMustard runtime dependency.
+  It also informed, as ideas only, unique suffix path correction for traceback
+  frames (the frame lane of `search mode=task`,
+  api-go/internal/workspaceops/task_frames.go).
   It also informed, as ideas only, comparing comment- and docstring-stripped forms so
   cosmetic edits do not count as changes.
 

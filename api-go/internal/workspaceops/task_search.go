@@ -1,8 +1,9 @@
 package workspaceops
 
 // Task-shaped retrieval (WS-52, PAR-RET-07): `search mode=task` decomposes a
-// multi-sentence task into identifiers, path hints, concepts and the memories that name
-// paths, then returns at most `limit` ranges, each with a `why`. The decomposition is
+// multi-sentence task into stack frames (C-FRAMES.1, task_frames.go), identifiers, path
+// hints, concepts and the memories that name paths, then returns at most `limit`
+// ranges, each with a `why`. The decomposition is
 // deterministic (no model): an identifier is a declaration-shaped token the code index
 // answers by name, a path hint is a token shaped like a path that a file answers, a
 // concept is the words that land in the ranked lanes, and a memory is a served entry
@@ -38,8 +39,11 @@ const (
 	// TaskDefaultLimit is the page mode=task answers when the caller sets no limit.
 	// The tool doc advertises this default, and the route reads it, so the two agree.
 	TaskDefaultLimit = 5
-	// TaskMaxBytes bounds one task query.
-	TaskMaxQueryBytes = 2048
+	// TaskMaxQueryBytes bounds one task query: mode=task's public `q` limit. It was
+	// 2048 bytes until C-FRAMES.1 raised it to 16 KiB so a pasted traceback fits; it is
+	// kept at or under the frame parser's scan bound (evidence.MaxFrameScanBytes, checked
+	// by a test), so an accepted query is parsed whole.
+	TaskMaxQueryBytes = 16 << 10
 	// TaskMaxMemories is the most memories one range attaches.
 	TaskMaxMemories = 3
 )
@@ -88,6 +92,11 @@ type TaskDecomposition struct {
 	Identifiers []string `json:"identifiers"`
 	Paths       []string `json:"paths"`
 	Concepts    []string `json:"concepts"`
+	// Frames are the task's stack frames (C-FRAMES.1), each with what it resolved to;
+	// ExternalFrames counts the frames dropped as outside the repository (installed
+	// packages, toolchain sources). Both are absent for a task without a frame.
+	Frames         []TaskFrame `json:"frames,omitempty"`
+	ExternalFrames int         `json:"external_frames,omitempty"`
 	// Tokens is the raw set in first-appearance order, for callers that want the whole
 	// decomposition rather than the three buckets.
 	Tokens []string `json:"tokens"`
@@ -104,7 +113,7 @@ type TaskRange struct {
 	Name string `json:"name,omitempty"`
 	// Why says why this range is relevant: the lane, and the task's words that matched.
 	Why string `json:"why"`
-	// Lanes names the lanes that produced it (`identifier`, `path`, `concept`, `memory`).
+	// Lanes names the lanes that produced it (`frame`, `identifier`, `path`, `concept`).
 	Lanes []string `json:"lanes"`
 	// Memories are the served memories that name the range's path, bounded.
 	Memories []TaskMemory `json:"memories,omitempty"`
@@ -204,8 +213,9 @@ func DecomposeTask(task string) TaskDecomposition {
 }
 
 // TaskSearch runs the deterministic task decomposition and returns at most `limit`
-// ranges. A range is a symbol the task names (identifier lane), a file a path hint names
-// (path lane), or a ranked search hit for the concepts (concept lane). `pathGlob`
+// ranges. A range is the symbol a stack frame of the task resolves to (frame lane), a
+// symbol the task names (identifier lane), a file a path hint names (path lane), or a
+// ranked search hit for the concepts (concept lane). `pathGlob`
 // scopes every lane (PAR-RET-07's directory scoping). Every served memory that names a
 // range's path is attached, and each range's `why` states its lane and the matched
 // words.
@@ -247,6 +257,13 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	// The path and identifier lanes apply path_glob exactly as the concept lane's search
 	// does, so a directory-scoped task never answers a range outside it.
 	admit := taskPathAdmitter(pathGlob)
+	// The frame lane (C-FRAMES.1): a pasted traceback's frames resolved to indexed
+	// symbols, each trace's innermost repository frame first. It runs ahead of the
+	// identifier lane, and the first-lane-wins de-duplication below keeps its why.
+	frameRanges, frames, external, frameDegr := taskFrameLane(ctx, root, workspaceID, task, limit, admit)
+	ans.Decomposition.Frames, ans.Decomposition.ExternalFrames = frames, external
+	ans.Degradations = append(ans.Degradations, frameDegr...)
+	ans.Ranges = append(ans.Ranges, frameRanges...)
 	// The identifier lane: each identifier's own name-path lookup, one symbol per
 	// identifier, so a task naming three functions yields three ranges even when the
 	// concept lane ranks a common word above them. find-symbol answers only from the code

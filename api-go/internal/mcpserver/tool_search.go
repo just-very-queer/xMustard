@@ -140,14 +140,24 @@ const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over th
 	"the commits that touched its own paths the same way.\n"
 
 // taskSearchDoc documents search mode=task (WS-52, PAR-RET-07).
-const taskSearchDoc = "### mode=task\n\nA multi-sentence task decomposes deterministically (no model) into `identifiers` " +
+const taskSearchDoc = "### mode=task\n\nA multi-sentence task (at most 16 KiB) decomposes deterministically (no model) into `identifiers` " +
 	"(declaration-shaped names), `paths` (path-shaped tokens a file answers) and `concepts` (the rest, stop words dropped), " +
 	"under `decomposition`. At most `limit` (default 5, at most 10; more is a 400, not a clamp) `ranges` answer, each with `kind` (symbol or file), " +
-	"`path`, `lines`, and a `why` naming its lane (`identifier`, `path`, `concept`) and the matched words, plus the served " +
+	"`path`, `lines`, and a `why` naming its lane (`frame`, `identifier`, `path`, `concept`) and the matched words, plus the served " +
 	"`memories` that name its path. `kind` is `symbol` or `file`; a memory rides beside the range it is anchored to, not as a range of its own. " +
 	"`path_glob` scopes every lane (PAR-RET-07's directory scoping). An identifier's own symbol " +
 	"outranks a concept's rank, so a task naming three functions yields three ranges even when a common word ranks higher. " +
-	"mode=task takes no `rev=`: the index describes the working tree.\n"
+	"mode=task takes no `rev=`: the index describes the working tree.\n\n" +
+	"A pasted traceback, panic or stack dump (Python, Go, Rust, JS/TS, Java/Kotlin, or a bare `path.ext:line`) is read as " +
+	"`decomposition.frames` (at most 64): each frame resolves to an indexed file by its exact path, its absolute path " +
+	"under the root, or a unique path suffix (two equal candidates leave it `ambiguous`, never guessed); a Java/Kotlin " +
+	"frame whose package path matches no tracked path resolves by its file name only when exactly one tracked file has it " +
+	"(`via` is `class`; its `why` names the rule; it is `lower_bound` and never ranks as a trace's innermost repository frame). Then it is placed in the narrowest symbol of the file's outline holding its line; " +
+	"a line past the end of an unchanged indexed file leaves the frame unresolved, and a frame path without a file extension, " +
+	"or outside `path_glob`, is not read (a degradation names it). The `frame` lane runs first (its `why` starts `lane=frame:`): each trace's innermost repository frame, then the " +
+	"rest, one range per symbol. Frames in installed packages or toolchain sources are counted in " +
+	"`decomposition.external_frames` and dropped. A frame is `lower_bound` when its file changed since indexing, when no listed " +
+	"symbol holds its line (it answers its file line), when the index holds its file without having read it (oversized or past the byte envelope), or when the class rule resolved it.\n"
 
 // modesDoc carries what search's lean schema no longer has room for (WS-59c): the
 // per-mode gloss and the two caveats that distinguish the lanes from each other. The lean

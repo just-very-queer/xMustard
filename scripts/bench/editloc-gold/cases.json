@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "A vendor-neutral, checked-in gold set for the edit-location stage (WS-N18). Each case is an issue's wording and the gold change a fix would make: the changed file, its changed lines (1-based inclusive) and every file the case's change touches. The fixture is scripts/bench/gold/repo, the retrieval gate's own repo, so a regression is reproducible with no network fetch. The issue wording names the function a fix would edit, so coverage@1 mostly measures that the stage locates a symbol named in its input: it is a regression floor for this stage, not a calibration of when `exact` is warranted, and not a competitor metric. Each case pins the `exact|lower_bound` marker it was measured to carry (`expect_exact`/`expect_lower_bound`), so a drift in the marker fails the run. coverage@1 is the fraction of cases whose top candidate intersects the gold span; precision@k is the fraction of the top-k candidates that come from a touched file (null when nothing is listed). This is not ContextBench's verified subset; see the plan record's open question on gold provenance. coverage_min is the measured coverage@1 minus noise.",
+  "about": "A vendor-neutral, checked-in gold set for the edit-location stage (WS-N18). Each case is an issue's wording and the gold change a fix would make: the changed file, its changed lines (1-based inclusive) and every file the case's change touches. The fixture is scripts/bench/gold/repo, the retrieval gate's own repo, so a regression is reproducible with no network fetch. The issue wording names the function a fix would edit, so coverage@1 mostly measures that the stage locates a symbol named in its input: it is a regression floor for this stage, not a calibration of when `exact` is warranted, and not a competitor metric. Each case pins the `exact|lower_bound` marker it was measured to carry (`expect_exact`/`expect_lower_bound`), so a drift in the marker fails the run. coverage@1 is the fraction of cases whose top candidate intersects the gold span; precision@k is the fraction of the top-k candidates that come from a touched file (null when nothing is listed). This is not ContextBench's verified subset; see the plan record's open question on gold provenance. coverage_min is the measured coverage@1 minus noise. Cases with \"stage\": \"task\" (C-FRAMES.1) are pasted tracebacks, panics and compiler locations, measured through `search mode=task` (its `frame` lane) on the real API rather than through the edit-location stage: a range's `lines` is the candidate span. They have their own ladder and floor, `task_coverage_min` (provisional, set from the first measurement), carry no exact/lower_bound marker, and never enter the edit-location ladder or its coverage_min. A task case's \"input\" is \"traceback\" (the default: a stack trace, panic or backtrace) or \"compiler\" (a compiler diagnostic's bare location, which the frame lane reads as a generic frame); the report gives the traceback-only coverage separately and holds it to its own floor, `traceback_coverage_min` (the Wave 1 target), so a compiler location never inflates it.",
   "oracle": "scripts/bench/gold/repo at its committed tree; gold lines are the definition spans a fix would edit, read from the fixture sources, not from a model.",
   "coverage_min": 0.75,
   "cases": [
@@ -153,6 +153,99 @@
         "web/src/debounce.ts"
       ],
       "expect_exact": true
+    },
+    {
+      "id": "go-panic-bucket",
+      "stage": "task",
+      "issue_text": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x8 pc=0x4a2b3c]\n\ngoroutine 7 [running]:\nexample.com/gold/ratelimit.(*TokenBucket).Allow(0x0)\n\t/home/runner/work/gold/gold/ratelimit/bucket.go:14 +0x1c\nexample.com/gold/httpapi.HandleHealthCheck({0x7f1c, 0xc000}, 0xc0001)\n\t/home/runner/work/gold/gold/httpapi/handlers.go:7 +0x2a\nnet/http.HandlerFunc.ServeHTTP(0xc000010000?, {0x7f1c?, 0xc0000?}, 0x0?)\n\t/usr/local/go/src/net/http/server.go:2171 +0x29\ncreated by net/http.(*Server).Serve in goroutine 1\n\t/usr/local/go/src/net/http/server.go:3285 +0x4b4\n",
+      "gold": {
+        "path": "ratelimit/bucket.go",
+        "lines": [
+          12,
+          19
+        ]
+      },
+      "touched_files": [
+        "ratelimit/bucket.go"
+      ]
+    },
+    {
+      "id": "go-panic-session",
+      "stage": "task",
+      "issue_text": "The health endpoint crashes on an empty bearer token:\npanic: runtime error: slice bounds out of range [:1] with length 0\n\ngoroutine 19 [running]:\nexample.com/gold/auth.ValidateSession({0x0, 0x0})\n\t/go/src/app/auth/session.go:19 +0x1f5\nexample.com/gold/httpapi.WithRequestLog.func1({0x7f1c, 0xc000}, 0xc0001)\n\t/go/src/app/httpapi/middleware.go:8 +0x4e\nnet/http.HandlerFunc.ServeHTTP(0x0?, {0x7f1c?, 0xc000?}, 0x0?)\n\t/usr/local/go/src/net/http/server.go:2171 +0x29\n\ngoroutine 1 [IO wait]:\ninternal/poll.runtime_pollWait(0x7f0, 0x72)\n\t/usr/local/go/src/runtime/netpoll.go:345 +0x85\n",
+      "gold": {
+        "path": "auth/session.go",
+        "lines": [
+          14,
+          20
+        ]
+      },
+      "touched_files": [
+        "auth/session.go"
+      ]
+    },
+    {
+      "id": "rs-panic-lru",
+      "stage": "task",
+      "issue_text": "thread 'main' panicked at src/cache.rs:13:37:\nattempt to subtract with overflow\nstack backtrace:\n   0: rust_begin_unwind\n             at /rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library/std/src/panicking.rs:665:5\n   1: core::panicking::panic_fmt\n             at /rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library/core/src/panicking.rs:74:14\n   2: gold::cache::LruCache::evict_oldest\n             at ./src/cache.rs:13:37\n   3: gold::main\n             at ./src/main.rs:6:5\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n",
+      "gold": {
+        "path": "src/cache.rs",
+        "lines": [
+          9,
+          17
+        ]
+      },
+      "touched_files": [
+        "src/cache.rs"
+      ]
+    },
+    {
+      "id": "rs-compile-parser",
+      "stage": "task",
+      "input": "compiler",
+      "issue_text": "error[E0308]: mismatched types\n --> src/parser.rs:7:30\n  |\n7 |         .filter_map(|pair| pair.split_once('='))\n  |                              ^^^^^^^^^^^^^^^^^^^ expected `Option<(&str, &str)>`, found `Option<(&str, &str)>`\n\nerror: could not compile `gold` (lib) due to 1 previous error\n",
+      "gold": {
+        "path": "src/parser.rs",
+        "lines": [
+          3,
+          10
+        ]
+      },
+      "touched_files": [
+        "src/parser.rs"
+      ]
+    },
+    {
+      "id": "ts-node-route",
+      "stage": "task",
+      "issue_text": "TypeError: Cannot read properties of undefined (reading 'path')\n    at /srv/app/web/src/router.ts:8:31\n    at Array.find (<anonymous>)\n    at matchRoute (/srv/app/web/src/router.ts:8:17)\n    at Object.<anonymous> (/srv/app/web/src/checkout.ts:13:10)\n    at Module._compile (node:internal/modules/cjs/loader:1256:14)\n    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)\n",
+      "gold": {
+        "path": "web/src/router.ts",
+        "lines": [
+          6,
+          9
+        ]
+      },
+      "touched_files": [
+        "web/src/router.ts"
+      ]
+    },
+    {
+      "id": "ts-async-api",
+      "stage": "task",
+      "issue_text": "TypeError: fetch failed\n    at node:internal/deps/undici/undici:13185:13\n    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)\n    at async fetchJson (/srv/app/web/src/api.ts:3:15)\n    at async Promise.all (index 0)\n    at async run (/srv/app/node_modules/ts-node/dist/bin.js:10:3)\n",
+      "gold": {
+        "path": "web/src/api.ts",
+        "lines": [
+          1,
+          5
+        ]
+      },
+      "touched_files": [
+        "web/src/api.ts"
+      ]
     }
-  ]
+  ],
+  "task_coverage_min": 0.8,
+  "traceback_coverage_min": 0.8
 }

@@ -1,8 +1,12 @@
 package mcpserver
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"xmustard/api-go/internal/evidence"
+	"xmustard/api-go/internal/workspaceops"
 )
 
 // search's paging and path filter (WS-18) travel as query parameters; a cursor over
@@ -61,6 +65,17 @@ func TestRecallForwardsTypedFiltersAsRepeatedParameters(t *testing.T) {
 	for _, want := range []string{"filter=kind%3Aeq%3Adecision", "filter=tag%3Ain%3Asecurity%2Cperf"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("recall missing %q in %q", want, p)
+		}
+	}
+}
+
+// C-FRAMES.1: the docs resource documents the frame lane and the bounds the code
+// enforces, so the doc cannot drift from the parser's caps or the query bound.
+func TestTaskSearchDocDocumentsTheFrameLane(t *testing.T) {
+	for _, want := range []string{"`frame`", "`lane=frame:`", "`decomposition.frames`", "`decomposition.external_frames`", "`ambiguous`", "`lower_bound`", "`via` is `class`",
+		fmt.Sprintf("at most %d KiB", workspaceops.TaskMaxQueryBytes>>10), fmt.Sprintf("(at most %d)", evidence.MaxFrames)} {
+		if !strings.Contains(taskSearchDoc, want) {
+			t.Errorf("taskSearchDoc must state %q", want)
 		}
 	}
 }

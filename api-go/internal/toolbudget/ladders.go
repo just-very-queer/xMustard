@@ -210,10 +210,11 @@ func historyLadder() *Ladder {
 	}
 }
 
-// taskLadder reduces a task-shaped page (WS-52): each range keeps its path, lines and
-// why first, then its attached memories and lanes go, then the page keeps fewer ranges,
-// then the count. `decomposition` is a signal, so the task's own words survive every
-// rung as counts.
+// taskLadder reduces a task-shaped page (WS-52): the echoed query goes first (it is
+// the caller's own q, up to 16 KiB of pasted traceback since C-FRAMES.1, and no other
+// rung reduces a top-level scalar), then each range keeps its path, lines and why while
+// its attached memories and lanes go, then the page keeps fewer ranges, then the count.
+// `decomposition` is a signal, so the task's own words survive every rung as counts.
 func taskLadder() *Ladder {
 	return &Ladder{
 		Shape:   "task (ranges)",
@@ -221,6 +222,8 @@ func taskLadder() *Ladder {
 		Lists:   []List{{Member: "ranges", GroupBy: "kind"}},
 		Signals: []string{"decomposition", "degradations"},
 		Rungs: []Rung{
+			{Name: "no_query", Op: opOmit, Omit: []string{"query"},
+				Doc: "the echoed query goes: it is the caller's own q, and a pasted traceback can fill the budget alone"},
 			{Name: "no_memories", List: "ranges", Drop: []string{"memories"},
 				Doc: "each range keeps its why; the attached memories (and their invalidating commits) go"},
 			signalCounts,
@@ -228,7 +231,7 @@ func taskLadder() *Ladder {
 			{Name: "brief", List: "ranges", Drop: []string{"lanes"},
 				Doc: "ranges lose their lane list; the why still names it"},
 			{Name: "trimmed", Op: opFit, List: "ranges",
-				Doc: "fewer ranges, identifier lane first; a smaller limit asks for fewer"},
+				Doc: "fewer ranges, in lane order (frame, identifier, path, concept); a smaller limit asks for fewer"},
 			{Name: "counts", Op: opCount, List: "ranges", Doc: "ranges become ranges_by_kind"},
 			{Name: "total", Op: opTotal, List: "ranges", Doc: "only total and omitted remain"},
 		},

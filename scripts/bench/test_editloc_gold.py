@@ -85,9 +85,89 @@ class EditLocGoldCaseTests(unittest.TestCase):
 
     def test_every_case_pins_a_marker(self):
         # the ladder's exact/lower_bound split is only pinned if each case names its
-        # expected marker; a case with neither would let a marker drift pass silently
+        # expected marker; a case with neither would let a marker drift pass silently.
+        # A task-stage case answers through mode=task, which carries no such marker.
         for case in load_cases()["cases"]:
+            if editloc_gold.stage_of(case) == editloc_gold.STAGE_TASK:
+                self.assertIsNone(editloc_gold.expected_marker(case), f"{case['id']} is a task case")
+                continue
             self.assertIsNotNone(editloc_gold.expected_marker(case), f"{case['id']} pins no marker")
+
+    def test_stages_split_the_gold(self):
+        # C-FRAMES.1: the traceback cases are task-stage cases with their own floor; the
+        # edit-location cases stay the ten the coverage_min floor was measured on
+        spec = load_cases()
+        stages = [editloc_gold.stage_of(c) for c in spec["cases"]]
+        self.assertEqual(stages.count(editloc_gold.STAGE_EDITLOC), 10)
+        self.assertGreaterEqual(stages.count(editloc_gold.STAGE_TASK), 5)
+        # at least five of them paste a real stack trace, not a compiler location
+        inputs = [editloc_gold.input_of(c) for c in spec["cases"] if editloc_gold.stage_of(c) == editloc_gold.STAGE_TASK]
+        self.assertGreaterEqual(inputs.count(editloc_gold.INPUT_TRACEBACK), 5)
+        self.assertIn(editloc_gold.INPUT_COMPILER, inputs)
+        with self.assertRaises(ValueError):
+            editloc_gold.input_of({"id": "x", "input": "nope"})
+        self.assertTrue(0 < spec["task_coverage_min"] <= 1)
+        # the traceback-only floor is enforced on its own (the Wave 1 target), so more
+        # compiler cases can never carry a failing traceback lane past the combined floor
+        self.assertTrue(0.8 <= spec["traceback_coverage_min"] <= 1)
+        with self.assertRaises(ValueError):
+            editloc_gold.stage_of({"id": "x", "stage": "nope"})
+        for case in spec["cases"]:
+            if editloc_gold.stage_of(case) == editloc_gold.STAGE_TASK:
+                # a traceback case must fit mode=task's query bound (TaskMaxQueryBytes)
+                self.assertLessEqual(len(case["issue_text"].encode()), 16 << 10, case["id"])
+
+    def test_task_body_maps_ranges_to_candidates(self):
+        answer = {"ranges": [
+            {"kind": "symbol", "path": "a.go", "lines": [10, 14], "name": "F", "lanes": ["frame"]},
+            {"kind": "file", "path": "b.go"},
+        ]}
+        body = editloc_gold.task_body(answer)
+        self.assertEqual(body["total"], 2)
+        self.assertEqual(body["candidates"][0]["line_span"], [10, 14])
+        # a range without lines spans nothing, so it can be precise but never covers
+        self.assertEqual(body["candidates"][1]["line_span"], [0, 0])
+        case = {"gold": {"path": "a.go", "lines": [12, 12]}, "touched_files": ["a.go"]}
+        self.assertEqual(editloc_gold.score(case, body, 1), (1, 1, 1))
+        self.assertEqual(editloc_gold.task_body(None), {"candidates": [], "total": 0})
+
+    def test_task_gold_spans_match_the_fixture(self):
+        # C-FRAMES.1: each task case's gold span is a whole definition in the fixture
+        # (it opens on its doc comment or its declaration and closes on its brace), and
+        # the issue text names a location of the gold file inside that span, so the
+        # frame lane's answer is graded against the code the trace points into
+        import re
+
+        for case in load_cases()["cases"]:
+            if editloc_gold.stage_of(case) != editloc_gold.STAGE_TASK:
+                continue
+            gold = case["gold"]
+            lo, hi = gold["lines"]
+            with open(os.path.join(HERE, "gold", "repo", gold["path"])) as f:
+                lines = f.read().splitlines()
+            first, last = lines[lo - 1].strip(), lines[hi - 1].strip()
+            self.assertTrue(first.startswith("//") or re.match(r"(pub )?(fn|func|impl|export (async )?function|class|def) ", first),
+                            f"{case['id']}: the span opens on {first!r}, not a definition or its doc comment")
+            self.assertEqual(last, "}", f"{case['id']}: the span closes on {last!r}, not the definition's brace")
+            if lo > 1:
+                self.assertFalse(lines[lo - 2].strip().startswith("//"),
+                                 f"{case['id']}: the span starts inside a doc comment")
+            named = [int(n) for n in re.findall(r"(?:^|[/\s(])" + re.escape(gold["path"]) + r":(\d+)", case["issue_text"])]
+            self.assertTrue(any(lo <= n <= hi for n in named),
+                            f"{case['id']}: the issue names {gold['path']} at {named}, none inside {gold['lines']}")
+
+    def test_frame_lane_body_counts_only_frame_ranges(self):
+        # the traceback floor is the frame lane's: a concept range on the gold file keeps
+        # its position but cannot cover, and a frame range still covers at its own rank
+        body = editloc_gold.task_body({"ranges": [
+            {"kind": "symbol", "path": "a.go", "lines": [10, 14], "name": "F", "lanes": ["concept"]},
+            {"kind": "symbol", "path": "a.go", "lines": [10, 14], "name": "F", "lanes": ["frame"]},
+        ]})
+        case = {"gold": {"path": "a.go", "lines": [12, 12]}, "touched_files": ["a.go"]}
+        self.assertEqual(editloc_gold.score(case, body, 1)[0], 1)
+        framed = editloc_gold.frame_lane_body(body)
+        self.assertEqual(editloc_gold.score(case, framed, 1), (0, 0, 1))
+        self.assertEqual(editloc_gold.score(case, framed, 3)[0], 1)
 
     def test_top_k_ladder_is_ascending(self):
         self.assertEqual(list(editloc_gold.TOP_K), sorted(editloc_gold.TOP_K))
