@@ -29,6 +29,21 @@ precision as null rather than 1.0.
 The stage is deterministic and model-free: the script runs the core twice on the first
 case and fails if the prediction differs.
 
+Traceback cases (C-FRAMES.1) carry ``"stage": "task"``: their issue text is a pasted
+panic, traceback or compiler location, and they are measured through ``search mode=task``
+on the real API (whose ``frame`` lane resolves stack frames to indexed symbols), not
+through ``symbolgraph edit-location``. A range's ``lines`` is its candidate line span. They
+have their own ladder and floor (``task_coverage_min``) and never enter the
+edit-location ladder, so the edit-location cases' coverage@1 is measured exactly as
+before. The API is built (and started) only when the gold holds a task case. A task
+case's ``"input"`` is ``"traceback"`` (default) or ``"compiler"`` (a compiler
+diagnostic's bare location); the traceback-only coverage is reported on its own
+(``traceback_ladder``), so a compiler location never inflates the traceback number.
+The traceback floor (``traceback_coverage_min``) is held on ``frame_ladder``: the
+traceback cases scored with only the ranges the ``frame`` lane produced counting as
+covering, at their own positions in the answer, so another lane (a concept hit on the
+gold file, say) cannot meet the frame lane's target while the frame lane is broken.
+
 Internal measurement only: not competitor parity and not proof of task success. No model
 or provider calls.
 """
@@ -40,6 +55,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 GOLD = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(GOLD, "..", ".."))
@@ -73,6 +89,60 @@ def covered(candidate, gold):
     span = candidate.get("line_span") or [0, 0]
     lo, hi = gold["lines"]
     return span[0] <= hi and lo <= span[1]
+
+
+STAGE_EDITLOC = "edit-location"
+STAGE_TASK = "task"
+
+
+def stage_of(case):
+    """The stage a case measures: the core's edit-location (default) or mode=task."""
+    stage = case.get("stage", STAGE_EDITLOC)
+    if stage not in (STAGE_EDITLOC, STAGE_TASK):
+        raise ValueError(f"{case['id']}: unknown stage {stage!r}")
+    return stage
+
+
+INPUT_TRACEBACK = "traceback"
+INPUT_COMPILER = "compiler"
+
+
+def input_of(case):
+    """What a task case pastes: a stack trace (default) or a compiler location."""
+    kind = case.get("input", INPUT_TRACEBACK)
+    if kind not in (INPUT_TRACEBACK, INPUT_COMPILER):
+        raise ValueError(f"{case['id']}: unknown input {kind!r}")
+    return kind
+
+
+def task_body(answer):
+    """A mode=task answer as an edit-location body: each range is a candidate whose
+    line span is the range's lines (a range without lines spans nothing)."""
+    candidates = []
+    for r in (answer or {}).get("ranges") or []:
+        lines = r.get("lines") or [0, 0]
+        candidates.append({"path": r.get("path"), "line_span": [lines[0], lines[-1]],
+                           "symbol": r.get("name"), "lanes": r.get("lanes")})
+    return {"candidates": candidates, "total": len(candidates)}
+
+
+def frame_lane_body(body):
+    """A task body in which only the frame lane's candidates can cover: every other
+    candidate keeps its position (so @k still counts the whole answer's top k) but
+    names no path and spans nothing."""
+    candidates = []
+    for c in body.get("candidates") or []:
+        if "frame" in (c.get("lanes") or []):
+            candidates.append(c)
+        else:
+            candidates.append({"path": None, "line_span": [0, 0], "symbol": None, "lanes": c.get("lanes")})
+    return {"candidates": candidates, "total": len(candidates)}
+
+
+def task_prediction(answer):
+    """The members of a task answer that must not depend on a clock."""
+    return json.dumps({k: (answer or {}).get(k) for k in ("decomposition", "ranges", "total", "omitted")},
+                      sort_keys=True)
 
 
 PREDICTION_MEMBERS = ("candidates", "total", "candidates_truncated", "completeness", "causes", "query_terms")
@@ -122,16 +192,54 @@ def expected_marker(case):
 
 
 
+def start_api(tmp, root, core):
+    """Build and start the real API over the indexed fixture; its workspace id. The
+    core path goes to the API child's environment only: this process's environment is
+    left as it was."""
+    sys.path.insert(0, os.path.join(REPO_ROOT, "scripts", "e2e"))
+    from harness import Api  # noqa: E402 - only the task stage needs it
+
+    bin_dir = os.path.join(tmp, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    api_bin = os.path.join(bin_dir, "xmustard-api")
+    run(["go", "build", "-o", api_bin, "./cmd/xmustard-api"], cwd=os.path.join(REPO_ROOT, "api-go"))
+    data = os.path.join(tmp, "data")
+    os.makedirs(data, exist_ok=True)
+    api = Api(api_bin, data, {"XMUSTARD_CORE_BIN": core}).start()
+    status, snap, _ = api.request("POST", "/api/workspaces/load", {"root_path": root, "auto_scan": True})
+    if status != 200:
+        api.stop()
+        raise RuntimeError(f"the fixture workspace did not load: {status} {snap}")
+    return api, snap["workspace"]["workspace_id"]
+
+
+def task_search(api, ws, text):
+    """One `search mode=task` answer at the ladder's widest k."""
+    q = urllib.parse.urlencode({"mode": "task", "q": text, "limit": max(t for t in TOP_K if t <= 10)})
+    status, body, _ = api.get(f"/api/workspaces/{ws}/search?{q}")
+    if status != 200:
+        raise RuntimeError(f"search mode=task answered {status}: {body}")
+    return body
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--report")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     spec = json.load(open(CASES))
-    cases = spec["cases"]
+    all_cases = spec["cases"]
+    cases = [c for c in all_cases if stage_of(c) == STAGE_EDITLOC]
+    task_cases = [c for c in all_cases if stage_of(c) == STAGE_TASK]
     coverage_min = spec["coverage_min"]
+    task_coverage_min = spec.get("task_coverage_min", 0.0)
+    # the Wave 1 target is on the traceback cases alone: a compiler location must not
+    # carry a failing traceback lane past the combined floor
+    traceback_coverage_min = spec.get("traceback_coverage_min", 0.0)
     checks = []
-    results = {"ladder": {}, "cases": []}
+    results = {"ladder": {}, "cases": [], "task_ladder": {}, "traceback_ladder": {}, "frame_ladder": {},
+               "task_cases": []}
+    api = None
 
     def check(label, ok, detail=""):
         checks.append({"check": label, "ok": bool(ok), "detail": detail})
@@ -211,9 +319,77 @@ def main():
         same = prediction(first) == prediction(second)
         check("the same input is byte-identical without a model", same, f"equal={same}")
         results["summary"] = {"coverage_min": coverage_min, "coverage@1": round(coverage_at_1, 4)}
+
+        if task_cases:
+            api, ws = start_api(tmp, root, core)
+            for case in task_cases:
+                answer = task_search(api, ws, case["issue_text"])
+                body = task_body(answer)
+                row = {"id": case["id"], "input": input_of(case),
+                       "frames": len((answer.get("decomposition") or {}).get("frames") or []),
+                       "external_frames": (answer.get("decomposition") or {}).get("external_frames", 0),
+                       "degradations": answer.get("degradations") or []}
+                frame_body = frame_lane_body(body)
+                for k in TOP_K:
+                    hits, precise, listed = score(case, body, k)
+                    frame_hits, frame_precise, _ = score(case, frame_body, k)
+                    row[f"coverage@{k}"] = hits > 0
+                    row[f"frame_coverage@{k}"] = frame_hits > 0
+                    row[f"precision@{k}"] = precision_of(precise, listed)
+                    ladders = [(results["task_ladder"], hits, precise)]
+                    if input_of(case) == INPUT_TRACEBACK:
+                        ladders.append((results["traceback_ladder"], hits, precise))
+                        ladders.append((results["frame_ladder"], frame_hits, frame_precise))
+                    for ladder_set, h, pr in ladders:
+                        ladder = ladder_set.setdefault(str(k), {"cases": 0, "covered": 0, "precise": 0, "listed": 0})
+                        ladder["cases"] += 1
+                        ladder["covered"] += 1 if h > 0 else 0
+                        ladder["precise"] += pr
+                        ladder["listed"] += listed
+                first = (body.get("candidates") or [{}])[0]
+                row["first_candidate"] = first.get("path")
+                row["first_symbol"] = first.get("symbol")
+                row["first_lanes"] = first.get("lanes")
+                row["first_candidate_hit"] = covered(first, case["gold"])
+                results["task_cases"].append(row)
+            for ladder_set in (results["task_ladder"], results["traceback_ladder"], results["frame_ladder"]):
+                for ladder in ladder_set.values():
+                    ladder["coverage"] = round(ladder["covered"] / max(ladder["cases"], 1), 4)
+                    ladder["precision"] = precision_of(ladder["precise"], ladder["listed"])
+            t1 = results["task_ladder"]["1"]
+            tb = results["traceback_ladder"]
+            tb_detail = (f"; traceback-only {tb['1']['covered']}/{tb['1']['cases']} coverage@1 = {tb['1']['coverage']:.3f},"
+                         f" coverage@5 = {tb['5']['coverage']:.3f}") if tb else ""
+            check(f"task cases: coverage@1 >= {task_coverage_min}", t1["coverage"] >= task_coverage_min,
+                  f"{t1['covered']}/{t1['cases']} = {t1['coverage']:.3f}; coverage@5 = "
+                  f"{results['task_ladder']['5']['coverage']:.3f}{tb_detail}")
+            # the Wave 1 target is the frame lane's: a traceback case counts only when a
+            # range the frame lane produced covers its gold
+            fl = results["frame_ladder"]
+            fl1 = fl.get("1", {"covered": 0, "cases": 0, "coverage": 0.0})
+            fl5 = fl.get("5", {"coverage": 0.0})
+            check(f"traceback cases through the frame lane: coverage@1 >= {traceback_coverage_min}",
+                  fl1["cases"] > 0 and fl1["coverage"] >= traceback_coverage_min,
+                  f"{fl1['covered']}/{fl1['cases']} = {fl1['coverage']:.3f}; coverage@5 = {fl5['coverage']:.3f}")
+            once = task_search(api, ws, task_cases[0]["issue_text"])
+            twice = task_search(api, ws, task_cases[0]["issue_text"])
+            same = task_prediction(once) == task_prediction(twice)
+            check("the same traceback task is byte-identical without a model", same, f"equal={same}")
+            results["summary"]["task_coverage_min"] = task_coverage_min
+            results["summary"]["traceback_coverage_min"] = traceback_coverage_min
+            results["summary"]["task_coverage@1"] = t1["coverage"]
+            results["summary"]["task_coverage@5"] = results["task_ladder"]["5"]["coverage"]
+            if tb:
+                results["summary"]["traceback_cases"] = tb["1"]["cases"]
+                results["summary"]["traceback_coverage@1"] = tb["1"]["coverage"]
+                results["summary"]["traceback_coverage@5"] = tb["5"]["coverage"]
+                results["summary"]["traceback_frame_lane_coverage@1"] = fl["1"]["coverage"]
+                results["summary"]["traceback_frame_lane_coverage@5"] = fl["5"]["coverage"]
     except Exception as e:  # noqa: BLE001 - the report records the harness failure
         check("harness completed without exception", False, repr(e))
     finally:
+        if api is not None:
+            api.stop()
         if not args.keep:
             shutil.rmtree(tmp, ignore_errors=True)
 
