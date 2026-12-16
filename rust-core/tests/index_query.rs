@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1200,15 +1200,47 @@ fn synthetic_name(i: usize) -> String {
 const SYMS_PER_FILE: usize = 10;
 const EDGES_PER_SYM: usize = 5;
 
-/// A resolved-graph store (symbol-level edges, five per symbol, mostly within a
-/// package as real call graphs are) written straight into `index.db`.
+/// The synthetic store's size and language mix.
+#[derive(Clone, Copy)]
+struct Shape {
+    files: usize,
+    /// Files at or past this index are shell scripts (`bash`, a language with no scope
+    /// resolver); the ones before it are TypeScript, which has one.
+    resolved_files: usize,
+    /// How many of each symbol's five edges are calls, 2 to 5 (C-FLOWS measures the flows
+    /// build at more than the two the resident store has).
+    calls: usize,
+}
+
+/// The resident service's 100k-symbol store: every file resolver-backed.
+const RESIDENT: Shape = Shape {
+    files: FILES,
+    resolved_files: FILES,
+    calls: 2,
+};
+
+/// A resolved-graph store (five edges per symbol, mostly within a package as real call
+/// graphs are) written straight into `index.db`: [`RESIDENT`]'s shape.
 fn synthetic_store(db: &Path, head: &str, generation: i64) {
+    synthetic_store_of(db, head, generation, RESIDENT);
+}
+
+/// [`synthetic_store`] of any shape. Two of each symbol's five edges are calls (or
+/// `shape.calls` of them): between
+/// two resolver-backed files a call is a resolved `symbol`-layer `CALLS` edge, as the
+/// resolver writes it, so the call graph the flows build and the areas projection read is
+/// call-dense (C-FLOWS: two resolved calls per symbol, 200k on the resident store); a call
+/// that touches a shell script stays a lexical `structure` edge. The other three kinds are
+/// lexical `structure` edges either way.
+fn synthetic_store_of(db: &Path, head: &str, generation: i64, shape: Shape) {
     let conn = Connection::open(db).unwrap();
     schema::configure_bulk(&conn).unwrap();
     schema::create(&conn).unwrap();
     let cfg = IndexConfig::default();
     conn.execute_batch("BEGIN").unwrap();
-    let n_syms = FILES * SYMS_PER_FILE;
+    let files = shape.files;
+    let resolved = |f: usize| f < shape.resolved_files;
+    let n_syms = files * SYMS_PER_FILE;
     let distinct_names = n_syms * 6 / 10;
     {
         let mut name = conn
@@ -1220,7 +1252,7 @@ fn synthetic_store(db: &Path, head: &str, generation: i64) {
         }
         let mut file = conn
             .prepare(
-                "INSERT INTO files VALUES (?1, ?2, 'typescript', 'code', 2048, 1, 'k', 'h', 'tree_sitter', 0, ?3, 100, ?3)",
+                "INSERT INTO files VALUES (?1, ?2, ?4, 'code', 2048, 1, 'k', 'h', 'tree_sitter', 0, ?3, 100, ?3)",
             )
             .unwrap();
         let mut sym = conn
@@ -1230,11 +1262,21 @@ fn synthetic_store(db: &Path, head: &str, generation: i64) {
                 "INSERT INTO symbols VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, 10, ?8, ?8, ?8, 0, NULL, 1, 0, 0, 3146241, 0)",
             )
             .unwrap();
-        for f in 0..FILES {
+        for f in 0..files {
+            let (lang, ext) = if resolved(f) {
+                ("typescript", "ts")
+            } else {
+                ("bash", "sh")
+            };
             file.execute(params![
                 f as i64 + 1,
-                format!("pkg{:03}/module{:02}/file{f:05}.ts", f / 100, (f / 10) % 10),
-                SYMS_PER_FILE as i64
+                format!(
+                    "pkg{:03}/module{:02}/file{f:05}.{ext}",
+                    f / 100,
+                    (f / 10) % 10
+                ),
+                SYMS_PER_FILE as i64,
+                lang
             ])
             .unwrap();
             for k in 0..SYMS_PER_FILE {
@@ -1256,7 +1298,7 @@ fn synthetic_store(db: &Path, head: &str, generation: i64) {
             .prepare(
                 "INSERT INTO edges(src_file, dst_file, src_symbol, dst_symbol, kind, layer, weight,
                  confidence, provenance, via, reason, access)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'structure', 1, 0.9, 'resolved', '[]', 'test', NULL)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0.9, 'resolved', '[]', 'test', NULL)",
             )
             .unwrap();
         for s in 0..n_syms {
@@ -1269,18 +1311,31 @@ fn synthetic_store(db: &Path, head: &str, generation: i64) {
                 } else {
                     (s * 7919 + k * 104_729 + generation as usize) % n_syms
                 };
+                // edges 0 and 4 are calls; `calls` past two turns edges 1, 2, 3 into calls
+                let kind = if k + 2 <= shape.calls {
+                    "calls"
+                } else {
+                    ["calls", "accesses", "has_method", "imports", "calls"][k]
+                };
+                let (kind, layer) = if kind == "calls" && resolved(f) && resolved(t / SYMS_PER_FILE)
+                {
+                    ("CALLS", "symbol")
+                } else {
+                    (kind, "structure")
+                };
                 edge.execute(params![
                     f as i64 + 1,
                     (t / SYMS_PER_FILE) as i64 + 1,
                     s as i64 + 1,
                     t as i64 + 1,
-                    ["calls", "accesses", "has_method", "imports", "calls"][k]
+                    kind,
+                    layer
                 ])
                 .unwrap();
             }
         }
     }
-    let coverage = json!({"eligible_files": FILES, "indexed_files": FILES, "complete": true,
+    let coverage = json!({"eligible_files": files, "indexed_files": files, "complete": true,
         "symbols": n_syms, "edges": n_syms * EDGES_PER_SYM,
         "envelope": {"max_files": cfg.max_files, "max_symbols": cfg.max_symbols,
                      "max_total_bytes": cfg.max_total_bytes, "max_file_size": cfg.max_file_size, "exceeded": []}});
@@ -1595,6 +1650,17 @@ fn measure(storage: &str, load: Load) -> Measured {
     point_at_explained(&db, &explained);
     // the index worker writes the segment; the service only reads it
     index::ensure_graph_segment(&db).unwrap();
+    let flows = flows_of_the_store(r.path(), &db);
+    eprintln!(
+        "{storage}, {load:?}: flows of generation 1: {} flows, {} membership rows, {} build \
+         steps of the default {} ({:.1}%), built in {:?} in the test process",
+        flows.flows,
+        flows.members,
+        flows.build_steps,
+        index::flows::FLOW_BUILD_STEPS,
+        flows.build_steps as f64 * 100.0 / index::flows::FLOW_BUILD_STEPS as f64,
+        flows.took,
+    );
 
     let mut s = Serve::start(dir.path(), storage);
     let base = s.mem();
@@ -1609,6 +1675,25 @@ fn measure(storage: &str, load: Load) -> Measured {
             );
         }
     }
+    // C-FLOWS: the rounds' upstream impacts answered that the generation's flows are
+    // pending; the supervisor then runs `index flow-index` one-shot under its heavy slot,
+    // which this does in its place, sampling the service and the build together. So the
+    // steady reading below is taken after a flows build over the store's 200k resolved
+    // calls, with the stored index the service read back resident. An impact of a flow's
+    // entry naming that flow shows the build ran, succeeded and stored a non-empty index.
+    let pid = s.child.id();
+    let (asked, first_tree) = flow_index_sampled(dir.path(), &root, pid);
+    assert!(
+        flow_build_ok(&asked),
+        "{load:?}: generation 1's flows were built: {asked}"
+    );
+    let built = s.call("symbolgraph", &["impact", &root, "ws", &flows.entry, "4"]);
+    assert!(
+        flows_built(&built, true),
+        "{load:?}: the resident service read a non-empty flow index: {} {}",
+        built["affected_flows"],
+        built["epistemic"]
+    );
     let steady = s.mem_settled(SETTLE_MS);
     // the rounds' explain symbol= re-parsed the file: its breakdown is listed
     let ctx = s.call("symbolgraph", &["context", &root, "ws", "uid0"]);
@@ -1618,34 +1703,48 @@ fn measure(storage: &str, load: Load) -> Measured {
     );
 
     // swap: a new generation lands while four clients keep querying
-    let pid = s.child.id();
     let stop = Arc::new(AtomicBool::new(false));
+    // the flows build of generation 2, while it runs: the sampler adds it to the tree
+    let building = Arc::new(AtomicU32::new(0));
     let sampler = {
-        let stop = stop.clone();
+        let (stop, building) = (stop.clone(), building.clone());
         std::thread::spawn(move || {
             let mut peak = memprobe::Mem::default();
+            let mut tree = TreePeak::default();
             while !stop.load(Ordering::Relaxed) {
                 if let Some(m) = memprobe::sample(pid) {
                     peak.rss = peak.rss.max(m.rss);
                     peak.dirty = peak.dirty.max(m.dirty);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                tree.sample(pid, building.load(Ordering::Relaxed));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            peak
+            (peak, tree)
         })
     };
     let clients = {
-        let (stop, root) = (stop.clone(), root.clone());
+        let (stop, root, building) = (stop.clone(), root.clone(), building.clone());
+        let index_dir = dir.path().to_path_buf();
         std::thread::spawn(move || {
             let mut seen = BTreeSet::new();
             let mut i = 10;
+            // the supervisor builds generation 2's flows when its first query answers
+            // pending, while the clients keep querying: inside the swap's sampling window
+            let mut rebuild = None;
             while !stop.load(Ordering::Relaxed) {
                 for v in client_rounds(&mut s, &root, load, i) {
                     seen.insert(v["freshness"]["snapshot_generation"].as_i64().unwrap());
                 }
+                if rebuild.is_none() && seen.contains(&2) {
+                    let child = flow_index_command(&index_dir, &root).spawn().unwrap();
+                    building.store(child.id(), Ordering::Relaxed);
+                    let out = child.wait_with_output().unwrap();
+                    building.store(0, Ordering::Relaxed);
+                    rebuild = Some(flow_index_answer(out));
+                }
                 i += 1;
             }
-            (s, seen)
+            (s, seen, rebuild)
         })
     };
     let next = dir.path().join("next.db");
@@ -1659,9 +1758,9 @@ fn measure(storage: &str, load: Load) -> Measured {
     fs::rename(&next, &db).unwrap();
     std::thread::sleep(Duration::from_secs(3));
     stop.store(true, Ordering::Relaxed);
-    let (mut s, seen) = clients.join().unwrap();
+    let (mut s, seen, rebuild) = clients.join().unwrap();
     gens.extend(seen);
-    let peak = sampler.join().unwrap();
+    let (peak, swap_tree) = sampler.join().unwrap();
     // `peak` starts at `Mem::default()` and only moves when `sample` returns `Some`, so
     // a sampler that observed nothing leaves both fields at 0 and `above`'s
     // `saturating_sub` turns that into a 0.0 MiB delta that passes every bound below.
@@ -1677,6 +1776,24 @@ fn measure(storage: &str, load: Load) -> Measured {
             gens.insert(v["freshness"]["snapshot_generation"].as_i64().unwrap());
         }
     }
+    // The new generation built its own flows under the same budget while the swap ran
+    // (or now, when the clients' rounds had not yet reached it): its answer is a list
+    // (possibly empty for this name), not a flows_unavailable cause.
+    let rebuild = rebuild.unwrap_or_else(|| {
+        flow_index_answer(flow_index_command(dir.path(), &root).output().unwrap())
+    });
+    assert!(
+        flow_build_ok(&rebuild),
+        "{load:?}: generation 2's flows were built: {rebuild}"
+    );
+    assert_eq!(rebuild["generation"], 2, "{rebuild}");
+    let rebuilt = s.call("symbolgraph", &["impact", &root, "ws", &flows.entry, "4"]);
+    assert_eq!(rebuilt["freshness"]["snapshot_generation"], 2, "{rebuilt}");
+    assert!(
+        flows_built(&rebuilt, false),
+        "{load:?}: the service read generation 2's flow index: {}",
+        rebuilt["epistemic"]
+    );
     let swapped = s.mem_settled(SETTLE_MS);
     let stats = s.call("$/stats", &[]);
     let above = |m: memprobe::Mem| Above {
@@ -1699,7 +1816,167 @@ fn measure(storage: &str, load: Load) -> Measured {
         row(m.after_swap),
         stats["index"]
     );
+    eprintln!(
+        "{storage}, {load:?}: the entry {:?} is in {} flows",
+        flows.entry, built["affected_flows_total"]
+    );
+    eprintln!(
+        "{storage}, {load:?}: flows build of generation 1 ({} in {} ms): {}; the swap with \
+         generation 2's build ({} in {} ms): {}",
+        asked["outcome"],
+        asked["took_ms"],
+        first_tree.row(),
+        rebuild["outcome"],
+        rebuild["took_ms"],
+        swap_tree.row()
+    );
+    if !cfg!(debug_assertions) && cfg!(target_os = "linux") {
+        // a release build runs for long enough that the 5 ms sampler sees it (the
+        // sampler reads /proc, so only on Linux)
+        assert!(
+            first_tree.child.rss > 0,
+            "{load:?}: the sampler saw the flows build"
+        );
+    }
     m
+}
+
+/// Whether an `index flow-index` answer built the index. A debug binary may run past the
+/// 5 s net instead (see [`flows_built`]).
+fn flow_build_ok(v: &Value) -> bool {
+    v["outcome"] == "built" || (cfg!(debug_assertions) && v["outcome"] == "flows_unavailable:time")
+}
+
+/// The service and the flows build beside it, sampled together.
+#[derive(Clone, Copy, Debug, Default)]
+struct TreePeak {
+    /// The highest service-plus-build sum.
+    tree: memprobe::Mem,
+    /// The highest reading of the build alone.
+    child: memprobe::Mem,
+}
+
+impl TreePeak {
+    /// Sample the service `pid` and, when nonzero, the build `child`.
+    fn sample(&mut self, pid: u32, child: u32) {
+        let Some(own) = memprobe::sample(pid) else {
+            return;
+        };
+        let kid = (child != 0)
+            .then(|| memprobe::sample(child))
+            .flatten()
+            .unwrap_or_default();
+        self.child.rss = self.child.rss.max(kid.rss);
+        self.child.dirty = self.child.dirty.max(kid.dirty);
+        self.tree.rss = self.tree.rss.max(own.rss + kid.rss);
+        self.tree.dirty = self.tree.dirty.max(own.dirty + kid.dirty);
+    }
+
+    fn row(&self) -> String {
+        format!(
+            "service plus build peak {:.1} MiB RSS (dirty {:.1}), build peak {:.1} MiB RSS \
+             (dirty {:.1})",
+            memprobe::mib(self.tree.rss),
+            memprobe::mib(self.tree.dirty),
+            memprobe::mib(self.child.rss),
+            memprobe::mib(self.child.dirty)
+        )
+    }
+}
+
+/// `index flow-index <root>` on the store in `index_dir`, as the Go supervisor runs it:
+/// one-shot, with a one-shot core's allocator environment (rustcore.coreChildEnv: the
+/// default cap of two glibc arenas on Linux).
+fn flow_index_command(index_dir: &Path, root: &str) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["index", "flow-index", root])
+        .env("XMUSTARD_INDEX_DIR", index_dir)
+        .env("MALLOC_ARENA_MAX", "2")
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    cmd
+}
+
+/// The JSON answer of a finished `index flow-index`.
+fn flow_index_answer(out: std::process::Output) -> Value {
+    assert!(out.status.success(), "index flow-index: {:?}", out.status);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// Run the flows build of the store in `index_dir`, sampling the service `pid` and the
+/// build every 5 ms while it runs.
+fn flow_index_sampled(index_dir: &Path, root: &str, pid: u32) -> (Value, TreePeak) {
+    let child = flow_index_command(index_dir, root).spawn().unwrap();
+    let kid = child.id();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut tree = TreePeak::default();
+            while !stop.load(Ordering::Relaxed) {
+                tree.sample(pid, kid);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tree
+        })
+    };
+    let out = child.wait_with_output().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    (flow_index_answer(out), sampler.join().unwrap())
+}
+
+/// Whether an impact answer shows its generation's flows were built: a list (non-empty
+/// when `listed`), not a flows_unavailable cause. A debug binary is the exception it may
+/// time out on: its 100k-symbol build runs past the 5 s net that the release binary clears
+/// several times over (`make check-rss-lines` runs this test in release, where it must
+/// build), and the RSS lines here are the release binary's.
+fn flows_built(v: &Value, listed: bool) -> bool {
+    let built = match v["affected_flows"].as_array() {
+        Some(list) => !listed || !list.is_empty(),
+        None => false,
+    };
+    built || (cfg!(debug_assertions) && v["epistemic"]["causes"]["flows_unavailable:time"] == 1)
+}
+
+/// What the flows build makes of one store generation (C-FLOWS).
+struct StoreFlows {
+    /// The best entry point of the first flow, by name: an impact of it lists that flow.
+    entry: String,
+    flows: usize,
+    members: usize,
+    build_steps: u64,
+    took: Duration,
+}
+
+/// Build the flows of `db` in this process, with no budget and without storing them, to
+/// name a target the stored build must place in a flow and to read the step count the build
+/// spends against the default budget. The service never sees this build.
+fn flows_of_the_store(root: &Path, db: &Path) -> StoreFlows {
+    let opened = reader::open_at(root, db, GraphStorage::File).unwrap();
+    let started = std::time::Instant::now();
+    let built =
+        index::flows::FlowIndex::build(&opened.snapshot, index::flows::BuildBudget::unlimited())
+            .unwrap();
+    let took = started.elapsed();
+    let first = built
+        .headers()
+        .first()
+        .expect("the call-dense store has flows");
+    assert!(built.member_count() > 0);
+    assert!(
+        built.build_steps < index::flows::FLOW_BUILD_STEPS,
+        "the 100k-symbol call-dense store builds inside the default step budget: {} steps",
+        built.build_steps
+    );
+    StoreFlows {
+        entry: first.entry.name.clone(),
+        flows: built.headers().len(),
+        members: built.member_count(),
+        build_steps: built.build_steps,
+        took,
+    }
 }
 
 /// PAR-IMP-02 / WS-14 acceptance: with file-backed segments (the default), the
@@ -1761,3 +2038,296 @@ fn resident_rss_on_a_100k_symbol_resolved_graph_stays_within_the_line() {
         measure("mem", Load::Sequential);
     }
 }
+
+/// C-FLOWS: the flows build charges the areas projection for the passes the projection
+/// will actually run. The mode follows the global symbols of resolver-backed files, not
+/// every global symbol: on a store with 12k global symbols of which 6k are in resolved
+/// files the projection runs the standard mode (up to 20 passes), and a charge read off
+/// the 12k would have assumed the large mode's 3 and under-charged it about five times.
+#[test]
+fn the_flows_build_charges_the_areas_projection_by_the_projections_own_mode() {
+    let r = repo(&[("README.md", "synthetic\n")]);
+    let head = git(r.path(), &["rev-parse", "HEAD"]);
+    let dir = index_dir();
+    let db = dir.path().join(index::DB_FILE);
+    synthetic_store_of(
+        &db,
+        &head,
+        1,
+        Shape {
+            files: 1_200,
+            resolved_files: 600,
+            calls: 2,
+        },
+    );
+    index::ensure_graph_segment(&db).unwrap();
+    let opened = reader::open_at(r.path(), &db, GraphStorage::File).unwrap();
+    let snap = &opened.snapshot;
+    let c = snap.seg.counts();
+    assert!(
+        u64::from(c.global_symbols) > index::areas::LARGE_GRAPH_SYMBOLS,
+        "every global symbol counts past the large line: {}",
+        c.global_symbols
+    );
+    let areas = index::areas::areas_for(snap, index::areas::DEFAULT_SEED).unwrap();
+    assert_eq!(areas.mode, "standard", "6k resolved global symbols");
+    assert!(!index::areas::is_large(&snap.seg, snap.resolved_files()));
+    let bound = index::areas::projection_bound(&snap.seg, snap.resolved_files()).unwrap();
+    assert_eq!(
+        bound.passes,
+        index::areas::STANDARD_MAX_ITERATIONS,
+        "the standard mode's"
+    );
+    assert_eq!(
+        bound.admitted, 6_000,
+        "the global symbols of the resolved files"
+    );
+    assert_eq!(bound.scanned, u64::from(c.symbols));
+    assert_eq!(
+        index::flows::areas_cost(&snap.seg, snap.resolved_files()).unwrap(),
+        bound.scanned
+            + bound.admitted
+            + bound.read
+            + u64::from(bound.passes) * (bound.admitted + 2 * bound.projected),
+        "the charge is the read pass, then the standard mode's passes over the projection"
+    );
+    assert!(
+        index::flows::FlowIndex::build(snap, index::flows::BuildBudget::DEFAULT).is_ok(),
+        "the mixed store builds its flows"
+    );
+}
+
+/// C-FLOWS: the areas charge is the projection's, not the segment's. A store that is mostly
+/// an unresolved language (lexical edges) with a small resolver-backed part runs the
+/// standard mode's 20 passes over that part alone; charging every symbol and edge of the
+/// segment 21 times would refuse its flows (`flows_unavailable:steps`) for a graph the
+/// build handles easily. Here the budget is exactly that whole-segment charge: the old
+/// charge alone used it all, and the build must now be admitted well within it.
+#[test]
+fn the_flows_build_charges_the_projection_not_the_whole_segment() {
+    let r = repo(&[("README.md", "synthetic\n")]);
+    let head = git(r.path(), &["rev-parse", "HEAD"]);
+    let dir = index_dir();
+    let db = dir.path().join(index::DB_FILE);
+    synthetic_store_of(
+        &db,
+        &head,
+        1,
+        Shape {
+            files: 1_200,
+            resolved_files: 100,
+            calls: 2,
+        },
+    );
+    index::ensure_graph_segment(&db).unwrap();
+    let opened = reader::open_at(r.path(), &db, GraphStorage::File).unwrap();
+    let snap = &opened.snapshot;
+    let c = snap.seg.counts();
+    let bound = index::areas::projection_bound(&snap.seg, snap.resolved_files()).unwrap();
+    assert_eq!(bound.admitted, 1_000, "{bound:?}");
+    assert_eq!(bound.passes, index::areas::STANDARD_MAX_ITERATIONS);
+    let whole_segment = (u64::from(c.symbols) + u64::from(c.edges))
+        * (u64::from(index::areas::STANDARD_MAX_ITERATIONS) + 1);
+    let charge = index::flows::areas_cost(&snap.seg, snap.resolved_files()).unwrap();
+    assert!(
+        charge * 4 < whole_segment,
+        "lexical edges dominate, so the projection's charge is a fraction of the segment's: \
+         {charge} against {whole_segment}"
+    );
+    let built = index::flows::FlowIndex::build(
+        snap,
+        index::flows::BuildBudget {
+            steps: whole_segment,
+            time: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("admitted under the whole-segment charge: {e:?}"));
+    assert!(
+        built.build_steps < whole_segment,
+        "{} steps",
+        built.build_steps
+    );
+}
+
+/// C-FLOWS: a propagation pass visits the projection's pairs, not every record of an
+/// admitted symbol, so the records the read pass skips (lexical `structure`, imports,
+/// accesses) are charged once. Charging them once per pass as well (the bound before this)
+/// spent the budget on visits the build never makes: a repository whose admitted symbols
+/// carry many lexical records would answer `flows_unavailable:steps` in every generation.
+/// Here every symbol of a standard-mode store (10k symbols, 21 charged passes before) has
+/// three lexical records of five, and the budget is exactly that old charge for the areas
+/// pass alone: the old bound refused the build at its start, the new one builds within it.
+#[test]
+fn the_areas_charge_reads_the_lexical_records_once_not_once_per_pass() {
+    let r = repo(&[("README.md", "synthetic\n")]);
+    let head = git(r.path(), &["rev-parse", "HEAD"]);
+    let dir = index_dir();
+    let db = dir.path().join(index::DB_FILE);
+    synthetic_store_of(
+        &db,
+        &head,
+        1,
+        Shape {
+            files: 1_000,
+            resolved_files: 1_000,
+            calls: 2,
+        },
+    );
+    index::ensure_graph_segment(&db).unwrap();
+    let opened = reader::open_at(r.path(), &db, GraphStorage::File).unwrap();
+    let snap = &opened.snapshot;
+    let bound = index::areas::projection_bound(&snap.seg, snap.resolved_files()).unwrap();
+    assert_eq!(bound.admitted, 10_000, "{bound:?}");
+    assert_eq!(bound.passes, index::areas::STANDARD_MAX_ITERATIONS);
+    assert_eq!(
+        bound.read, 50_000,
+        "five downstream records each: {bound:?}"
+    );
+    assert!(
+        bound.projected > 0 && bound.projected <= 20_000,
+        "at most two resolved calls each: {bound:?}"
+    );
+    // the old charge: every record of an admitted symbol, both directions, in the read
+    // pass and in each of the 20 passes
+    let incident = 2 * bound.read;
+    let old_charge = bound.scanned + (u64::from(bound.passes) + 1) * (bound.admitted + incident);
+    let charge = index::flows::areas_cost(&snap.seg, snap.resolved_files()).unwrap();
+    assert!(
+        charge * 2 < old_charge,
+        "lexical records are read once: {charge} against {old_charge}"
+    );
+    let built = index::flows::FlowIndex::build(
+        snap,
+        index::flows::BuildBudget {
+            steps: old_charge,
+            time: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("built within the old areas charge alone: {e:?}"));
+    assert!(built.build_steps < old_charge, "{}", built.build_steps);
+}
+
+/// The flows build of a 100k-symbol synthetic store of `shape`, run as the supervisor runs
+/// it (a one-shot core's allocator environment, the default budget) and sampled: its answer
+/// and its dirty and RSS peaks in MiB.
+fn flows_build_peaks(shape: Shape) -> (Value, f64, f64) {
+    let r = repo(&[("README.md", "synthetic\n")]);
+    let head = git(r.path(), &["rev-parse", "HEAD"]);
+    let dir = index_dir();
+    let db = dir.path().join(index::DB_FILE);
+    synthetic_store_of(&db, &head, 1, shape);
+    index::ensure_graph_segment(&db).unwrap();
+    let out_path = dir.path().join("flow-index.json");
+    let mut cmd = flow_index_command(dir.path(), r.path().to_str().unwrap());
+    if cfg!(debug_assertions) {
+        // a debug build runs past the 5 s net; give it room so the reading covers a
+        // whole build
+        cmd.arg("--time-ms=120000");
+    }
+    let peaks =
+        memprobe::child_peaks(cmd.stdout(Stdio::from(fs::File::create(&out_path).unwrap())));
+    assert!(peaks.status.success(), "{:?}", peaks.status);
+    let answer: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+    peaks.assert_sampled_dirty("flows build of 100k symbols");
+    let (dirty, rss, tree) = (
+        memprobe::mib(peaks.dirty),
+        memprobe::mib(peaks.rss),
+        memprobe::mib(peaks.tree_rss),
+    );
+    eprintln!(
+        "flows build of 100k symbols at {} calls each: dirty peak {dirty:.1} MiB, RSS peak \
+         {rss:.1} MiB (wait4 {tree:.1}); {answer}",
+        shape.calls
+    );
+    if answer["outcome"] == "built" {
+        let stored = index::flows::stored_path(dir.path(), answer["segment"].as_str().unwrap());
+        let stored_bytes = fs::metadata(&stored).unwrap().len();
+        eprintln!("stored flow index: {stored_bytes} bytes");
+        assert!(
+            stored_bytes < 1 << 20,
+            "the stored index is small: {stored_bytes}"
+        );
+    }
+    (answer, dirty, rss)
+}
+
+/// C-FLOWS: the flows build runs one-shot (`index flow-index`) inside the supervisor's heavy
+/// slot, declared at the release binary's measured peak (`heavyFlowsBytes`, api-go
+/// internal/rustcore/flows.go). This runs it on the 100k-symbol call-dense store and holds
+/// its RSS to that declaration (the debug build to its own measured line) and its dirty
+/// peak to a strict bound of its own.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "RSS lines are set on Linux; macOS's allocator measures above them"
+)]
+fn flows_build_on_a_100k_symbol_store_stays_within_its_line() {
+    let (answer, dirty, rss) = flows_build_peaks(RESIDENT);
+    assert_eq!(answer["outcome"], "built", "{answer}");
+    assert!(answer["flows"].as_u64().unwrap() > 0, "{answer}");
+    let line = memprobe::rss_line(FLOWS_BUILD_RSS_LINE_MIB, FLOWS_BUILD_DEBUG_RSS_MIB);
+    assert!(
+        rss <= line,
+        "flows build RSS peak {rss:.1} MiB over the {line} MiB line"
+    );
+    assert!(
+        dirty <= FLOWS_BUILD_DIRTY_MIB,
+        "flows build dirty peak {dirty:.1} MiB over its {FLOWS_BUILD_DIRTY_MIB} MiB bound"
+    );
+}
+
+/// C-FLOWS: the declaration holds at denser call graphs than the resident store's two
+/// resolved calls per symbol. Three per symbol (300k, `MAX_PROJECTED_RECORDS`) is the
+/// densest graph the build takes on at the envelope's 100k symbols, and builds within the
+/// line; five per symbol is refused for its size before the projection is allocated, so
+/// it stays far under the line instead of passing it before the step budget runs out.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "RSS lines are set on Linux; macOS's allocator measures above them"
+)]
+fn flows_build_on_a_call_denser_100k_symbol_store_stays_within_its_line() {
+    let line = memprobe::rss_line(FLOWS_BUILD_RSS_LINE_MIB, FLOWS_BUILD_DEBUG_RSS_MIB);
+    let (answer, dirty, rss) = flows_build_peaks(Shape {
+        calls: 3,
+        ..RESIDENT
+    });
+    assert_eq!(answer["outcome"], "built", "{answer}");
+    assert!(
+        rss <= line,
+        "three calls per symbol: RSS peak {rss:.1} MiB over the {line} MiB line"
+    );
+    assert!(
+        dirty <= FLOWS_DENSE_BUILD_DIRTY_MIB,
+        "three calls per symbol: dirty peak {dirty:.1} MiB over {FLOWS_DENSE_BUILD_DIRTY_MIB} MiB"
+    );
+    let (answer, dirty, rss) = flows_build_peaks(Shape {
+        calls: 5,
+        ..RESIDENT
+    });
+    assert_eq!(answer["outcome"], "flows_unavailable:size", "{answer}");
+    assert!(
+        rss <= line && dirty <= FLOWS_BUILD_DIRTY_MIB,
+        "five calls per symbol, refused: RSS {rss:.1} MiB, dirty {dirty:.1} MiB"
+    );
+}
+
+/// The flows build's line: the heavy slot's declaration for it (api-go
+/// internal/rustcore/flows.go `heavyFlowsBytes`, 36 MiB), which must not be lower. Measured
+/// on the Linux build box (release, three runs each, 2026-12-15): 32.2-32.6 MiB RSS at two
+/// resolved calls per symbol, 34.0-34.3 MiB at three (`MAX_PROJECTED_RECORDS`), 12.6-12.7
+/// MiB for five, refused for size.
+const FLOWS_BUILD_RSS_LINE_MIB: f64 = 36.0;
+
+/// The debug build's RSS line for the same builds: the debug binary's larger text pages in
+/// at 42.6-42.7 MiB RSS at two calls per symbol and 44.3-44.7 MiB at three (three runs
+/// each, 2026-12-15), with about the release build's dirty peak.
+const FLOWS_BUILD_DEBUG_RSS_MIB: f64 = 48.0;
+
+/// The build's own dirty memory at two calls per symbol, strictly, in either profile:
+/// 21.6 MiB in release and 22.2 MiB in debug (three runs each, 2026-12-15), so a growth of
+/// about 3 MiB fails here while the RSS line still has room.
+const FLOWS_BUILD_DIRTY_MIB: f64 = 25.0;
+
+/// The same at three calls per symbol: 23.5 MiB in release, 24.0 MiB in debug.
+const FLOWS_DENSE_BUILD_DIRTY_MIB: f64 = 27.0;

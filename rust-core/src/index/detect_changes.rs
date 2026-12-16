@@ -306,6 +306,21 @@ pub struct ChangedSymbol {
     /// symbol found only at its old place), `file` (a language walked on file edges: its
     /// file) or `none` (not in the graph: new since the index generation, or unindexed).
     pub graph_match: &'static str,
+    /// The execution flows its graph node is a member of, by the ids `affected` lists them
+    /// under (C-FLOWS), read at the place the graph has it (a moved symbol's old place
+    /// while the index still holds it); absent when it has no symbol node (`graph_match`
+    /// none or file), for a cosmetic change (not walked), or when
+    /// `affected.affected_flows` is not a list (no flow index was read, and the
+    /// affected walk names the cause). At most [`impact::MAX_AFFECTED_FLOWS`], by id (the
+    /// `index flows` rank order); `flows_total` counts them all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flows: Option<Vec<u32>>,
+    /// Every flow its graph node is a member of, listed in `flows` or not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flows_total: Option<usize>,
+    /// The symbol node `flows` is read for, kept until the affected walk has run.
+    #[serde(skip)]
+    flow_node: Option<u32>,
     /// A callable's complexity on both sides of the diff (H-COMPLEX): present when both
     /// places exist and both sides measured it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -504,6 +519,12 @@ pub fn detect<G: Graph + ?Sized>(
             s.direct_dependents = Some(impact::direct_dependents(g, &q.impact, node)?);
             if r.class != Class::Cosmetic {
                 seeds.insert(node);
+                // A symbol placed only by its file (an unresolved language) has no symbol
+                // node, so no flow could hold it, and a cosmetic one is not walked: their
+                // flows stay absent rather than empty.
+                if how != "file" {
+                    s.flow_node = Some(node);
+                }
             }
         }
     }
@@ -569,6 +590,28 @@ pub fn detect<G: Graph + ?Sized>(
         let mut affected = impact::run_nodes(g, &walk, seeds.into_iter().collect(), losses)?;
         affected.targets.clear(); // they are the changed symbols above
         affected.defined_in.clear();
+        // The flows each mapped symbol runs in (C-FLOWS), only when the walk itself read
+        // the flow index: the symbols and `affected` then name the same flows. A cached
+        // outcome never changes within a generation, so the index read here is the one
+        // the walk read; a walk that read none (still building, ran out, not upstream
+        // of anything resolved) leaves every symbol's `flows` absent.
+        if affected.affected_flows.is_some()
+            && let Some(Ok(index)) = g.flow_index()
+        {
+            for s in &mut out.changed_symbols {
+                if let Some(node) = s.flow_node {
+                    // membership rows of one node are in flow id order, one per flow
+                    let rows = index.of_node(node);
+                    s.flows_total = Some(rows.len());
+                    s.flows = Some(
+                        rows.iter()
+                            .take(impact::MAX_AFFECTED_FLOWS)
+                            .map(|m| u32::from(m.flow))
+                            .collect(),
+                    );
+                }
+            }
+        }
         out.affected = Some(affected);
     }
     if q.worktree.is_some() {
@@ -635,6 +678,9 @@ fn row(entries: &[(&Entry, Lang)], sides: &[Sides], c: changeset::SymbolChange) 
             severed_callers: None,
             direct_dependents: None,
             graph_match: "none",
+            flows: None,
+            flows_total: None,
+            flow_node: None,
             complexity_rise: complexity.is_some_and(|d| d.rise()),
             complexity,
         },
@@ -1129,6 +1175,13 @@ impl<'a, G: Graph + ?Sized> Moves<'a, G> {
         {
             s.direct_dependents = Some(impact::direct_dependents(g, walk, n)?);
         }
+        // its flows are the graph's, read at the place the graph has it as a symbol (C-FLOWS):
+        // the old place first, else the new. A place found only by its file holds no flow,
+        // so it never hides a symbol node at the other place.
+        let symbol_place = |p: Option<(u32, &'static str)>| p.filter(|(_, how)| *how != "file");
+        s.flow_node = symbol_place(old_node)
+            .or(symbol_place(new_node))
+            .map(|(n, _)| n);
         seeds.extend(new_node.iter().chain(&old_node).map(|(n, _)| *n));
         // Go imports packages: a symbol moved between files of one package under one
         // name is still where every importer looks

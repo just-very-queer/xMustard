@@ -713,6 +713,100 @@ func TestSettleKeepsThePerListAccountingOfThePageItSettled(t *testing.T) {
 	}
 }
 
+// C-FLOWS: affected_flows is a list of its own, so a flow-heavy impact answer still fits
+// the smallest budget: the flows are trimmed nearest first and affected_flows_total keeps
+// the count. Ten flows of the core's shape are about 2 KB, which no other rung can reach.
+func TestImpactAffectedFlowsFitTheSmallestBudget(t *testing.T) {
+	flows := make([]map[string]any, 10)
+	labels := make([]string, 5)
+	for i := range flows {
+		label := fmt.Sprintf("HandleCheckoutRequest%02d -> ValidateCartAndReserveStock", i)
+		if i < len(labels) {
+			labels[i] = label
+		}
+		flows[i] = map[string]any{"id": i, "label": label, "class": "cross",
+			"entry":         map[string]any{"name": fmt.Sprintf("HandleCheckoutRequest%02d", i), "path": fmt.Sprintf("internal/checkout/handlers/http_%02d.go", i), "line": 40 + i},
+			"touched_steps": 3, "first_touch_depth": i / 4}
+	}
+	items := make([]map[string]any, 12)
+	for i := range items {
+		items[i] = map[string]any{"name": fmt.Sprintf("caller_%02d", i), "path": fmt.Sprintf("internal/checkout/f%02d.go", i), "line": i, "edge": "CALLS", "confidence": 0.9}
+	}
+	note := "CRITICAL from 10 affected execution flows: " + strings.Join(labels, ", ") + ", ..."
+	impact := func() map[string]any {
+		return map[string]any{"symbol": "ReserveStock", "risk": "CRITICAL", "risk_note": note,
+			"by_depth":         []map[string]any{{"depth": 1, "label": "WILL BREAK", "items": items, "offset": 0, "total": 12}},
+			"counts":           map[string]any{"total": 12, "direct": 12, "modules": 1},
+			"affected_modules": []map[string]any{{"module": "internal/checkout", "count": 12}},
+			"affected_flows":   flows, "affected_flows_total": 10,
+			"epistemic": map[string]any{"completeness": "exact", "causes": map[string]any{}}}
+	}
+	a := run(t, "impact", impact(), Request{MaxChars: MinMaxChars}, Page{}, nil)
+	if a.rep.OverBudget {
+		t.Fatalf("a flow-heavy impact answer is over the smallest budget (stage %s): %d bytes", a.rep.DegradedStage, len(a.raw))
+	}
+	got, _ := a.out["affected_flows"].([]any)
+	if len(got) == 0 || len(got) >= 10 || a.out["affected_flows_total"] != float64(10) || a.out["risk"] != "CRITICAL" {
+		t.Fatalf("flows kept %d of 10 with the total and risk: %s", len(got), a.raw)
+	}
+	if first := got[0].(map[string]any); first["id"] != float64(0) {
+		t.Fatalf("the nearest flow is not kept first: %v", first)
+	}
+	if !slices.Contains(a.rep.Stages, "flows_trimmed") {
+		t.Fatalf("stages %v", a.rep.Stages)
+	}
+
+	// scope= nests the same list under affected.
+	scope := map[string]any{"scope": "all", "changed_files": []map[string]any{{"path": "internal/checkout/stock.go", "change": "modified"}},
+		"changed_files_total": 1, "contract_breaks": 0,
+		"changed_symbols": []map[string]any{{"name": "ReserveStock", "path": "internal/checkout/stock.go", "flows": []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}},
+		"affected":        impact()}
+	b := run(t, "impact", scope, Request{MaxChars: MinMaxChars}, Page{}, nil)
+	if b.rep.OverBudget {
+		t.Fatalf("a flow-heavy scope answer is over the smallest budget (stage %s): %d bytes", b.rep.DegradedStage, len(b.raw))
+	}
+	aff := b.out["affected"].(map[string]any)
+	if got, _ := aff["affected_flows"].([]any); len(got) == 0 || len(got) >= 10 || aff["affected_flows_total"] != float64(10) {
+		t.Fatalf("scope flows kept %d of 10: %s", len(got), b.raw)
+	}
+}
+
+// C-FLOWS: at CRITICAL the risk_note names no flows bound, so epistemic.causes is the only
+// place a flows_truncated:* cause says the flow count is a lower bound. signal_flags drops
+// a signal's nested objects, so the impact ladder keeps the causes through it.
+func TestImpactKeepsTheFlowsCausesThroughSignalFlags(t *testing.T) {
+	items := make([]map[string]any, 40)
+	for i := range items {
+		items[i] = map[string]any{"name": fmt.Sprintf("caller_%02d", i), "path": fmt.Sprintf("internal/checkout/f%02d.go", i), "line": i, "edge": "CALLS", "confidence": 0.9}
+	}
+	flows := make([]map[string]any, 10)
+	for i := range flows {
+		flows[i] = map[string]any{"id": i, "label": fmt.Sprintf("Entry%02d", i), "class": "intra",
+			"entry": map[string]any{"name": fmt.Sprintf("Entry%02d", i), "path": "internal/checkout/entry.go", "line": i}, "touched_steps": 2, "first_touch_depth": 1}
+	}
+	impact := map[string]any{"symbol": "ReserveStock", "risk": "CRITICAL", "risk_note": "CRITICAL from 40 direct dependents",
+		"by_depth":         []map[string]any{{"depth": 1, "label": "WILL BREAK", "items": items, "offset": 0, "total": 40}},
+		"counts":           map[string]any{"total": 40, "direct": 40, "modules": 1},
+		"affected_modules": []map[string]any{{"module": "internal/checkout", "count": 40}},
+		"affected_flows":   flows, "affected_flows_total": 12,
+		"epistemic": map[string]any{"completeness": "exact", "boundaries": []string{"b1", "b2"},
+			"causes": map[string]any{"flows_truncated:depth": 2, "coverage:parse_error": 1}},
+		// a nested object signal_flags does drop, so the rung runs
+		"coverage": map[string]any{"complete": true, "extraction": map[string]any{"tree_sitter": 40, "lexical": 2}}}
+	a := run(t, "impact", impact, Request{MaxChars: MinMaxChars}, Page{}, nil)
+	if !slices.Contains(a.rep.Stages, "signal_flags") {
+		t.Fatalf("the answer did not reach signal_flags: stages %v", a.rep.Stages)
+	}
+	if c, _ := a.out["coverage"].(map[string]any); c["extraction"] != nil {
+		t.Fatalf("signal_flags kept coverage.extraction: %s", a.raw)
+	}
+	e, _ := a.out["epistemic"].(map[string]any)
+	causes, _ := e["causes"].(map[string]any)
+	if causes["flows_truncated:depth"] != float64(2) {
+		t.Fatalf("signal_flags dropped the flows bound: %s", a.raw)
+	}
+}
+
 // TestImpactScopeTrimsNestedTiers exercises the WS-35 scope shape: its dependents
 // live in affected.by_depth, a nested list of tiers, which keeps the same leading
 // items per tier.

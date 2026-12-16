@@ -139,12 +139,16 @@ func TestAPIWithTheCoreWorkerServesToolRoutesWithoutPerCallExecs(t *testing.T) {
 	all := execs()
 	var workerPID int
 	// one-shot by design, each once for the unchanged tree: the code index update
-	// (WS-14) and the first ground's index baseline build (WS-22)
+	// (WS-14) and the first ground's index baseline build (WS-22); and at most one flows
+	// build (C-FLOWS), which the first impact's pending flows start in the background
 	oneShot := map[string]int{}
+	flowBuilds := 0
 	for _, line := range all {
 		call, pid, _ := strings.Cut(line, "|")
 		sub, _, _ := strings.Cut(call, " ")
 		switch {
+		case call == "index flow-index":
+			flowBuilds++
 		case sub == "index":
 			oneShot[sub]++
 		case call == "changetrack index":
@@ -159,6 +163,9 @@ func TestAPIWithTheCoreWorkerServesToolRoutesWithoutPerCallExecs(t *testing.T) {
 	}
 	if want := map[string]int{"index": 1, "changetrack index": 1}; !maps.Equal(oneShot, want) {
 		t.Fatalf("want one index update and one baseline build for the unchanged tree, got %v; execs: %v", oneShot, all)
+	}
+	if flowBuilds > 1 {
+		t.Fatalf("one generation built its flows %d times; execs: %v", flowBuilds, all)
 	}
 	if workerPID == 0 || !alive(workerPID) {
 		t.Fatalf("no running worker after the tool calls: execs %v\nlog:\n%s", all, p.stderr.String())

@@ -135,6 +135,41 @@ func TestHotPathAsksForMemoryWithoutWaiting(t *testing.T) {
 	}
 }
 
+// Optional heavy work (WithoutReclaim) refused for memory is refused at once and asks
+// nobody for memory: the background flows build must not recycle the worker.
+// Admitted when it fits, it holds the slot like any heavy work.
+func TestOptionalHeavyWorkNeverAsksForMemory(t *testing.T) {
+	f := newGov(t, GovernorConfig{SoftCeilingBytes: 100 << 20})
+	f.tree.rss.Store(80 << 20)
+	r := &reclaimable{}
+	f.g.Reserve(r.component("svc", 0))
+	ctx := WithoutReclaim(context.Background())
+	start := time.Now()
+	if _, err := f.g.AcquireHeavy(ctx, "flows", 40<<20); !errors.Is(err, ErrOverloaded) {
+		t.Fatalf("want ErrOverloaded, got %v", err)
+	}
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Fatalf("optional work waited %s", d)
+	}
+	time.Sleep(50 * time.Millisecond) // a hot path asks on its own goroutine; this must not
+	if n := r.calls.Load(); n != 0 {
+		t.Fatalf("optional work asked for memory %d times", n)
+	}
+	s := f.g.Snapshot()
+	if s.HeavySlot.RefusedRSS != 1 || s.Reclaim.Requests[PressureHeavyAdmission] != 0 || s.HeavySlot.Busy {
+		t.Fatalf("stats: heavy %+v reclaim %+v", s.HeavySlot, s.Reclaim)
+	}
+	f.tree.rss.Store(30 << 20)
+	release, err := f.g.AcquireHeavy(ctx, "flows", 40<<20)
+	if err != nil {
+		t.Fatalf("30 + 40 under 100: %v", err)
+	}
+	if !f.g.HeavyBusy() {
+		t.Fatal("admitted optional work holds the slot")
+	}
+	release()
+}
+
 // A sample over the soft ceiling asks for memory, at most once per interval; a sample
 // under it does not. Admission's own samples leave it to the admission.
 func TestSampleOverSoftCeilingAsksOncePerInterval(t *testing.T) {

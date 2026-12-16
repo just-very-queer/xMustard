@@ -431,65 +431,87 @@ fn project<'a>(
         rows.push(row);
         key.push(node_key(seed, seg.symbol_node(s)));
     }
-    // Both directions are read per node and a pair is kept once, so the CSR holds one
-    // undirected edge per pair rather than two.
-    // (weight, dropped-below-floor edge count)
-    let mut pairs: BTreeMap<(u32, u32), (u64, u64)> = BTreeMap::new();
+    // A pair is kept once, so the CSR holds one undirected edge per pair rather than two.
+    // Each record is read from its source only (the downstream CSR): the reverse CSR holds
+    // the same records, and reading both directions saw every record twice, so a record
+    // contributes twice its weight and the weights are what the two-direction read summed.
+    //
+    // The records are collected flat and sorted, not merged into a tree map: one 16-byte
+    // entry per record (the pair, then the weight shifted left by one with the
+    // below-floor flag in bit 0) where the map spent about 40 bytes per pair in its nodes,
+    // which was most of the flows build's peak on a call-dense graph (C-FLOWS). Sorting by
+    // the packed pair gives the map's (a, b) order.
+    let mut records: Vec<(u64, u64)> = Vec::new();
     let mut dropped_low_confidence = 0u64;
     for (i, &node) in nodes.iter().enumerate() {
-        for dir in [Direction::Downstream, Direction::Upstream] {
-            for edge in seg.neighbours::<csr::Edge>(dir.adjacency(), node)? {
-                if seg.layer(edge.layer) != "symbol" {
-                    continue;
-                }
-                if !matches!(seg.edge_kind(edge.kind), "CALLS" | "EXTENDS" | "IMPLEMENTS") {
-                    continue;
-                }
-                let Some(other) = edge.node.checked_sub(files) else {
-                    continue;
-                };
-                // `other` is a graph node id, not a symbol-row index: the slot map is
-                // sized by the segment's symbol count, so a node id past it would panic.
-                let Some(&j) = slot.get(other as usize) else {
-                    continue;
-                };
-                if j == u32::MAX || j == i as u32 {
-                    continue;
-                }
-                let pair = if i < j as usize {
-                    (i as u32, j)
-                } else {
-                    (j, i as u32)
-                };
-                // The confidence floor is per edge, before the pair is combined. Applying
-                // it to the pair's minimum afterwards let one weak CALLS edge remove a
-                // separate high-confidence edge between the same two symbols, which is not
-                // what PAR-SYM-08 says: the rule is about an edge's own confidence. The
-                // count is still per pair, so it answers for both directions at once.
-                if large && edge.confidence < LARGE_MIN_CONFIDENCE {
-                    pairs.entry(pair).or_insert((0u64, 0u64)).1 += 1;
-                    continue;
-                }
-                let slot = pairs.entry(pair).or_insert((0u64, 0u64));
-                // u64, not u32: this accumulates over every matching record in both
-                // directions, and a u32 would overflow (and panic in debug builds) on a
-                // pair with a large number of repeated edges.
-                slot.0 += edge.weight as u64 * edge.confidence as u64;
+        for edge in seg.neighbours::<csr::Edge>(Direction::Downstream.adjacency(), node)? {
+            if seg.layer(edge.layer) != "symbol" {
+                continue;
             }
+            if !matches!(seg.edge_kind(edge.kind), "CALLS" | "EXTENDS" | "IMPLEMENTS") {
+                continue;
+            }
+            let Some(other) = edge.node.checked_sub(files) else {
+                continue;
+            };
+            // `other` is a graph node id, not a symbol-row index: the slot map is
+            // sized by the segment's symbol count, so a node id past it would panic.
+            let Some(&j) = slot.get(other as usize) else {
+                continue;
+            };
+            if j == u32::MAX || j == i as u32 {
+                continue;
+            }
+            let (a, b) = if i < j as usize {
+                (i as u32, j)
+            } else {
+                (j, i as u32)
+            };
+            let pair = (u64::from(a) << 32) | u64::from(b);
+            // The confidence floor is per edge, before the pair is combined. Applying
+            // it to the pair's minimum afterwards let one weak CALLS edge remove a
+            // separate high-confidence edge between the same two symbols, which is not
+            // what PAR-SYM-08 says: the rule is about an edge's own confidence. The
+            // count is still per pair.
+            if large && edge.confidence < LARGE_MIN_CONFIDENCE {
+                records.push((pair, 1));
+                continue;
+            }
+            // twice the record's weight (both directions' reads), at most 2 * 65535 * 255
+            let w = 2 * u64::from(edge.weight) * u64::from(edge.confidence);
+            records.push((pair, w << 1));
         }
     }
-    let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(pairs.len());
-    for ((a, b), (w, dropped)) in pairs {
+    drop(slot);
+    records.sort_unstable_by_key(|r| r.0);
+    let mut edges: Vec<(u32, u32, u32)> = Vec::new();
+    let mut at = 0;
+    while at < records.len() {
+        let pair = records[at].0;
+        // (weight, a record below the floor) over the pair's records; u64, not u32: this
+        // accumulates over every matching record, and a u32 would overflow (and panic in
+        // debug builds) on a pair with a large number of repeated edges.
+        let (mut w, mut dropped) = (0u64, false);
+        while at < records.len() && records[at].0 == pair {
+            w = w.saturating_add(records[at].1 >> 1);
+            dropped |= records[at].1 & 1 == 1;
+            at += 1;
+        }
         // A pair with no surviving edge contributes no weight: its records were all below
         // the floor, so there is nothing to project even though it was seen.
-        dropped_low_confidence += u64::from(dropped > 0);
+        dropped_low_confidence += u64::from(dropped);
         if w == 0 {
             continue;
         }
         // The CSR's per-entry weight is u32; the pair total is accumulated in u64 above so
         // the sum cannot overflow on the way here.
-        edges.push((a, b, w.min(u64::from(u32::MAX)) as u32));
+        edges.push((
+            (pair >> 32) as u32,
+            pair as u32,
+            w.min(u64::from(u32::MAX)) as u32,
+        ));
     }
+    drop(records);
     let (p, dropped_low_degree) = assemble(seg, nodes, rows, key, edges, large);
     Ok((
         p,
@@ -770,7 +792,7 @@ fn cohesion(p: &Projection, sample: &[(String, u32, String, u32)]) -> f64 {
 /// symbols"), and every bound the two modes apply is reported, so a reader can tell which
 /// rules produced the answer.
 pub fn areas_of(seg: &Segment, resolved: &[bool], seed: u64) -> Result<Areas, String> {
-    let large = global_symbols(seg, resolved) > LARGE_GRAPH_SYMBOLS;
+    let large = is_large(seg, resolved);
     let (p, stats) = project(seg, resolved, seed, large)?;
     let (mode, resolution, cap) = if large {
         ("large", LARGE_RESOLUTION, LARGE_MAX_ITERATIONS)
@@ -802,6 +824,49 @@ pub fn areas_of(seg: &Segment, resolved: &[bool], seed: u64) -> Result<Areas, St
     })
 }
 
+/// Each symbol's community under [`areas_of`]'s projection and propagation, indexed by
+/// symbol id, without the answer built around it: `None` for a symbol the projection did
+/// not consider or large-graph pruning dropped (no area holds it), otherwise an id that two
+/// symbols share exactly when [`areas_of`] lists them in the same area. The ids are not the
+/// answer's area ranks; a caller that only compares them (the flows build's intra/cross
+/// class, C-FLOWS) skips the labels, cohesion samples, keyword stems and per-member path
+/// and name strings the ranked answer allocates, which were most of the projection's peak.
+pub fn communities(
+    seg: &Segment,
+    resolved: &[bool],
+    seed: u64,
+) -> Result<Vec<Option<u32>>, String> {
+    let large = is_large(seg, resolved);
+    let (p, _) = project(seg, resolved, seed, large)?;
+    let (resolution, cap) = if large {
+        (LARGE_RESOLUTION, LARGE_MAX_ITERATIONS)
+    } else {
+        (1.0, STANDARD_MAX_ITERATIONS)
+    };
+    let (community, _) = propagate(&p, resolution, cap);
+    let files = seg.counts().files;
+    let mut out = vec![None; seg.counts().symbols as usize];
+    for (i, c) in community.iter().enumerate() {
+        if !p.kept[i] {
+            continue;
+        }
+        if let Some(slot) = p.nodes[i]
+            .checked_sub(files)
+            .and_then(|s| out.get_mut(s as usize))
+        {
+            *slot = Some(*c);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether [`areas_of`] runs the large mode on this segment: more than
+/// [`LARGE_GRAPH_SYMBOLS`] global symbols in resolver-backed files. The flows build charges
+/// its step budget by the same predicate ([`projection_bound`]).
+pub fn is_large(seg: &Segment, resolved: &[bool]) -> bool {
+    global_symbols(seg, resolved) > LARGE_GRAPH_SYMBOLS
+}
+
 /// The global symbols of the files this projection would consider: the count the mode
 /// switches on, and the denominator a reader compares against `singleton_symbols`.
 fn global_symbols(seg: &Segment, resolved: &[bool]) -> u64 {
@@ -809,6 +874,102 @@ fn global_symbols(seg: &Segment, resolved: &[bool]) -> u64 {
         .filter_map(|s| seg.symbol(s).ok())
         .filter(|row| !row.local && resolved.get(row.file as usize).copied().unwrap_or(false))
         .count() as u64
+}
+
+/// What [`communities`] can visit on a segment, read before it runs (C-FLOWS charges its
+/// step budget by this).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectionBound {
+    /// Symbol rows the projection scans: every symbol of the segment.
+    pub scanned: u64,
+    /// Symbols it admits: the global symbols of resolver-backed files ([`global_symbols`]).
+    pub admitted: u64,
+    /// Edge records the projection reads to build its pairs: every downstream record of an
+    /// admitted symbol, in every layer (it reads each record once, from its source, and
+    /// skips what is not a resolved symbol-layer CALLS, EXTENDS or IMPLEMENTS edge).
+    pub read: u64,
+    /// The records it keeps ([`projected_records`]): the resolved symbol-layer CALLS,
+    /// EXTENDS and IMPLEMENTS records between two different admitted symbols. They merge
+    /// into at most as many pairs, and each pair is a neighbour entry of its two ends, so
+    /// one propagation pass visits at most twice this many entries.
+    pub projected: u64,
+    /// The propagation's iteration cap in the mode the projection runs ([`is_large`]).
+    pub passes: u32,
+}
+
+impl ProjectionBound {
+    /// The visits: the symbol scan, one pass over the admitted symbols and the records they
+    /// read to project them, then at most `passes` propagation passes, each over the
+    /// admitted symbols and the neighbour entries of the kept pairs.
+    ///
+    /// A propagation pass visits the projection, not the segment: the records the read pass
+    /// skipped (lexical `structure`, imports, accesses) are charged once, by that pass, and
+    /// not again per pass, or a repository whose admitted symbols carry many lexical records
+    /// would be charged their reads 4 times (large mode) or 21 times (standard mode) and
+    /// refused its flows for steps it never takes.
+    pub fn visits(&self) -> u64 {
+        self.scanned
+            + self.admitted
+            + self.read
+            + u64::from(self.passes) * (self.admitted + 2 * self.projected)
+    }
+}
+
+/// The records the projection keeps before it merges them into pairs: each resolved
+/// `symbol`-layer CALLS, EXTENDS or IMPLEMENTS edge between two different admitted symbols,
+/// read once from its source. The projection's memory grows with this count, so the flows
+/// build reads it before the projection runs (C-FLOWS `MAX_PROJECTED_RECORDS`). It is
+/// [`ProjectionBound::projected`].
+pub fn projected_records(seg: &Segment, resolved: &[bool]) -> Result<u64, String> {
+    Ok(projection_bound(seg, resolved)?.projected)
+}
+
+/// The [`ProjectionBound`] of `seg`: one read of each symbol row and, for an admitted
+/// symbol, of its downstream records, which the projection's own read pass reads. A store
+/// read that fails is an error rather than a smaller bound.
+pub fn projection_bound(seg: &Segment, resolved: &[bool]) -> Result<ProjectionBound, String> {
+    let files = seg.counts().files;
+    let symbols = seg.counts().symbols;
+    let admitted_row = |s: u32| -> Result<bool, String> {
+        let row = seg.symbol(s)?;
+        Ok(!row.local && resolved.get(row.file as usize).copied().unwrap_or(false))
+    };
+    let (mut admitted, mut read, mut projected) = (0u64, 0u64, 0u64);
+    for s in 0..symbols {
+        if !admitted_row(s)? {
+            continue;
+        }
+        admitted += 1;
+        for edge in
+            seg.neighbours::<csr::Edge>(Direction::Downstream.adjacency(), seg.symbol_node(s))?
+        {
+            read += 1;
+            if seg.layer(edge.layer) != "symbol"
+                || !matches!(seg.edge_kind(edge.kind), "CALLS" | "EXTENDS" | "IMPLEMENTS")
+            {
+                continue;
+            }
+            let Some(other) = edge.node.checked_sub(files) else {
+                continue;
+            };
+            if other >= symbols || other == s || !admitted_row(other)? {
+                continue;
+            }
+            projected += 1;
+        }
+    }
+    Ok(ProjectionBound {
+        scanned: u64::from(symbols),
+        admitted,
+        read,
+        projected,
+        passes: if admitted > LARGE_GRAPH_SYMBOLS {
+            LARGE_MAX_ITERATIONS
+        } else {
+            STANDARD_MAX_ITERATIONS
+        },
+    })
 }
 
 /// The areas of an opened snapshot: its file table says which files have a resolver, and

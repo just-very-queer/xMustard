@@ -271,6 +271,23 @@ func heavyWaitForbidden(ctx context.Context) bool {
 	return v
 }
 
+type noReclaimKey struct{}
+
+// WithoutReclaim marks ctx as optional heavy work: refused for memory at admission, it
+// is refused at once, and the reclaimable components (the Rust worker) are not asked to
+// give memory back to admit it. The flows build is one (rustcore/flows.go): background
+// work nobody waits on must not recycle the worker and drop the warm state the
+// foreground queries read just to start. It covers admission only: once admitted, the
+// slot's watcher answers a tree over the soft ceiling as it does for any heavy work.
+func WithoutReclaim(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noReclaimKey{}, true)
+}
+
+func reclaimForbidden(ctx context.Context) bool {
+	v, _ := ctx.Value(noReclaimKey{}).(bool)
+	return v
+}
+
 // HeavyBusy reports whether heavy work holds the slot or waits for it, on the
 // process-wide governor.
 func HeavyBusy() bool { return Gov.HeavyBusy() }
@@ -349,13 +366,18 @@ func (g *Governor) AcquireHeavy(ctx context.Context, owner string, declaredBytes
 // admitAfterReclaim handles heavy work refused for memory (refusal): it asks the
 // reclaimable components for memory, waits for what they release, and measures once
 // more. It returns nil when the work is admitted after all. A hook or capture path asks
-// without waiting and is refused.
+// without waiting and is refused; optional work (WithoutReclaim) does not ask and is
+// refused.
 func (g *Governor) admitAfterReclaim(ctx context.Context, tree, declared int64, refusal error) error {
 	p := Pressure{Reason: PressureHeavyAdmission, TreeBytes: tree, SoftCeilingBytes: g.cfg.SoftCeilingBytes, DeclaredBytes: declared}
 	count := func(n *int64) {
 		g.mu.Lock()
 		*n++
 		g.mu.Unlock()
+	}
+	if reclaimForbidden(ctx) {
+		count(&g.stats.refusedRSS)
+		return refusal
 	}
 	if heavyWaitForbidden(ctx) {
 		go g.askReclaim(p)

@@ -706,6 +706,11 @@ impl Segment {
         self.rows(adj.rec, start, n)
     }
 
+    /// How many records node `i` has in one CSR direction, read off the offsets alone.
+    pub fn degree(&self, adj: Adj, i: u32) -> Result<u64, String> {
+        Ok(self.span(adj.off, i)?.1 as u64)
+    }
+
     pub fn counts(&self) -> &Counts {
         &self.footer.counts
     }
@@ -1345,15 +1350,22 @@ fn write_body(conn: &Connection, w: &mut SegWriter, generation: i64) -> Result<(
     w.put(MAGIC)
 }
 
-/// Remove segments other than `keep` and temporaries older than ten minutes (index
-/// writers call this after their commit). Readers keep their open descriptors, so
-/// removing a segment in use is safe; a reader that has not opened it yet rereads meta.
+/// Remove segments other than `keep`, the flow indexes stored for them
+/// (`<segment>.flows`, C-FLOWS), and temporaries older than ten minutes (index writers
+/// call this after their commit). Readers keep their open descriptors, so removing a
+/// segment in use is safe; a reader that has not opened it yet rereads meta, and one that
+/// has not read its flow index yet answers that flows are pending.
 pub fn sweep_segments(dir: &Path, keep: &str) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
+    let keep_flows = format!("{keep}{}", super::flows::STORED_SUFFIX);
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(SEGMENT_PREFIX) || name == keep {
+        if !name.starts_with(SEGMENT_PREFIX) || name == keep || name == keep_flows {
+            continue;
+        }
+        if name.ends_with(super::flows::STORED_SUFFIX) {
+            let _ = fs::remove_file(e.path());
             continue;
         }
         let stale_tmp = name.ends_with(".tmp")

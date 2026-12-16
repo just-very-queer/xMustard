@@ -4,7 +4,8 @@
   },
   "result": {
     "affected": {
-      "affected_flows": null,
+      "affected_flows": [],
+      "affected_flows_total": 0,
       "affected_modules": [
         {
           "count": 1,
@@ -75,6 +76,8 @@
         "change": "signature",
         "contract_break": true,
         "direct_dependents": 2,
+        "flows": [],
+        "flows_total": 0,
         "graph_match": "exact",
         "kind": "Function",
         "line": 4,
@@ -86,6 +89,8 @@
         "change": "body",
         "contract_break": false,
         "direct_dependents": 1,
+        "flows": [],
+        "flows_total": 0,
         "graph_match": "exact",
         "kind": "Function",
         "line": 7,

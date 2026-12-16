@@ -1326,6 +1326,9 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                         .iter()
                         .flat_map(|t| t.items.iter().flatten().map(|i| i.path.as_str())),
                 )
+                // every affected flow's entry, listed or past the cut, shaped the flow
+                // risk threshold
+                .chain(out.affected_flow_entry_paths.iter().map(String::as_str))
                 .collect();
             annotated(&out, src.annotate(paths))
         }
@@ -1421,7 +1424,13 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                 detect_changes::DetectError::Refused(why) => bad_flag(why),
                 detect_changes::DetectError::Failed(why) => failed(why),
             })?;
-            let paths = out.changed_files.iter().map(|f| f.path.as_str());
+            // the diff's files, and every affected flow's entry (listed or past the cut): a
+            // flow the walk counted shaped the flow risk, so an edit to its entry is named
+            let paths = out.changed_files.iter().map(|f| f.path.as_str()).chain(
+                out.affected
+                    .iter()
+                    .flat_map(|a| a.affected_flow_entry_paths.iter().map(String::as_str)),
+            );
             annotated(&out, src.annotate(paths))
         }
         "hotspots" => {

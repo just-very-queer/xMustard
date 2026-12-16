@@ -469,7 +469,8 @@ fn every_name_multiplier_is_a_table_row_and_the_answer_reports_which() {
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 // main: the program entry name.
                 go_func("main", &["Leaf"]),
-                // test: a test entry name.
+                // test: no row of its own (C-FLOWS) — outside a test file a `TestXxx`
+                // name scores like any other.
                 go_func("TestThing", &["Leaf"]),
                 // Handle: a handler.
                 go_func("HandleRequest", &["Leaf"]),
@@ -499,7 +500,7 @@ fn every_name_multiplier_is_a_table_row_and_the_answer_reports_which() {
     // compared against the literal here rather than against another seed's figure, so
     // a wrong multiplier cannot pass by being applied consistently.
     assert_eq!(of("main").multiplier, 2.0, "main: {seeds:?}");
-    assert_eq!(of("TestThing").multiplier, 2.0, "test: {seeds:?}");
+    assert_eq!(of("TestThing").multiplier, 1.0, "test: {seeds:?}");
     assert_eq!(of("HandleRequest").multiplier, 1.5, "handler: {seeds:?}");
     assert_eq!(of("RunThing").multiplier, 1.5, "command: {seeds:?}");
     assert_eq!(of("StartThing").multiplier, 1.5, "command: {seeds:?}");
@@ -515,12 +516,16 @@ fn every_name_multiplier_is_a_table_row_and_the_answer_reports_which() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    for class in ["main", "test", "handler", "command", "serve", "plain"] {
+    for class in ["main", "handler", "command", "serve", "plain"] {
         assert!(
             names.contains(class),
             "the table must publish the {class} row: {names:?}"
         );
     }
+    assert!(
+        !names.contains("test"),
+        "a test name is not an entry-point class: {names:?}"
+    );
     // And every class is one row with one multiplier, read from the same table the
     // score used.
     for c in classes {
@@ -533,7 +538,7 @@ fn every_name_multiplier_is_a_table_row_and_the_answer_reports_which() {
 /// test does not read its expected values from the code under test.
 fn table_multiplier(class: &str) -> f64 {
     match class {
-        "main" | "test" => 2.0,
+        "main" => 2.0,
         "handler" | "command" => 1.5,
         "serve" => 1.25,
         "plain" => 1.0,
@@ -2924,5 +2929,346 @@ fn a_store_generation_that_moved_past_the_segment_is_refused_rather_than_mixed()
     assert!(
         stderr.contains(&generation) && stderr.contains(&bumped.to_string()),
         "the refusal names the store's generation and the snapshot's: {stderr}"
+    );
+}
+
+// --- test files and the flow index (C-FLOWS) ---------------------------------
+
+/// A test drives the program from outside, so a test file's symbol is never an entry
+/// point, whatever it calls; its calls still count as callers of what it drives.
+#[test]
+fn a_test_files_function_is_never_an_entry_point() {
+    let d = repo(&[
+        GO_MOD,
+        (
+            "pkg/run.go",
+            gofuncs_ref(&[
+                go_func("Alpha", &["AlphaOne"]),
+                go_func("AlphaOne", &["AlphaTwo"]),
+                go_func("AlphaTwo", &["AlphaThree"]),
+                go_func("AlphaThree", &[]),
+                go_func("Beta", &[]),
+                go_func("Gamma", &[]),
+            ]),
+        ),
+        (
+            "pkg/run_test.go",
+            gofuncs_ref(&[go_func("TestRun", &["Alpha", "Beta", "Gamma"])]),
+        ),
+    ]);
+    build(d.path());
+    let v = flows(d.path(), &[]);
+    let seeds = read_seeds(&v);
+    assert!(
+        seeds.iter().all(|s| !s.path.ends_with("_test.go")),
+        "no test-file symbol is an entry point: {seeds:?}"
+    );
+    assert!(seeds.iter().all(|s| s.name != "TestRun"), "{seeds:?}");
+    let alpha = seeds
+        .iter()
+        .find(|s| s.name == "Alpha")
+        .unwrap_or_else(|| panic!("Alpha is a seed: {seeds:?}"));
+    // The test's call is a real resolved edge, so the exclusion is not vacuous.
+    assert_eq!(
+        alpha.callers, 1,
+        "TestRun still counts as Alpha's caller: {alpha:?}"
+    );
+    for flow in read_flows(&v) {
+        assert!(!flow.seeds.contains(&"TestRun".to_string()), "{flow:?}");
+    }
+}
+
+/// The entry-point filter reads each symbol's stored test class (C-TESTKIND), not its
+/// file's alone: a Rust `#[test]` function in a production file is test code, so it is
+/// never an entry point either, while its calls still count as callers.
+#[test]
+fn an_inline_test_function_is_never_an_entry_point() {
+    let d = repo(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn alpha() { alpha_one(); }\nfn alpha_one() { alpha_two(); }\n\
+             fn alpha_two() { alpha_three(); }\nfn alpha_three() {}\npub fn beta() {}\n\n\
+             #[test]\nfn drives_everything() { alpha(); beta(); alpha_one(); }\n",
+        ),
+    ]);
+    build(d.path());
+    let v = flows(d.path(), &[]);
+    let seeds = read_seeds(&v);
+    assert!(
+        seeds.iter().all(|s| s.name != "drives_everything"),
+        "a #[test] function is not an entry point: {seeds:?}"
+    );
+    let alpha = seeds
+        .iter()
+        .find(|s| s.name == "alpha")
+        .unwrap_or_else(|| panic!("alpha is a seed: {seeds:?}"));
+    // the test's call is a real resolved edge, so the exclusion is not vacuous
+    assert_eq!(
+        alpha.callers, 1,
+        "drives_everything still counts as alpha's caller: {alpha:?}"
+    );
+    for flow in read_flows(&v) {
+        assert!(
+            !flow.seeds.contains(&"drives_everything".to_string()),
+            "{flow:?}"
+        );
+    }
+}
+
+/// A flows build that stores its index after an index update replaced the segment it built
+/// from (and swept the store) removes the file it stored, so no flow index outlives its
+/// segment until the next update; the current segment's file stays.
+#[test]
+fn a_flow_index_stored_for_a_superseded_segment_is_removed() {
+    let (_d, db, snapshot) = opened_snapshot(flow_index_source());
+    let dir = db.parent().unwrap();
+    let current = snapshot.segment_name().to_string();
+    let gone = "graph.0.ffffffffffffffff.csr";
+    let stored_for = |segment: &str| {
+        let s = index::flows::Stored::of(
+            segment,
+            snapshot.generation,
+            Err(index::flows::Unavailable::Steps.into()),
+        )
+        .unwrap();
+        index::flows::store(dir, &s).unwrap()
+    };
+    let old = stored_for(gone);
+    assert!(index::drop_if_superseded(&db, gone, &old));
+    assert!(!old.exists(), "{}", old.display());
+    let kept = stored_for(&current);
+    assert!(!index::drop_if_superseded(&db, &current, &kept));
+    assert!(kept.exists(), "{}", kept.display());
+}
+
+fn flow_index_source() -> &'static str {
+    gofuncs_ref(&[
+        go_func("EntryA", &["StepA1"]),
+        go_func("StepA1", &["StepA2"]),
+        go_func("StepA2", &["Shared"]),
+        go_func("EntryB", &["StepB1"]),
+        go_func("StepB1", &["StepB2"]),
+        go_func("StepB2", &["Shared"]),
+        go_func("Shared", &[]),
+    ])
+}
+
+/// The flow index is the `index flows` answer of the same generation, kept small: one
+/// header per flow in the answer's order (so a header's id is its position there), and a
+/// membership row for each seed and listed step.
+#[test]
+fn the_flow_index_names_the_flows_index_flows_lists_in_the_same_order() {
+    let (d, _db, snapshot) = opened_snapshot(flow_index_source());
+    let v = flows(d.path(), &[]);
+    let listed = read_flows(&v);
+    let index = index::flows::FlowIndex::build(&snapshot, index::flows::BuildBudget::DEFAULT)
+        .expect("the default budget builds it");
+    let headers = index.headers();
+    assert_eq!(headers.len(), listed.len(), "{v:#}");
+    assert_eq!(listed.len(), 2, "two entries, two flows: {v:#}");
+    for (i, (h, f)) in headers.iter().zip(&listed).enumerate() {
+        assert_eq!(h.id as usize, i);
+        assert_eq!(h.label, f.label);
+        assert_eq!(h.entry.name, f.seeds[0]);
+    }
+    // Shared is a step of both flows; EntryA is the entry (position 0) of one.
+    let node_of = |name: &str| -> u32 {
+        v["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|f| {
+                f["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .chain(f["seeds"].as_array().unwrap())
+            })
+            .find(|s| s["name"] == name)
+            .and_then(|s| s["node"].as_u64())
+            .unwrap_or_else(|| panic!("{name} is in a flow: {v:#}")) as u32
+    };
+    let shared: Vec<u16> = index
+        .of_node(node_of("Shared"))
+        .iter()
+        .map(|m| m.flow)
+        .collect();
+    assert_eq!(shared, vec![0, 1], "Shared runs in both flows");
+    let entry = index.of_node(node_of("EntryA"));
+    assert_eq!(entry.len(), 1);
+    assert_eq!(entry[0].position, 0, "an entry is position 0");
+    assert!(index.member_count() <= index::flows::MAX_INDEX_MEMBERS);
+    assert!(index.build_steps > 0);
+}
+
+/// The stored index of the store's current segment, built by `index flow-index`.
+fn store_flows(d: &Path, budget: index::flows::BuildBudget) -> serde_json::Value {
+    index::flow_index(d, &IndexConfig::default(), budget).unwrap()
+}
+
+/// One build per generation: a second call is the stored index read once, not a rebuild,
+/// and a second `index flow-index` of the generation reuses what the first stored.
+#[test]
+fn a_second_call_in_the_same_generation_does_not_rebuild() {
+    let (d, _db, snapshot) = opened_snapshot(flow_index_source());
+    let built = store_flows(d.path(), index::flows::BuildBudget::DEFAULT);
+    assert_eq!(built["reused"], false, "{built}");
+    let first: *const index::flows::FlowIndex = snapshot.flow_index().unwrap();
+    let second: *const index::flows::FlowIndex = snapshot.flow_index().unwrap();
+    assert!(
+        std::ptr::eq(first, second),
+        "the second call reads the kept index"
+    );
+    // A different budget on a later build does not rebuild either: the outcome stands.
+    let again = store_flows(
+        d.path(),
+        index::flows::BuildBudget {
+            steps: 0,
+            time: None,
+        },
+    );
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(again["outcome"], "built", "{again}");
+    assert_eq!(again["build_steps"], built["build_steps"], "{again}");
+}
+
+/// A zero step budget refuses before any work, names the step bound, and is not retried
+/// within the generation, even by a build with the default budget.
+#[test]
+fn a_zero_step_budget_is_unavailable_with_its_own_cause_and_not_retried() {
+    let (d, _db, snapshot) = opened_snapshot(flow_index_source());
+    let zero = index::flows::BuildBudget {
+        steps: 0,
+        time: None,
+    };
+    let out = store_flows(d.path(), zero);
+    assert_eq!(out["outcome"], "flows_unavailable:steps", "{out}");
+    let err = snapshot.flow_index().unwrap_err();
+    assert_eq!(*err, index::flows::Unavailable::Steps);
+    assert_eq!(err.cause(), "flows_unavailable:steps");
+    let again = store_flows(d.path(), index::flows::BuildBudget::DEFAULT);
+    assert_eq!(again["reused"], true, "no retry: {again}");
+    assert_eq!(again["outcome"], "flows_unavailable:steps", "{again}");
+    assert_eq!(
+        *snapshot.flow_index().unwrap_err(),
+        index::flows::Unavailable::Steps
+    );
+
+    // The time net reports its own cause.
+    let (_d, _db, snapshot) = opened_snapshot(flow_index_source());
+    let err = index::flows::FlowIndex::build(
+        &snapshot,
+        index::flows::BuildBudget {
+            steps: u64::MAX,
+            time: Some(Duration::ZERO),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, index::flows::Unavailable::Time.into());
+}
+
+/// A build that fails on its segment fails the same way on every try (here the store's
+/// symbol rows no longer match the segment, so the exported flags are refused), so it is
+/// stored like a budget outcome: the generation answers `flows_unavailable:error` rather
+/// than `pending` for a build that would never finish, and the next `index flow-index` of
+/// the generation reuses that outcome instead of running the build again.
+#[test]
+fn a_build_that_failed_is_stored_as_an_error_and_not_retried() {
+    let (d, db, snapshot) = opened_snapshot(flow_index_source());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "DELETE FROM symbols WHERE id = (SELECT MIN(id) FROM symbols)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let out = store_flows(d.path(), index::flows::BuildBudget::DEFAULT);
+    assert_eq!(out["outcome"], "flows_unavailable:error", "{out}");
+    assert_eq!(out["reused"], false, "{out}");
+    assert!(
+        out["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("store has")),
+        "the failure is named: {out}"
+    );
+    let err = snapshot.flow_index().unwrap_err();
+    assert!(
+        matches!(err, index::flows::Unavailable::Failed(_)),
+        "{err:?}"
+    );
+    assert_eq!(err.cause(), "flows_unavailable:error");
+    let again = store_flows(d.path(), index::flows::BuildBudget::DEFAULT);
+    assert_eq!(again["reused"], true, "no retry: {again}");
+    assert_eq!(again["outcome"], "flows_unavailable:error", "{again}");
+}
+
+/// A read that failed is not the segment's outcome: it may succeed on the next try, so the
+/// build stores nothing for it (the supervisor's own bookkeeping keeps it from asking again
+/// within the generation), rather than latching `flows_unavailable:error` for the
+/// generation's life as a store that disagrees with its segment does. Here the store
+/// cannot be opened while the build reads the exported flags; once it can, the next build
+/// of the same generation runs and stores the index.
+#[test]
+fn a_build_whose_store_read_failed_stores_nothing_and_the_next_build_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, db, snapshot) = opened_snapshot(flow_index_source());
+    let mode = fs::metadata(&db).unwrap().permissions().mode();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0)).unwrap();
+    if fs::File::open(&db).is_ok() {
+        // a superuser opens it anyway, so there is no failed read to observe
+        fs::set_permissions(&db, fs::Permissions::from_mode(mode)).unwrap();
+        eprintln!("skipped: the store opens without read permission (superuser)");
+        return;
+    }
+    let built = index::flows::FlowIndex::build(&snapshot, index::flows::BuildBudget::DEFAULT);
+    fs::set_permissions(&db, fs::Permissions::from_mode(mode)).unwrap();
+    let err = built.unwrap_err();
+    assert!(
+        matches!(err, index::flows::FlowError::Failed(_)),
+        "a failed read, not the segment's outcome: {err:?}"
+    );
+    assert!(
+        index::flows::Stored::of(snapshot.segment_name(), snapshot.generation, Err(err)).is_err(),
+        "a failed read has no stored form"
+    );
+    assert_eq!(
+        *snapshot.flow_index().unwrap_err(),
+        index::flows::Unavailable::Pending,
+        "nothing was stored, so the generation is still pending"
+    );
+    let out = store_flows(d.path(), index::flows::BuildBudget::DEFAULT);
+    assert_eq!(out["reused"], false, "{out}");
+    assert_eq!(out["outcome"], "built", "{out}");
+}
+
+/// The size bound reads the records the areas projection keeps: each resolved CALLS,
+/// EXTENDS or IMPLEMENTS edge between two admitted symbols, once. The fixture has six calls.
+#[test]
+fn the_size_bound_counts_each_resolved_call_once() {
+    let (_d, _db, snapshot) = opened_snapshot(flow_index_source());
+    assert_eq!(
+        index::areas::projected_records(&snapshot.seg, snapshot.resolved_files()).unwrap(),
+        6
+    );
+    assert!(6 <= index::flows::MAX_PROJECTED_RECORDS);
+}
+
+/// The step budget is a visit count, so it is deterministic: the build's own spend is
+/// enough and one step less is not.
+#[test]
+fn the_step_budget_is_deterministic_at_its_edge() {
+    let (_d, _db, snapshot) = opened_snapshot(flow_index_source());
+    let build = |steps| {
+        index::flows::FlowIndex::build(&snapshot, index::flows::BuildBudget { steps, time: None })
+    };
+    let spent = build(u64::MAX).unwrap().build_steps;
+    assert_eq!(build(spent).unwrap().build_steps, spent);
+    assert_eq!(
+        build(spent - 1).unwrap_err(),
+        index::flows::Unavailable::Steps.into()
     );
 }
