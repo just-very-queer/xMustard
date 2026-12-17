@@ -131,6 +131,10 @@ This product includes software translated from codebase-memory-mcp
 
   These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
   state the changes xMustard contributors made to them.
+  Also ideas only: one tokenization for the name and body lanes (src/store.c), which
+  informed the single splitter the name and bm25 search lanes share in
+  rust-core/src/index/chunks.rs and rust-core/src/search.rs (R-PLAN.1); that upstream
+  file was not opened and no code, text or fixtures are copied from it.
 
 This product includes software translated from fallow
 (https://github.com/fallow-rs/fallow.git), licensed under the MIT License

@@ -306,6 +306,123 @@ pub fn push_word_tokens(word: &str, out: &mut String) {
     }
 }
 
+/// The search terms of `text` as the code index tokenizes it: every word (a run of
+/// letters, digits and `_`) gives its lowercased `_`-separated parts and, when it splits
+/// further, its camelCase, acronym and digit-boundary subtokens ([`subtokens`]).
+/// Pure-number words are skipped, one-character terms are dropped, and each term appears
+/// once, in order of first appearance. The bm25 lane's query terms come from here, so
+/// `HTTPServer` is `httpserver http server` in that lane; the name lane reads the same
+/// splitter through [`name_terms`] (R-PLAN.1).
+pub fn terms(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    emit_terms(text, false, &mut |t| {
+        if !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    });
+    out
+}
+
+/// The name lane's tokens of a query, a symbol name or a path: [`terms`], plus what the
+/// name lane gave before R-PLAN.1 and the posting lists leave out. Names and paths are
+/// matched at query time, so these cost no index space:
+/// - pure-number words, so a query for `404` or `0042` still finds `404.html` or
+///   `migrations/0042/up.sql`;
+/// - the lower-to-upper case pieces of a word that the digit and acronym splits break
+///   further, so `s3Bucket`, `k8sClient` and `utf8Decode` keep `s3`, `k8s` and `utf8`
+///   (and `XMLHttpRequest` keeps `xmlhttp`);
+/// - one-character words and pieces of more than one byte (`中`, `é`): the name lane drops
+///   only one-byte terms, as it always has.
+///
+/// Every term of [`terms`] is a name term too, so `HTTPServer` is `httpserver http server`
+/// in both lanes (`search::tests::name_lane_keeps_every_token_main_gave` pins the rest).
+pub fn name_terms(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for_each_name_term(text, |t| {
+        if !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    });
+    out
+}
+
+/// Call `f` with each of [`name_terms`]' terms of `text`, repeats included, without
+/// collecting them: the name lane's per-name match.
+pub fn for_each_name_term(text: &str, mut f: impl FnMut(&str)) {
+    emit_terms(text, true, &mut f);
+}
+
+/// The terms [`push_word_tokens`] writes for each word of `text`, split at `_` and
+/// without the one-character ones, in order and with repeats. With `name_lane` set, also
+/// the name lane's own terms ([`name_terms`]): pure-number words, case pieces, and
+/// one-character terms longer than one byte. Without it, this restates
+/// `push_word_tokens` for the query side, so the two must change together: a term this
+/// gives that the posting lists do not hold matches nothing, and a change to what
+/// `push_word_tokens` writes is an index change that needs a version bump.
+/// `tests::terms_match_the_posting_tokens_word_for_word` pins the two in step.
+fn emit_terms(text: &str, name_lane: bool, f: &mut impl FnMut(&str)) {
+    let long = |t: &&str| {
+        if name_lane {
+            t.len() > 1
+        } else {
+            t.chars().nth(1).is_some()
+        }
+    };
+    for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if word.is_empty() {
+            continue;
+        }
+        let number = word.chars().all(|c| c.is_ascii_digit() || c == '_');
+        if number && !name_lane {
+            continue;
+        }
+        word.to_lowercase()
+            .split('_')
+            .filter(long)
+            .for_each(&mut *f);
+        if number {
+            // a number's subtokens are its `_`-separated runs, already given
+            continue;
+        }
+        let subs = subtokens(word);
+        if subs.len() > 1 {
+            subs.iter()
+                .map(String::as_str)
+                .filter(long)
+                .for_each(&mut *f);
+        }
+        if name_lane {
+            for part in word.split('_') {
+                case_pieces(part, |piece| {
+                    if piece.len() > 1 {
+                        f(&piece.to_lowercase());
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The pieces of `part` split only where an uppercase letter follows a character that is
+/// not uppercase (`s3Bucket` is `s3` `Bucket`, `XMLHttpRequest` is `XMLHttp` `Request`),
+/// when there are two or more: the name lane's split before R-PLAN.1, which kept a
+/// letter-digit run such as `k8s` or `utf8` whole.
+fn case_pieces(part: &str, mut f: impl FnMut(&str)) {
+    let mut start = 0;
+    let mut prev_upper = true; // no boundary before the first character
+    for (i, c) in part.char_indices() {
+        let upper = c.is_uppercase();
+        if upper && !prev_upper && i > 0 {
+            f(&part[start..i]);
+            start = i;
+        }
+        prev_upper = upper;
+    }
+    if start > 0 {
+        f(&part[start..]);
+    }
+}
+
 /// Tokenize free text: every run of letters, digits and `_`.
 pub fn tokenize_into(text: &str, out: &mut String) {
     for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
@@ -484,6 +601,83 @@ mod tests {
         let mut out = String::new();
         tokenize_into("let x = parseConfig(42);", &mut out);
         assert_eq!(out, "let x parseconfig parse config ");
+    }
+
+    #[test]
+    fn terms_are_the_posting_tokens_without_repeats() {
+        assert_eq!(terms("HTTPServer2"), ["httpserver2", "http", "server"]);
+        assert_eq!(
+            terms("parse_HTTPRequest x"),
+            ["parse", "httprequest", "http", "request"]
+        );
+        assert_eq!(terms("v2 404 2_0"), ["v2"]);
+        // the name lane adds the pure-number words back, `_`-separated runs included
+        assert_eq!(name_terms("v2 404 2_0 20_24"), ["v2", "404", "20", "24"]);
+        assert_eq!(name_terms("HTTPServer2"), terms("HTTPServer2"));
+        // and keeps the case pieces the digit and acronym splits break further
+        assert_eq!(terms("s3Bucket"), ["s3bucket", "bucket"]);
+        assert_eq!(name_terms("s3Bucket"), ["s3bucket", "bucket", "s3"]);
+        assert_eq!(
+            name_terms("k8sClient utf8Decode"),
+            [
+                "k8sclient",
+                "client",
+                "k8s",
+                "utf8decode",
+                "utf",
+                "decode",
+                "utf8"
+            ]
+        );
+        assert_eq!(
+            name_terms("XMLHttpRequest"),
+            ["xmlhttprequest", "xml", "http", "request", "xmlhttp"]
+        );
+        // and one-character terms of more than one byte
+        assert!(terms("中 é x").is_empty());
+        assert_eq!(name_terms("中 é x"), ["中", "é"]);
+    }
+
+    /// What the posting side writes for `text`, as main's query side read it before
+    /// R-PLAN.1: `tokenize_into`, split at ' ' and '_', one-character pieces dropped,
+    /// repeats dropped, in order of first appearance.
+    fn posting_terms(text: &str) -> Vec<String> {
+        let mut raw = String::new();
+        tokenize_into(text, &mut raw);
+        let mut out: Vec<String> = Vec::new();
+        for t in raw.split([' ', '_']) {
+            if t.chars().count() >= 2 && !out.iter().any(|o| o == t) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn terms_match_the_posting_tokens_word_for_word() {
+        // `terms` restates `push_word_tokens` for the query side (R-PLAN.1); a drift
+        // between them would make query terms miss the stored postings without a sign.
+        for text in [
+            "HTTPServer2",
+            "parse_HTTPRequest",
+            "__init__",
+            "abc_123",
+            "v2 404 2_0",
+            "IOError getX md5Hash",
+            "ÜNÏCODE_PageCache",
+            "İstanbul",
+            "",
+            "XMLHttpRequest2 xml_http_request2",
+            "a b_c d1 e_2 _x_ x__y",
+            "s3Bucket k8sClient utf8Decode",
+            "fn parseConfig(path: &str) -> Result<Config, IOError> { 0x1F; 1_000 }",
+            "snake_case_name SCREAMING_CASE camelCase PascalCase",
+            "repeat repeat Repeat REPEAT re_peat",
+            "日本語テキスト mixed日本Text",
+            "src/net/HTTPServer.rs:42:7",
+        ] {
+            assert_eq!(terms(text), posting_terms(text), "{text:?}");
+        }
     }
 
     #[test]

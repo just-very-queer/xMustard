@@ -1270,8 +1270,12 @@ fn synthetic_store_of(db: &Path, head: &str, generation: i64, shape: Shape) {
             };
             file.execute(params![
                 f as i64 + 1,
+                // No path word is a word of the names' vocabulary, so a query still
+                // matches the few percent of symbols sharing a word: the name lane splits
+                // at digit boundaries (R-PLAN.1), and a `file{f:05}` stem would make the
+                // noun `File` a path match for every symbol.
                 format!(
-                    "pkg{:03}/module{:02}/file{f:05}.{ext}",
+                    "pkg{:03}/module{:02}/unit{f:05}.{ext}",
                     f / 100,
                     (f / 10) % 10
                 ),
@@ -1491,7 +1495,7 @@ impl Drop for Serve {
 /// The one real file of the synthetic repository. explain symbol= on its first
 /// callable (`uid0`) re-parses it in the service to recompute the complexity breakdown
 /// (H-COMPLEX), so every round holds a tree of a file near the parse bound.
-const EXPLAINED: &str = "pkg000/module00/file00000.ts";
+const EXPLAINED: &str = "pkg000/module00/unit00000.ts";
 
 /// About 60 KB of TypeScript under the parse bounds (64 KiB, 24,000 tokens). Its first
 /// callable, `first`, is two ifs: cyclomatic 3, cognitive 2, nesting 1, the packed value
@@ -1545,7 +1549,7 @@ fn round_calls(root: &str, i: usize) -> Vec<(&'static str, Vec<String>)> {
         ("symbolgraph", v(&["trace", root, "ws", &name, &other])),
         (
             "symbolgraph",
-            v(&["cluster-of", root, "ws", "pkg001/module02/file00120.ts"]),
+            v(&["cluster-of", root, "ws", "pkg001/module02/unit00120.ts"]),
         ),
         ("symbolgraph", v(&["context", root, "ws", "uid0"])),
     ]

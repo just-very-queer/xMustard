@@ -8,8 +8,9 @@
 //!   uses it.
 //! - `docs`: FTS5 BM25 over tracked docs and guidance, by heading section
 //!   (`index::docs`), read from the index instead of the files.
-//! - `name`: identifier match on symbol names (camelCase/snake_case subtokens weighted
-//!   by IDF; a path token counts 0.3) and on file paths.
+//! - `name`: identifier match on symbol names (camelCase, snake_case, acronym and digit
+//!   subtokens, split as the bm25 lane splits them, plus letter-digit runs such as `k8s`
+//!   and numbers; weighted by IDF; a path token counts 0.3) and on file paths.
 //! - `fuzzy`: char-trigram similarity of symbol names, a model-free hashing sketch: typo
 //!   tolerance, not meaning. Built with `semantic-onnx` and a model configured in
 //!   XMUSTARD_EMBED_MODEL, the same lane uses the model's vectors and reports itself as
@@ -79,6 +80,7 @@ const FUZZY_GATE: f32 = 0.30;
 const PROXIMITY_DEPTH: usize = 3;
 /// Query tokens the name lane matches (a bit set per name holds them).
 const MAX_NAME_TOKENS: usize = 128;
+const _: () = assert!(MAX_NAME_TOKENS <= u128::BITS as usize);
 /// Minimum fixture/provider probability admitted to the semantic ranking lane.
 const MIN_INTENT_PROBABILITY: f64 = 0.5;
 /// Dimensions of the trigram sketch.
@@ -154,47 +156,42 @@ fn share_path(shared_paths: &mut HashSet<Rc<str>>, path: &str) -> Rc<str> {
     shared
 }
 
-fn camel_split(word: &str, out: &mut Vec<String>) {
-    let chars: Vec<char> = word.chars().collect();
-    let mut start = 0usize;
-    for i in 1..chars.len() {
-        // boundary at lower/digit -> Upper (camelCase / PascalCase)
-        if chars[i].is_uppercase() && !chars[i - 1].is_uppercase() {
-            let piece: String = chars[start..i].iter().collect();
-            if piece.len() >= 2 {
-                out.push(piece.to_lowercase());
-            }
-            start = i;
-        }
-    }
-    let tail: String = chars[start..].iter().collect();
-    if tail.len() >= 2 {
-        out.push(tail.to_lowercase());
-    }
-}
-
-/// Name-lane tokens: identifiers split into subtokens (snake_case, camelCase, paths),
-/// so a query like "dashboard" matches "BuildWorkspaceDashboard".
+/// Name-lane tokens of a query, a symbol name or a path: the code index's splitter
+/// (`chunks::name_terms`), so `HTTPServer` gives `httpserver http server` here as in the
+/// bm25 lane, and a query like "dashboard" matches "BuildWorkspaceDashboard" (R-PLAN.1).
+/// It also keeps the tokens this lane gave before (`s3`, `k8s`, numbers, `中`).
 fn tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for word in text.split(|c: char| !c.is_alphanumeric()) {
-        if word.len() < 2 {
-            continue;
-        }
-        out.push(word.to_lowercase());
-        camel_split(word, &mut out);
-    }
-    out
+    crate::index::chunks::name_terms(text)
 }
 
-/// Bit i set: `qtokens[i]` is a name-lane token of `text`.
+/// Bit i set: `qtokens[i]` is a name-lane token of `text`. `qtokens` is sorted and
+/// holds no repeats; only its first MAX_NAME_TOKENS (128, one bit each) are matched.
 fn token_bits(qtokens: &[String], text: &str) -> u128 {
-    let set: HashSet<String> = tokens(text).into_iter().collect();
-    qtokens
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| set.contains(*t))
-        .fold(0, |bits, (i, _)| bits | 1 << i)
+    // The binary search below needs the caller's sort and dedup.
+    debug_assert!(
+        qtokens.windows(2).all(|w| w[0] < w[1]),
+        "token_bits needs sorted, unique query tokens: {qtokens:?}"
+    );
+    // One bit per token: past the 128th a shift would overflow (a panic in debug, a
+    // wrong bit in release), so the bound holds here and not only in the caller.
+    let qtokens = &qtokens[..qtokens.len().min(MAX_NAME_TOKENS)];
+    // Every token of an ASCII text is a substring of its lowercase, so a name or path
+    // that holds no query token anywhere is not split at all: most share nothing with
+    // the query, and splitting every one would cost each query a full pass of the
+    // splitter over the repository's names.
+    if text.is_ascii() {
+        let lower = text.to_ascii_lowercase();
+        if !qtokens.iter().any(|t| lower.contains(t.as_str())) {
+            return 0;
+        }
+    }
+    let mut bits = 0u128;
+    crate::index::chunks::for_each_name_term(text, |t| {
+        if let Ok(i) = qtokens.binary_search_by(|q| q.as_str().cmp(t)) {
+            bits |= 1 << i;
+        }
+    });
+    bits
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -4144,6 +4141,224 @@ mod tests {
         assert!(res.hits.iter().any(|h| h.name == "widget_factory"));
         let empty = hybrid_search(repo.path(), "ws", "   ", 10, None);
         assert_eq!(empty.total, 0);
+    }
+
+    #[test]
+    fn name_and_bm25_lanes_split_words_alike() {
+        // R-PLAN.1: one splitter. The name lane used to split only at lower-to-upper
+        // boundaries, so `HTTPServer` was the single token `httpserver` there and
+        // `httpserver http server` in the bm25 lane.
+        assert_eq!(tokens("HTTPServer"), ["httpserver", "http", "server"]);
+        for text in [
+            "HTTPServer",
+            "parseConfigFile",
+            "snake_case_name",
+            "src/net/HTTPServer.rs",
+            "IOError getX",
+            "ValidateSession session token",
+        ] {
+            assert_eq!(tokens(text), fts::query_terms(text), "{text}");
+        }
+        // Every bm25 term is a name term; the name lane adds only what it gave before
+        // R-PLAN.1 and the posting lists leave out (name_lane_keeps_every_token_main_gave).
+        for text in [
+            "XMLHttpRequest2",
+            "IOError getX md5Hash",
+            "s3Bucket k8sClient utf8Decode",
+            "db/0042/up_404.sql",
+            "中文Name é",
+        ] {
+            let name = tokens(text);
+            for t in fts::query_terms(text) {
+                assert!(name.contains(&t), "{text}: {t} missing from {name:?}");
+            }
+        }
+        // Pure-number words: the posting lists skip them, the name lane keeps them, so a
+        // number still finds a path that is one.
+        assert_eq!(
+            tokens("db/0042/up_404.sql"),
+            ["db", "0042", "up", "404", "sql"]
+        );
+        assert_eq!(
+            fts::query_terms("db/0042/up_404.sql"),
+            ["db", "up", "404", "sql"]
+        );
+    }
+
+    /// The name lane's tokenizer as main had it before R-PLAN.1 (search.rs `tokens` and
+    /// `camel_split` at `a5d0c77c`), kept here to pin that the shared splitter loses none
+    /// of its tokens.
+    fn main_name_tokens(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for word in text.split(|c: char| !c.is_alphanumeric()) {
+            if word.len() < 2 {
+                continue;
+            }
+            out.push(word.to_lowercase());
+            let chars: Vec<char> = word.chars().collect();
+            let mut start = 0usize;
+            for i in 1..chars.len() {
+                if chars[i].is_uppercase() && !chars[i - 1].is_uppercase() {
+                    let piece: String = chars[start..i].iter().collect();
+                    if piece.len() >= 2 {
+                        out.push(piece.to_lowercase());
+                    }
+                    start = i;
+                }
+            }
+            let tail: String = chars[start..].iter().collect();
+            if tail.len() >= 2 {
+                out.push(tail.to_lowercase());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn name_lane_keeps_every_token_main_gave() {
+        // Letter-digit runs (`s3`, `k8s`, `utf8`, `md5`, `http2`, `base64`) and
+        // one-character words of more than one byte (`中`, `é`) were name tokens on main;
+        // the shared splitter alone drops them.
+        for text in [
+            "s3Bucket k8sClient utf8Decode",
+            "md5Hash Base64Encoder cacheHTTP2Server",
+            "XMLHttpRequest2 getX IOError",
+            "中 é ü 中文Name ÜnïcodeName",
+            "src/es2015/HTTPClient/file1.ts",
+            "migrations/0042.rs 404.html v2_api",
+            "parse_parse snake_case_name __init__",
+        ] {
+            let name = tokens(text);
+            for t in main_name_tokens(text) {
+                assert!(
+                    name.contains(&t),
+                    "{text}: main's {t} missing from {name:?}"
+                );
+            }
+        }
+        assert_eq!(tokens("中"), ["中"]);
+        assert!(fts::query_terms("中").is_empty());
+    }
+
+    #[test]
+    fn token_bits_matches_all_128_query_tokens_and_no_more() {
+        let mut q: Vec<String> = (0..130).map(|i| format!("tok{i:03}x")).collect();
+        q.sort();
+        // the caller's cut, then one bit for each of the 128 tokens
+        let text = q.join(" ");
+        assert_eq!(token_bits(&q[..MAX_NAME_TOKENS], &text), u128::MAX);
+        assert_eq!(token_bits(&q[..MAX_NAME_TOKENS], &q[127]), 1u128 << 127);
+        // past the bound, the 129th and 130th tokens are not matched (no shift overflow)
+        assert_eq!(token_bits(&q, &text), u128::MAX);
+        assert_eq!(token_bits(&q, &q[128]), 0);
+        assert_eq!(token_bits(&q, &q[129]), 0);
+    }
+
+    #[test]
+    fn name_lane_matches_a_letter_digit_run() {
+        let repo = git_repo(&[
+            ("cluster.rs", "pub fn k8sClient() {}\n"),
+            ("other.rs", "pub fn render_page() {}\n"),
+        ]);
+        let res = hybrid_search(repo.path(), "ws", "k8s", 10, None);
+        let hit = res
+            .hits
+            .iter()
+            .find(|h| h.name == "k8sClient")
+            .unwrap_or_else(|| panic!("the name lane should keep `k8s`: {:?}", res.hits));
+        assert!(
+            hit.lanes_matched.contains(&"name"),
+            "{:?}",
+            hit.lanes_matched
+        );
+    }
+
+    #[test]
+    fn token_bits_agrees_with_the_full_split() {
+        let mut q = tokens("http server cache 404 page ünïcode");
+        q.sort();
+        q.dedup();
+        for text in [
+            "HTTPServer",
+            "src/cache/LRUCache.rs",
+            "render_page",
+            "errors/404.html",
+            "ÜnïcodeName",
+            "cacheHTTP2Server",
+            "unrelated_name",
+            // non-ASCII names skip the ASCII prefilter; `İ` lowercases to two chars
+            "İstanbulHTTPServer",
+            "ÜNÏCODE_PageCache",
+        ] {
+            let full = tokens(text)
+                .iter()
+                .filter_map(|t| q.binary_search(t).ok())
+                .fold(0u128, |bits, i| bits | 1 << i);
+            assert_eq!(token_bits(&q, text), full, "{text}");
+        }
+        let bit = |t: &str| 1u128 << q.binary_search_by(|x| x.as_str().cmp(t)).unwrap();
+        assert_eq!(token_bits(&q, "unrelated_name"), 0);
+        // a non-ASCII query word does not make the prefilter reject a mixed-case ASCII
+        // name, and a non-ASCII name still matches it
+        assert_eq!(
+            token_bits(&q, "cacheHTTP2Server"),
+            bit("cache") | bit("http") | bit("server")
+        );
+        assert_eq!(token_bits(&q, "ÜnïcodeName"), bit("ünïcode"));
+        assert_eq!(
+            token_bits(&q, "İstanbulHTTPServer"),
+            bit("http") | bit("server")
+        );
+        assert_eq!(
+            token_bits(&q, "ÜNÏCODE_PageCache"),
+            bit("ünïcode") | bit("page") | bit("cache")
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "sorted, unique query tokens")]
+    fn token_bits_rejects_unsorted_query_tokens() {
+        // The bit search is a binary search: an unsorted list would miss matches quietly.
+        token_bits(&tokens("server http"), "HTTPServer");
+    }
+
+    #[test]
+    fn name_lane_matches_acronym_subtokens() {
+        let repo = git_repo(&[
+            ("net.rs", "pub struct HTTPServer;\n"),
+            ("other.rs", "pub fn render_page() {}\n"),
+        ]);
+        let res = hybrid_search(repo.path(), "ws", "http server", 10, None);
+        let hit = res
+            .hits
+            .iter()
+            .find(|h| h.name == "HTTPServer")
+            .unwrap_or_else(|| panic!("the name lane should split the acronym: {:?}", res.hits));
+        assert!(
+            hit.lanes_matched.contains(&"name"),
+            "{:?}",
+            hit.lanes_matched
+        );
+        assert!(
+            hit.reasons.iter().any(|r| r == "name: matched http+server"),
+            "{:?}",
+            hit.reasons
+        );
+    }
+
+    #[test]
+    fn name_lane_still_matches_a_number_path() {
+        let repo = git_repo(&[
+            ("migrations/0042.rs", "pub fn add_users() {}\n"),
+            ("other.rs", "pub fn render_page() {}\n"),
+        ]);
+        let res = hybrid_search(repo.path(), "ws", "0042", 10, None);
+        assert!(
+            res.hits.iter().any(|h| h.path == "migrations/0042.rs"),
+            "{:?}",
+            res.hits
+        );
     }
 
     #[test]
