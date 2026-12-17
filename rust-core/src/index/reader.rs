@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::config::IndexConfig;
@@ -368,6 +368,76 @@ fn read_exported_flags(
     if !matches!(&result, Ok(Ok(_))) {
         let _ = conn.execute_batch("ROLLBACK");
     }
+    result
+}
+
+/// The module stem a Python file is imported by: its file stem, or its directory's name
+/// for a package's `__init__.py`.
+fn python_stem(path: &str) -> &str {
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    match file.rsplit_once('.').map_or(file, |(s, _)| s) {
+        "__init__" => dir.rsplit('/').next().unwrap_or(dir),
+        s => s,
+    }
+}
+
+/// The eager import row of `from` behind its Python module-level IMPORTS edge to `to`,
+/// for each pair. The edge's `via` is the module of the row that bound it, which several
+/// rows can share (`from . import c` and `from . import b`), so among them a row naming
+/// the target comes first: its module stem or a symbol an edge of the pair points at,
+/// then a row naming no item (`import a.b`, a wildcard), then any other; the earliest
+/// line breaks ties. Read in one transaction pinned to `generation`; None when the store
+/// holds another one (the lines would be a newer generation's).
+fn read_python_import_sites<'p>(
+    conn: &Connection,
+    generation: i64,
+    pairs: &[(u32, u32)],
+    path: impl Fn(u32) -> &'p str,
+) -> rusqlite::Result<Option<Vec<impact::ImportSite>>> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let result = (|| {
+        let read_generation: String =
+            conn.query_row("SELECT value FROM meta WHERE key = 'generation'", [], |r| {
+                r.get(0)
+            })?;
+        if read_generation != generation.to_string() {
+            return Ok(None);
+        }
+        let mut id = conn.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
+        let mut site = conn.prepare_cached(
+            "SELECT i.line, i.module FROM imports i
+             WHERE i.file_id = ?1 AND i.kind IN ('import', 'wildcard')
+               AND i.module IN (
+                   SELECT json_extract(e.via, '$[0]') FROM edges e
+                   WHERE e.src_file = ?1 AND e.dst_file = ?2 AND e.kind = 'IMPORTS'
+                     AND e.layer = 'symbol' AND e.reason = 'py-import')
+             ORDER BY CASE
+                 WHEN i.name = ?3 OR i.name IN (
+                     SELECT n.name FROM edges e
+                     JOIN symbols s ON s.id = e.dst_symbol JOIN names n ON n.id = s.name_id
+                     WHERE e.src_file = ?1 AND e.dst_file = ?2 AND e.kind = 'IMPORTS'
+                       AND e.layer = 'symbol' AND e.reason = 'py-import') THEN 0
+                 WHEN i.name IS NULL OR i.name = '*' THEN 1
+                 ELSE 2 END,
+               i.line, i.ord
+             LIMIT 1",
+        )?;
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(from, to) in pairs {
+            let src: Option<i64> = id.query_row([path(from)], |r| r.get(0)).optional()?;
+            let dst: Option<i64> = id.query_row([path(to)], |r| r.get(0)).optional()?;
+            out.push(match (src, dst) {
+                (Some(s), Some(d)) => site
+                    .query_row(params![s, d, python_stem(path(to))], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?,
+                _ => None,
+            });
+        }
+        Ok(Some(out))
+    })();
+    let _ = conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" });
     result
 }
 
@@ -1102,6 +1172,19 @@ impl impact::Graph for Snapshot {
         self.cycles()
             .inspect_err(|e| eprintln!("index: import cycles: {e}"))
             .ok()
+    }
+
+    fn python_import_sites(&self, pairs: &[(u32, u32)]) -> Option<Vec<impact::ImportSite>> {
+        if pairs.is_empty() {
+            return Some(Vec::new());
+        }
+        // a query-local connection, so the resident text cache keeps only BM25 pages
+        self.with_unshared_text(|conn| {
+            read_python_import_sites(conn, self.generation, pairs, |f| self.files.path(f))
+        })
+        .inspect_err(|e| eprintln!("index: import cycle lines: {e}"))
+        .ok()
+        .flatten()
     }
 
     fn flow_index(&self) -> Option<Result<&super::flows::FlowIndex, &super::flows::Unavailable>> {

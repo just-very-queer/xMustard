@@ -94,6 +94,7 @@ use super::config::IndexConfig;
 use super::facts::{ImportFact, SymbolFact};
 use super::impact::{self, Graph};
 use super::lang::Lang;
+use super::resolve::scope::binding_kind;
 use crate::gitdiff::{self, Change, Resolved, Scope};
 
 pub use super::changeset::{MAX_FILES, MAX_PARSED};
@@ -1138,7 +1139,7 @@ impl<'a, G: Graph + ?Sized> Moves<'a, G> {
                 Lang::Rust => {
                     imp.kind == "reexport" && (named || (all && imp.name.as_deref() == Some("*")))
                 }
-                Lang::Python => named || (all && imp.kind == "wildcard"),
+                Lang::Python => named || (all && binding_kind(&imp.kind) == "wildcard"),
                 _ => false,
             }
         })
@@ -1373,7 +1374,7 @@ fn import_use(importer: &str, imp: &ImportFact, old: &str) -> Option<Use> {
             };
             // a package wildcard (`import demo.*`) names the directory; a module one
             // (`from pkg.svc import *`, `import static demo.Calc.*`) the stem, below
-            if imp.kind == "wildcard" && dir.ends_with(&m.replace('.', "/")) {
+            if binding_kind(&imp.kind) == "wildcard" && dir.ends_with(&m.replace('.', "/")) {
                 return Some(Use::Whole);
             }
             if imp.name.as_deref() == Some(stem) {

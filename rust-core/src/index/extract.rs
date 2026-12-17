@@ -54,7 +54,14 @@ pub const MAX_REFS_PER_FILE: usize = 100_000;
 /// qualifier is stored as [`RUST_SELF_MODULE`], and a file-level `#[path = "x.rs"] mod`
 /// keeps its file as the import row's name. The stored fact rows change; the schema,
 /// codec and CSR layout do not.
-pub const EXTRACTOR_REVISION: u32 = 11;
+///
+/// 12 (G-PYIMPORT, one above main's 11): a Python import inside a function body is
+/// stored with kind `import_local` (`wildcard_local`), and one under
+/// `if TYPE_CHECKING:` with `import_type_checking` (`wildcard_type_checking`;
+/// [`crate::index::deadguard`]). A Python file past the parse bounds is read lexically,
+/// and its indented imports are stored `import_indented`. The kind is still a string:
+/// the schema, codec and CSR layout do not change.
+pub const EXTRACTOR_REVISION: u32 = 12;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded

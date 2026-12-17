@@ -45,6 +45,7 @@ pub mod config;
 pub mod context;
 pub mod csr;
 pub mod cycles;
+pub mod deadguard;
 pub mod detect_changes;
 pub mod docs;
 pub mod edges;

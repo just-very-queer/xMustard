@@ -16,6 +16,7 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Parser, QueryCursor};
 
 use super::{Lang, METHOD_OWNERS, fact_kind, tag_query};
+use crate::index::deadguard::TypeChecking;
 use crate::index::extract::{
     MAX_DOC_DEPTH, MAX_REFS_PER_FILE, MAX_SYMBOLS_PER_FILE, decl_end_line, doc_start_line, qualify,
     signature_hash,
@@ -292,6 +293,37 @@ fn clean_module(s: &str) -> String {
         .collect()
 }
 
+/// The stored kind of a Python import (`import`, `wildcard`) by where it runs
+/// (G-PYIMPORT): with the suffix `_type_checking` under `if TYPE_CHECKING:` (or an
+/// `elif` on it; [`TypeChecking`]), where it never runs; else `_local` inside a function
+/// or method body, where it runs on the first call rather than when the module loads.
+/// Either way it binds like its plain form and never forces the imported module's
+/// initialization (`resolve::scope::IMPORT_KINDS`). A class body runs when the module
+/// loads, so an import there stays plain.
+fn python_import_kind(kind: &str, node: Node<'_>, guard: &TypeChecking, src: &[u8]) -> String {
+    let mut local = false;
+    let (mut child, mut at) = (node, node.parent());
+    while let Some(p) = at {
+        match p.kind() {
+            "function_definition" => local = true,
+            "if_statement" | "elif_clause"
+                if !guard.is_empty()
+                    && p.child_by_field_name("consequence").map(|b| b.id()) == Some(child.id())
+                    && p.child_by_field_name("condition")
+                        .is_some_and(|c| guard.is_guard(c, src)) =>
+            {
+                return format!("{kind}_type_checking");
+            }
+            _ => {}
+        }
+        (child, at) = (p, p.parent());
+    }
+    match local {
+        true => format!("{kind}_local"),
+        false => kind.to_string(),
+    }
+}
+
 /// Everything one pass of the tag query yields.
 #[derive(Default)]
 struct Tagged<'t> {
@@ -306,6 +338,8 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
     let names = query.capture_names();
     let mut out = Tagged::default();
     let mut seen_imports = HashSet::new();
+    // the module's `TYPE_CHECKING` names, found on its first import (Python)
+    let mut guard: Option<TypeChecking> = None;
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, root, src);
     while let Some(m) = matches.next() {
@@ -353,9 +387,16 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
             });
         }
         if let (Some((node, kind)), Some(module)) = (import, module) {
+            let kind = match lang {
+                Lang::Python => {
+                    let guard = guard.get_or_insert_with(|| TypeChecking::of(root, src));
+                    python_import_kind(kind, node, guard, src)
+                }
+                _ => kind.to_string(),
+            };
             let fact = ImportFact {
                 line: node.start_position().row as u32 + 1,
-                kind: kind.to_string(),
+                kind,
                 module: clean_module(text(src, module)),
                 name: imported.map(|n| text(src, n).to_string()),
                 alias: alias.map(|n| text(src, n).to_string()),
@@ -606,5 +647,100 @@ fn references(
                 return;
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "lang-python"))]
+mod tests {
+    use super::*;
+
+    /// (line, kind, module) of every import fact of a Python source.
+    fn kinds(src: &str) -> Vec<(u32, String, String)> {
+        let facts = extract(Lang::Python, src).unwrap();
+        facts
+            .imports
+            .into_iter()
+            .map(|i| (i.line, i.kind, i.module))
+            .collect()
+    }
+
+    fn row(line: u32, kind: &str, module: &str) -> (u32, String, String) {
+        (line, kind.to_string(), module.to_string())
+    }
+
+    #[test]
+    fn python_imports_in_functions_are_local_and_class_bodies_are_not() {
+        let src = "import a\n\
+                   def f():\n    import b\n    from c import x\n\
+                   class K:\n    import d\n    def m(self):\n        from e import *\n\
+                   async def g():\n    import h\n\
+                   try:\n    import i\nexcept ImportError:\n    i = None\n";
+        assert_eq!(
+            kinds(src),
+            vec![
+                row(1, "import", "a"),
+                row(3, "import_local", "b"),
+                row(4, "import_local", "c"),
+                row(6, "import", "d"),
+                row(8, "wildcard_local", "e"),
+                row(10, "import_local", "h"),
+                row(12, "import", "i"),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_imports_under_type_checking_are_type_only() {
+        let src = "from typing import TYPE_CHECKING\n\
+                   if TYPE_CHECKING:\n    import a\n    from b import *\nelse:\n    import c\n\
+                   if os.name == 'nt':\n    import d\nelif TYPE_CHECKING:\n    import e\n\
+                   def f():\n    if TYPE_CHECKING:\n        import g\n";
+        assert_eq!(
+            kinds(src),
+            vec![
+                row(1, "import", "typing"),
+                row(3, "import_type_checking", "a"),
+                row(4, "wildcard_type_checking", "b"),
+                row(6, "import", "c"),
+                row(8, "import", "d"),
+                row(10, "import_type_checking", "e"),
+                row(13, "import_type_checking", "g"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_python_file_with_a_ten_thousand_term_expression_is_extracted() {
+        // one tree level per term, within the parse bounds (24k tokens, 64 KiB): the
+        // TYPE_CHECKING walk must not recurse per level
+        let chain = "a+".repeat(10_000) + "a";
+        let src = format!(
+            "from typing import TYPE_CHECKING\nx = {chain}\nif TYPE_CHECKING:\n    import b\n"
+        );
+        use crate::index::extract::{DEFAULT_MAX_PARSE_BYTES, extract};
+        let facts = extract(Lang::Python, &src, false, DEFAULT_MAX_PARSE_BYTES);
+        assert_eq!(facts.engine, "tree_sitter", "parsed, not read lexically");
+        let got: Vec<_> = facts
+            .imports
+            .into_iter()
+            .map(|i| (i.line, i.kind, i.module))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                row(1, "import", "typing"),
+                row(4, "import_type_checking", "b")
+            ]
+        );
+    }
+
+    #[test]
+    fn python_type_checking_through_a_typing_alias_and_not_a_rebound_one() {
+        let aliased = "import typing as t\nif t.TYPE_CHECKING:\n    import a\n";
+        assert_eq!(kinds(aliased)[1], row(3, "import_type_checking", "a"));
+        let rebound = "import typing as t\nt = object()\nif t.TYPE_CHECKING:\n    import a\n";
+        assert_eq!(kinds(rebound)[1], row(4, "import", "a"));
+        let unbound = "if TYPE_CHECKING:\n    import a\n";
+        assert_eq!(kinds(unbound)[0], row(2, "import", "a"));
     }
 }

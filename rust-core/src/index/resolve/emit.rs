@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 
 use super::counters::ResolveCounters;
-use super::scope::{Sym, Tier};
+use super::scope::{FORCING_IMPORT_REASONS, Sym, Tier};
 use crate::index::facts::ref_kind;
 
 /// Edge kind and access mode of a reference of kind `rk` bound to `target`; None for
@@ -61,6 +61,10 @@ pub struct Target<'a> {
 
 /// One file's outgoing symbol edges, aggregated by (source, target, kind, access):
 /// weight counts occurrences, and the best tier sets confidence, provenance and reason.
+/// Between IMPORTS rows of one tier, a reason that forces the target's initialization
+/// ([`FORCING_IMPORT_REASONS`]) wins over a lazy or type-only one, with its module as
+/// the edge's `via`: a module-level `import b` is not hidden by an earlier `import b`
+/// in a function.
 #[derive(Default)]
 pub struct Edges(BTreeMap<Key, Agg>);
 
@@ -92,6 +96,13 @@ impl Edges {
         if t.tier > e.tier {
             e.tier = t.tier;
             e.reason = t.reason;
+        } else if t.tier == e.tier
+            && kind == "IMPORTS"
+            && FORCING_IMPORT_REASONS.contains(&t.reason)
+            && !FORCING_IMPORT_REASONS.contains(&e.reason)
+        {
+            e.reason = t.reason;
+            e.via = t.via.to_string();
         }
     }
 

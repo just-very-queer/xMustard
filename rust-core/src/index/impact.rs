@@ -401,6 +401,10 @@ pub struct Boundary {
     pub count: u32,
 }
 
+/// The line and module of the import row behind a Python IMPORTS edge, when known
+/// ([`Graph::python_import_sites`]).
+pub type ImportSite = Option<(u32, String)>;
+
 /// The graph behind search, explain and impact, as a walk reads it. Nodes are files
 /// `0..file_count()` then symbols. Two implementations: the code index's snapshot and
 /// the legacy per-call graph (file nodes only).
@@ -466,6 +470,13 @@ pub trait Graph {
     }
     /// The import-cycle report, when this graph computes one.
     fn import_cycles(&self) -> Option<&super::cycles::CycleReport> {
+        None
+    }
+    /// For each `(from, to)` pair of files joined by a Python module-level IMPORTS edge,
+    /// the line and module of `from`'s module-level import row behind it (None for a pair
+    /// no row was found for); None when the graph cannot read them at all, such as a
+    /// snapshot whose store has moved to another generation (G-PYIMPORT).
+    fn python_import_sites(&self, _pairs: &[(u32, u32)]) -> Option<Vec<ImportSite>> {
         None
     }
     /// The execution flows of this graph (C-FLOWS): None when it has none to offer (the
