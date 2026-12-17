@@ -240,6 +240,17 @@ pub fn resident_graphs() -> Option<&'static GraphSnapshots> {
     RESIDENT_GRAPHS.get()
 }
 
+static RESIDENT_COMPANIONS: OnceLock<crate::companions::Cache> = OnceLock::new();
+
+/// The process's co-change companions LRU (C-COMPANIONS): 16 answers keyed by root,
+/// history head and change set, set only by `serve`, so a one-shot call reads history
+/// afresh and a cache-only lookup there always misses. A few kilobytes at most, so the
+/// idle trim keeps it: `ground` reads it cache-only, and a trimmed entry would cost the
+/// next `ground` its companions until another fill.
+pub fn resident_companions() -> Option<&'static crate::companions::Cache> {
+    RESIDENT_COMPANIONS.get()
+}
+
 // ---------------------------------------------------------------------------
 // Framing
 // ---------------------------------------------------------------------------
@@ -464,6 +475,7 @@ impl Shared {
             "inflight": lock(&self.inflight).len(),
             "queued": lock(&self.queue).len(),
             "snapshots": self.snapshots.stats(),
+            "companions": resident_companions().map(|c| c.stats()),
             "index": crate::index::reader::resident().map(|r| r.stats()),
             "watch": crate::index::watch::registry().status(None),
             "git_spawns": crate::indexcache::git_spawns(),
@@ -521,6 +533,8 @@ pub fn serve<R: BufRead>(
 ) -> i32 {
     let snapshots = RESIDENT_GRAPHS.get_or_init(|| GraphSnapshots::new(cfg.max_snapshots));
     crate::index::reader::enable_resident(cfg.max_snapshots);
+    RESIDENT_COMPANIONS
+        .get_or_init(|| crate::companions::Cache::new(crate::companions::CACHE_ENTRIES));
     let shared = Arc::new(Shared {
         writer: Mutex::new(writer),
         queue: Mutex::new(VecDeque::new()),

@@ -18,8 +18,10 @@
 #     skip counted by reason, instead of a configured commit list;
 #   - the circular mode grades against the co-changed files plus the seed's own
 #     depth-1 referrers, and it is reported apart and never gated;
-#   - a companions mode (hold one file out, predict it from earlier co-change history)
-#     and a per-language ratchet against cochange_baseline.json are new.
+#   - a companions mode (hold one file out, predict it from earlier co-change history:
+#     the harness's own reference predictor, and xMustard's `changetrack companions`
+#     read at the commit's parent) and a per-language ratchet against
+#     cochange_baseline.json are new.
 # The bounded, read-once history walk follows code_review_graph/changes.py:307-535 as
 # an idea only; no code is copied from it.
 """Co-change harness: impact ranking and companions measured against Git history.
@@ -48,8 +50,13 @@ companions
     changed files using only earlier history: association rules over co-change
     counts (Zimmermann et al. 2004, "Mining version histories to guide software
     changes"), confidence n(r, c) / n(r), best rule per candidate. Recall@5 and
-    precision@5. This is the reference predictor a companions feature (C-COMPANIONS)
-    must beat; it reads only Git.
+    precision@5. Two variants: `holdout` is the reference predictor (unfloored rules
+    over the source files of commits of at most 20 of them), which reads only Git;
+    `core` is the product's own answer (C-COMPANIONS): `xmustard-core changetrack
+    companions` over the other files, at the commit's parent, graded on its top 5 as
+    served (every path it lists, a non-source file included, with its support and
+    confidence floors and its recency weight). A core without the subcommand reports
+    `core` unavailable.
 
 Targets: xMustard itself at a pinned commit (local history, fetched from the remote
 only when the checkout lacks the commit) and the parity fixtures in
@@ -93,6 +100,9 @@ IMPACT_LIMIT = 200
 MAX_SEED_SYMBOLS = 50
 IMPACT_TIMEOUT_MS = 60_000
 COMPANIONS_K = 5
+# One core companions read (a resolve, a shallow check, one bounded git log and one
+# cat-file); the core kills its own git log at 60 s.
+CORE_COMPANIONS_TIMEOUT_S = 120
 IMPACT_KS = (10, 20)
 # The history read is bounded (code-review-graph changes.py's lesson): a commit cap,
 # one read per target shared by both modes, and a time budget.
@@ -562,6 +572,67 @@ def run_companions(history, selected, source, k=COMPANIONS_K):
     }
 
 
+def core_companions_caller(core):
+    """A function asking the core for the companions of `rest` at `sha`'s parent.
+
+    The fixtures are fetched at a pinned depth (shallow clones) far past the commits
+    graded, so the read opts in with --allow-shallow, which no API path sets.
+    """
+
+    def call(root, sha, rest):
+        cmd = [core, "changetrack", "companions", f"--head={sha}^", "--allow-shallow", "--", root, *rest]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=CORE_COMPANIONS_TIMEOUT_S)
+        if p.returncode != 0:
+            raise CoreError(f"companions exited {p.returncode}: {p.stderr.strip()[:200]}")
+        try:
+            return json.loads(p.stdout)
+        except ValueError as e:
+            raise CoreError(f"companions: not JSON ({e})") from e
+
+    return call
+
+
+def core_companion_row(call, root, sha, files, source, k=COMPANIONS_K):
+    """Grade the core's top k for one commit, its first source file held out."""
+    held, rest = files[0], files[1:]
+    row = {"commit": sha, "held_out": held, "language": source(held)}
+    try:
+        ans = call(root, sha, rest)
+    except (CoreError, subprocess.TimeoutExpired, OSError) as e:
+        return {**row, "status": "error", "error": f"{type(e).__name__}: {e}"[:300]}
+    if ans.get("status") != "ok":
+        # no usable history at that commit: an error row, never a zero score
+        return {**row, "status": "error",
+                "error": f"companions {ans.get('status')}: {ans.get('reason')}"[:300]}
+    top = [c["path"] for c in ans.get("companions") or []][:k]
+    hit = held in top
+    return {**row, "status": "ok", "top": top, "hit": hit,
+            "recall@5": 1.0 if hit else 0.0,
+            "precision@5": round((1 if hit else 0) / max(len(top), 1), 4),
+            "candidates": ans.get("candidates", 0), "commits_read": ans.get("commits_read", 0)}
+
+
+def run_core_companions(call, root, selected, source, jobs, k=COMPANIONS_K):
+    """The `core` companions variant over the selected commits."""
+    if not selected:
+        return {"unavailable": "no rows"}
+    try:
+        call(root, selected[0][0], selected[0][1][1:])
+    except (CoreError, subprocess.TimeoutExpired, OSError) as e:
+        # the subcommand answers JSON (exit 0) for any history; a failure is the core
+        return {"unavailable": f"the core has no usable changetrack companions: {e}"[:300]}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        rows = list(pool.map(lambda c: core_companion_row(call, root, c[0], c[1], source, k), selected))
+    ok = [r for r in rows if r["status"] == "ok"]
+    return {
+        "rows": row_counts(rows),
+        "empty_predictions": sum(1 for r in ok if not r["top"]),
+        "aggregates": aggregate(rows, COMPANION_METRICS),
+        "mean_candidates": round(sum(r["candidates"] for r in ok) / max(len(ok), 1), 2),
+        "details": rows,
+    }
+
+
 # --------------------------------------------------------------------------------------
 # Targets
 # --------------------------------------------------------------------------------------
@@ -747,7 +818,15 @@ def measure_target(core, name, spec, cache, modes, variants, n, jobs, log):
                 f"symbol; changes partial {body['changes_partial']}, truncated {body['changes_truncated']}")
     if "companions" in modes:
         out["companions"] = run_companions(history, selected, source)
-        log(f"[{name}] companions all: {out['companions']['aggregates']['all']}")
+        log(f"[{name}] companions holdout all: {out['companions']['aggregates']['all']}")
+        t1 = time.monotonic()
+        core_out = run_core_companions(core_companions_caller(core), root, selected, source, jobs)
+        core_out["seconds"] = round(time.monotonic() - t1, 1)
+        out["companions"]["core"] = core_out
+        if "unavailable" in core_out:
+            log(f"[{name}] companions core: unavailable: {core_out['unavailable']}")
+        else:
+            log(f"[{name}] companions core all: {core_out['aggregates']['all']} rows {core_out['rows']}")
     out["seconds"] = round(time.monotonic() - t0, 1)
     return out
 
@@ -769,13 +848,18 @@ def gated_metrics(target_report):
     if comp:
         for lang, agg in comp["aggregates"].items():
             out[("companions", "holdout", lang)] = agg
+        for lang, agg in ((comp.get("core") or {}).get("aggregates") or {}).items():
+            out[("companions", "core", lang)] = agg
     return out
 
 
 def row_status(target_report, mode, variant):
     """row_counts of one gated (mode, variant), or {} when it did not run."""
     if mode == "companions":
-        return (target_report.get("companions") or {}).get("rows") or {}
+        comp = target_report.get("companions") or {}
+        if variant == "core":
+            return (comp.get("core") or {}).get("rows") or {}
+        return comp.get("rows") or {}
     v = ((target_report.get("impact") or {}).get("variants") or {}).get(variant) or {}
     return v.get("rows") or {}
 
@@ -783,6 +867,10 @@ def row_status(target_report, mode, variant):
 def unavailable_reason(target_report, mode, variant):
     if mode == "impact":
         v = ((target_report.get("impact") or {}).get("variants") or {}).get(variant) or {}
+        if v.get("unavailable"):
+            return v["unavailable"]
+    if mode == "companions" and variant == "core":
+        v = (target_report.get("companions") or {}).get("core") or {}
         if v.get("unavailable"):
             return v["unavailable"]
     return "it produced no aggregates"
@@ -987,6 +1075,7 @@ def strip_details(report):
             v.pop("details", None)
         if t.get("companions"):
             t["companions"].pop("details", None)
+            (t["companions"].get("core") or {}).pop("details", None)
     return out
 
 

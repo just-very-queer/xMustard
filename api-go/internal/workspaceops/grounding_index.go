@@ -36,6 +36,10 @@ type groundingIndex struct {
 	BrokenCallers          *int           `json:"broken_callers"`
 	BrokenCallersTruncated bool           `json:"broken_callers_truncated,omitempty"`
 	BrokenCallerRows       []BrokenCaller `json:"broken_caller_rows,omitempty"`
+	// LikelyMissed (C-COMPANIONS) is the top companions of the working changes: files
+	// that Git history says usually change with them, read from the resident core's
+	// cache only (ground never starts Git for them). Absent without changed files.
+	LikelyMissed *LikelyMissed `json:"likely_missed,omitempty"`
 	// Coverage is the symbol graph's coverage block, the one search, explain and
 	// impact report: whether it is complete and, per language pack, how many files
 	// were extracted with a grammar (supported), had no grammar in this build
@@ -178,6 +182,7 @@ func (s *groundingIndex) build(ctx context.Context, dataDir, workspaceID string)
 	case err == nil:
 		s.changesRaw = changesRaw
 		unknown = append(unknown, s.buildChanges(changesRaw)...)
+		s.buildLikelyMissed(ctx, dataDir, workspaceID)
 	case indexFailure(err):
 		reason := "working changes failed: " + err.Error()
 		for _, f := range []string{"changed_files", "dirty_symbols", "contract_breaks"} {
@@ -239,6 +244,39 @@ func (s *groundingIndex) buildSevered(ctx context.Context, dataDir, workspaceID 
 		return nil, err
 	}
 	return s.fillSevered(out), nil
+}
+
+// buildLikelyMissed fills likely_missed from the working changes and the drift's
+// current HEAD, cache-only (see likelyMissed). Nothing is listed without changed files.
+func (s *groundingIndex) buildLikelyMissed(ctx context.Context, dataDir, workspaceID string) {
+	var changes struct {
+		Total *int `json:"changed_files_total"`
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"changed_files"`
+	}
+	if json.Unmarshal(s.changesRaw, &changes) != nil || len(changes.Files) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(changes.Files))
+	for _, f := range changes.Files {
+		paths = append(paths, f.Path)
+	}
+	if changes.Total != nil && *changes.Total > len(paths) {
+		// the listing was cut: the change set is larger than the paths it names
+		s.LikelyMissed = &LikelyMissed{Basis: "history", Status: "skipped", Companions: []json.RawMessage{},
+			Reason: "the change set has more than 50 paths"}
+		return
+	}
+	var drift struct {
+		Head string `json:"current_head"`
+	}
+	_ = json.Unmarshal(s.Drift, &drift)
+	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
+	if err != nil {
+		return
+	}
+	s.LikelyMissed = likelyMissed(ctx, root, drift.Head, paths)
 }
 
 // fillSevered reads broken_callers and its first rows from a changes result. The count

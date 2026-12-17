@@ -1099,9 +1099,66 @@ fn run_changetrack_command(mut args: Args) -> CmdResult {
 
     let sub = need(
         &mut args,
-        "xmustard-core changetrack <fingerprint|index|drift|changed-since|working-changes> ...",
+        "xmustard-core changetrack <fingerprint|index|drift|changed-since|working-changes|companions> ...",
     )?;
     match sub.as_str() {
+        "companions" => {
+            // C-COMPANIONS: the files that usually change with <path>..., from Git
+            // history; resident, so `serve` keeps its LRU between calls
+            let usage = "xmustard-core changetrack companions [--head=REV] [--cache-only] [--top-relative] [--timeout-ms=N] [--allow-shallow] <root> <path>...";
+            let mut head = None;
+            let mut cache_only = false;
+            let mut top_relative = false;
+            let mut budget = None;
+            let mut allow_shallow = false;
+            let mut rest = Vec::new();
+            let mut flags_done = false;
+            for a in args {
+                if !flags_done && a == "--" {
+                    flags_done = true;
+                } else if !flags_done && a == "--cache-only" {
+                    cache_only = true;
+                } else if !flags_done && a == "--top-relative" {
+                    // the paths are relative to the repository's top level (ground's
+                    // working changes, as `git status` lists them)
+                    top_relative = true;
+                } else if !flags_done && let Some(ms) = a.strip_prefix("--timeout-ms=") {
+                    // the whole read's budget, for a caller that waits less than 60 s
+                    let ms: u64 = ms.parse().map_err(|_| {
+                        CmdError::new(2, format!("changetrack companions: bad {a}"))
+                    })?;
+                    budget = Some(std::time::Duration::from_millis(ms));
+                } else if !flags_done && a == "--allow-shallow" {
+                    // the co-change evaluation's pinned-depth fixtures only
+                    allow_shallow = true;
+                } else if !flags_done && let Some(h) = a.strip_prefix("--head=") {
+                    head = Some(h.to_string());
+                } else if !flags_done && a.starts_with("--") {
+                    return Err(CmdError::new(
+                        2,
+                        format!("changetrack companions: unknown flag {a}"),
+                    ));
+                } else {
+                    flags_done = true;
+                    rest.push(a);
+                }
+            }
+            let mut rest = rest.into_iter();
+            let root = rest.next().ok_or_else(|| CmdError::usage(usage))?;
+            let paths: Vec<String> = rest.collect();
+            json(&xmustard_core::companions::companions(
+                &xmustard_core::companions::Query {
+                    root: Path::new(&root),
+                    paths: &paths,
+                    top_relative,
+                    budget,
+                    head: head.as_deref().filter(|h| !h.is_empty()),
+                    cache_only,
+                    allow_shallow,
+                },
+                xmustard_core::serve::resident_companions(),
+            ))
+        }
         "fingerprint" => {
             let root = need(&mut args, "xmustard-core changetrack fingerprint <root>")?;
             match ct::compute_fingerprint(Path::new(&root)) {
@@ -1730,6 +1787,8 @@ mod tests {
         ("changetrack", &["drift"]),
         ("changetrack", &["changed-since"]),
         ("changetrack", &["working-changes"]),
+        // C-COMPANIONS: resident, so `serve` keeps the companions LRU ground reads
+        ("changetrack", &["companions"]),
         ("changetrack", &["incorporate"]),
         ("changetrack", &["lineage"]),
         ("ownership", &["subsystems"]),

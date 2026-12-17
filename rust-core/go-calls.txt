@@ -13,6 +13,7 @@
 called archive-diagnostics-payload
 called build-repo-map
 called changetrack changed-since
+called changetrack companions
 called changetrack drift
 called changetrack fingerprint
 called changetrack incorporate

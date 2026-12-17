@@ -103,6 +103,9 @@ var sections = []Section{
 			// signal, its rows reduced to their count, never dropped
 			{Name: "broken_callers", Signal: true}, {Name: "broken_callers_truncated", Signal: true},
 			{Name: "broken_caller_rows", Signal: true},
+			// C-COMPANIONS: a lead from history, not a failure signal, so it may go
+			// whole at the counts rung (its status and total stay until then)
+			{Name: "likely_missed", Keep: []string{"basis", "status", "total"}},
 			{Name: "coverage", Signal: true},
 			// the answering generation's file/chunk/symbol counts with provenance; the
 			// whole object is kept at the counts rung, so eligible_files, references and
@@ -110,7 +113,7 @@ var sections = []Section{
 			{Name: "index_status", Signal: true},
 		},
 		Recover: "ground sections=index max_chars=N; past 65536 chars, recover_uri",
-		Doc:     "working-tree changes against the indexed baseline, changed signatures in the order the index lists them, broken_callers (the callers outside the change that still name an export it removed, re-signed or moved, by name match, a lower bound when broken_callers_truncated, with the first 5 in broken_caller_rows; unknown when the code index is behind HEAD or the working tree), per-language symbol coverage, and index_status: the file, chunk and symbol counts of the generation that answered with its provenance (live, snapshot or advisory), generation and observed_at (null when no index answered, never zero)",
+		Doc:     "working-tree changes against the indexed baseline, changed signatures in the order the index lists them, broken_callers (the callers outside the change that still name an export it removed, re-signed or moved, by name match, a lower bound when broken_callers_truncated, with the first 5 in broken_caller_rows; unknown when the code index is behind HEAD or the working tree), likely_missed (the first 3 co-change companions of the changed files: files Git history says usually change with them but that this change has not touched, basis history, each {path, confidence, support, last_together, with, generated}; read from the resident core's cache only, so status not_cached means a background fill started and a later ground lists them, and impact scope= reads them at once), per-language symbol coverage, and index_status: the file, chunk and symbol counts of the generation that answered with its provenance (live, snapshot or advisory), generation and observed_at (null when no index answered, never zero)",
 	},
 	{
 		Name: "memory", Cap: 2048,

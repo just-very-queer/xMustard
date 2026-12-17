@@ -449,6 +449,77 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(cochange.predict_companions({"r", "s"}, single, pairs), ["c2", "c1"])
 
 
+class CoreCompanionTests(unittest.TestCase):
+    """The `core` companions variant: the product's own answer, read at the parent."""
+
+    SELECTED = [("c1", ["pkg/a.go", "pkg/b.go", "pkg/c.go"]), ("c2", ["pkg/d.go", "pkg/e.go"])]
+
+    def answers(self, by_commit):
+        asked = []
+
+        def call(root, sha, rest):
+            asked.append((root, sha, list(rest)))
+            ans = by_commit[sha]
+            if isinstance(ans, Exception):
+                raise ans
+            return ans
+
+        return call, asked
+
+    @staticmethod
+    def ok(*paths):
+        return {"basis": "history", "status": "ok", "candidates": len(paths),
+                "companions": [{"path": p, "confidence": 0.9, "support": 3} for p in paths]}
+
+    def test_the_held_out_file_is_graded_against_the_cores_top_five(self):
+        call, asked = self.answers({
+            # a non-source companion is served, so it takes a slot like any other
+            "c1": self.ok("docs/a.md", "pkg/x.go", "pkg/y.go", "pkg/z.go", "go.sum", "pkg/a.go"),
+            "c2": self.ok("pkg/x.go", "pkg/d.go"),
+        })
+        out = cochange.run_core_companions(call, "/r", self.SELECTED, classifier(GO), jobs=1)
+        rows = {r["commit"]: r for r in out["details"]}
+        # past the top 5: a miss
+        self.assertEqual((rows["c1"]["hit"], rows["c1"]["recall@5"], rows["c1"]["precision@5"]), (False, 0.0, 0.0))
+        self.assertEqual(rows["c2"]["top"], ["pkg/x.go", "pkg/d.go"])
+        self.assertEqual((rows["c2"]["recall@5"], rows["c2"]["precision@5"]), (1.0, 0.5))
+        self.assertEqual(out["aggregates"]["all"], {"rows": 2, "recall@5": 0.5, "precision@5": 0.25})
+        # the other files are asked, the probe first
+        self.assertEqual(asked[0], ("/r", "c1", ["pkg/b.go", "pkg/c.go"]))
+        self.assertIn(("/r", "c2", ["pkg/e.go"]), asked)
+
+    def test_a_failed_or_unavailable_answer_is_an_error_row_never_a_zero(self):
+        call, _ = self.answers({
+            "c1": self.ok("pkg/a.go"),
+            "c2": {"basis": "history", "status": "unavailable", "reason": "shallow clone", "companions": []},
+        })
+        out = cochange.run_core_companions(call, "/r", self.SELECTED, classifier(GO), jobs=2)
+        self.assertEqual(out["rows"], {"ok": 1, "error": 1, "skipped": 0})
+        self.assertEqual(out["aggregates"]["all"], {"rows": 1, "recall@5": 1.0, "precision@5": 1.0})
+        err = [r for r in out["details"] if r["status"] == "error"][0]
+        self.assertIn("shallow clone", err["error"])
+
+    def test_a_core_without_companions_reports_the_variant_unavailable(self):
+        call, asked = self.answers({"c1": cochange.CoreError("companions exited 2: usage"), "c2": self.ok()})
+        out = cochange.run_core_companions(call, "/r", self.SELECTED, classifier(GO), jobs=1)
+        self.assertIn("no usable changetrack companions", out["unavailable"])
+        self.assertEqual(len(asked), 1)
+
+    def test_the_caller_reads_the_parent_and_opts_into_shallow_fixtures(self):
+        with tempfile.TemporaryDirectory() as d:
+            core = os.path.join(d, "core")
+            with open(core, "w") as f:
+                f.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + os.path.join(d, "args") +
+                        "\necho '{\"status\":\"ok\",\"companions\":[]}'\n")
+            os.chmod(core, 0o755)
+            ans = cochange.core_companions_caller(core)("/root", "abc", ["x.go", "--y.go"])
+            self.assertEqual(ans["status"], "ok")
+            with open(os.path.join(d, "args")) as f:
+                args = f.read().split("\n")[:-1]
+        self.assertEqual(args, ["changetrack", "companions", "--head=abc^", "--allow-shallow", "--",
+                                "/root", "x.go", "--y.go"])
+
+
 def target_report(snapshot="s1", n=300, all_p10=0.2, go_rows=30, go_p10=0.2, circular=0.9,
                   all_rows=40, fingerprint="f1", weighted=None):
     agg = {"all": {"rows": all_rows, "precision@10": all_p10, "recall@10": 0.3, "recall@20": 0.4, "f1@10": 0.25},
@@ -633,6 +704,41 @@ class RatchetTests(unittest.TestCase):
         other = cochange.raise_floors(base, run(target_report(fingerprint="f2", all_p10=0.9)))
         self.assertEqual(other["floors"]["t"], base["floors"]["t"])
         self.assertEqual(base["floors"]["t"]["selection"], "f1")
+
+
+class CoreCompanionRatchetTests(unittest.TestCase):
+    @staticmethod
+    def with_core(recall=0.4, rows=40, unavailable=None):
+        rep = target_report()
+        if unavailable:
+            rep["companions"]["core"] = {"unavailable": unavailable}
+        else:
+            rep["companions"]["core"] = {
+                "rows": {"ok": rows, "error": 40 - rows, "skipped": 0},
+                "aggregates": {"all": {"rows": rows, "recall@5": recall, "precision@5": 0.1}}}
+        return rep
+
+    def test_the_core_variant_is_floored_gated_and_must_stay_measured(self):
+        base = cochange.raise_floors({"tolerance": 0.01, "min_rows": 20, "targets": {}, "floors": {}},
+                                     run(self.with_core()))
+        self.assertEqual(base["floors"]["t"]["metrics"]["companions"]["core"]["all"]["recall@5"], 0.4)
+        self.assertIn("holdout", base["floors"]["t"]["metrics"]["companions"])
+        failed = lambda checks: [c["check"] for c in checks if not c["ok"]]  # noqa: E731
+        self.assertEqual(failed(cochange.ratchet(base, run(self.with_core()))), [])
+        self.assertEqual(failed(cochange.ratchet(base, run(self.with_core(recall=0.3)))),
+                         ["companions/core/all recall@5"])
+        gone = cochange.ratchet(base, run(self.with_core(unavailable="the core has no usable changetrack companions")))
+        self.assertEqual(failed(gone), ["companions/core measured"])
+        self.assertIn("no usable changetrack companions", [c["detail"] for c in gone if not c["ok"]][0])
+        self.assertEqual(failed(cochange.ratchet(base, run(self.with_core(rows=30)))), ["companions/core/all rows"])
+
+    def test_details_are_stripped_for_the_console(self):
+        rep = self.with_core()
+        rep["companions"]["core"]["details"] = [{"commit": "c"}]
+        rep["companions"]["details"] = [{"commit": "c"}]
+        out = cochange.strip_details({"targets": {"t": rep}})
+        self.assertNotIn("details", out["targets"]["t"]["companions"])
+        self.assertNotIn("details", out["targets"]["t"]["companions"]["core"])
 
 
 class CheckedInFileTests(unittest.TestCase):

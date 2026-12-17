@@ -12,7 +12,8 @@ import (
 // "baseline" after "drift"; WS-31 added "memory_revision" and "memory_budget" after
 // "memory_pressure", with "onboarding" and "memory_delta" only when they apply.
 // C-SEVERED.1 added "broken_callers" after "broken_contracts", with
-// "broken_caller_rows" only when there are any.)
+// "broken_caller_rows" only when there are any; C-COMPANIONS added "likely_missed"
+// after them, when there are changed files.)
 func TestGroundingSplitKeepsWireShape(t *testing.T) {
 	dataDir, ws := seedGroundBenchWorkspace(t)
 	g, err := BuildSessionGrounding(dataDir, ws)
@@ -41,7 +42,9 @@ func TestGroundingSplitKeepsWireShape(t *testing.T) {
 	}
 	want := []string{"workspace_id", "drift", "baseline", "changed_files", "dirty_symbols", "contract_breaks", "broken_contracts",
 		// C-SEVERED.1: the callers outside the change still naming a broken export
-		"broken_callers", "coverage", "index_status", "recent_failed_runs", "blocked_by_dirty_state", "blocked_by_failing_verification", "stale_memory",
+		"broken_callers",
+		// C-COMPANIONS: the working changes' co-change companions, from the cache only
+		"likely_missed", "coverage", "index_status", "recent_failed_runs", "blocked_by_dirty_state", "blocked_by_failing_verification", "stale_memory",
 		"stale_memory_checked", "stale_memory_total", "stale_memory_complete", "memory_verification_modes",
 		"pending_for_you", "memory_pressure", "memory_revision", "memory_budget",
 		// the consolidation queue (WS-32a): a count when the queue is empty, and the jobs
