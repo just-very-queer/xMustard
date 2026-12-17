@@ -181,7 +181,9 @@ impl RefFact {
 pub struct ImportFact {
     pub line: u32,
     /// import | require | dynamic | use | mod | reexport | reexport_all | extern_crate |
-    /// include
+    /// include, and the lazy and type-only forms `resolve::scope::IMPORT_KINDS` lists
+    /// (Python's `import_local`, `import_type_checking`, `wildcard_local`,
+    /// `wildcard_type_checking`, and the lexical reader's `import_indented`)
     pub kind: String,
     /// Module specifier as written: `./mod`, `net/http`, `std::collections`.
     pub module: String,

@@ -26,7 +26,9 @@
 //! - `@import.<kind>` on an import statement, `@module` on the module it names and
 //!   optionally `@imported` and `@alias`. Kinds carry the import semantics: `import`
 //!   (named), `wildcard` (every exported name), `namespace` (a qualifier bound to the
-//!   module), `require` (a file load) and `include` (textual inclusion).
+//!   module), `require` (a file load) and `include` (textual inclusion). The Python
+//!   pack's `import` and `wildcard` take a `_local` or `_type_checking` suffix inside a
+//!   function or under `if TYPE_CHECKING:` (`tags::python_import_kind`).
 //!
 //! Queries are original to this repository; the capture vocabulary follows the MIT
 //! tree-sitter `tags.scm` convention. The provenance line heads each query file.

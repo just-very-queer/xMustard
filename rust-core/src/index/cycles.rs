@@ -1,12 +1,23 @@
 //! Import cycles (PAR-IMP-08; WS-35 closes the requirement, WS-47 renders the report as
 //! diagnostics findings once the diagnostics owner hands off).
 //!
-//! The graph is the files of the resolver's languages (Go, TS/JS) and the IMPORTS edges
-//! that force the imported module's initialization when the importer loads: static
-//! imports, re-exports, top-level `require` and Go package imports. Type-only imports,
-//! type-only re-exports, dynamic `import()` and `require` inside a function are left
-//! out and counted by reason (`resolve::scope::IMPORT_KINDS`). Other languages are not
-//! checked: their imports are lexical and cannot tell a lazy import from an eager one.
+//! The graph is the files of the resolver's languages and the IMPORTS edges that force
+//! the imported module's initialization when the importer loads: static imports,
+//! re-exports, top-level `require`, Go package imports and Python module-level imports
+//! (G-PYIMPORT). Type-only imports, type-only re-exports, dynamic `import()`, `require`
+//! inside a function, Python imports inside a function or under `if TYPE_CHECKING:`, and
+//! the indented imports of a Python file too large to parse (read lexically, where a
+//! function body and a module-level `try:` look alike) are left out and counted by
+//! reason (`resolve::scope::IMPORT_KINDS`), as are Rust `use` and Java imports, which
+//! load nothing. Only the edges a module loads through form a cycle, so a cycle the
+//! program breaks with a lazy or type-only import is not one.
+//!
+//! A Python component is labelled `initialization_risk`, not reported as a failure: many
+//! `import a` cycles work, depending on which module loads first and on what each reads
+//! from the other at load time. Its representative cycle shows the import behind each
+//! step (file, line, module), so the reader can judge the order, or says
+//! `lines_unavailable` when the store has moved on; a module-level import under a
+//! platform or version condition still counts.
 //!
 //! An iterative Tarjan pass finds the strongly connected components; each one of two or
 //! more files holds at least one cycle, and their number (`component_count`) is the
@@ -57,15 +68,47 @@ pub struct Component {
     pub files_truncated: bool,
     /// The shortest cycle through its first file, closed (first file repeated last).
     pub representative: Vec<String>,
+    /// [`INITIALIZATION_RISK`] for a Python component.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<&'static str>,
+    /// The import behind each step of the representative cycle (Python), at most
+    /// [`MAX_COMPONENT_FILES`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<ImportStep>,
+    /// The import lines of `imports` could not be read: the store moved to another
+    /// generation since this snapshot, or the read failed. Each step then names its file
+    /// only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lines_unavailable: bool,
     /// Every member's file id.
     #[serde(skip)]
     pub members: Vec<u32>,
+}
+
+/// The label of a Python component: its modules run each other while loading, which
+/// works or fails by import order (G-PYIMPORT).
+pub const INITIALIZATION_RISK: &str = "initialization_risk";
+
+/// One step of a representative cycle: the file that imports the next one, and where.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImportStep {
+    pub path: String,
+    /// The line of its module-level import of the next file; absent when the component
+    /// says `lines_unavailable`, or when no import row of the edge was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The module that import names, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CycleReport {
     /// Components of two or more files: the stable metric.
     pub component_count: usize,
+    /// Components labelled [`INITIALIZATION_RISK`] (Python), counted in `component_count`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub initialization_risk: usize,
     /// Elementary cycles; null when the enumeration was cut short.
     pub cycle_count: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -86,32 +129,51 @@ pub struct CycleReport {
     pub all: Vec<Component>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// A compact summary for ground's coverage block.
 #[derive(Debug, Clone, Serialize)]
 pub struct CycleSummary {
     pub component_count: usize,
+    /// Python components among them ([`INITIALIZATION_RISK`]).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub initialization_risk: usize,
     pub cycle_count: Option<usize>,
     pub largest: usize,
+    /// Import edges left out of the check, by reason, as in [`CycleReport::excluded`]:
+    /// with `initialization_risk`, says which imports the count did not check (a lazy,
+    /// type-only or indented Python import among them).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub excluded: BTreeMap<String, usize>,
 }
 
 impl CycleReport {
     pub fn summary(&self) -> CycleSummary {
         CycleSummary {
             component_count: self.component_count,
+            initialization_risk: self.initialization_risk,
             cycle_count: self.cycle_count,
             largest: self.all.iter().map(|c| c.size).max().unwrap_or(0),
+            excluded: self.excluded.clone(),
         }
     }
 }
 
+/// The reason of a Python module-level import edge.
+const PY_IMPORT: &str = "py-import";
+
 /// The file-level import graph of `g`: forcing IMPORTS edges between checked files,
-/// sorted and deduplicated per file.
+/// sorted and deduplicated per file; and which files import through Python module-level
+/// imports.
 fn import_graph<G: Graph + ?Sized>(
     g: &G,
     report: &mut CycleReport,
-) -> Result<Vec<Vec<u32>>, String> {
+) -> Result<(Vec<Vec<u32>>, Vec<bool>), String> {
     let n = g.file_count();
     let mut adj = vec![Vec::new(); n as usize];
+    let mut python = vec![false; n as usize];
     for f in 0..n {
         if !g.resolved(f) {
             continue;
@@ -129,6 +191,7 @@ fn import_graph<G: Graph + ?Sized>(
             let t = g.file_of(e.node)?;
             if t != f && g.resolved(t) {
                 adj[f as usize].push(t);
+                python[f as usize] |= l.reason == PY_IMPORT;
             }
         }
         let list = &mut adj[f as usize];
@@ -136,7 +199,7 @@ fn import_graph<G: Graph + ?Sized>(
         list.dedup();
         report.edges += list.len();
     }
-    Ok(adj)
+    Ok((adj, python))
 }
 
 /// Tarjan's bookkeeping, with an explicit call stack of (node, next edge).
@@ -351,13 +414,15 @@ fn representative(members: &[u32], adj: &[Vec<u32>]) -> Vec<u32> {
 /// The import-cycle report of `g`.
 pub fn compute<G: Graph + ?Sized>(g: &G) -> Result<CycleReport, String> {
     let mut report = CycleReport::default();
-    let adj = import_graph(g, &mut report)?;
+    let (adj, python) = import_graph(g, &mut report)?;
     let mut comps: Vec<Vec<u32>> = tarjan(&adj).into_iter().filter(|c| c.len() > 1).collect();
     // files are numbered in path order, so this is path order of first files
     comps.sort();
     report.component_count = comps.len();
     let mut budget = Budget::default();
     let mut total = Some(0usize);
+    // (component, importing file, imported file) of each Python representative step
+    let mut steps: Vec<(usize, u32, u32)> = Vec::new();
     let paths =
         |ids: &[u32]| -> Vec<String> { ids.iter().map(|f| g.path(*f).to_string()).collect() };
     for members in comps {
@@ -373,12 +438,44 @@ pub fn compute<G: Graph + ?Sized>(g: &G) -> Result<CycleReport, String> {
             }
             None => total = None,
         }
+        let rep = representative(&members, &adj);
+        // a Python file imports only Python files, so one member decides
+        let label = python[members[0] as usize].then_some(INITIALIZATION_RISK);
+        if label.is_some() {
+            report.initialization_risk += 1;
+            steps.extend(
+                rep.windows(2)
+                    .take(MAX_COMPONENT_FILES)
+                    .map(|w| (report.all.len(), w[0], w[1])),
+            );
+        }
         report.all.push(Component {
             size: members.len(),
             files: paths(&members[..members.len().min(MAX_COMPONENT_FILES)]),
             files_truncated: members.len() > MAX_COMPONENT_FILES,
-            representative: paths(&representative(&members, &adj)),
+            representative: paths(&rep),
+            label,
+            imports: Vec::new(),
+            lines_unavailable: false,
             members,
+        });
+    }
+    // the import lines of every Python step, in one read of the store
+    let pairs: Vec<(u32, u32)> = steps.iter().map(|&(_, a, b)| (a, b)).collect();
+    let sites = g.python_import_sites(&pairs);
+    for (i, (c, from, _)) in steps.into_iter().enumerate() {
+        let site = match &sites {
+            Some(sites) => sites.get(i).cloned().flatten(),
+            None => {
+                report.all[c].lines_unavailable = true;
+                None
+            }
+        };
+        let (line, module) = site.unzip();
+        report.all[c].imports.push(ImportStep {
+            path: g.path(from).to_string(),
+            line,
+            module,
         });
     }
     report.cycle_count = total;
@@ -397,6 +494,43 @@ mod tests {
             adj[*a as usize].push(*b);
         }
         adj
+    }
+
+    #[test]
+    fn a_report_without_python_components_serializes_as_before() {
+        // G-PYIMPORT's fields are absent unless a Python component is present, so the
+        // shape ground and impact answered for Go and TS/JS cycles is unchanged
+        let report = CycleReport {
+            component_count: 1,
+            cycle_count: Some(1),
+            all: vec![Component {
+                size: 2,
+                files: vec!["a.ts".into(), "b.ts".into()],
+                files_truncated: false,
+                representative: vec!["a.ts".into(), "b.ts".into(), "a.ts".into()],
+                label: None,
+                imports: Vec::new(),
+                lines_unavailable: false,
+                members: vec![0, 1],
+            }],
+            ..CycleReport::default()
+        };
+        let summary = serde_json::to_value(report.summary()).unwrap();
+        assert_eq!(
+            summary,
+            serde_json::json!({"component_count": 1, "cycle_count": 1, "largest": 2})
+        );
+        let comp = serde_json::to_value(&report.all[0]).unwrap();
+        assert_eq!(
+            comp,
+            serde_json::json!({
+                "size": 2,
+                "files": ["a.ts", "b.ts"],
+                "representative": ["a.ts", "b.ts", "a.ts"],
+            })
+        );
+        let full = serde_json::to_value(&report).unwrap();
+        assert!(full.get("initialization_risk").is_none(), "{full}");
     }
 
     #[test]

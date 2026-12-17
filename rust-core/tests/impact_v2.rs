@@ -2359,6 +2359,232 @@ fn impact_lists_cycles_past_the_listed_files_and_components() {
     );
 }
 
+// --- Python initialization cycles (G-PYIMPORT) ----------------------------------
+
+/// `a.py` importing `b` as `a_imports` writes it, and `b.py` importing `a` at module level.
+fn py_cycle(a_imports: &str) -> TempDir {
+    let r = repo(&files(&[
+        ("a.py", &format!("{a_imports}\n\ndef fa():\n    return 1\n")),
+        ("b.py", "from a import fa\n\n\ndef fb():\n    return fa()\n"),
+    ]));
+    build(r.path());
+    r
+}
+
+/// The import-cycle report of `root`'s index, read through the library.
+fn cycle_report(root: &Path) -> xmustard_core::index::cycles::CycleReport {
+    let opened = xmustard_core::index::reader::open(root).expect("an index");
+    opened.snapshot.cycles().expect("a cycle report").clone()
+}
+
+#[test]
+fn python_module_level_imports_form_an_initialization_risk_component() {
+    let r = py_cycle("import os\nimport b");
+    let cov = sg("coverage", r.path(), &[], &[]);
+    let cycles = &cov["import_cycles"];
+    assert_eq!(cycles["component_count"], 1, "{cov:#}");
+    assert_eq!(cycles["initialization_risk"], 1, "{cov:#}");
+    assert_eq!(cycles["largest"], 2);
+    let v = sg("impact", r.path(), &[], &["fa"]);
+    let comp = &v["import_cycles"][0];
+    assert_eq!(comp["label"], "initialization_risk", "{v:#}");
+    assert_eq!(
+        comp["representative"],
+        serde_json::json!(["a.py", "b.py", "a.py"])
+    );
+    // the import behind each step, with its line
+    assert_eq!(
+        comp["imports"],
+        serde_json::json!([
+            {"path": "a.py", "line": 2, "module": "b"},
+            {"path": "b.py", "line": 1, "module": "a"},
+        ]),
+        "{v:#}"
+    );
+}
+
+#[test]
+fn python_imports_inside_a_function_or_under_type_checking_break_the_cycle() {
+    for (a_imports, reason) in [
+        ("def early():\n    import b\n    return b", "lazy-import"),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import b",
+            "type-import",
+        ),
+        (
+            "import typing as t\nif t.TYPE_CHECKING:\n    from b import fb",
+            "type-import",
+        ),
+    ] {
+        let r = py_cycle(a_imports);
+        let cov = sg("coverage", r.path(), &[], &[]);
+        assert_eq!(
+            cov["import_cycles"]["component_count"], 0,
+            "{a_imports:?}: {cov:#}"
+        );
+        let v = sg("impact", r.path(), &[], &["fa"]);
+        assert!(v.get("import_cycles").is_none(), "{a_imports:?}: {v:#}");
+        // the edge is still there, left out of the check by its reason and counted
+        let report = cycle_report(r.path());
+        assert_eq!(
+            report.excluded.get(reason),
+            Some(&1),
+            "{a_imports:?}: {:?}",
+            report.excluded
+        );
+        // and ground's coverage block says so, beside the count it did not raise
+        assert_eq!(
+            cov["import_cycles"]["excluded"][reason], 1,
+            "{a_imports:?}: {cov:#}"
+        );
+        assert_eq!(report.edges, 1, "only b -> a forces: {a_imports:?}");
+    }
+}
+
+#[test]
+fn python_rebound_type_checking_alias_and_a_later_module_level_import_still_cycle() {
+    for (a_imports, line) in [
+        // `t` is rebound: `t.TYPE_CHECKING` is no longer the constant
+        (
+            "import typing as t\nt = object()\nif t.TYPE_CHECKING:\n    import b",
+            4,
+        ),
+        // the module-level import binds the same edge as the earlier lazy one, and wins
+        ("def early():\n    import b\n    return b\n\n\nimport b", 6),
+    ] {
+        let r = py_cycle(a_imports);
+        let v = sg("impact", r.path(), &[], &["fa"]);
+        let comp = &v["import_cycles"][0];
+        assert_eq!(comp["label"], "initialization_risk", "{a_imports:?}: {v:#}");
+        assert_eq!(comp["imports"][0]["line"], line, "{a_imports:?}: {v:#}");
+    }
+}
+
+#[test]
+fn python_import_lines_name_the_row_that_imports_the_next_file() {
+    // rows sharing the edge's module (`from . import c` before `from . import b`, or
+    // `from pkg import helper` before `from pkg import b`) are not the import of `b`
+    for (init, a_imports, line) in [
+        ("", "from . import c\nfrom . import d\nfrom . import b", 3),
+        (
+            "def helper():\n    return 1\n",
+            "from pkg import helper\nfrom pkg import b",
+            2,
+        ),
+    ] {
+        let module = if init.is_empty() { "." } else { "pkg" };
+        let r = repo(&files(&[
+            ("pkg/__init__.py", init),
+            ("pkg/c.py", "X = 1\n"),
+            ("pkg/d.py", "Y = 1\n"),
+            (
+                "pkg/a.py",
+                &format!("{a_imports}\n\n\ndef fa():\n    return b.fb()\n"),
+            ),
+            (
+                "pkg/b.py",
+                &format!("from {module} import a\n\n\ndef fb():\n    return 1\n"),
+            ),
+        ]));
+        build(r.path());
+        let v = sg("impact", r.path(), &[], &["fa"]);
+        let comp = &v["import_cycles"][0];
+        assert_eq!(
+            comp["representative"],
+            serde_json::json!(["pkg/a.py", "pkg/b.py", "pkg/a.py"]),
+            "{a_imports:?}: {v:#}"
+        );
+        assert_eq!(
+            comp["imports"],
+            serde_json::json!([
+                {"path": "pkg/a.py", "line": line, "module": module},
+                {"path": "pkg/b.py", "line": 1, "module": module},
+            ]),
+            "{a_imports:?}: {v:#}"
+        );
+    }
+}
+
+#[test]
+fn python_import_lines_of_a_snapshot_whose_store_moved_are_marked_unavailable() {
+    let r = py_cycle("import b");
+    let opened = xmustard_core::index::reader::open(r.path()).expect("an index");
+    let fresh = xmustard_core::index::cycles::compute(&*opened.snapshot).unwrap();
+    assert!(!fresh.all[0].lines_unavailable);
+    assert_eq!(fresh.all[0].imports[0].line, Some(1));
+    // the store moves to the next generation under the open snapshot
+    write(r.path(), "c.py", "Z = 1\n");
+    commit(r.path(), "c");
+    build_without_flows(r.path());
+    let stale = xmustard_core::index::cycles::compute(&*opened.snapshot).unwrap();
+    let comp = &stale.all[0];
+    assert_eq!(comp.label, Some("initialization_risk"));
+    assert!(comp.lines_unavailable, "{comp:?}");
+    assert!(comp.imports.iter().all(|s| s.line.is_none()), "{comp:?}");
+    let json = serde_json::to_value(comp).unwrap();
+    assert_eq!(json["lines_unavailable"], true, "{json:#}");
+    assert_eq!(json["imports"][0], serde_json::json!({"path": "a.py"}));
+}
+
+#[test]
+fn python_indented_imports_of_a_lexically_read_file_do_not_force() {
+    // past the 64 KiB parse bound the file is read lexically, which cannot tell a function
+    // body from a module-level `try:`; its indented import is left out, an unindented one
+    // still forces
+    let pad = "# padding to push the file past the parse bound\n".repeat(1600);
+    for (tail, components) in [
+        ("def early():\n    import b\n    return b\n", 0),
+        ("import b\n", 1),
+    ] {
+        let a = format!("import os\n{pad}{tail}\n\ndef fa():\n    return 1\n");
+        assert!(a.len() > 64 << 10);
+        let r = repo(&files(&[
+            ("a.py", &a),
+            ("b.py", "import a\n\n\ndef fb():\n    return a.fa()\n"),
+        ]));
+        build(r.path());
+        let cov = sg("coverage", r.path(), &[], &[]);
+        assert_eq!(
+            cov["import_cycles"]["component_count"], components,
+            "{tail:?}: {cov:#}"
+        );
+        let report = cycle_report(r.path());
+        let indented = report.excluded.get("indented-import").copied();
+        assert_eq!(
+            indented,
+            (components == 0).then_some(1),
+            "{tail:?}: {:?}",
+            report.excluded
+        );
+        // the client shape carries the same count: ground's coverage block
+        let shown = cov["import_cycles"]["excluded"]["indented-import"].as_u64();
+        assert_eq!(shown, indented.map(|n| n as u64), "{tail:?}: {cov:#}");
+    }
+}
+
+#[test]
+fn a_top_level_require_after_an_in_function_one_still_forms_a_cycle() {
+    // both rows bind one IMPORTS edge a.js -> b.js; the top-level one forces, whichever
+    // comes first (the rule G-PYIMPORT added for every language)
+    let r = repo(&files(&[
+        (
+            "a.js",
+            "function reqB() { return require('./b'); }\nconst b = require('./b');\nmodule.exports = { reqB, b };\n",
+        ),
+        (
+            "b.js",
+            "const a = require('./a');\nmodule.exports = { a };\n",
+        ),
+    ]));
+    build(r.path());
+    let cov = sg("coverage", r.path(), &[], &[]);
+    assert_eq!(cov["import_cycles"]["component_count"], 1, "{cov:#}");
+    assert!(
+        cov["import_cycles"].get("initialization_risk").is_none(),
+        "{cov:#}"
+    );
+}
+
 // --- execution flows in impact (C-FLOWS) --------------------------------------
 
 /// `n` entry points, each a three-step chain `EntryX -> StepX1 -> StepX2 -> Shared`, so each

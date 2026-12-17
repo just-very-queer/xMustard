@@ -101,7 +101,13 @@ use super::testkind::go_outside_package_build;
 /// 8 (G-PLACE, one above main's 7): in-repo modules are placed through manifest and
 /// layout roots (an unplaced one gives a kept `unplaced_module` drop, two equal roots an
 /// `ambiguous` one), and the Rust module-`self` qualifier binds the file's module.
-pub const RESOLVER_REVISION: u32 = 8;
+///
+/// 9 (G-PYIMPORT, one above main's 8): a Python import in a function or under
+/// `if TYPE_CHECKING:` gives IMPORTS edges with reason `lazy-import` or `type-import`
+/// (an indented one in a lexically read file `indented-import`) instead of `py-import`,
+/// and two import rows binding the same edge keep the reason that forces initialization
+/// (and its module) whichever came first, in every language with IMPORTS edges.
+pub const RESOLVER_REVISION: u32 = 9;
 
 /// Global-tier names shorter than this are too common to bind by name alone.
 const MIN_GLOBAL_NAME: usize = 4;
@@ -584,7 +590,15 @@ impl<'c> Resolver<'c> {
         let Some(scheme) = self.scheme(family) else {
             return Ok(());
         };
-        let reason = family.rules().import_reason;
+        // a lazy or type-only Python row keeps its own reason (an import in a function,
+        // under `if TYPE_CHECKING:` or indented in a lexically read file,
+        // `scope::IMPORT_KINDS`); every other row the family's, as before G-PYIMPORT
+        let reason = match family == Family::Python
+            && !scope::FORCING_IMPORT_REASONS.contains(&imp.reason)
+        {
+            true => imp.reason,
+            false => family.rules().import_reason,
+        };
         // the item this row names; none for a module import or a wildcard
         let item = match (
             imp.name.as_deref(),
@@ -1672,7 +1686,8 @@ pub fn signature(conn: &Connection, fid: i64) -> rusqlite::Result<Signature> {
     let mut st = conn.prepare_cached(
         "SELECT module, name, alias FROM imports
          WHERE file_id = ?1 AND (kind IN ('reexport', 'reexport_type', 'reexport_all')
-               OR (kind IN ('import', 'wildcard')
+               OR (kind IN ('import', 'wildcard', 'import_local', 'import_type_checking',
+                            'wildcard_local', 'wildcard_type_checking', 'import_indented')
                    AND EXISTS (SELECT 1 FROM files WHERE id = ?1 AND lang = 'python')))",
     )?;
     for row in st.query_map([fid], |r| {
@@ -2084,7 +2099,8 @@ pub fn importers_of(
                    AND (i.name = ?1 OR i.module = ?1 OR i.module LIKE '%.' || ?1
                         OR i.module LIKE '%::' || ?1 OR i.module LIKE '%.' || ?1 || '.%'
                         OR i.module LIKE '%::' || ?1 || '::%'
-                        OR (i.kind = 'wildcard' AND ?2 LIKE '%' || replace(i.module, '.', '/')))",
+                        OR (i.kind IN ('wildcard', 'wildcard_local', 'wildcard_type_checking')
+                            AND ?2 LIKE '%' || replace(i.module, '.', '/')))",
             )?;
             let rows = st.query_map(params![stem, dir], |r| r.get::<_, i64>(0))?;
             return rows.collect();
@@ -2099,7 +2115,8 @@ pub fn importers_of(
                 OR i.module LIKE '%::' || ?1 || '::%'
                 OR i.module LIKE ?1 || '.%' OR i.module LIKE ?1 || '::%'
                 OR (i.kind = 'mod' AND (i.name = ?5 OR substr(i.name, -length(?5) - 1) = '/' || ?5))
-                OR (i.kind = 'wildcard' AND ?2 LIKE '%' || replace(i.module, '.', '/'))
+                OR (i.kind IN ('wildcard', 'wildcard_local', 'wildcard_type_checking')
+                    AND ?2 LIKE '%' || replace(i.module, '.', '/'))
                 OR (f.lang = 'java' AND ?2 LIKE '%' || replace(i.module, '.', '/')
                     AND NOT EXISTS (
                         SELECT 1 FROM names n JOIN symbols s ON s.name_id = n.id
@@ -2280,4 +2297,61 @@ pub fn remap_symbol_ids(
     }
     owners.remove(&fid);
     Ok(owners)
+}
+
+#[cfg(test)]
+mod importer_rule_tests {
+    use super::*;
+
+    /// Python importers of `pkg/svc.py` under each rule, over a store holding one import
+    /// row per file.
+    fn importers(rule: ImporterRule) -> BTreeSet<i64> {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, lang TEXT);
+             CREATE TABLE imports (file_id INTEGER, kind TEXT, module TEXT, name TEXT);
+             CREATE TABLE names (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE symbols (id INTEGER PRIMARY KEY, name_id INTEGER, file_id INTEGER,
+                                   qualified_name TEXT, local INTEGER);",
+        )
+        .unwrap();
+        for (id, kind, module, name) in [
+            // `from pkg import *` in a function, and under `if TYPE_CHECKING:`
+            (1, "wildcard_local", "pkg", None),
+            (2, "wildcard_type_checking", "pkg", None),
+            // the stem as the leading segment: a same-named package elsewhere
+            (3, "import", "svc.other", Some("x")),
+            // `import pkg.svc` in a function
+            (4, "import_local", "pkg.svc", None),
+            (5, "import", "pkg", Some("other")),
+        ] {
+            conn.execute(
+                "INSERT INTO files (id, path, lang) VALUES (?1, ?2, 'python')",
+                params![id, format!("app/m{id}.py")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO imports VALUES (?1, ?2, ?3, ?4)",
+                params![id, kind, module, name],
+            )
+            .unwrap();
+        }
+        importers_of(&conn, "pkg/svc.py", rule).unwrap()
+    }
+
+    #[test]
+    fn lazy_and_type_checking_python_imports_name_a_module_as_their_plain_forms_do() {
+        // G-PYIMPORT renamed main's `wildcard` and `import` rows by where they run; both
+        // rules still read them, and only the update's adds the leading-segment row
+        assert_eq!(
+            importers(ImporterRule::NamedOnly),
+            BTreeSet::from([1, 2, 4])
+        );
+        assert_eq!(
+            importers(ImporterRule::Update {
+                added_or_removed: false
+            }),
+            BTreeSet::from([1, 2, 3, 4])
+        );
+    }
 }

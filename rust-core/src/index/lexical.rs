@@ -1264,6 +1264,13 @@ fn parse_imports(lang: Lang, line_no: u32, raw: &str, out: &mut Vec<ImportFact>)
     };
     match lang {
         Lang::Python => {
+            // an indented import may sit in a function body, under `if TYPE_CHECKING:` or
+            // in a module-level `try:`; without a tree the three look alike, so none of
+            // them counts as forcing the imported module's initialization (G-PYIMPORT)
+            let kind = match raw.starts_with([' ', '\t']) {
+                true => "import_indented",
+                false => "import",
+            };
             if let Some(rest) = t.strip_prefix("from ") {
                 if let Some((module, names)) = rest.split_once(" import ") {
                     for item in names.trim_matches(|c| c == '(' || c == ')').split(',') {
@@ -1271,7 +1278,7 @@ fn parse_imports(lang: Lang, line_no: u32, raw: &str, out: &mut Vec<ImportFact>)
                             Some((n, a)) => (n, Some(a)),
                             None => (item, None),
                         };
-                        push(out, "import", module, Some(name), alias);
+                        push(out, kind, module, Some(name), alias);
                     }
                 }
             } else if let Some(rest) = t.strip_prefix("import ") {
@@ -1280,7 +1287,7 @@ fn parse_imports(lang: Lang, line_no: u32, raw: &str, out: &mut Vec<ImportFact>)
                         Some((m, a)) => (m, Some(a)),
                         None => (item, None),
                     };
-                    push(out, "import", module, None, alias);
+                    push(out, kind, module, None, alias);
                 }
             }
         }
@@ -1592,6 +1599,37 @@ mod tests {
             assert!(started.elapsed() < std::time::Duration::from_millis(50));
             assert_eq!(patterns(p.lang).len(), p.lexical.len());
         }
+    }
+
+    #[test]
+    fn indented_python_imports_are_not_module_level() {
+        // G-PYIMPORT: the lexical reader cannot tell a function body from a module-level
+        // `try:`, so an indented import never counts as forcing initialization
+        let mut out = Vec::new();
+        for (n, raw) in [
+            "import a",
+            "from b import x",
+            "    import c",
+            "\tfrom d import y as z",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            parse_imports(Lang::Python, n as u32 + 1, raw, &mut out);
+        }
+        let kinds: Vec<(&str, &str)> = out
+            .iter()
+            .map(|i| (i.kind.as_str(), i.module.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("import", "a"),
+                ("import", "b"),
+                ("import_indented", "c"),
+                ("import_indented", "d"),
+            ]
+        );
     }
 
     #[test]

@@ -292,7 +292,12 @@ pub struct Import {
 /// Import kinds as the extractor stores them: the kind the binding rules read, and the
 /// reason of the IMPORTS edge. Type-only, in-function and dynamic imports bind names
 /// like their eager forms but never force the imported module's initialization, so
-/// the import-cycle check (PAR-IMP-08) skips edges with those reasons.
+/// the import-cycle check (PAR-IMP-08) skips edges with those reasons. Python's eager
+/// rows (`import`, `wildcard`) carry the family's own reason, `py-import`
+/// ([`Rules::import_reason`]); its in-function (`_local`) and `if TYPE_CHECKING:`
+/// (`_type_checking`) rows carry theirs from here (G-PYIMPORT). A Python file past the
+/// parse bounds is read lexically, which cannot tell a function body from a module-level
+/// `try:` or `if`, so its indented imports are `import_indented` and left out too.
 pub const IMPORT_KINDS: &[(&str, &str, &str)] = &[
     ("import", "import", "import"),
     ("import_type", "import", "type-import"),
@@ -302,11 +307,27 @@ pub const IMPORT_KINDS: &[(&str, &str, &str)] = &[
     ("require", "require", "require"),
     ("require_local", "require", "lazy-require"),
     ("dynamic", "dynamic", "dynamic-import"),
+    ("import_local", "import", "lazy-import"),
+    ("import_type_checking", "import", "type-import"),
+    ("wildcard_local", "wildcard", "lazy-import"),
+    ("wildcard_type_checking", "wildcard", "type-import"),
+    ("import_indented", "import", "indented-import"),
 ];
 
 /// IMPORTS edge reasons that run the imported module when the importer loads (Go's
-/// `package` imports included): the edges an initialization cycle is made of.
-pub const FORCING_IMPORT_REASONS: &[&str] = &["import", "re-export", "require", "package"];
+/// `package` imports and Python's module-level imports included): the edges an
+/// initialization cycle is made of. Rust `use` and Java imports load nothing.
+pub const FORCING_IMPORT_REASONS: &[&str] =
+    &["import", "re-export", "require", "package", "py-import"];
+
+/// The kind the binding rules read for a stored import kind ([`IMPORT_KINDS`]): a lazy
+/// or type-only Python import binds like its plain form.
+pub fn binding_kind(stored: &str) -> &str {
+    IMPORT_KINDS
+        .iter()
+        .find(|(k, _, _)| *k == stored)
+        .map_or(stored, |(_, kind, _)| *kind)
+}
 
 fn import_kind(stored: &str) -> (String, &'static str) {
     IMPORT_KINDS

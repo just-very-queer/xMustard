@@ -84,6 +84,11 @@ This product includes software translated from code-review-graph
 
     rust-core/src/index/impact_weights.rs
 
+  and from code_review_graph/parser.py (TYPE_CHECKING alias discovery, with an alias
+  dropped when the module rebinds it), into:
+
+    rust-core/src/index/deadguard.rs
+
   These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
   state the changes xMustard contributors made to them. Ideas only, no code, from the
   same upstream: bounded cached history reads, and its TS/JS specifier resolution
@@ -229,5 +234,8 @@ Design references (ideas only; no code, text or tests are copied from them):
   fallow (https://github.com/fallow-rs/fallow), licensed under the MIT License. Its
   propagation of `default` through barrels informed binding a default import by the
   export named `default`, forwarded by `export { default } from` but never by
-  `export * from` (rust-core/src/index/resolve/imports_ts.rs, G-TSMOD). No code, text
+  `export * from` (rust-core/src/index/resolve/imports_ts.rs, G-TSMOD), and its
+  runtime-only import graph for cycles, with type-only edges never forming one,
+  informed leaving Python imports inside a function or under `if TYPE_CHECKING:` out
+  of the import-cycle check (rust-core/src/index/cycles.rs, G-PYIMPORT). No code, text
   or fixtures are copied, and it is not an xMustard runtime dependency.
