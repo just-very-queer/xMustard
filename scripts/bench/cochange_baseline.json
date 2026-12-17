@@ -110,6 +110,38 @@
        "recall@5": 1.0,
        "precision@5": 0.2
       }
+     },
+     "core": {
+      "all": {
+       "rows": 300,
+       "recall@5": 0.3933,
+       "precision@5": 0.1927
+      },
+      "c": {
+       "rows": 2,
+       "recall@5": 0.0,
+       "precision@5": 0.0
+      },
+      "go": {
+       "rows": 190,
+       "recall@5": 0.3105,
+       "precision@5": 0.1258
+      },
+      "python": {
+       "rows": 11,
+       "recall@5": 0.4545,
+       "precision@5": 0.2576
+      },
+      "rust": {
+       "rows": 95,
+       "recall@5": 0.5579,
+       "precision@5": 0.3251
+      },
+      "typescript": {
+       "rows": 2,
+       "recall@5": 0.5,
+       "precision@5": 0.1
+      }
      }
     }
    }
@@ -174,6 +206,28 @@
        "recall@5": 0.3799,
        "precision@5": 0.0884
       }
+     },
+     "core": {
+      "all": {
+       "rows": 185,
+       "recall@5": 0.2,
+       "precision@5": 0.1106
+      },
+      "python": {
+       "rows": 1,
+       "recall@5": 0.0,
+       "precision@5": 0.0
+      },
+      "tsx": {
+       "rows": 5,
+       "recall@5": 0.0,
+       "precision@5": 0.0
+      },
+      "typescript": {
+       "rows": 179,
+       "recall@5": 0.2067,
+       "precision@5": 0.1143
+      }
      }
     }
    }
@@ -225,6 +279,23 @@
        "rows": 299,
        "recall@5": 0.5151,
        "precision@5": 0.123
+      }
+     },
+     "core": {
+      "all": {
+       "rows": 300,
+       "recall@5": 0.34,
+       "precision@5": 0.1388
+      },
+      "javascript": {
+       "rows": 1,
+       "recall@5": 0.0,
+       "precision@5": 0.0
+      },
+      "typescript": {
+       "rows": 299,
+       "recall@5": 0.3411,
+       "precision@5": 0.1392
       }
      }
     }
@@ -289,6 +360,28 @@
        "rows": 36,
        "recall@5": 0.2778,
        "precision@5": 0.0556
+      }
+     },
+     "core": {
+      "all": {
+       "rows": 300,
+       "recall@5": 0.25,
+       "precision@5": 0.1586
+      },
+      "python": {
+       "rows": 116,
+       "recall@5": 0.3879,
+       "precision@5": 0.269
+      },
+      "tsx": {
+       "rows": 148,
+       "recall@5": 0.1824,
+       "precision@5": 0.1037
+      },
+      "typescript": {
+       "rows": 36,
+       "recall@5": 0.0833,
+       "precision@5": 0.0287
       }
      }
     }

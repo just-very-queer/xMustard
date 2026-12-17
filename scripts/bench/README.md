@@ -10,7 +10,7 @@ scratch repositories and data roots. None of them talks to a model provider.
 | Budget v2 | `make bench-gate` (CI suite), `make bench-parity` (parity-scale suite) | summed PSS of the xMustard-owned tree ≤ 95.4 MiB on a valid, complete workload (summed ps-RSS where the platform has no PSS) |
 | Gate v2 unit tests | `make bench-test` | stdlib `unittest`, no binaries needed |
 | Edit-location gold (WS-N18, C-FRAMES.1) | `make bench-editloc` (`editloc_gold.py`) | not a gate: coverage@1 and precision@k of `symbolgraph edit-location` over the checked-in 10-case own gold (`editloc-gold/cases.json`), with the `exact\|lower_bound` marker pinned per case; plus the task-stage cases (pasted tracebacks, panics and compiler locations, C-FRAMES.1) measured through `search mode=task` on the real API, each with its own floor (`task_coverage_min`, and `traceback_coverage_min` on the traceback cases alone, counting only ranges the `frame` lane produced). The task stage builds and starts `xmustard-api`, so the suite needs Go as well as the release core. A regression floor for both stages, not ContextBench's verified subset (whose measurement is open under OQ-N18), never a competitor claim |
-| Co-change (EVAL-COCHANGE) | `make bench-impact` (`cochange.py`; local or nightly, networked) | a per-language ratchet, never an absolute threshold: impact's precision@10, recall@10, recall@20 and F1@10 (seed's referrers plus the walk from the seed's changed symbols, graded by the commit's other changed files) and the companions holdout's recall@5 and precision@5 hold their floors in `cochange_baseline.json` within its tolerance; the circular upper bound is reported, never gated |
+| Co-change (EVAL-COCHANGE) | `make bench-impact` (`cochange.py`; local or nightly, networked) | a per-language ratchet, never an absolute threshold: impact's precision@10, recall@10, recall@20 and F1@10 (seed's referrers plus the walk from the seed's changed symbols, graded by the commit's other changed files) and the companions' recall@5 and precision@5 (the reference `holdout` and the core's own `core`) hold their floors in `cochange_baseline.json` within its tolerance; the circular upper bound is reported, never gated |
 | Retrieval NL (EVAL-NL) | `make bench-retrieval-nl` (`retrieval_nl.py`) | not a gate yet (report-only until three stable runs set its floors): file recall@5/@10, symbol hit@10, MRR@10, nDCG@10 and context cost (characters up to the first gold hit, rendered by `xmustard-eval budget-render` at the search tool's default `max_chars`) on 300 commit-derived cases (`gold-nl/cases.json`, `ident`/`nl`/`long` subsets) and 50 hand-written ones (`gold-nl/hand.json`: 40 concept, 10 two-hop, over `gold/repo` plus `gold-nl/distractors`), against the resident core worker, with per-lane ablation through the hidden `XMUSTARD_SEARCH_LANES=-<lane>` switch; it fails on a harness error, an index that does not answer the text lanes, a page that does not render through the budget ladder, or when `gold-nl/derive.py` does not regenerate `cases.json` byte for byte. `XMUSTARD_NL_REPO` names a clone holding the pinned commit when the checkout is shallow; without one the commit set and its regeneration check are reported as skipped and the run as incomplete (`--require-commit-set` fails instead). The default lanes run alone, so only their latency is a single worker's |
 | Streaming-runtime baseline (WS-RT1, box only) | `rt_fixtures.sh <dir> nested t100k t1m u200k`, then `rt_baseline.sh <dir> <out> <case>...` | not a gate: records wall time, peak RSS and the core's `pass_counters` per call, and the API's `core_passes` growth per API call |
 
@@ -319,9 +319,17 @@ stays out of the index (an untracked root `.xmustardignore`, rewritten from the 
   `changes_truncated` (rows whose `changes` call was cut short). The circular upper
   bound grades the same ranking against the truth plus the seed's depth-1 referrers:
   reported, never gated.
-- `companions`: the same commits; the seed is held out and predicted from the rest by
-  association rules over co-change counts from strictly earlier commits (confidence,
-  then support, then path), top 5.
+- `companions`: the same commits; the seed is held out and predicted from the rest, top
+  5, in two variants. `holdout` is the harness's reference predictor: association rules
+  over co-change counts from strictly earlier commits (confidence, then support, then
+  path), unfloored. `core` is the product's answer (C-COMPANIONS): `xmustard-core
+  changetrack companions --head=<sha>^ --allow-shallow -- <root> <rest>`, history read
+  at the commit's parent with the core's own window, commit-size cut, recency weight
+  and support and confidence floors, graded on its top 5 as served (a non-source
+  companion takes a slot like any other). `--allow-shallow` exists for this harness
+  only: the fixtures are fetched at a pinned depth, far past the commits graded. An
+  answer other than `ok` is an error row; a core without the subcommand reports `core`
+  unavailable.
 - Gate: each target's floors were measured at a snapshot, N, protocol and selection
   fingerprint; another one is incomparable and fails until `--reset-baseline`. Each
   gated mode and variant must grade at least its floor's `rows` for `all`, less

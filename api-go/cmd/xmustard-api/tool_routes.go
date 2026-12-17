@@ -344,6 +344,7 @@ func impactSinceIndex(w http.ResponseWriter, r *http.Request) {
 			result, err = workspaceops.SymbolImpactCtx(r.Context(), dd, ws, q.Get("symbol"), rest)
 			if err == nil {
 				result = workspaceops.WithImpactMemories(r.Context(), dd, ws, callerOf(r).ID, q.Get("symbol"), nil, result)
+				result = workspaceops.WithSymbolCompanions(r.Context(), dd, ws, rest["summary_only"] == "true", result)
 				result = workspaceops.WithImpactPaging(ws, q, result)
 			}
 		default:
@@ -364,6 +365,7 @@ func impactSinceIndex(w http.ResponseWriter, r *http.Request) {
 	case workspaceops.ImpactChanges:
 		result, err = workspaceops.DetectChangesCtx(r.Context(), dd, ws, rest)
 		if err == nil {
+			result = workspaceops.WithChangeCompanions(r.Context(), dd, ws, rest["summary_only"] == "true", result)
 			result = workspaceops.WithImpactPaging(ws, q, result)
 		}
 	default:

@@ -358,7 +358,8 @@ var impactLadders = []*Ladder{
 		// impact v2 (WS-35) scope=: the symbols a diff touches and their dependents
 		Shape: "diff scope (changed_symbols)", Match: "changed_symbols",
 		Lists: []List{
-			{Member: "changed_files", GroupBy: "change"}, {Member: "unmapped_files"}, {Member: "affected.affected_modules"},
+			{Member: "changed_files", GroupBy: "change"}, {Member: "unmapped_files"}, {Member: "companions.companions"},
+			{Member: "affected.affected_modules"},
 			{Member: "affected.affected_flows"}, {Member: "affected.by_depth"},
 			{Member: "changed_symbols", GroupBy: "path"},
 		},
@@ -367,6 +368,8 @@ var impactLadders = []*Ladder{
 		Rungs: []Rung{
 			signalCounts,
 			signalFlags,
+			// C-COMPANIONS: history's leads go first, before any of the diff's own lists
+			{Name: "companions_trimmed", Op: opFit, List: "companions.companions", Doc: "fewer co-change companions, best first"},
 			{Name: "files_trimmed", Op: opFit, List: "changed_files", Doc: "fewer changed files (changed_files_total keeps the count)"},
 			{Name: "unmapped_trimmed", Op: opFit, List: "unmapped_files", Doc: "fewer changed source files without mapped symbols (unmapped_files_total keeps the count)"},
 			{Name: "unmapped_total", Op: opTotal, List: "unmapped_files", Doc: "only unmapped_files_total remains"},
@@ -416,7 +419,8 @@ var impactLadders = []*Ladder{
 	{
 		// impact v2 (WS-35) groups dependents by depth tier; its limit and offset page a tier
 		Shape: "by depth tier (by_depth)", Match: "by_depth",
-		Lists:   []List{{Member: "memories"}, {Member: "affected_modules"}, {Member: "affected_flows"}, {Member: "by_depth"}},
+		Lists: []List{{Member: "memories"}, {Member: "companions.companions"}, {Member: "affected_modules"},
+			{Member: "affected_flows"}, {Member: "by_depth"}},
 		Signals: append([]string{"epistemic", "counts"}, envelope...),
 		// epistemic.causes is the only record of a flows_truncated:* bound once the risk is
 		// CRITICAL (risk_note then names none), so signal_flags keeps it: a trimmed
@@ -426,6 +430,8 @@ var impactLadders = []*Ladder{
 			signalCounts,
 			signalFlags,
 			{Name: "memories_trimmed", Op: opFit, List: "memories", Doc: "fewer attached memories, best first"},
+			// C-COMPANIONS: history's leads go before the graph's answer is cut
+			{Name: "companions_trimmed", Op: opFit, List: "companions.companions", Doc: "fewer co-change companions, best first"},
 			{Name: "modules_trimmed", Op: opFit, List: "affected_modules", Doc: "fewer affected modules, largest first"},
 			{Name: "flows_trimmed", Op: opFit, List: "affected_flows", Doc: "fewer affected flows, nearest first (affected_flows_total keeps the count)"},
 			{Name: "tiers_trimmed", Op: opFitEach, List: "by_depth", Each: "items", Doc: "each depth tier keeps its first items (total keeps the count)"},

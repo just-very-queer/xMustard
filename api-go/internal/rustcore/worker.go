@@ -1233,6 +1233,9 @@ func WithResidentOnly(ctx context.Context) context.Context {
 	return context.WithValue(ctx, residentOnlyKey{}, true)
 }
 
+// IsResidentOnly reports whether ctx was marked WithResidentOnly.
+func IsResidentOnly(ctx context.Context) bool { return residentOnly(ctx) }
+
 func residentOnly(ctx context.Context) bool {
 	on, _ := ctx.Value(residentOnlyKey{}).(bool)
 	return on

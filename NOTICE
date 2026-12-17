@@ -91,7 +91,9 @@ This product includes software translated from code-review-graph
 
   These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
   state the changes xMustard contributors made to them. Ideas only, no code, from the
-  same upstream: bounded cached history reads, and its TS/JS specifier resolution
+  same upstream: bounded cached history reads, which informed the bounded co-change
+  companions read with its cached, sticky unavailable answer in
+  rust-core/src/companions.rs (C-COMPANIONS), and its TS/JS specifier resolution
   rules (tsconfig `paths` and `baseUrl`, relative and non-relative specifiers), which
   informed the tsconfig and workspace mapping in rust-core/src/index/resolve/ts_config.rs
   (G-TSMOD), and suffix-indexed module placement that drops ambiguity, which informed
@@ -121,6 +123,11 @@ This product includes software translated from codebase-memory-mcp
   and from src/pipeline/pass_tests.c (test path and test-function conventions), into:
 
     rust-core/src/index/testkind.rs
+
+  and from src/pipeline/pass_githistory.c (the minimum co-change support and the
+  one-year history window, used as starting constants), into:
+
+    rust-core/src/companions.rs
 
   These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
   state the changes xMustard contributors made to them.
