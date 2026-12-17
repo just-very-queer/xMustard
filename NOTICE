@@ -148,6 +148,31 @@ This product includes software translated from fallow
   This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
   states the changes xMustard contributors made to it.
 
+This product includes software translated from the SCIP Code Intelligence Protocol
+(https://github.com/sourcegraph/scip.git), licensed under the Apache License, Version
+2.0 (third_party/scip/LICENSE). Its LICENSE carries no filled copyright line and SCIP
+ships no NOTICE file.
+
+  Copyright the SCIP Code Intelligence Protocol contributors (Sourcegraph, Inc. and
+  the scip-code contributors)
+
+  Translated at upstream commit f07c097 (2026-10-02), from bindings/go/scip/parse.go
+  (the streaming length-delimited document loop) and scip.proto (field numbers,
+  SymbolRole, relationship and position-encoding semantics, cited as the wire
+  contract), into:
+
+    rust-core/src/index/scip/wire.rs
+
+  and, with scip.proto's position-encoding and path semantics re-expressed and no
+  upstream code translated, rust-core/src/index/scip/mod.rs and the decoder's tests in
+  rust-core/src/index/scip/wire/tests.rs.
+
+  These files remain under the Apache License, Version 2.0. Each carries an
+  SPDX-License-Identifier and states the changes xMustard contributors made to it.
+  Ideas only, no code, from the same upstream: occurrences as ranges bound to one
+  symbol, implementation as a relation distinct from reference, test and generated
+  roles, and mapping occurrences to enclosing definitions (cmd/scip/convert.go).
+
 Design references (ideas only; no code, text or tests are copied from them):
 
   SWE-bench (https://github.com/SWE-bench/SWE-bench), licensed under the MIT License.

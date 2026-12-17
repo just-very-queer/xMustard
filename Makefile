@@ -146,9 +146,11 @@ check-backend:
 # The heavy slot's 25 MiB and the index service's 15 MiB RSS lines are the release
 # binary's (tests/memprobe): the debug `cargo test` above holds these guards to their
 # dirty-memory bounds and a looser RSS bound, this release run to the lines themselves.
-# The flows build's line is its heavy-slot declaration (C-FLOWS, heavyFlowsBytes); its
-# guards run as their own invocation, one at a time, so a 100k-symbol build never runs
-# beside the load-sensitive resident gate or another build.
+# The SCIP wire decoder (I-SCIPWIRE) streams a 50 MB synthetic .scip under the heavy line;
+# it writes and scans 50 MB, so it also runs as its own invocation, apart from the
+# load-sensitive resident gate. The flows build's line is its heavy-slot declaration
+# (C-FLOWS, heavyFlowsBytes); its guards run as their own invocation, one at a time, so
+# a 100k-symbol build never runs beside the load-sensitive resident gate or another build.
 check-rss-lines:
 	cd rust-core && cargo test --release --test index_build --test index_query -- \
 		build_of_5000_files_has_no_file_cap_and_peaks_under_25_mib \
@@ -156,6 +158,8 @@ check-rss-lines:
 		tracked_sets_far_past_the_envelope_keep_the_worker_bounded \
 		max_size_ignore_files_keep_the_worker_bounded \
 		resident_rss_on_a_100k_symbol_resolved_graph_stays_within_the_line
+	cd rust-core && cargo test --release --test scip_wire -- \
+		a_50_mb_scip_file_streams_under_the_25_mib_line
 	cd rust-core && cargo test --release --test index_query -- --test-threads=1 \
 		flows_build_on_a_
 

@@ -76,6 +76,7 @@ pub mod retained;
 pub mod revision;
 pub mod scan;
 pub mod schema;
+pub mod scip;
 pub mod status;
 pub mod testkind;
 pub mod trace;
@@ -2385,15 +2386,15 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
     Ok(v)
 }
 
-const USAGE: &str = "xmustard-core index <build|update|stats|path-status|impact|areas|flows|flow-index> <root> \
-    [--path RELATIVE_PATH] [--content-retention full|symbol|none] [--max-file-size N] [--max-files N] \
+const USAGE: &str = "xmustard-core index <build|update|stats|path-status|impact|areas|flows|flow-index|scip-scan> <root> \
+    [--path RELATIVE_PATH] [--scip FILE] [--content-retention full|symbol|none] [--max-file-size N] [--max-files N] \
     [--max-symbols N] [--max-total-bytes N] [--max-parse-bytes N] [--index-dir DIR] \
     [--allow-non-git] [--include-untracked] [--no-cache] [--paths P ...] [--digest] \
     [--identity-key KEY [--identity-limitations N]] [--symbol NAME|QUALIFIED|UID|PATH] [--depth N] [--direction=D] \
     [--relation-types=A,B] [--min-confidence=C] [--include-tests=B] [--limit=N] [--offset=N] \
     [--summary-only=B] [--timeout-ms=N] [--order=path|score] [--seed=N] [--steps=N] [--time-ms=N]\n\
     index flows takes --limit; index areas takes --seed. Neither takes the other's. \
-    index flow-index takes --steps and --time-ms.";
+    index flow-index takes --steps and --time-ms. index scip-scan takes --scip.";
 
 /// The repository identity a build or update was run for: its key and, when the
 /// caller says, how many limitations it carried.
@@ -2460,6 +2461,8 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
     let mut seed: u64 = areas::DEFAULT_SEED;
     // flow-index: the stored flows build (C-FLOWS); the bounds are for tests
     let mut flow_budget = flows::BuildBudget::DEFAULT;
+    // scip-scan: the .scip file to decode (I-SCIPWIRE)
+    let mut scip_file: Option<PathBuf> = None;
     let mut i = 2;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2500,6 +2503,10 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
             }
             "--symbol" => {
                 symbol = args.get(i + 1).cloned();
+                2
+            }
+            "--scip" if sub == "scip-scan" => {
+                scip_file = args.get(i + 1).map(PathBuf::from);
                 2
             }
             "--path" if sub == "path-status" => {
@@ -2591,6 +2598,12 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
         "areas" => areas(&root, &cfg, seed),
         "flows" => flows(&root, &cfg, flow_limit),
         "flow-index" => flow_index(&root, &cfg, flow_budget),
+        "scip-scan" => {
+            let Some(file) = scip_file.as_deref() else {
+                return Err(CmdError::usage(USAGE));
+            };
+            scip::scan(&root, file, cfg.max_file_size)
+        }
         _ => return Err(CmdError::usage(USAGE)),
     };
     out.map(|v| Output::Json(v.to_string()))
