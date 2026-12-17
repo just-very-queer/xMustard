@@ -50,19 +50,11 @@ pub fn chunk_reads() -> u64 {
     CHUNK_READS.with(Cell::get)
 }
 
-/// Every term of `query` as the index tokenized chunk text: every alphanumeric run,
-/// lowercased, plus the camelCase and snake_case subtokens of each word, without
-/// repeats, in query order. One-character terms are dropped.
+/// Every term of `query` as the index tokenized chunk text ([`chunks::terms`]): every
+/// alphanumeric run, lowercased, plus the camelCase and snake_case subtokens of each
+/// word, without repeats, in query order. One-character terms are dropped.
 fn all_terms(query: &str) -> Vec<String> {
-    let mut raw = String::new();
-    chunks::tokenize_into(query, &mut raw);
-    let mut out: Vec<String> = Vec::new();
-    for t in raw.split([' ', '_']) {
-        if t.chars().count() >= 2 && !out.iter().any(|o| o == t) {
-            out.push(t.to_string());
-        }
-    }
-    out
+    chunks::terms(query)
 }
 
 /// The first MAX_TERMS terms of `query` (see [`all_terms`]): what the lanes search.
