@@ -208,21 +208,35 @@ pub fn grammar_ids() -> String {
 /// How well one file's language was served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
-    /// Extracted with its grammar.
+    /// Extracted with its grammar, the whole file in one parse.
     Supported,
     /// Its pack has no grammar in this build: lexical symbols and references only.
     Unsupported,
-    /// Its grammar is compiled in, but the file was extracted lexically (past the parse
-    /// bounds) or parsed with errors.
+    /// Its grammar is compiled in, but the file parsed with errors. The legacy graph
+    /// tracks no parse errors and never reports it.
     Failed,
+    /// Its grammar is compiled in, but the file is past the parse bounds (size past the
+    /// segmented bound, tokens or nesting), or no window of a segmented parse past its
+    /// prelude parsed: extracted lexically. The legacy graph counts every regex
+    /// extraction of a grammar file here.
+    BoundExceeded,
+    /// Past `max_parse_bytes`, parsed in windows of top-level units, each with its
+    /// grammar (G-SEGPARSE).
+    SegmentedParse,
+    /// Parsed in windows, some of which were extracted lexically.
+    PartialLexical,
 }
 
 /// Per-language file counts by [`Support`], reported in index and graph coverage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LanguageCoverage {
     pub supported: usize,
     pub unsupported: usize,
     pub failed: usize,
+    pub bound_exceeded: usize,
+    pub segmented_parse: usize,
+    pub partial_lexical: usize,
 }
 
 impl LanguageCoverage {
@@ -231,6 +245,9 @@ impl LanguageCoverage {
             Support::Supported => &mut self.supported,
             Support::Unsupported => &mut self.unsupported,
             Support::Failed => &mut self.failed,
+            Support::BoundExceeded => &mut self.bound_exceeded,
+            Support::SegmentedParse => &mut self.segmented_parse,
+            Support::PartialLexical => &mut self.partial_lexical,
         } += 1;
     }
 }

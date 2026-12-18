@@ -39,7 +39,7 @@ func groundAPI(t *testing.T, breaks, runs int) (base, coreLog string) {
 		`"baseline_head":"4f2c9e1","baseline_indexed_at":"2026-09-25T00:00:00Z","baseline_reason":"registration","baseline_dirty":false,` +
 		`"reasons":["tracked file content changed since indexing"]}`
 	fixtures := t.TempDir()
-	coverage := `{"complete":false,"languages":{"python":{"supported":3,"unsupported":0,"failed":1},"kotlin":{"supported":0,"unsupported":2,"failed":0}},` +
+	coverage := `{"complete":false,"languages":{"python":{"supported":3,"unsupported":0,"failed":1,"bound_exceeded":2,"segmented_parse":4,"partial_lexical":5},"kotlin":{"supported":0,"unsupported":2,"failed":0}},` +
 		`"index_status":{"provenance":"snapshot","generation":5,"observed_at":"2026-09-25T00:00:00Z","files":3,"eligible_files":4,` +
 		`"chunks":9,"symbols":20,"references":40,"edges":60,"complete":false}}`
 	for name, body := range map[string]string{"changes.json": string(changes), "drift.json": drift, "coverage.json": coverage} {
@@ -164,6 +164,10 @@ func TestGroundCarriesPerLanguageCoverage(t *testing.T) {
 		kt, _ := langs["kotlin"].(map[string]any)
 		if cov["complete"] != false || py["supported"] != 3.0 || py["failed"] != 1.0 || kt["unsupported"] != 2.0 {
 			t.Fatalf("%s: ground coverage = %v", url, m["coverage"])
+		}
+		// the support split the core reports (G-SEGPARSE) passes through unchanged
+		if py["bound_exceeded"] != 2.0 || py["segmented_parse"] != 4.0 || py["partial_lexical"] != 5.0 {
+			t.Fatalf("%s: ground coverage dropped the support split: %v", url, m["coverage"])
 		}
 	}
 	t.Setenv("XMUSTARD_CORE_BIN", writeScript(t, `case "$1 $2" in

@@ -3777,8 +3777,11 @@ mod tests {
             source.push_str("    let value = 0;\n");
         }
         source.push_str("}\npub fn needle() {}\n");
+        // the header on its own line: a declaration line past the lexical extractor's
+        // bound is not matched, and a file this large is parsed in windows, the
+        // oversized function's lexically (G-SEGPARSE)
         source.push_str(&format!(
-            "pub fn huge() {{ let value = \"{}\"; }}\n",
+            "pub fn huge() {{\n    let value = \"{}\";\n}}\n",
             "x".repeat(crate::index::fts::MAX_CHUNK_READ as usize + 1)
         ));
         let repo = indexed_repo(&[("src/needle.rs", &source)]);

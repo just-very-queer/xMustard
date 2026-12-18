@@ -160,6 +160,38 @@ This product includes software translated from fallow
   This file carries SPDX-License-Identifier: MIT, keeps upstream's copyright line and
   states the changes xMustard contributors made to it.
 
+This product includes software translated from ast-grep
+(https://github.com/ast-grep/ast-grep.git), licensed under the MIT License
+(third_party/ast-grep/LICENSE).
+
+  Copyright (c) 2022 Herrington Darkholme
+
+  Translated at upstream commit 2533449 (2026-09-28). The parse-a-byte-range call
+  sequence (Parser::reset and set_included_ranges, crates/core/src/tree_sitter/mod.rs)
+  is re-expressed in rust-core/src/index/extract/segment.rs. This file carries
+  SPDX-License-Identifier: MIT, keeps upstream's copyright line and states the changes
+  xMustard contributors made to it.
+
+This product includes software translated from CocoIndex
+(https://github.com/cocoindex-io/cocoindex.git), licensed under the Apache License,
+Version 2.0 (third_party/cocoindex/LICENSE, upstream's file unchanged). At commit
+90b043b no upstream file carries a copyright line (the LICENSE's appendix is the
+unfilled template) and CocoIndex ships no NOTICE file; its package metadata
+(pyproject.toml) names the author as CocoIndex.
+
+  Copyright CocoIndex and the CocoIndex contributors
+
+  Translated at upstream commit 90b043b (2026-10-03), from rust/code_ast/src/hazards.rs
+  (the shallow-error trust rule), into:
+
+    rust-core/src/index/extract/hazards.rs
+
+  This file remains under the Apache License, Version 2.0. It carries an
+  SPDX-License-Identifier and states the changes xMustard contributors made to it.
+  Ideas only, no code, from the same upstream: preferring shallow, blank-line cut
+  points (rust/ops_text/src/split/recursive.rs), which informed the window packing in
+  rust-core/src/index/extract/segment.rs (G-SEGPARSE).
+
 This product includes software translated from the SCIP Code Intelligence Protocol
 (https://github.com/sourcegraph/scip.git), licensed under the Apache License, Version
 2.0 (third_party/scip/LICENSE). Its LICENSE carries no filled copyright line and SCIP

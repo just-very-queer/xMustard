@@ -13,7 +13,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use xmustard_core::index::extract::{DEFAULT_MAX_PARSE_BYTES, Lang, complexity_breakdown, extract};
+use xmustard_core::index::extract::{
+    DEFAULT_MAX_PARSE_BYTES, Lang, MAX_SEGMENTED_BYTES, ParseBounds, complexity_breakdown,
+    complexity_breakdown_with, extract, extract_with_bounds,
+};
 use xmustard_core::index::facts::{FileFacts, SymbolFact};
 use xmustard_core::index::metrics::{Metrics, annotate};
 
@@ -277,11 +280,74 @@ fn else_if_is_flat_and_the_breakdown_explains_the_count() {
 #[test]
 fn a_missing_breakdown_names_its_cause() {
     let mut big = String::from("package p\n\nfunc f(a bool) {\n\tif a {\n\t}\n}\n");
-    while big.len() <= DEFAULT_MAX_PARSE_BYTES {
+    while big.len() <= MAX_SEGMENTED_BYTES {
         big.push_str("// padding past the parse bounds\n");
     }
     assert_eq!(
         complexity_breakdown(Lang::Go, &big, 13, 40),
+        Err("the file is past the parse bounds")
+    );
+    // between the parse and the segmented bounds, with segmentation turned on by the
+    // operator, the breakdown comes from the window that declares the callable
+    // (G-SEGPARSE); off, the default, the file is past the bounds as before
+    let on = ParseBounds::segmented();
+    let mut seg = String::from("package p\n\nfunc g() {}\n\n");
+    let mut i = 0;
+    while seg.len() <= 2 * DEFAULT_MAX_PARSE_BYTES {
+        seg.push_str(&format!("func pad{i}(x int) int {{\n\treturn x\n}}\n\n"));
+        i += 1;
+    }
+    let at = seg.len();
+    seg.push_str("func f(a bool) {\n\tif a {\n\t}\n}\n");
+    let facts = extract_with_bounds(Lang::Go, &seg, false, on);
+    assert!(facts.segmented && !facts.partial_lexical);
+    let f = symbol(&facts, "f");
+    assert_eq!(f.start_byte as usize, at);
+    assert_eq!(
+        complexity_breakdown(Lang::Go, &seg, f.start_byte, f.end_byte),
+        Err("the file is past the parse bounds")
+    );
+    let b = complexity_breakdown_with(Lang::Go, &seg, f.start_byte, f.end_byte, on).unwrap();
+    let alone = "package p\n\nfunc f(a bool) {\n\tif a {\n\t}\n}\n";
+    let fa = symbol(
+        &extract(Lang::Go, alone, false, DEFAULT_MAX_PARSE_BYTES),
+        "f",
+    )
+    .clone();
+    let a = complexity_breakdown(Lang::Go, alone, fa.start_byte, fa.end_byte).unwrap();
+    assert_eq!(b.metrics, a.metrics);
+    assert_eq!(b.contributions.len(), a.contributions.len());
+    let shift = f.start_line - fa.start_line;
+    assert!(
+        b.contributions
+            .iter()
+            .zip(&a.contributions)
+            .all(|(x, y)| x.line == y.line + shift)
+    );
+    // in the segmented range, a callable whose window was extracted lexically says so,
+    // rather than that no callable is declared there
+    let mut part = String::from("package p\n\nfunc g() {}\n\nfunc huge(a bool) {\n");
+    while part.len() <= DEFAULT_MAX_PARSE_BYTES + (8 << 10) {
+        part.push_str("\tif a {\n\t\tsomeRatherLongFunctionName(anotherRatherLongArgument)\n\t}\n");
+    }
+    part.push_str("}\n\nfunc tail() {}\n");
+    let facts = extract_with_bounds(Lang::Go, &part, false, on);
+    assert!(facts.segmented && facts.partial_lexical);
+    let huge = symbol(&facts, "huge");
+    assert_eq!(
+        complexity_breakdown_with(Lang::Go, &part, huge.start_byte, huge.end_byte, on),
+        Err("the file was parsed in windows and the callable's window was extracted lexically")
+    );
+    // in the segmented range, a file that cannot be read in windows (its brackets do
+    // not balance) is past the bounds, as the index extracts it lexically whole; it was
+    // never given to the parser
+    let mut stray = String::from("package p\n\nfunc f(a bool) {\n\tif a {\n\t}\n}\n}\n");
+    while stray.len() <= 2 * DEFAULT_MAX_PARSE_BYTES {
+        stray.push_str("func pad(x int) int {\n\treturn x\n}\n\n");
+    }
+    assert!(extract_with_bounds(Lang::Go, &stray, false, on).lexical_fallback);
+    assert_eq!(
+        complexity_breakdown_with(Lang::Go, &stray, 13, 40, on),
         Err("the file is past the parse bounds")
     );
     let small = "package p\n\nfunc f(a bool) {\n\tif a {\n\t}\n}\n";
@@ -510,7 +576,9 @@ fn only_callables_with_a_body_are_measured() {
         }
     }
     let text = std::fs::read_to_string(dir().join("sample.go")).unwrap();
-    let lexical = extract(Lang::Go, &text, false, 16);
+    // past a 16-byte parse bound with segmentation off: the whole file lexically
+    let bounds = ParseBounds::new(16, 0);
+    let lexical = extract_with_bounds(Lang::Go, &text, false, bounds);
     assert_ne!(lexical.engine, "tree_sitter");
     assert!(lexical.symbols.iter().all(|s| s.metrics == 0));
 }

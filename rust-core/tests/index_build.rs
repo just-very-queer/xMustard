@@ -1736,6 +1736,400 @@ fn build_of_5000_files_has_no_file_cap_and_peaks_under_25_mib() {
     );
 }
 
+/// A dense grammar file just under the segmented bound (G-SEGPARSE): functions of
+/// long numeric arrays, so its parse trees are as heavy per byte as source gets (about
+/// two tokens per three bytes) while its facts stay few, which isolates what parsing in
+/// windows costs from what holding a large file's facts costs. Each function has about
+/// 2,000 tokens, so windows are bound by `WINDOW_TOKENS` before their byte size.
+fn dense_file(k: usize, bound: usize) -> (String, String) {
+    let arr: String = (0..1000).map(|n| format!("{}, ", n % 10)).collect();
+    let arr = arr.trim_end_matches(", ");
+    let (rel, head) = match k % 4 {
+        0 => (format!("dense/d{k}.ts"), "import { a } from './a';\n\n"),
+        1 => (format!("dense/d{k}.go"), "package dense\n\n"),
+        2 => (format!("dense/d{k}.rs"), "use crate::a::a;\n\n"),
+        _ => (format!("dense/d{k}.py"), "from a import a\n\n\n"),
+    };
+    let unit = |i: usize| -> String {
+        match k % 4 {
+            0 => format!(
+                "export function f{k}_{i}(x: number): number {{\n  const t = [{arr}];\n  return a(x) + t.length;\n}}\n\n"
+            ),
+            1 => format!(
+                "func F{k}x{i}(x int) int {{\n\tt := []int{{{arr}}}\n\treturn a(x) + len(t)\n}}\n\n"
+            ),
+            2 => format!(
+                "pub fn f{k}_{i}(x: i64) -> i64 {{\n    let t = [{arr}];\n    a(x) + t.len() as i64\n}}\n\n"
+            ),
+            _ => format!("def f{k}_{i}(x):\n    t = [{arr}]\n    return a(x) + len(t)\n\n\n"),
+        }
+    };
+    let mut text = String::from(head);
+    for i in 0.. {
+        let u = unit(i);
+        if text.len() + u.len() > bound {
+            break;
+        }
+        text.push_str(&u);
+    }
+    (rel, text)
+}
+
+/// The segmented bound an operator turns segmentation on with
+/// (`XMUSTARD_INDEX_MAX_SEGMENTED_BYTES`, `--max-segmented-bytes`); off by default.
+const SEGMENTED: usize = xmustard_core::index::extract::MAX_SEGMENTED_BYTES;
+
+/// Dirty-memory bound of the 5,000-file build with twenty dense files at the segmented
+/// bound, parsed in windows, on Linux (release, three runs: 5.4 MiB each, peak RSS
+/// 20.4-21.1 MiB; the same tree extracted lexically, as before G-SEGPARSE: 4.3 and 20.2;
+/// after review round 2, 5.3-5.4 and 21.1-21.5; 2026-12-18, three runs each: windows
+/// 5.35-5.38 and 21.6-22.2, lexically 4.3-4.5 and 21.1-21.4).
+const BUILD_DENSE_DIRTY_MIB: Option<f64> = if cfg!(target_os = "linux") {
+    Some(7.0)
+} else {
+    None
+};
+
+/// RSS line of the same build in a debug binary (the release line is the heavy slot's
+/// 25 MiB). The debug binary's code pages count in RSS, and the windowed parse pages in
+/// more of them: on the Linux build box (load average about 5) the plain 5,000-file
+/// build peaked at 30.8-31.0 MiB in debug and this one at 31.6-32.7 MiB (dirty 5.9-6.0,
+/// under the strict bound above), so it cannot share the plain build's 32 MiB.
+const BUILD_DENSE_DEBUG_RSS_MIB: f64 = 36.0;
+
+/// The 5,000-file build plus twenty token-dense 512 KiB grammar files, each parsed in
+/// windows (G-SEGPARSE, turned on by the operator: it is off by default), stays within
+/// the heavy slot's 25 MiB line: a window's tree is the largest parse, and one file's
+/// facts are held at a time. Files dense in references are
+/// `reference_dense_files_hold_the_heavy_line_by_default`'s.
+#[test]
+fn build_of_5000_files_and_twenty_dense_512k_files_peaks_under_25_mib() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..5000 {
+        let (rel, content) = synthetic_file(i);
+        write(dir.path(), &rel, &content);
+    }
+    for k in 0..20 {
+        let (rel, content) = dense_file(k, SEGMENTED);
+        assert!(content.len() > SEGMENTED - (12 << 10) && content.len() <= SEGMENTED);
+        write(dir.path(), &rel, &content);
+    }
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["config", "user.email", "t@t"]);
+    git(dir.path(), &["config", "user.name", "t"]);
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-qm", "c"]);
+    let out_path = dir.path().join("report.json");
+    let peaks = memprobe::child_peaks(
+        Command::new(BIN)
+            .args(["index", "build", dir.path().to_str().unwrap(), "--no-cache"])
+            .env("XMUSTARD_INDEX_MAX_SEGMENTED_BYTES", SEGMENTED.to_string())
+            .stdout(Stdio::from(fs::File::create(&out_path).unwrap()))
+            .stderr(Stdio::inherit()),
+    );
+    assert!(peaks.status.success());
+    let rep: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+    let cov = &rep["coverage"];
+    assert_eq!(cov["indexed_files"], 5020, "{cov:#}");
+    let langs = cov["language_support"].as_object().unwrap();
+    let count = |k: &str| -> u64 { langs.values().map(|l| l[k].as_u64().unwrap()).sum() };
+    assert_eq!(count("segmented_parse"), 20, "{cov:#}");
+    assert_eq!(
+        count("partial_lexical") + count("bound_exceeded"),
+        0,
+        "{cov:#}"
+    );
+    let (dirty, rss) = (memprobe::mib(peaks.dirty), memprobe::mib(peaks.tree_rss));
+    peaks.assert_sampled_dirty("index build of 5,000 files and 20 dense files");
+    eprintln!(
+        "index build of 5,000 files and 20 dense 512 KiB files: dirty peak {dirty:.1} MiB, \
+         RSS peak {rss:.1} MiB (own {:.1}), report {:?}",
+        memprobe::mib(peaks.rss),
+        rep["timing"]
+    );
+    if let Some(line) = BUILD_DENSE_DIRTY_MIB {
+        assert!(
+            dirty <= line,
+            "dirty peak {dirty:.1} MiB exceeds the {line} MiB bound"
+        );
+    }
+    let line = memprobe::rss_line(25.0, BUILD_DENSE_DEBUG_RSS_MIB);
+    assert!(
+        rss <= line,
+        "peak RSS {rss:.1} MiB exceeds the {line} MiB bound"
+    );
+}
+
+/// A reference-dense grammar file just under the segmented bound: functions of short
+/// calls, about 150,000 references by the lexical count, so both extractors stop at
+/// `MAX_REFS_PER_FILE`. This is the file `MAX_SEGMENTED_BYTES` is bounded by: its facts
+/// are as large as one file's facts get, held whole while it is extracted.
+fn ref_dense_file(k: usize, bound: usize) -> (String, String) {
+    let (rel, head) = match k % 4 {
+        0 => (format!("refs/r{k}.ts"), "import { a } from './a';\n\n"),
+        1 => (format!("refs/r{k}.go"), "package refs\n\n"),
+        2 => (format!("refs/r{k}.rs"), "use crate::a::a;\n\n"),
+        _ => (format!("refs/r{k}.py"), "from a import a\n\n\n"),
+    };
+    let unit = |i: usize| -> String {
+        let calls = |indent: &str, end: &str| -> String {
+            (0..24)
+                .map(|j| {
+                    format!(
+                        "{indent}h{}(a, b{j}, c, d{}, e){end}\n",
+                        (i + j) % 97,
+                        i % 13
+                    )
+                })
+                .collect()
+        };
+        match k % 4 {
+            0 => format!(
+                "export function f{k}_{i}(x: number): number {{\n{}  return x;\n}}\n\n",
+                calls("  ", ";")
+            ),
+            1 => format!(
+                "func F{k}x{i}(x int) int {{\n{}\treturn x\n}}\n\n",
+                calls("\t", "")
+            ),
+            2 => format!(
+                "pub fn f{k}_{i}(x: i64) -> i64 {{\n{}    x\n}}\n\n",
+                calls("    ", ";")
+            ),
+            _ => format!("def f{k}_{i}(x):\n{}    return x\n\n\n", calls("    ", "")),
+        }
+    };
+    let mut text = String::from(head);
+    for i in 0.. {
+        let u = unit(i);
+        if text.len() + u.len() > bound {
+            break;
+        }
+        text.push_str(&u);
+    }
+    (rel, text)
+}
+
+/// How much more dirty memory a build of reference-dense files may take parsed in
+/// windows (the operator's setting) than extracted lexically, the default and main's
+/// path (`--max-segmented-bytes 0`): about one window's tree. Measured on Linux,
+/// release, 12 files, single runs: 10.4-10.9 MiB lexically, 11.3-11.4 in windows
+/// (before each window's tree was dropped ahead of its merge, windowed runs reached
+/// 13.0: the heap's layout moves with the HashMap seeds). An allocation trace of one
+/// file puts the live heap peak level (8.42 MiB lexically, 8.34 in windows); parsing
+/// every window and keeping no facts before a lexical extraction costs the same
+/// 11.5-11.9, so the difference is the window trees' pages the allocator keeps, not the
+/// merge.
+const REF_DENSE_TOLERANCE_MIB: f64 = 1.5;
+
+/// Builds of one repository's index in a fresh directory: peaks and report.
+struct RefDenseRun {
+    dirty: f64,
+    rss: f64,
+    tree_rss: f64,
+    file: f64,
+    rep: Value,
+}
+
+fn ref_dense_build(root: &Path, extra: &[&str]) -> RefDenseRun {
+    use std::os::unix::fs::PermissionsExt;
+    let index_dir = TempDir::new().unwrap();
+    // an operator-named index directory must be private
+    fs::set_permissions(index_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let out_path = root.join("report.json");
+    let mut args = vec![
+        "index",
+        "build",
+        root.to_str().unwrap(),
+        "--no-cache",
+        "--index-dir",
+        index_dir.path().to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let peaks = memprobe::child_peaks(
+        Command::new(BIN)
+            .args(&args)
+            .env_remove("XMUSTARD_INDEX_MAX_SEGMENTED_BYTES")
+            .stdout(Stdio::from(fs::File::create(&out_path).unwrap()))
+            .stderr(Stdio::inherit()),
+    );
+    assert!(peaks.status.success());
+    peaks.assert_sampled_dirty("index build of reference-dense files");
+    let rep: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+    fs::remove_file(&out_path).unwrap();
+    let run = RefDenseRun {
+        dirty: memprobe::mib(peaks.dirty),
+        rss: memprobe::mib(peaks.rss),
+        tree_rss: memprobe::mib(peaks.tree_rss),
+        file: memprobe::mib(peaks.file),
+        rep,
+    };
+    eprintln!(
+        "  run {extra:?}: dirty {:.1} MiB, RSS {:.1} (tree {:.1}), file-backed {:.1}",
+        run.dirty, run.rss, run.tree_rss, run.file
+    );
+    run
+}
+
+fn coverage_count(rep: &Value, k: &str) -> u64 {
+    rep["coverage"]["language_support"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|l| l[k].as_u64().unwrap())
+        .sum()
+}
+
+/// The default holds the heavy slot's 25 MiB RSS line on files dense in references, and
+/// turning segmentation on costs at most about one window's tree in dirty memory there.
+///
+/// Segmentation is off by default (lead ruling 12): in windows, twelve reference-dense
+/// files at the segmented bound peak at 25.7-26.2 MiB RSS (Linux, release, five runs;
+/// lexically 21.7-22.2): about +1 MiB dirty and +2.8 MiB of the grammars' clean,
+/// file-backed pages at the peak, and neither a lower bound (256 or 384 KiB) nor smaller
+/// windows (3,000 tokens) brings it under the line with margin.
+///
+/// 1. Opt-in cost: the twelve files are built three times extracted lexically
+///    (`--max-segmented-bytes 0`) and three times in windows (`--max-segmented-bytes`
+///    at the bound); the lowest dirty peak of the windowed runs may exceed the lexical
+///    one by `REF_DENSE_TOLERANCE_MIB`. A larger window, a tree kept past its window, or
+///    a merge that holds facts twice moves it past the tolerance. RSS is printed.
+/// 2. The default: eight token-dense 512 KiB files join them, so twenty dense 512 KiB
+///    files with reference-dense content (the plan's Wave 2 acceptance, read for the
+///    shipped default), and five builds under the default settings each stay within the
+///    line, own and process-tree RSS (measured 21.6-22.1 MiB).
+///
+/// Release only (`make check-rss-lines`): the release binary's lines, on Linux, where
+/// dirty memory is measured.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-only memory guard: make check-rss-lines"
+)]
+fn reference_dense_files_hold_the_heavy_line_by_default() {
+    let dir = TempDir::new().unwrap();
+    for k in 0..12 {
+        let (rel, content) = ref_dense_file(k, SEGMENTED);
+        assert!(content.len() > SEGMENTED - (12 << 10) && content.len() <= SEGMENTED);
+        write(dir.path(), &rel, &content);
+    }
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["config", "user.email", "t@t"]);
+    git(dir.path(), &["config", "user.name", "t"]);
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-qm", "c"]);
+    // the lowest of three runs each: one run's heap layout can add a block either way
+    let lowest = |extra: &[&str]| -> RefDenseRun {
+        (0..3)
+            .map(|_| ref_dense_build(dir.path(), extra))
+            .min_by(|a, b| a.dirty.total_cmp(&b.dirty))
+            .unwrap()
+    };
+    let on = SEGMENTED.to_string();
+    let lex = lowest(&["--max-segmented-bytes", "0"]);
+    let seg = lowest(&["--max-segmented-bytes", &on]);
+    assert_eq!(coverage_count(&lex.rep, "bound_exceeded"), 12);
+    assert_eq!(coverage_count(&seg.rep, "segmented_parse"), 12);
+    eprintln!(
+        "index build of 12 reference-dense 512 KiB files: lexical dirty {:.1} MiB, RSS {:.1} \
+         (file-backed {:.1}); in windows dirty {:.1} MiB, RSS {:.1} (file-backed {:.1}); \
+         references {} and {}",
+        lex.dirty,
+        lex.rss,
+        lex.file,
+        seg.dirty,
+        seg.rss,
+        seg.file,
+        lex.rep["coverage"]["references"],
+        seg.rep["coverage"]["references"]
+    );
+    if cfg!(target_os = "linux") {
+        assert!(
+            seg.dirty <= lex.dirty + REF_DENSE_TOLERANCE_MIB,
+            "in windows {:.1} MiB dirty against {:.1} MiB lexically",
+            seg.dirty,
+            lex.dirty
+        );
+    }
+    for k in 0..8 {
+        let (rel, content) = dense_file(k, SEGMENTED);
+        write(dir.path(), &rel, &content);
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-qm", "dense"]);
+    let line = memprobe::rss_line(25.0, BUILD_DENSE_DEBUG_RSS_MIB);
+    for _ in 0..5 {
+        let run = ref_dense_build(dir.path(), &[]);
+        assert!(
+            run.rss <= line && run.tree_rss <= line,
+            "twenty dense files under the default: RSS {:.1} MiB (tree {:.1}) past the \
+             {line} MiB line",
+            run.rss,
+            run.tree_rss
+        );
+        assert_eq!(coverage_count(&run.rep, "bound_exceeded"), 20);
+        assert_eq!(coverage_count(&run.rep, "segmented_parse"), 0);
+    }
+}
+
+/// Facts made in windows depend on `max_parse_bytes` (the window cap, the largest unit
+/// parsed alone), so a rebuild under another bound reparses the file instead of
+/// reusing the cached facts: here a 20 KiB function is lexical for its range under a
+/// 16 KiB bound and parsed under a 32 KiB one (segmentation turned on by the operator).
+#[test]
+fn facts_parsed_in_windows_are_cached_per_parse_bound() {
+    let on = SEGMENTED.to_string();
+    let mut text = String::from("package p\n\nimport \"fmt\"\n\nfunc Mid() {\n");
+    while text.len() < 20 << 10 {
+        text.push_str("\tsomeRatherLongVariableName := anotherRatherLongFunctionName\n");
+    }
+    text.push_str("}\n\n");
+    for i in 0..300 {
+        text.push_str(&format!(
+            "func G{i}(x int) string {{\n\treturn fmt.Sprint(x, {i})\n}}\n\n"
+        ));
+    }
+    assert!(text.len() > 32 << 10);
+    let r = repo(&[("mid.go", &text)]);
+    let partial = |rep: &Value| -> u64 {
+        rep["coverage"]["language_support"]["go"]["partial_lexical"]
+            .as_u64()
+            .unwrap()
+    };
+    let narrow = index(
+        "build",
+        r.path(),
+        &["--max-parse-bytes", "16384", "--max-segmented-bytes", &on],
+    );
+    assert_eq!(
+        narrow["coverage"]["language_support"]["go"]["segmented_parse"],
+        0
+    );
+    assert_eq!(partial(&narrow), 1, "{:#}", narrow["coverage"]);
+    let wide = index(
+        "build",
+        r.path(),
+        &["--max-parse-bytes", "32768", "--max-segmented-bytes", &on],
+    );
+    assert_eq!(wide["counters"]["reparsed"], 1, "{:#}", wide["counters"]);
+    assert_eq!(partial(&wide), 0, "{:#}", wide["coverage"]);
+    assert_eq!(
+        wide["coverage"]["language_support"]["go"]["segmented_parse"],
+        1
+    );
+    // the same bound again reuses its own entry
+    let again = index(
+        "build",
+        r.path(),
+        &["--max-parse-bytes", "32768", "--max-segmented-bytes", &on],
+    );
+    assert_eq!(
+        again["counters"]["reused_from_cache"], 1,
+        "{:#}",
+        again["counters"]
+    );
+}
+
 #[test]
 fn invalid_utf8_files_are_indexed_from_their_lossy_text() {
     let r = repo(&[("ok.ts", "export function fine() {}\n")]);
@@ -1836,7 +2230,13 @@ fn fallback_extractor_keeps_literals_out_of_references_names_and_postings() {
         ),
         ("g.rb", "class GhostRuby\nend\n"),
     ]);
-    let rep = index("build", r.path(), &["--content-retention", "none"]);
+    // segmentation off: the fallback extractor is what this test is about (G-SEGPARSE
+    // would parse both files in windows)
+    let rep = index(
+        "build",
+        r.path(),
+        &["--content-retention", "none", "--max-segmented-bytes", "0"],
+    );
     assert_eq!(
         rep["coverage"]["loss_counts"]["lexical_fallback"], 2,
         "{:#}",

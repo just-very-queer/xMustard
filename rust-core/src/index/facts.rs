@@ -73,6 +73,14 @@ pub mod file_flag {
     /// Declarations nested deeper than the extractor's qualified-name bound: their
     /// container path is shortened to a hash (`~<hash>.name`).
     pub const NESTING_TRUNCATED: i64 = 32;
+    /// A grammar file past `max_parse_bytes` parsed in windows (G-SEGPARSE) of which
+    /// some fell back to the lexical extractor for their byte range (past the parse
+    /// guards, or the hazard scan found the window's tree unfit). `LEXICAL_FALLBACK` is
+    /// set instead when every window fell back.
+    pub const PARTIAL_LEXICAL: i64 = 64;
+    /// A grammar file past `max_parse_bytes` and within `max_segmented_bytes`, parsed
+    /// in windows of top-level units (G-SEGPARSE).
+    pub const SEGMENTED: i64 = 128;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +224,10 @@ pub struct FileFacts {
     pub lexical_fallback: bool,
     /// Some qualified names were shortened (see `file_flag::NESTING_TRUNCATED`).
     pub nesting_truncated: bool,
+    /// Parsed in windows (see `file_flag::SEGMENTED`).
+    pub segmented: bool,
+    /// Some window was extracted lexically (see `file_flag::PARTIAL_LEXICAL`).
+    pub partial_lexical: bool,
     pub line_count: u32,
     /// Distinct reference names; `RefFact.0` indexes this table.
     pub names: Vec<String>,
@@ -239,7 +251,9 @@ impl FileFacts {
                 | u8::from(self.invalid_utf8) << 1
                 | u8::from(self.symbols_truncated) << 2
                 | u8::from(self.lexical_fallback) << 3
-                | u8::from(self.nesting_truncated) << 4,
+                | u8::from(self.nesting_truncated) << 4
+                | u8::from(self.segmented) << 5
+                | u8::from(self.partial_lexical) << 6,
         );
         w.uv(self.line_count as u64);
         w.uv(self.names.len() as u64);
@@ -408,6 +422,8 @@ impl FileFacts {
             symbols_truncated: fl & 4 != 0,
             lexical_fallback: fl & 8 != 0,
             nesting_truncated: fl & 16 != 0,
+            segmented: fl & 32 != 0,
+            partial_lexical: fl & 64 != 0,
             line_count,
             names,
             symbols,
@@ -434,6 +450,12 @@ impl FileFacts {
         if self.nesting_truncated {
             f |= file_flag::NESTING_TRUNCATED;
         }
+        if self.segmented {
+            f |= file_flag::SEGMENTED;
+        }
+        if self.partial_lexical {
+            f |= file_flag::PARTIAL_LEXICAL;
+        }
         f
     }
 }
@@ -442,7 +464,9 @@ impl FileFacts {
 /// 4: `SymbolFact::metrics` (H-COMPLEX).
 /// 5 (C-TESTKIND, one above main's 4): the symbol flag byte carries the declaration's
 /// test class in bits 2-3.
-const CODEC_VERSION: u8 = 5;
+/// 6 (G-SEGPARSE, one above main's 5): the file flag byte carries `segmented` in bit 5
+/// and `partial_lexical` in bit 6.
+const CODEC_VERSION: u8 = 6;
 
 struct Enc(Vec<u8>);
 
@@ -577,6 +601,8 @@ mod tests {
                 alias: None,
             }],
             chunks: vec![],
+            segmented: true,
+            partial_lexical: true,
             ..Default::default()
         };
         let bytes = f.encode();

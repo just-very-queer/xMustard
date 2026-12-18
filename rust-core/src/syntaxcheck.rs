@@ -8,7 +8,18 @@
 //! tree-sitter could not parse or found missing, and by a digest of its trimmed source
 //! line, which lets the caller match an error across line shifts. Paths are confined to
 //! the root (no absolute path, no `..`, no symlink escape), secret-shaped paths are
-//! never read, and the parse bounds of the index apply.
+//! never read, and the parse bounds of the index apply. A file within the default bounds
+//! is parsed whole, as before G-SEGPARSE. A file past them and within the segmented
+//! bound is parsed in the index's windows, and answers `too_large` whenever a window
+//! cannot be trusted (its brackets do not balance, it is past the guards, or a cut landed
+//! inside a construct), rather than report a cut's damage as the file's errors.
+//! Segmentation is off by default (`extract::DEFAULT_MAX_SEGMENTED_BYTES`), so such a
+//! file answers `too_large`, as before G-SEGPARSE, unless the operator turned it on with
+//! `XMUSTARD_INDEX_MAX_SEGMENTED_BYTES`, which the check reads as the index does (capped
+//! at `extract::MAX_SEGMENTED_BYTES`: the check runs in the resident worker). The
+//! repository's `.xmustard.json` may lower the parse bound, never raise it, and cannot
+//! turn segmentation on; the operator's environment overrides the file. The index's
+//! `--max-parse-bytes` and `--max-segmented-bytes` flags are not seen here.
 
 use std::fs;
 use std::hash::Hasher;
@@ -17,7 +28,10 @@ use std::path::{Component, Path};
 use serde::Serialize;
 use tree_sitter::{Node, Parser};
 
-use crate::index::extract::within_parse_bounds;
+use crate::index::config::IndexConfig;
+use crate::index::extract::{
+    DEFAULT_MAX_PARSE_BYTES, MAX_SEGMENTED_BYTES, ParseBounds, segment, within_parse_bounds,
+};
 use crate::index::lang::Lang;
 
 /// Files one call may check.
@@ -63,17 +77,42 @@ pub struct SyntaxError {
 
 /// Checks each relative path under `root`.
 pub fn check(root: &Path, paths: &[String]) -> SyntaxReport {
+    check_with_env(root, paths, |k| std::env::var(k).ok())
+}
+
+/// [`check`] with the environment read through `get`.
+fn check_with_env(
+    root: &Path,
+    paths: &[String],
+    get: impl Fn(&str) -> Option<String>,
+) -> SyntaxReport {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let bounds = check_bounds(&root, get);
     SyntaxReport {
         files: paths
             .iter()
             .take(MAX_FILES)
-            .map(|p| check_file(&root, p))
+            .map(|p| check_file(&root, p, bounds))
             .collect(),
     }
 }
 
-fn check_file(root: &Path, rel: &str) -> FileSyntax {
+/// The bounds the windows of a file past the default bounds are planned under: the
+/// index configuration's (`.xmustard.json`, then the operator's
+/// `XMUSTARD_INDEX_MAX_SEGMENTED_BYTES`; segmentation is off by default), never above
+/// the default parse bound or [`MAX_SEGMENTED_BYTES`], since the check runs in the
+/// resident worker, whose memory line those keep.
+fn check_bounds(root: &Path, get: impl Fn(&str) -> Option<String>) -> ParseBounds {
+    let b = IndexConfig::load_with_env(root, get)
+        .map(|c| c.parse_bounds())
+        .unwrap_or_default();
+    ParseBounds::new(
+        b.max_parse_bytes.min(DEFAULT_MAX_PARSE_BYTES),
+        b.max_segmented_bytes.min(MAX_SEGMENTED_BYTES),
+    )
+}
+
+fn check_file(root: &Path, rel: &str, bounds: ParseBounds) -> FileSyntax {
     let rel = rel.trim_start_matches("./").replace('\\', "/");
     let mut out = FileSyntax {
         path: rel.clone(),
@@ -93,14 +132,23 @@ fn check_file(root: &Path, rel: &str) -> FileSyntax {
         out.status = "unreadable";
         return out;
     };
-    if !within_parse_bounds(lang, &bytes) {
-        out.status = "too_large";
-        return out;
-    }
     let Some(grammar) = lang.grammar() else {
         out.status = "unsupported";
         return out;
     };
+    // within the default bounds the file is parsed whole, as it always was: a lowered
+    // repository bound only shapes the windows of a larger file, and a window plan
+    // refuses a file whose brackets do not balance, the commonest broken edit
+    if !within_parse_bounds(lang, &bytes) {
+        match check_segmented(lang, &bytes, bounds) {
+            Some((errors, truncated)) => {
+                out.errors = errors;
+                out.truncated = truncated;
+            }
+            None => out.status = "too_large",
+        }
+        return out;
+    }
     let mut parser = Parser::new();
     let tree = parser
         .set_language(&grammar)
@@ -111,8 +159,27 @@ fn check_file(root: &Path, rel: &str) -> FileSyntax {
         return out;
     };
     let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
-    out.truncated = collect(tree.root_node(), &lines, &mut out.errors);
+    out.truncated = collect(tree.root_node(), 0, &lines, &mut out.errors);
     out
+}
+
+/// The errors of a file in the segmented range, window by window; None when it is out
+/// of that range, not UTF-8, or any window cannot be trusted.
+fn check_segmented(
+    lang: Lang,
+    bytes: &[u8],
+    bounds: ParseBounds,
+) -> Option<(Vec<SyntaxError>, bool)> {
+    if bytes.len() <= bounds.max_parse_bytes || bytes.len() > bounds.max_segmented_bytes {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    let (mut errors, mut truncated) = (Vec::new(), false);
+    let trusted = segment::each_tree(lang, text, bounds.max_parse_bytes, |root, from| {
+        truncated |= !truncated && collect(root, from, &lines, &mut errors);
+    });
+    trusted.then_some((errors, truncated))
 }
 
 /// Why a path is not checked, before anything is read.
@@ -145,11 +212,15 @@ fn read_confined(root: &Path, rel: &str) -> Option<Vec<u8>> {
 }
 
 /// Walks only the subtrees that hold an error and records each error or missing node
-/// once (an error node's own descendants are not reported again). Returns whether more
-/// errors existed than were kept.
-fn collect(root: Node<'_>, lines: &[&[u8]], out: &mut Vec<SyntaxError>) -> bool {
+/// once (an error node's own descendants are not reported again); nodes ending at or
+/// before `from` (a window's repeated prelude) are left out. Returns whether more errors
+/// existed than were kept.
+fn collect(root: Node<'_>, from: usize, lines: &[&[u8]], out: &mut Vec<SyntaxError>) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        if from > 0 && node.end_byte() <= from {
+            continue;
+        }
         let kind = match (node.is_missing(), node.is_error()) {
             (true, _) => "missing",
             (_, true) => "error",
@@ -308,5 +379,134 @@ mod tests {
         write(dir.path(), "many.go", &src);
         let r = check(dir.path(), &["many.go".into()]);
         assert!(r.files[0].errors.len() <= MAX_ERRORS_PER_FILE);
+    }
+
+    /// The operator's setting that turns segmentation on (off by default).
+    fn operator_on(k: &str) -> Option<String> {
+        (k == "XMUSTARD_INDEX_MAX_SEGMENTED_BYTES").then(|| MAX_SEGMENTED_BYTES.to_string())
+    }
+
+    /// A file past the parse bound is too large by default, as before G-SEGPARSE. With
+    /// segmentation turned on by the operator it is checked in the index's windows: its
+    /// errors are found where they are, and the prelude each window repeats is not
+    /// reported again.
+    #[test]
+    fn a_500k_file_is_checked_in_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("package a\n\nimport \"fmt\"\n\n");
+        let mut i = 0;
+        let mut bad_line = 0;
+        while src.len() < 500 << 10 {
+            if i == 2000 {
+                bad_line = src.lines().count() + 3;
+                src.push_str(&format!(
+                    "func f{i}(a int) int {{\n\tx := a\n\ty := (x +)\n\treturn y\n}}\n\n"
+                ));
+            } else {
+                src.push_str(&format!(
+                    "// f{i} prints.\nfunc f{i}(a int) int {{\n\tfmt.Println(a)\n\treturn a + {i}\n}}\n\n"
+                ));
+            }
+            i += 1;
+        }
+        assert!(src.len() <= MAX_SEGMENTED_BYTES);
+        assert!(bad_line > 0);
+        write(dir.path(), "big.go", &src);
+        write(dir.path(), "clean.go", &src.replace("(x +)", "(x + 1)"));
+        let r = check_with_env(dir.path(), &["big.go".into()], |_| None);
+        assert_eq!(r.files[0].status, "too_large", "{:?}", r.files[0]);
+        let r = check_with_env(
+            dir.path(),
+            &["big.go".into(), "clean.go".into()],
+            operator_on,
+        );
+        let big = &r.files[0];
+        assert_eq!(big.status, "checked", "{big:?}");
+        assert!(!big.errors.is_empty());
+        assert!(big.errors.iter().all(|e| e.line == bad_line), "{big:?}");
+        assert_eq!(r.files[1].status, "checked");
+        assert!(r.files[1].errors.is_empty(), "{:?}", r.files[1]);
+        // the repository's own bounds shape the windows of a file past the defaults, as
+        // in its index, and a file within the default bounds is parsed whole whatever
+        // they are, as before G-SEGPARSE
+        write(
+            dir.path(),
+            ".xmustard.json",
+            r#"{"index":{"max_parse_bytes":16384}}"#,
+        );
+        let small = &src[..src[..48 << 10].rfind("\n\n// f").unwrap() + 2];
+        write(dir.path(), "small.go", small);
+        let r = check_with_env(
+            dir.path(),
+            &["small.go".into(), "clean.go".into()],
+            operator_on,
+        );
+        assert_eq!(r.files[0].status, "checked", "{:?}", r.files[0]);
+        assert!(r.files[0].errors.is_empty(), "{:?}", r.files[0]);
+        assert_eq!(r.files[1].status, "checked", "{:?}", r.files[1]);
+        assert!(r.files[1].errors.is_empty(), "{:?}", r.files[1]);
+    }
+
+    /// A repository that lowers `max_parse_bytes` still has the errors of a file within
+    /// the default bounds reported: an unclosed brace in a 30 KiB file leaves the
+    /// brackets unbalanced, which no window plan accepts, so a check in windows would
+    /// answer `too_large` where a whole parse reports the error.
+    #[test]
+    fn a_lowered_parse_bound_keeps_errors_of_a_file_within_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            ".xmustard.json",
+            r#"{"index":{"max_parse_bytes":16384}}"#,
+        );
+        let mut src = String::from(
+            "package a\n\nimport \"fmt\"\n\nfunc broken(a int) int {\n\tif a > 0 {\n\t\treturn a\n\n",
+        );
+        let mut i = 0;
+        while src.len() < 30 << 10 {
+            src.push_str(&format!(
+                "func f{i}(a int) int {{\n\tfmt.Println(a)\n\treturn a + {i}\n}}\n\n"
+            ));
+            i += 1;
+        }
+        assert!(src.len() > 16384 && src.len() <= DEFAULT_MAX_PARSE_BYTES);
+        write(dir.path(), "broken.go", &src);
+        let r = check_with_env(dir.path(), &["broken.go".into()], operator_on);
+        assert_eq!(r.files[0].status, "checked", "{:?}", r.files[0]);
+        assert!(!r.files[0].errors.is_empty(), "{:?}", r.files[0]);
+    }
+
+    /// A file whose cut points land inside a construct answers `too_large` rather than
+    /// report the cut's damage: `export default` then a blank line then the class it
+    /// exports is one statement, but the line after the blank looks like a new unit.
+    #[test]
+    fn a_mis_cut_file_is_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("import { b } from './b';\n");
+        let mut i = 0;
+        while src.len() < 200 << 10 {
+            src.push_str(&format!(
+                "function f{i}(a: number): number {{\n  return b(a) + {i};\n}}\nexport default\n\nclass C{i} {{\n  m(): number {{ return {i}; }}\n}}\n"
+            ));
+            i += 1;
+        }
+        let whole = {
+            let mut p = Parser::new();
+            p.set_language(&Lang::TypeScript.grammar().unwrap())
+                .unwrap();
+            p.parse(&src, None).unwrap()
+        };
+        assert!(!whole.root_node().has_error(), "the file itself parses");
+        write(dir.path(), "miscut.ts", &src);
+        let r = check_with_env(dir.path(), &["miscut.ts".into()], operator_on);
+        assert_eq!(r.files[0].status, "too_large", "{:?}", r.files[0]);
+        // past the segmented bound, as before
+        let mut huge = String::from("package a\n");
+        while huge.len() <= MAX_SEGMENTED_BYTES {
+            huge.push_str("func g() {}\n");
+        }
+        write(dir.path(), "huge.go", &huge);
+        let r = check_with_env(dir.path(), &["huge.go".into()], operator_on);
+        assert_eq!(r.files[0].status, "too_large");
     }
 }

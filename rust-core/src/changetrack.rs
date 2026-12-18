@@ -704,7 +704,7 @@ fn symbols_in(rel: &str, bytes: Vec<u8>, cfg: &IndexConfig) -> Result<Vec<Symbol
     let lang = Lang::for_path(rel).ok_or(SourceSkip::Policy)?;
     let text = String::from_utf8(bytes).map_err(|_| SourceSkip::Policy)?;
     let (facts, _) =
-        crate::index::extract::extract_symbols(lang, &text, false, cfg.max_parse_bytes, false);
+        crate::index::extract::extract_symbols(lang, &text, false, cfg.parse_bounds(), false);
     Ok(facts.symbols.into_iter().filter(|s| !s.local).collect())
 }
 

@@ -262,6 +262,8 @@ impl CognitiveCounts {
 /// `cognitive` is the snapshot's percentile cache and generation, None when the store
 /// lacks this schema's complexity column (`symbols.metrics`): a store of an older schema
 /// is still read until its next update rebuilds it, and answers without `complexity`.
+/// `bounds` are the parse bounds the index was built under: the complexity breakdown
+/// re-parses the file in the same windows.
 pub fn context(
     conn: &Connection,
     root: &Path,
@@ -269,6 +271,7 @@ pub fn context(
     chain_depth: u32,
     include_content: bool,
     cognitive: Option<(&CognitiveCache, i64)>,
+    bounds: extract::ParseBounds,
 ) -> rusqlite::Result<Context> {
     let chain_depth = chain_depth.min(MAX_CHAIN_DEPTH);
     let mut texts = Texts::default();
@@ -289,7 +292,7 @@ pub fn context(
     let outgoing = layered(conn, target.row.id, OUTGOING, chain_depth, &mut truncated)?;
     let (complexity, complexity_unavailable) = match cognitive {
         Some((cache, generation)) => {
-            match complexity(conn, root, &mut texts, &target, cache, generation)? {
+            match complexity(conn, root, &mut texts, &target, cache, generation, bounds)? {
                 Ok(c) => (Some(c), None),
                 Err(why) => (None, why),
             }
@@ -400,29 +403,30 @@ fn complexity(
     target: &Symbol,
     cache: &CognitiveCache,
     generation: i64,
+    bounds: extract::ParseBounds,
 ) -> rusqlite::Result<Result<Complexity, Option<&'static str>>> {
     use rusqlite::OptionalExtension;
-    let row: Option<(Option<u32>, Option<u32>, String, i64)> = conn
+    type Row = (Option<u32>, Option<u32>, String, i64, bool);
+    let row: Option<Row> = conn
         .prepare_cached(
-            "SELECT s.metrics, s.arity, f.parse_status, f.flags FROM symbols s \
+            "SELECT s.metrics, s.arity, f.parse_status, f.flags, \
+             COALESCE(s.signature_hash, '') != '' FROM symbols s \
              JOIN files f ON f.id = s.file_id WHERE s.id = ?1",
         )?
         .query_row([target.row.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
-    let Some((packed, params, parse_status, flags)) = row else {
+    let Some((packed, params, parse_status, flags, signed)) = row else {
         return Ok(Err(None));
     };
     let Some((packed, m)) = packed.and_then(|p| Some((p, Metrics::unpack(p)?))) else {
         let callable = matches!(target.kind.as_str(), "Function" | "Method" | "Constructor");
-        return Ok(Err(callable.then_some(if parse_status != "tree_sitter" {
-            "not measured: the file was extracted lexically (past the parse bounds, or no \
-             grammar in this build)"
-        } else {
-            "not measured: a declaration without a body, or one the complexity walk could \
-             not place"
-        })));
+        return Ok(Err(callable.then_some(unmeasured_reason(
+            &parse_status,
+            flags,
+            signed,
+        ))));
     };
     let cognitive_percentile =
         cognitive_percentile(conn, cache, generation, &target.row.lang, m.cognitive)?;
@@ -446,9 +450,9 @@ fn complexity(
             // inside the resident service the parse runs in a child, so the grammar's
             // pages and the parse transients leave with it (the 100k RSS line)
             if crate::serve::resident_graphs().is_some() {
-                breakdown_in_child(lang, text, start, end)
+                breakdown_in_child(lang, text, start, end, bounds)
             } else {
-                listed_breakdown(lang, text, start, end)
+                listed_breakdown(lang, text, start, end, bounds)
             }
         }
     };
@@ -465,6 +469,25 @@ fn complexity(
         }
     }
     Ok(Ok(out))
+}
+
+/// Why the index holds no complexity for a callable, from its file's parse status and
+/// flags and whether the callable has a signature hash. A lexical extraction never sets
+/// one, so a callable with one was read from a window that parsed, and its own window
+/// is not the cause. One without one may still come from a parsed window (a Ruby `def`
+/// with no parameter list has no hash), so that reason keeps every cause open.
+fn unmeasured_reason(parse_status: &str, flags: i64, signed: bool) -> &'static str {
+    if parse_status != "tree_sitter" {
+        "not measured: the file was extracted lexically (past the parse bounds, or no \
+         grammar in this build)"
+    } else if flags & file_flag::PARTIAL_LEXICAL != 0 && !signed {
+        "not measured: a declaration without a body, one the complexity walk could not \
+         place, or one in a window of the file that was extracted lexically (past the parse \
+         bounds, or a window the parser could not read)"
+    } else {
+        "not measured: a declaration without a body, or one the complexity walk could not \
+         place"
+    }
 }
 
 const NO_GRAMMAR: &str = "the language has no grammar in this build";
@@ -484,14 +507,15 @@ pub struct ListedBreakdown {
 }
 
 /// The breakdown of the callable declared at `start..end` of `text`, parsed in this
-/// process, or why there is none.
+/// process under `bounds`, or why there is none.
 pub fn listed_breakdown(
     lang: Lang,
     text: &str,
     start: u32,
     end: u32,
+    bounds: extract::ParseBounds,
 ) -> Result<ListedBreakdown, &'static str> {
-    let b = extract::complexity_breakdown(lang, text, start, end)?;
+    let b = extract::complexity_breakdown_with(lang, text, start, end, bounds)?;
     let mut list = b.contributions;
     list.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.line.cmp(&b.line)));
     let omitted = list.len().saturating_sub(MAX_CONTRIBUTIONS);
@@ -503,13 +527,19 @@ pub fn listed_breakdown(
     })
 }
 
-/// `symbolgraph complexity-breakdown <lang> <start> <end>` (file text on stdin): the
-/// one-shot side of [`breakdown_in_child`]. Prints `{metrics, contributions, omitted}`
-/// or `{unavailable}`.
-pub fn breakdown_wire(lang_name: &str, start: u32, end: u32, text: &str) -> serde_json::Value {
+/// `symbolgraph complexity-breakdown [--max-parse-bytes=N --max-segmented-bytes=N]
+/// <lang> <start> <end>` (file text on stdin): the one-shot side of
+/// [`breakdown_in_child`]. Prints `{metrics, contributions, omitted}` or `{unavailable}`.
+pub fn breakdown_wire(
+    lang_name: &str,
+    start: u32,
+    end: u32,
+    text: &str,
+    bounds: extract::ParseBounds,
+) -> serde_json::Value {
     let got = match Lang::from_name(lang_name) {
         None => Err(NO_GRAMMAR),
-        Some(lang) => listed_breakdown(lang, text, start, end),
+        Some(lang) => listed_breakdown(lang, text, start, end, bounds),
     };
     match got {
         Ok(b) => serde_json::json!({
@@ -576,11 +606,13 @@ fn breakdown_in_child(
     text: &str,
     start: u32,
     end: u32,
+    bounds: extract::ParseBounds,
 ) -> Result<ListedBreakdown, &'static str> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    // the child would refuse it too; a file past the byte bound is not sent
-    if text.len() > extract::DEFAULT_MAX_PARSE_BYTES {
+    // the child would refuse it too; a file past the byte bounds is not sent (one in the
+    // segmented range is read there one window at a time)
+    if text.len() > bounds.max_parse_bytes.max(bounds.max_segmented_bytes) {
         return Err(PAST_BOUNDS);
     }
     let exe = std::env::current_exe().map_err(|_| CHILD_FAILED)?;
@@ -588,6 +620,8 @@ fn breakdown_in_child(
         .args([
             "symbolgraph",
             "complexity-breakdown",
+            &format!("--max-parse-bytes={}", bounds.max_parse_bytes),
+            &format!("--max-segmented-bytes={}", bounds.max_segmented_bytes),
             lang.name(),
             &start.to_string(),
             &end.to_string(),
@@ -860,6 +894,7 @@ pub fn answer(
                     chain_depth,
                     include_content,
                     measured.then(|| (snap.cognitive_cache(), snap.generation)),
+                    opened.meta.parse_bounds.unwrap_or_default(),
                 )
             })?;
             let mut v = serde_json::to_value(&ctx).map_err(|e| e.to_string())?;
@@ -918,19 +953,26 @@ mod tests {
         let facts = extract::extract(Lang::Go, &text, false, extract::DEFAULT_MAX_PARSE_BYTES);
         let f = facts.symbols.iter().find(|s| s.name == "f").unwrap();
         let (start, end) = (f.start_byte, f.end_byte);
-        let local = listed_breakdown(Lang::Go, &text, start, end).unwrap();
+        let local =
+            listed_breakdown(Lang::Go, &text, start, end, extract::ParseBounds::default()).unwrap();
         assert_eq!(local.contributions.len(), MAX_CONTRIBUTIONS);
         assert_eq!(local.omitted, 24 - MAX_CONTRIBUTIONS, "{local:?}");
-        let wire = breakdown_wire("go", start, end, &text);
+        let wire = breakdown_wire("go", start, end, &text, extract::ParseBounds::default());
         assert_eq!(listed_from_wire(&wire), Ok(local));
         // every reason comes back as itself
-        let none = breakdown_wire("go", 0, 1, "package p\n");
+        let none = breakdown_wire("go", 0, 1, "package p\n", extract::ParseBounds::default());
         assert_eq!(
             listed_from_wire(&none),
             Err("no callable with a body is declared at the indexed span")
         );
         assert_eq!(
-            listed_from_wire(&breakdown_wire("nope", 0, 1, "")),
+            listed_from_wire(&breakdown_wire(
+                "nope",
+                0,
+                1,
+                "",
+                extract::ParseBounds::default()
+            )),
             Err(NO_GRAMMAR)
         );
         for why in extract::BREAKDOWN_UNAVAILABLE {
@@ -944,7 +986,7 @@ mod tests {
             listed_from_wire(&serde_json::json!({ "unavailable": "other" })),
             Err(CHILD_FAILED)
         );
-        let mut odd = breakdown_wire("go", start, end, &text);
+        let mut odd = breakdown_wire("go", start, end, &text, extract::ParseBounds::default());
         odd["contributions"][0]["kind"] = "goto".into();
         assert_eq!(listed_from_wire(&odd), Err(CHILD_FAILED));
         assert_eq!(listed_from_wire(&serde_json::json!({})), Err(CHILD_FAILED));
@@ -978,6 +1020,23 @@ mod tests {
             .unwrap();
         }
         conn
+    }
+
+    // A callable without complexity in a file with lexical windows names the windows only
+    // when they can be the cause: one with a signature hash came from a window that
+    // parsed.
+    #[test]
+    fn an_unmeasured_callable_names_its_window_only_when_it_may_be_lexical() {
+        let partial = file_flag::PARTIAL_LEXICAL | file_flag::SEGMENTED;
+        let windowed = unmeasured_reason("tree_sitter", partial, false);
+        assert!(windowed.contains("window"), "{windowed}");
+        // a callable without a hash can still come from a parsed window (a Ruby `def`
+        // with no parameter list), so the walk stays a named cause
+        assert!(windowed.contains("could not place"), "{windowed}");
+        let parsed = unmeasured_reason("tree_sitter", partial, true);
+        assert!(!parsed.contains("window"), "{parsed}");
+        assert_eq!(parsed, unmeasured_reason("tree_sitter", 0, false));
+        assert!(unmeasured_reason("lexical", 0, false).contains("extracted lexically"));
     }
 
     // A store that moved past the snapshot's generation still ranks the answer, but its

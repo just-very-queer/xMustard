@@ -398,9 +398,10 @@ fn context_reports_a_callables_complexity_with_its_breakdown() {
     let r = fixture();
     let root = r.path();
     write(root, "svc/route.go", ROUTE_GO);
-    // a file past the parse bounds is extracted lexically: its callables are not measured
+    // a file past the segmented bound is extracted lexically: its callables are not
+    // measured
     let mut big = String::from("package svc\n\nfunc Big(a bool) {\n\tif a {\n\t}\n}\n");
-    while big.len() <= 70_000 {
+    while big.len() <= xmustard_core::index::extract::MAX_SEGMENTED_BYTES {
         big.push_str("// padding past the parse bounds\n");
     }
     write(root, "svc/big.go", &big);
@@ -481,6 +482,114 @@ fn context_reports_a_callables_complexity_with_its_breakdown() {
     assert_eq!(
         stale["complexity"]["contributions_unavailable"],
         "file changed since it was indexed"
+    );
+}
+
+// G-SEGPARSE: the breakdown re-parses a file under the parse bounds the index was
+// built with (stored in its meta), not the defaults. Built with a raised
+// `--max-parse-bytes`, a 70 KiB function is parsed whole and measured; under the default
+// bounds it would be a lexical window, and explain would withhold its contributions.
+#[test]
+fn context_recomputes_complexity_under_the_index_parse_bounds() {
+    let r = fixture();
+    let root = r.path();
+    let mut giant =
+        String::from("package svc\n\nfunc Giant(a int) int {\n\tif a > 0 {\n\t\ta--\n\t}\n");
+    while giant.len() < 70 << 10 {
+        giant.push_str(&format!("\t{}a++\n", " ".repeat(100)));
+    }
+    giant.push_str("\treturn a\n}\n");
+    assert!(giant.len() > xmustard_core::index::extract::DEFAULT_MAX_PARSE_BYTES);
+    write(root, "svc/giant.go", &giant);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "giant"]);
+    run(&[
+        "index",
+        "build",
+        root.to_str().unwrap(),
+        "--max-parse-bytes",
+        "131072",
+    ]);
+    let ctx = nav("context", root, &[], "/Giant");
+    assert_eq!(ctx["found"], true, "{ctx}");
+    let c = &ctx["complexity"];
+    assert!(c.get("contributions_unavailable").is_none(), "{c}");
+    let kinds: Vec<&str> = c["contributions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{ctx}"))
+        .iter()
+        .map(|x| x["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["if"], "{c}");
+}
+
+// G-SEGPARSE: in a file parsed in windows (segmentation turned on by the operator's
+// environment; it is off by default) with one window extracted lexically, explain
+// names the window as a cause only when it can be one. A 70 KiB function is lexical for
+// its range under the default bounds, so it is told its window was lexical; an interface
+// method in a window that parsed has a signature hash, so it is told it has no body.
+#[test]
+fn an_unmeasured_callable_names_its_lexical_window_only_when_it_lies_in_one() {
+    let r = fixture();
+    let root = r.path();
+    let mut giant = String::from(
+        "package svc\n\n// Doer does.\ntype Doer interface {\n\tDo(x int) int\n}\n\nfunc Small(a int) int {\n\tif a > 0 {\n\t\treturn a\n\t}\n\treturn 0\n}\n\nfunc Giant(a int) int {\n\tif a > 0 {\n\t\ta--\n\t}\n",
+    );
+    while giant.len() < 70 << 10 {
+        giant.push_str(&format!("\t{}a++\n", " ".repeat(100)));
+    }
+    giant.push_str("\treturn a\n}\n");
+    assert!(giant.len() > xmustard_core::index::extract::DEFAULT_MAX_PARSE_BYTES);
+    write(root, "svc/giant.go", &giant);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "giant"]);
+    let out = Command::new(BIN)
+        .args(["index", "build", root.to_str().unwrap()])
+        .env("XMUSTARD_INDEX_MAX_SEGMENTED_BYTES", "524288")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        rep["coverage"]["language_support"]["go"]["partial_lexical"], 1,
+        "{rep}"
+    );
+    // the window that parsed measured its body
+    let small = nav("context", root, &[], "/Small");
+    assert_eq!(small["complexity"]["cognitive"], 1, "{small}");
+    let lexical = nav("context", root, &[], "/Giant");
+    assert_eq!(lexical["found"], true, "{lexical}");
+    assert!(lexical.get("complexity").is_none(), "{lexical}");
+    assert_eq!(
+        lexical["complexity_unavailable"],
+        "not measured: a declaration without a body, one the complexity walk could not \
+         place, or one in a window of the file that was extracted lexically (past the parse \
+         bounds, or a window the parser could not read)",
+        "{lexical}"
+    );
+    let bodyless = nav("context", root, &[], "Doer/Do");
+    assert_eq!(bodyless["found"], true, "{bodyless}");
+    assert!(bodyless.get("complexity").is_none(), "{bodyless}");
+    assert_eq!(
+        bodyless["complexity_unavailable"],
+        "not measured: a declaration without a body, or one the complexity walk could not \
+         place",
+        "{bodyless}"
+    );
+    // impact names the lexical window among its coverage causes (`coverage:<reason>`
+    // for every loss reason the index records), so its answer is a lower bound
+    let impact = nav("impact", root, &[], "Small");
+    assert_eq!(
+        impact["epistemic"]["causes"]["coverage:partial_lexical"], 1,
+        "{impact}"
+    );
+    assert_eq!(
+        impact["epistemic"]["completeness"], "lower_bound",
+        "{impact}"
     );
 }
 
