@@ -564,7 +564,7 @@ fn process(
         Ok(t) => (t, false),
         Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
     };
-    let mode = extract::extraction_mode(cand.lang, text.as_bytes(), cfg.max_parse_bytes);
+    let mode = extract::extraction_mode(cand.lang, text.as_bytes(), cfg.parse_bounds());
     let key = format!("{}:{}:{mode}", rec.content_hash, cand.lang.name());
     let facts = match cache.get(&key).map_err(sql_err)? {
         Some(f) => {
@@ -572,7 +572,7 @@ fn process(
             f
         }
         None => {
-            let f = extract::extract(cand.lang, &text, invalid, cfg.max_parse_bytes);
+            let f = extract::extract_with_bounds(cand.lang, &text, invalid, cfg.parse_bounds());
             counters.reparsed += 1;
             cache.put(&key, &f).map_err(sql_err)?;
             f
@@ -1229,13 +1229,13 @@ fn symbol_count(
         Ok(t) => (t, false),
         Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
     };
-    let mode = extract::extraction_mode(cand.lang, text.as_bytes(), cfg.max_parse_bytes);
+    let mode = extract::extraction_mode(cand.lang, text.as_bytes(), cfg.parse_bounds());
     let key = format!("{blob}:{}:{mode}", cand.lang.name());
     if let Some(f) = cache.get(&key).map_err(sql_err)? {
         counters.reused_from_cache += 1;
         return Ok(Some(f.symbols.len()));
     }
-    let f = extract::extract(cand.lang, &text, invalid, cfg.max_parse_bytes);
+    let f = extract::extract_with_bounds(cand.lang, &text, invalid, cfg.parse_bounds());
     counters.reparsed += 1;
     cache.put(&key, &f).map_err(sql_err)?;
     Ok(Some(f.symbols.len()))
@@ -1846,7 +1846,7 @@ fn incremental(
     retained::note_segment_written(segment_bytes(dir, &segment));
     conn.execute_batch("COMMIT").map_err(sql_err)?;
     csr::sweep_segments(dir, &segment);
-    gc_fact_cache(conn).map_err(sql_err)?;
+    gc_fact_cache(conn, cfg.parse_bounds()).map_err(sql_err)?;
     let timing = Timing {
         elapsed_ms: t0.elapsed().as_millis() as u64,
         scan_ms,
@@ -1913,18 +1913,29 @@ fn stored_symbol_totals(conn: &Connection) -> rusqlite::Result<(usize, bool)> {
 }
 
 /// Drop fact-cache entries no file uses, keeping the most recently used superseded ones.
-fn gc_fact_cache(conn: &Connection) -> rusqlite::Result<usize> {
+fn gc_fact_cache(conn: &Connection, bounds: extract::ParseBounds) -> rusqlite::Result<usize> {
     let files: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
     let keep = FACT_CACHE_KEEP_MIN.max(files / 4);
-    // live keys are `<blob>:<lang>:<mode>` for either extraction mode.
+    // live keys are `<blob>:<lang>:<mode>` for every extraction mode; the windowed mode
+    // names the run's `max_parse_bytes` (`ParseBounds::seg_mode`) and is live only for a
+    // file this run parses in windows (none while segmentation is off), so the windowed
+    // facts of an earlier opt-in run are not kept for files that no longer use them
     conn.execute(
         "DELETE FROM fact_cache
          WHERE content_key NOT IN (
                  SELECT content_hash || ':' || lang || ':ts' FROM files WHERE content_hash != ''
                  UNION ALL
+                 SELECT content_hash || ':' || lang || ':' || ?2 FROM files
+                  WHERE content_hash != '' AND size > ?3 AND size <= ?4
+                 UNION ALL
                  SELECT content_hash || ':' || lang || ':lex' FROM files WHERE content_hash != '')
            AND content_key NOT IN (SELECT content_key FROM fact_cache ORDER BY last_used DESC, content_key LIMIT ?1)",
-        [keep],
+        rusqlite::params![
+            keep,
+            bounds.seg_mode(),
+            bounds.max_parse_bytes as i64,
+            bounds.max_segmented_bytes as i64
+        ],
     )
 }
 
@@ -2388,7 +2399,7 @@ pub fn stats(root: &Path, cfg: &IndexConfig, digest: bool) -> Result<serde_json:
 
 const USAGE: &str = "xmustard-core index <build|update|stats|path-status|impact|areas|flows|flow-index|scip-scan> <root> \
     [--path RELATIVE_PATH] [--scip FILE] [--content-retention full|symbol|none] [--max-file-size N] [--max-files N] \
-    [--max-symbols N] [--max-total-bytes N] [--max-parse-bytes N] [--index-dir DIR] \
+    [--max-symbols N] [--max-total-bytes N] [--max-parse-bytes N] [--max-segmented-bytes N] [--index-dir DIR] \
     [--allow-non-git] [--include-untracked] [--no-cache] [--paths P ...] [--digest] \
     [--identity-key KEY [--identity-limitations N]] [--symbol NAME|QUALIFIED|UID|PATH] [--depth N] [--direction=D] \
     [--relation-types=A,B] [--min-confidence=C] [--include-tests=B] [--limit=N] [--offset=N] \
@@ -2613,6 +2624,57 @@ pub fn run(args: crate::dispatch::Args) -> crate::dispatch::CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The windowed facts of a file are live only while this run's bounds parse it in
+    // windows: with segmentation off (the default) an earlier opt-in run's `:seg` entry is
+    // collected like any other unused one, its `:ts` and `:lex` neighbours kept.
+    #[test]
+    fn windowed_facts_are_live_only_under_bounds_that_segment_the_file() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::create(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO files(id, path, lang, role, size, mtime_ns, stat_key, content_hash,
+                               parse_status, flags, symbol_count, line_count, fact_symbols)
+             VALUES(1, 'big.go', 'go', 'source', 200000, 0, '', 'h', 'tree_sitter', 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let fill = |conn: &Connection| {
+            conn.execute("DELETE FROM fact_cache", []).unwrap();
+            for key in ["h:go:ts", "h:go:lex", "h:go:seg65536"] {
+                conn.execute(
+                    "INSERT INTO fact_cache(content_key, facts, last_used) VALUES(?1, x'', 0)",
+                    [key],
+                )
+                .unwrap();
+            }
+            // newer unused entries, so the most-recently-used floor keeps none of the three
+            for i in 0..FACT_CACHE_KEEP_MIN {
+                conn.execute(
+                    "INSERT INTO fact_cache(content_key, facts, last_used) VALUES(?1, x'', 1)",
+                    [format!("other{i}:go:ts")],
+                )
+                .unwrap();
+            }
+        };
+        let left = |conn: &Connection| -> Vec<String> {
+            let mut st = conn
+                .prepare(
+                    "SELECT content_key FROM fact_cache WHERE content_key LIKE 'h:%' ORDER BY 1",
+                )
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        fill(&conn);
+        gc_fact_cache(&conn, extract::ParseBounds::segmented()).unwrap();
+        assert_eq!(left(&conn), ["h:go:lex", "h:go:seg65536", "h:go:ts"]);
+        fill(&conn);
+        gc_fact_cache(&conn, extract::ParseBounds::default()).unwrap();
+        assert_eq!(left(&conn), ["h:go:lex", "h:go:ts"]);
+    }
 
     #[test]
     fn undecided_paths_beyond_the_sample_report_ignore_budget() {

@@ -151,13 +151,18 @@ check-backend:
 # load-sensitive resident gate. The flows build's line is its heavy-slot declaration
 # (C-FLOWS, heavyFlowsBytes); its guards run as their own invocation, one at a time, so
 # a 100k-symbol build never runs beside the load-sensitive resident gate or another build.
+# The reference-dense guard (G-SEGPARSE) runs eleven builds over twenty 512 KiB files, so
+# it too runs as its own invocation, apart from the resident gate.
 check-rss-lines:
 	cd rust-core && cargo test --release --test index_build --test index_query -- \
 		build_of_5000_files_has_no_file_cap_and_peaks_under_25_mib \
+		build_of_5000_files_and_twenty_dense_512k_files_peaks_under_25_mib \
 		deep_nesting_is_bounded_and_reported \
 		tracked_sets_far_past_the_envelope_keep_the_worker_bounded \
 		max_size_ignore_files_keep_the_worker_bounded \
 		resident_rss_on_a_100k_symbol_resolved_graph_stays_within_the_line
+	cd rust-core && cargo test --release --test index_build -- --test-threads=1 \
+		reference_dense_files_hold_the_heavy_line_by_default
 	cd rust-core && cargo test --release --test scip_wire -- \
 		a_50_mb_scip_file_streams_under_the_25_mib_line
 	cd rust-core && cargo test --release --test index_query -- --test-threads=1 \

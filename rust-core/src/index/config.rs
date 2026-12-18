@@ -81,8 +81,16 @@ pub struct IndexConfig {
     pub max_files: usize,
     pub max_symbols: usize,
     pub max_total_bytes: u64,
-    /// Grammar files above this size are extracted lexically (bounded parse memory).
+    /// Grammar files above this size are not parsed whole (bounded parse memory).
     pub max_parse_bytes: usize,
+    /// Grammar files above `max_parse_bytes` and up to this size are parsed in windows
+    /// of top-level units, each within the parse bounds (G-SEGPARSE); larger ones are
+    /// extracted lexically. 0, off, by default (`extract::DEFAULT_MAX_SEGMENTED_BYTES`
+    /// says why): the operator turns it on with `XMUSTARD_INDEX_MAX_SEGMENTED_BYTES` or
+    /// `--max-segmented-bytes` (measured up to `extract::MAX_SEGMENTED_BYTES`). A repo
+    /// file cannot turn it on (its value is capped at the default, 0), and the operator's
+    /// environment or flag overrides the file.
+    pub max_segmented_bytes: usize,
     /// Reuse facts from the content-addressed cache (disable to measure cold builds).
     pub use_fact_cache: bool,
     /// Store location override; default is `<git-dir>/xmustard-cache/index-v3/<scope>`.
@@ -101,6 +109,7 @@ impl Default for IndexConfig {
             max_symbols: DEFAULT_MAX_SYMBOLS,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             max_parse_bytes: super::extract::DEFAULT_MAX_PARSE_BYTES,
+            max_segmented_bytes: super::extract::DEFAULT_MAX_SEGMENTED_BYTES,
             use_fact_cache: true,
             index_dir: None,
         }
@@ -118,6 +127,7 @@ struct FileIndexConfig {
     max_symbols: Option<usize>,
     max_total_bytes: Option<u64>,
     max_parse_bytes: Option<usize>,
+    max_segmented_bytes: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -129,6 +139,14 @@ struct RepoConfigFile {
 impl IndexConfig {
     /// Defaults, then `<root>/.xmustard.json`, then the environment.
     pub fn load(root: &Path) -> Result<Self, String> {
+        Self::load_with_env(root, |k| std::env::var(k).ok())
+    }
+
+    /// [`Self::load`] with the environment read through `get`.
+    pub(crate) fn load_with_env(
+        root: &Path,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
         let mut cfg = IndexConfig::default();
         let path = root.join(".xmustard.json");
         if let Ok(bytes) =
@@ -169,9 +187,12 @@ impl IndexConfig {
                 if let Some(v) = ix.max_parse_bytes {
                     cfg.max_parse_bytes = v.min(super::extract::DEFAULT_MAX_PARSE_BYTES);
                 }
+                if let Some(v) = ix.max_segmented_bytes {
+                    cfg.max_segmented_bytes = v.min(super::extract::DEFAULT_MAX_SEGMENTED_BYTES);
+                }
             }
         }
-        cfg.apply_env(|k| std::env::var(k).ok())?;
+        cfg.apply_env(get)?;
         Ok(cfg)
     }
 
@@ -188,6 +209,9 @@ impl IndexConfig {
         }
         if let Some(v) = get("XMUSTARD_INDEX_INCLUDE_UNTRACKED") {
             self.include_untracked = parse_bool(&v);
+        }
+        if let Some(v) = get("XMUSTARD_INDEX_MAX_SEGMENTED_BYTES") {
+            self.max_segmented_bytes = parse_num(&v, "XMUSTARD_INDEX_MAX_SEGMENTED_BYTES")?;
         }
         if let Some(v) = get("XMUSTARD_INDEX_DIR").filter(|v| !v.is_empty()) {
             self.index_dir = Some(PathBuf::from(v));
@@ -209,10 +233,19 @@ impl IndexConfig {
             "--max-symbols" => self.max_symbols = parse_num(need()?, flag)?,
             "--max-total-bytes" => self.max_total_bytes = parse_num(need()?, flag)?,
             "--max-parse-bytes" => self.max_parse_bytes = parse_num(need()?, flag)?,
+            "--max-segmented-bytes" => self.max_segmented_bytes = parse_num(need()?, flag)?,
             "--index-dir" => self.index_dir = Some(PathBuf::from(need()?)),
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The parse bounds extraction applies (`extract::extract_with_bounds`).
+    pub fn parse_bounds(&self) -> super::extract::ParseBounds {
+        super::extract::ParseBounds {
+            max_parse_bytes: self.max_parse_bytes,
+            max_segmented_bytes: self.max_segmented_bytes,
+        }
     }
 
     /// Boolean switches (no value).
@@ -230,9 +263,10 @@ impl IndexConfig {
     /// a change forces a full rebuild so the index never mixes two eligibility rules.
     pub fn eligibility_fingerprint(&self) -> String {
         format!(
-            "max_file_size={};max_parse_bytes={};allow_non_git={};include_untracked={};max_files={};max_symbols={};max_total_bytes={}",
+            "max_file_size={};max_parse_bytes={};max_segmented_bytes={};allow_non_git={};include_untracked={};max_files={};max_symbols={};max_total_bytes={}",
             self.max_file_size,
             self.max_parse_bytes,
+            self.max_segmented_bytes,
             self.allow_non_git,
             self.include_untracked,
             self.max_files,
@@ -240,6 +274,21 @@ impl IndexConfig {
             self.max_total_bytes
         )
     }
+}
+
+/// The parse bounds an index was built under, read back from its stored
+/// [`IndexConfig::eligibility_fingerprint`]; None when the fingerprint does not name
+/// both (a store from before the segmented bound).
+pub fn parse_bounds_of_fingerprint(fingerprint: &str) -> Option<super::extract::ParseBounds> {
+    let field = |name: &str| -> Option<usize> {
+        fingerprint
+            .split(';')
+            .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+    };
+    Some(super::extract::ParseBounds::new(
+        field("max_parse_bytes")?,
+        field("max_segmented_bytes")?,
+    ))
 }
 
 fn parse_num<T: std::str::FromStr>(v: &str, what: &str) -> Result<T, String> {
@@ -311,6 +360,61 @@ mod tests {
         assert_eq!(cfg.content_retention, ContentRetention::Symbol);
         assert!(!cfg.apply_flag("--bogus", Some("1")).unwrap());
         assert!(cfg.apply_flag("--max-files", Some("x")).is_err());
+    }
+
+    // The segmented bound (G-SEGPARSE): off by default (lead ruling 12); the operator
+    // turns it on with the environment or a flag; a repo file can lower it, never raise
+    // it; it is part of the eligibility fingerprint, so a change rebuilds.
+    #[test]
+    fn the_segmented_bound_is_off_by_default_and_set_by_the_operator() {
+        use super::super::extract::ParseBounds;
+        let dir = tempfile::TempDir::new().unwrap();
+        let default = IndexConfig::load(dir.path()).unwrap();
+        if std::env::var_os("XMUSTARD_INDEX_MAX_SEGMENTED_BYTES").is_none() {
+            assert_eq!(default.max_segmented_bytes, 0);
+            assert_eq!(default.parse_bounds(), ParseBounds::default());
+        }
+        // the repository's file cannot turn it on
+        std::fs::write(
+            dir.path().join(".xmustard.json"),
+            r#"{"index":{"max_segmented_bytes":1073741824}}"#,
+        )
+        .unwrap();
+        let raised = IndexConfig::load(dir.path()).unwrap();
+        assert_eq!(raised.max_segmented_bytes, default.max_segmented_bytes);
+        // the operator's environment does
+        let env = |v: &'static str| {
+            move |k: &str| (k == "XMUSTARD_INDEX_MAX_SEGMENTED_BYTES").then(|| v.to_string())
+        };
+        let mut on = IndexConfig::default();
+        on.apply_env(env("524288")).unwrap();
+        assert_eq!(on.parse_bounds(), ParseBounds::segmented());
+        assert_ne!(
+            on.eligibility_fingerprint(),
+            IndexConfig::default().eligibility_fingerprint()
+        );
+        assert!(on.apply_env(env("half a megabyte")).is_err());
+        // and so does a flag
+        let mut off = IndexConfig::default();
+        assert!(
+            off.apply_flag("--max-segmented-bytes", Some("200000"))
+                .unwrap()
+        );
+        assert_eq!(off.parse_bounds().max_segmented_bytes, 200_000);
+        assert_eq!(off.parse_bounds().max_parse_bytes, off.max_parse_bytes);
+        // the stored fingerprint gives the bounds back to queries that re-parse a file
+        assert!(off.apply_flag("--max-parse-bytes", Some("32768")).unwrap());
+        assert_eq!(
+            parse_bounds_of_fingerprint(&off.eligibility_fingerprint()),
+            Some(off.parse_bounds())
+        );
+        assert_eq!(
+            parse_bounds_of_fingerprint(
+                "max_file_size=1;max_parse_bytes=65536;allow_non_git=false"
+            ),
+            None
+        );
+        assert!(off.apply_flag("--max-segmented-bytes", None).is_err());
     }
 
     #[test]

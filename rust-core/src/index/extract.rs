@@ -13,6 +13,7 @@
 //! - imports and re-exports;
 //! - function-aligned chunks.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
@@ -27,6 +28,9 @@ use super::lexical;
 use super::metrics::Breakdown;
 use super::testkind::{self, TestClass};
 use super::uid;
+
+mod hazards;
+pub(crate) mod segment;
 
 /// Symbols kept per file (same bound as the legacy extractor); more sets
 /// `symbols_truncated`.
@@ -61,7 +65,12 @@ pub const MAX_REFS_PER_FILE: usize = 100_000;
 /// [`crate::index::deadguard`]). A Python file past the parse bounds is read lexically,
 /// and its indented imports are stored `import_indented`. The kind is still a string:
 /// the schema, codec and CSR layout do not change.
-pub const EXTRACTOR_REVISION: u32 = 12;
+///
+/// 13 (G-SEGPARSE, one above main's 12): grammar files past `max_parse_bytes` and within
+/// `max_segmented_bytes` (0, off, unless an operator sets it) are parsed in windows of
+/// top-level units instead of extracted lexically, with the `segmented` and
+/// `partial_lexical` file flags (and the fact codec's matching bits, `CODEC_VERSION` 6).
+pub const EXTRACTOR_REVISION: u32 = 13;
 
 /// Longest container prefix spelled out in a qualified name. A deeper prefix is replaced
 /// by `~<hash of the prefix>`, so qualified names, UIDs and scope frames stay bounded
@@ -84,12 +93,90 @@ pub fn grammar_versions() -> String {
     )
 }
 
-/// Files larger than this are not given to tree-sitter: a parse tree costs about 30
-/// bytes per source byte (measured: 4.5 MiB of footprint for one 95 KB TypeScript file),
-/// so the largest parsed file sets the worker's peak. At 64 KiB the cline fixture builds
-/// at 22.7-24.9 MiB peak RSS; at 128 KiB it measured 24.5-25.8 MiB. Larger files get the
-/// lexical extractor instead, reported as the `lexical_fallback` coverage loss.
+/// Files larger than this are not given to tree-sitter whole: a parse tree costs about
+/// 30 bytes per source byte (measured: 4.5 MiB of footprint for one 95 KB TypeScript
+/// file), so the largest parsed file sets the worker's peak. At 64 KiB the cline fixture
+/// builds at 22.7-24.9 MiB peak RSS; at 128 KiB it measured 24.5-25.8 MiB. Larger files
+/// get the lexical extractor, reported as the `bound_exceeded` coverage count and the
+/// `lexical_fallback` loss, unless an operator turns segmentation on: then files up to
+/// `max_segmented_bytes` ([`MAX_SEGMENTED_BYTES`]) are parsed in windows of top-level
+/// units ([`segment`]).
 pub const DEFAULT_MAX_PARSE_BYTES: usize = 64 << 10;
+
+/// The largest grammar file parsed in windows (G-SEGPARSE) when an operator turns
+/// segmentation on (`XMUSTARD_INDEX_MAX_SEGMENTED_BYTES` or `index build
+/// --max-segmented-bytes`): the parse peak is one window's tree, but the file's facts are
+/// held whole, up to `MAX_REFS_PER_FILE` references. The syntax check, which runs in the
+/// resident worker, never windows a larger file whatever the setting.
+pub const MAX_SEGMENTED_BYTES: usize = 512 << 10;
+
+/// Segmentation is off by default (lead ruling 12, 2026-12-18): no setting of the bound
+/// or of the window size keeps the heavy slot's 25 MiB RSS line with margin on files
+/// dense in references. Measured on Linux, release, twelve 512 KiB files at
+/// `MAX_REFS_PER_FILE` (`tests/index_build.rs`): extracted lexically 21.7-22.2 MiB RSS,
+/// in windows 25.7-26.2 (dirty +0.9-1.2 MiB; the rest is the grammars' clean,
+/// file-backed code and tables, about +2.8 MiB at the peak); with the bound at 384 KiB
+/// 24.7-26.8, at 256 KiB 24.7-25.6; windows of 3,000 tokens 24.6-25.6. Turned on, files
+/// dense in tokens hold the line (the 5,000-file build with twenty 512 KiB files: 21.6-
+/// 22.2 MiB) and those dense in references do not.
+pub const DEFAULT_MAX_SEGMENTED_BYTES: usize = 0;
+
+/// The size bounds of extraction: past `max_parse_bytes` a grammar file is parsed in
+/// windows, past `max_segmented_bytes` it is extracted lexically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseBounds {
+    pub max_parse_bytes: usize,
+    pub max_segmented_bytes: usize,
+}
+
+impl Default for ParseBounds {
+    fn default() -> Self {
+        ParseBounds {
+            max_parse_bytes: DEFAULT_MAX_PARSE_BYTES,
+            max_segmented_bytes: DEFAULT_MAX_SEGMENTED_BYTES,
+        }
+    }
+}
+
+impl ParseBounds {
+    pub fn new(max_parse_bytes: usize, max_segmented_bytes: usize) -> Self {
+        ParseBounds {
+            max_parse_bytes,
+            max_segmented_bytes,
+        }
+    }
+
+    /// The default parse bound with segmentation on up to [`MAX_SEGMENTED_BYTES`]: what
+    /// an operator's `XMUSTARD_INDEX_MAX_SEGMENTED_BYTES=524288` sets.
+    pub fn segmented() -> Self {
+        ParseBounds {
+            max_parse_bytes: DEFAULT_MAX_PARSE_BYTES,
+            max_segmented_bytes: MAX_SEGMENTED_BYTES,
+        }
+    }
+
+    /// `max_parse_bytes` with the default segmented bound.
+    pub fn with_parse_bytes(max_parse_bytes: usize) -> Self {
+        ParseBounds {
+            max_parse_bytes,
+            ..ParseBounds::default()
+        }
+    }
+
+    /// Whether a grammar file of `len` bytes past `max_parse_bytes` is parsed in windows.
+    fn segments(&self, lang: Lang, len: usize) -> bool {
+        lang.has_grammar() && len > self.max_parse_bytes && len <= self.max_segmented_bytes
+    }
+
+    /// The fact-cache mode of a file parsed in windows: `seg<max_parse_bytes>`. The
+    /// windows, and so the facts, depend on `max_parse_bytes` (the window cap, the room
+    /// left beside the prelude, the largest unit parsed alone), so facts made under one
+    /// bound are never served under another.
+    pub fn seg_mode(&self) -> String {
+        format!("seg{}", self.max_parse_bytes)
+    }
+}
 
 /// Nesting past which a grammar file is extracted lexically: brackets, `<` left open
 /// in one statement (generic arguments, or comparisons that tree-sitter keeps
@@ -110,7 +197,7 @@ pub const MAX_PARSE_TOKENS: usize = 24_000;
 
 /// Why tree-sitter does not get a file, if it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParseLimit {
+pub(crate) enum ParseLimit {
     NoGrammar,
     /// Above `max_parse_bytes`.
     Size,
@@ -127,6 +214,12 @@ fn parse_refusal(lang: Lang, bytes: &[u8], max_parse_bytes: usize) -> Option<Par
     }
 }
 
+/// Whether tree-sitter may parse `lang` text of these bytes whole under `max_parse_bytes`
+/// and the parse guards.
+pub fn within_bounds(lang: Lang, bytes: &[u8], max_parse_bytes: usize) -> bool {
+    parse_refusal(lang, bytes, max_parse_bytes).is_none()
+}
+
 /// Whether tree-sitter may parse `lang` text of these bytes under the default bounds:
 /// the legacy repo-map path (`treesitter`) shares the index's parse refusal, so neither
 /// path parses a file past `DEFAULT_MAX_PARSE_BYTES`, `MAX_PARSE_TOKENS` or
@@ -138,6 +231,12 @@ pub fn within_parse_bounds(lang: Lang, bytes: &[u8]) -> bool {
 /// One pass over `bytes` for the parse guards (`MAX_PARSE_TOKENS`, `MAX_PARSE_NESTING`);
 /// stops at the first bound crossed.
 fn parse_limit(bytes: &[u8]) -> Option<ParseLimit> {
+    scan_limit(bytes, MAX_PARSE_TOKENS).err()
+}
+
+/// The tokens of `bytes` as the parse guards count them, or the first guard crossed
+/// (`max_tokens`, `MAX_PARSE_NESTING`). Counts add up over text split at line starts.
+pub(crate) fn scan_limit(bytes: &[u8], max_tokens: usize) -> Result<usize, ParseLimit> {
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
     let (mut tokens, mut depth, mut run) = (0usize, 0usize, 0usize);
     // `<` left open per bracket level (the stack is as deep as the brackets, so bounded)
@@ -151,8 +250,8 @@ fn parse_limit(bytes: &[u8]) -> Option<ParseLimit> {
             continue;
         }
         tokens += 1;
-        if tokens > MAX_PARSE_TOKENS {
-            return Some(ParseLimit::Tokens);
+        if tokens > max_tokens {
+            return Err(ParseLimit::Tokens);
         }
         if word(c) {
             while i < n && word(bytes[i]) {
@@ -177,7 +276,7 @@ fn parse_limit(bytes: &[u8]) -> Option<ParseLimit> {
             b'{' | b'(' | b'[' => {
                 depth += 1;
                 if depth > MAX_PARSE_NESTING {
-                    return Some(ParseLimit::Nesting);
+                    return Err(ParseLimit::Nesting);
                 }
                 angles.push(0);
                 run = 0;
@@ -206,32 +305,51 @@ fn parse_limit(bytes: &[u8]) -> Option<ParseLimit> {
                 if c == b'<' && !matches!(next, b'=' | b'<' | b'-') && prev != b'<' {
                     *open += 1;
                     if *open > MAX_PARSE_NESTING {
-                        return Some(ParseLimit::Nesting);
+                        return Err(ParseLimit::Nesting);
                     }
                 }
                 run += 1;
                 if run > MAX_PARSE_NESTING {
-                    return Some(ParseLimit::Nesting);
+                    return Err(ParseLimit::Nesting);
                 }
             }
             _ => run = 0,
         }
         i += 1;
     }
-    None
+    Ok(tokens)
+}
+
+/// Extract the facts of one file under `max_parse_bytes` and the default segmented bound
+/// (see [`extract_with_bounds`]).
+pub fn extract(lang: Lang, text: &str, invalid_utf8: bool, max_parse_bytes: usize) -> FileFacts {
+    extract_with_bounds(
+        lang,
+        text,
+        invalid_utf8,
+        ParseBounds::with_parse_bytes(max_parse_bytes),
+    )
 }
 
 /// Extract the facts of one file. `text` is the decoded source (lossy when
 /// `invalid_utf8`). Grammar files within `max_parse_bytes`, `MAX_PARSE_TOKENS` and
-/// `MAX_PARSE_NESTING` are parsed with tree-sitter; the rest use the lexical extractor.
-pub fn extract(lang: Lang, text: &str, invalid_utf8: bool, max_parse_bytes: usize) -> FileFacts {
-    extract_impl(lang, text, invalid_utf8, max_parse_bytes, Extras::INDEX).0
+/// `MAX_PARSE_NESTING` are parsed with tree-sitter; larger ones within
+/// `max_segmented_bytes` are parsed in windows ([`segment`]); the rest use the lexical
+/// extractor.
+pub fn extract_with_bounds(
+    lang: Lang,
+    text: &str,
+    invalid_utf8: bool,
+    bounds: ParseBounds,
+) -> FileFacts {
+    extract_impl(lang, text, invalid_utf8, bounds, Extras::INDEX).0
 }
 
 /// What an extraction computes beyond the symbols, references and imports.
 #[derive(Debug, Clone, Copy)]
 struct Extras {
-    /// Each symbol's body hash ([`body_hashes`]), from the same parse tree.
+    /// Each symbol's body hash ([`body_hashes`]), from the same parse tree (from the
+    /// windows that declare them, for a file parsed in windows).
     body_hashes: bool,
     /// The complexity metrics (`SymbolFact::metrics`), the chunk plan and the
     /// references, which the index stores; a reader of symbols and signatures alone
@@ -246,22 +364,39 @@ impl Extras {
     };
 }
 
-/// [`extract`], with the `extras` asked for: the body hashes of its symbols from the
-/// same parse tree (None when the file was extracted lexically), and without the
-/// metrics and chunks unless asked.
+/// [`extract_with_bounds`], with the `extras` asked for: the body hashes of its symbols
+/// (None when the file, or any window of a file parsed in windows, was extracted
+/// lexically), and without the references, metrics and chunks unless asked.
 fn extract_impl(
     lang: Lang,
     text: &str,
     invalid_utf8: bool,
-    max_parse_bytes: usize,
+    bounds: ParseBounds,
     extras: Extras,
 ) -> (FileFacts, Option<Vec<u64>>) {
-    let refusal = parse_refusal(lang, text.as_bytes(), max_parse_bytes);
+    let refusal = parse_refusal(lang, text.as_bytes(), bounds.max_parse_bytes);
     let (mut facts, hashes) = match refusal {
         None => match extract_tree_sitter_with(lang, text, None, extras) {
             Some((facts, _, hashes)) => (facts, hashes),
             None => (lexical::extract(lang, text), None),
         },
+        Some(ParseLimit::Size) if bounds.segments(lang, text.len()) => {
+            match segment::extract(lang, text, bounds.max_parse_bytes, None) {
+                Some(seg) => {
+                    let mut facts = seg.facts;
+                    // the windows are extracted with the index's facts; a reader of
+                    // symbols alone gets them as a whole-file parse leaves them
+                    if !extras.index_facts {
+                        facts.refs = Vec::new();
+                        for s in facts.symbols.iter_mut() {
+                            s.metrics = 0;
+                        }
+                    }
+                    (facts, None)
+                }
+                None => (lexical::extract(lang, text), None),
+            }
+        }
         Some(_) => (lexical::extract(lang, text), None),
     };
     facts.lexical_fallback = lang.has_grammar() && facts.engine != "tree_sitter";
@@ -273,17 +408,42 @@ fn extract_impl(
     if extras.index_facts {
         facts.chunks = chunks::plan_chunks(&facts.symbols, text.as_bytes(), &starts);
     }
+    // a file parsed in windows is hashed window by window, never parsed whole; one with
+    // a lexical window has no hash for that window's symbols, so none at all
+    let hashes = match (extras.body_hashes, facts.segmented) {
+        (_, false) => hashes,
+        (false, true) => None,
+        (true, true) if facts.partial_lexical => None,
+        (true, true) => segment::body_hashes(lang, text, &facts.symbols, bounds.max_parse_bytes),
+    };
     let hashes = hashes.filter(|_| facts.engine == "tree_sitter");
     (facts, hashes)
 }
 
 /// Which extractor `extract` uses for this (decoded) text: part of the fact-cache key,
-/// so a change of `max_parse_bytes` never serves facts made the other way.
-pub fn extraction_mode(lang: Lang, text: &[u8], max_parse_bytes: usize) -> &'static str {
-    match parse_refusal(lang, text, max_parse_bytes) {
-        None => "ts",
-        Some(_) => "lex",
+/// so a change of the bounds never serves facts made another way. In windows:
+/// [`ParseBounds::seg_mode`], which names the bound the windows depend on.
+pub fn extraction_mode(lang: Lang, text: &[u8], bounds: ParseBounds) -> Cow<'static, str> {
+    match parse_refusal(lang, text, bounds.max_parse_bytes) {
+        None => Cow::Borrowed("ts"),
+        Some(ParseLimit::Size) if bounds.segments(lang, text.len()) => {
+            Cow::Owned(bounds.seg_mode())
+        }
+        Some(_) => Cow::Borrowed("lex"),
     }
+}
+
+/// The facts of a whole-file parse whatever the file's size, tokens and nesting, with
+/// UID suffixes and chunks: the oracle segmented parsing is tested against. Its memory
+/// is unbounded; the index never calls it.
+#[doc(hidden)]
+pub fn oracle_whole_file(lang: Lang, text: &str) -> Option<FileFacts> {
+    let (mut facts, ..) = extract_tree_sitter_with(lang, text, None, Extras::INDEX)?;
+    uid::assign_suffixes(&mut facts.symbols);
+    let starts = chunks::line_starts(text.as_bytes());
+    facts.line_count = chunks::line_count(&starts);
+    facts.chunks = chunks::plan_chunks(&facts.symbols, text.as_bytes(), &starts);
+    Some(facts)
 }
 
 /// The tree-sitter facts, the complexity breakdown of the callable declared at `want`
@@ -304,20 +464,49 @@ fn extract_tree_sitter_with(
     }
 }
 
-/// Re-extract `text` and return the complexity breakdown of the callable whose
-/// declaration spans `start..end` (`explain symbol=`, H-COMPLEX), or why there is none:
-/// the language has no grammar in this build, the text is past the default parse
-/// bounds, it did not parse, or the range declares no callable with a body.
+/// [`complexity_breakdown_with`] under the default parse bounds.
 pub fn complexity_breakdown(
     lang: Lang,
     text: &str,
     start: u32,
     end: u32,
 ) -> Result<Breakdown, &'static str> {
-    let [no_grammar, past_bounds, no_parse, no_callable] = BREAKDOWN_UNAVAILABLE;
-    match parse_refusal(lang, text.as_bytes(), DEFAULT_MAX_PARSE_BYTES) {
+    complexity_breakdown_with(lang, text, start, end, ParseBounds::default())
+}
+
+/// Re-extract `text` and return the complexity breakdown of the callable whose
+/// declaration spans `start..end` (`explain symbol=`, H-COMPLEX), or why there is none:
+/// the language has no grammar in this build, the text is past `bounds` (a file in the
+/// segmented range is read in the windows the index used under the same bounds: past
+/// them when it cannot be), the window holding the callable was extracted lexically, it
+/// did not parse, or the range declares no callable with a body.
+pub fn complexity_breakdown_with(
+    lang: Lang,
+    text: &str,
+    start: u32,
+    end: u32,
+    bounds: ParseBounds,
+) -> Result<Breakdown, &'static str> {
+    let [
+        no_grammar,
+        past_bounds,
+        no_parse,
+        no_callable,
+        lexical_window,
+    ] = BREAKDOWN_UNAVAILABLE;
+    match parse_refusal(lang, text.as_bytes(), bounds.max_parse_bytes) {
         None => {}
         Some(ParseLimit::NoGrammar) => return Err(no_grammar),
+        Some(ParseLimit::Size) if bounds.segments(lang, text.len()) => {
+            // a file that cannot be read in windows is extracted lexically whole: past
+            // the bounds, as for any larger file
+            let seg = segment::extract(lang, text, bounds.max_parse_bytes, Some((start, end)))
+                .ok_or(past_bounds)?;
+            return seg.breakdown.ok_or(match seg.want_lexical {
+                true => lexical_window,
+                false => no_callable,
+            });
+        }
         Some(_) => return Err(past_bounds),
     }
     extract_tree_sitter_with(lang, text, Some((start, end)), Extras::INDEX)
@@ -327,11 +516,12 @@ pub fn complexity_breakdown(
 }
 
 /// Every reason [`complexity_breakdown`] gives for having none.
-pub const BREAKDOWN_UNAVAILABLE: [&str; 4] = [
+pub const BREAKDOWN_UNAVAILABLE: [&str; 5] = [
     "the language has no grammar in this build",
     "the file is past the parse bounds",
     "the file did not parse",
     "no callable with a body is declared at the indexed span",
+    "the file was parsed in windows and the callable's window was extracted lexically",
 ];
 
 fn walk_file(
@@ -350,14 +540,13 @@ fn walk_file(
     let tree = super::retained::TrackedTree::new(parser.parse(text, None)?);
     drop(parser);
     let root = tree.root_node();
-    let mut w = Walker::new(lang, text.as_bytes());
-    w.keep_refs = index_facts;
-    w.parse_errors = root.has_error();
-    if lang == Lang::Rust {
-        w.file_test = testkind::rust_file_class(root, text.as_bytes());
-    }
-    w.walk(root.walk());
-    let mut facts = w.finish();
+    let file_test = match lang {
+        Lang::Rust => testkind::rust_file_class(root, text.as_bytes()),
+        _ => TestClass::Prod,
+    };
+    let (mut facts, file_level) =
+        walk_tree(lang, text.as_bytes(), root, None, file_test, index_facts);
+    file_level.apply(&mut facts);
     // complexity, before the tree drops (H-COMPLEX)
     let breakdown = index_facts
         .then(|| super::metrics::annotate(lang, root, text.as_bytes(), &mut facts, want))
@@ -365,6 +554,76 @@ fn walk_file(
     let hashes = body.then(|| body_hashes_of(lang, text.as_bytes(), root, &facts.symbols));
     drop(tree);
     Some((facts, breakdown, hashes))
+}
+
+/// What the walker decides for the whole file only once every declaration is known: the
+/// Go methods to attach to their receiver types and the names of local JS/TS `export {
+/// ... }` clauses.
+#[derive(Default)]
+pub(crate) struct FileLevel {
+    /// Method symbol index -> receiver type name.
+    pub go_receivers: Vec<(u32, String)>,
+    pub exported_names: HashSet<String>,
+}
+
+impl FileLevel {
+    /// Go methods belong to their receiver type when it is declared in this file; local
+    /// `export { name }` clauses export top-level declarations.
+    pub(crate) fn apply(self, facts: &mut FileFacts) {
+        // a receiver type declared in another file of the package stays unattached
+        attach_go_receivers(facts, self.go_receivers);
+        if !self.exported_names.is_empty() {
+            for s in facts.symbols.iter_mut() {
+                if s.depth == 0 && self.exported_names.contains(&s.name) {
+                    s.exported = true;
+                }
+            }
+        }
+    }
+}
+
+/// Attach each Go method to the first top-level type of its receiver's name in `facts`;
+/// returns the receivers that name no such type.
+pub(crate) fn attach_go_receivers(
+    facts: &mut FileFacts,
+    receivers: Vec<(u32, String)>,
+) -> Vec<(u32, String)> {
+    let mut left = Vec::new();
+    for (idx, recv) in receivers {
+        match facts.symbols.iter().position(|s| {
+            s.depth == 0
+                && s.name == recv
+                && matches!(s.kind.as_str(), "Struct" | "Interface" | "TypeAlias")
+        }) {
+            Some(t) => {
+                let s = &mut facts.symbols[idx as usize];
+                s.container = Some(t as u32);
+                s.depth = 1;
+            }
+            None => left.push((idx, recv)),
+        }
+    }
+    left
+}
+
+/// The walker's facts of one parsed tree, without the file-level decisions (returned
+/// for the caller to apply). `skip`, a byte range, leaves out the root's children that
+/// lie inside it: the prelude a window of a segmented parse repeats (G-SEGPARSE).
+/// Without `keep_refs` no reference is recorded (`extract_symbols`).
+pub(crate) fn walk_tree(
+    lang: Lang,
+    src: &[u8],
+    root: Node<'_>,
+    skip: Option<(usize, usize)>,
+    file_test: TestClass,
+    keep_refs: bool,
+) -> (FileFacts, FileLevel) {
+    let mut w = Walker::new(lang, src);
+    w.keep_refs = keep_refs;
+    w.parse_errors = root.has_error();
+    w.file_test = file_test;
+    w.walk(root.walk(), skip);
+    w.finish()
 }
 
 /// What a scope frame contributes to the names and containers of nested nodes. Its
@@ -599,22 +858,31 @@ impl<'a> Walker<'a> {
         std::str::from_utf8(&self.src[n.byte_range()]).unwrap_or("")
     }
 
-    fn walk(&mut self, mut cursor: TreeCursor<'_>) {
+    /// Walk the tree under the cursor; a child of the root inside `skip` is not entered.
+    fn walk(&mut self, mut cursor: TreeCursor<'_>, skip: Option<(usize, usize)>) {
+        let mut depth = 0usize;
         loop {
             let node = cursor.node();
-            let field = cursor.field_name();
-            self.enter(node, field);
-            if cursor.goto_first_child() {
-                continue;
+            let skipped = depth == 1
+                && skip.is_some_and(|(a, b)| node.start_byte() >= a && node.end_byte() <= b);
+            if !skipped {
+                let field = cursor.field_name();
+                self.enter(node, field);
+                if cursor.goto_first_child() {
+                    depth += 1;
+                    continue;
+                }
+                self.leave(node);
             }
             loop {
-                self.leave(cursor.node());
                 if cursor.goto_next_sibling() {
                     break;
                 }
                 if !cursor.goto_parent() {
                     return;
                 }
+                depth -= 1;
+                self.leave(cursor.node());
             }
         }
     }
@@ -2596,40 +2864,30 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn finish(mut self) -> FileFacts {
-        // Go methods belong to their receiver type when it is declared in this file.
-        for (idx, recv) in std::mem::take(&mut self.go_receivers) {
-            if let Some(t) = self.symbols.iter().position(|s| {
-                s.depth == 0
-                    && s.name == recv
-                    && matches!(s.kind.as_str(), "Struct" | "Interface" | "TypeAlias")
-            }) {
-                let s = &mut self.symbols[idx as usize];
-                s.container = Some(t as u32);
-                s.depth = 1;
-            }
-        }
-        if !self.exported_names.is_empty() {
-            for s in self.symbols.iter_mut() {
-                if s.depth == 0 && self.exported_names.contains(&s.name) {
-                    s.exported = true;
-                }
-            }
-        }
-        FileFacts {
+    /// The walked facts, and the file-level decisions left to the caller
+    /// ([`FileLevel::apply`]).
+    fn finish(self) -> (FileFacts, FileLevel) {
+        let facts = FileFacts {
             engine: "tree_sitter".into(),
             parse_errors: self.parse_errors,
             invalid_utf8: false,
             symbols_truncated: self.truncated || self.refs_truncated,
             lexical_fallback: false,
             nesting_truncated: self.nesting_truncated,
+            segmented: false,
+            partial_lexical: false,
             line_count: 0,
             names: self.names,
             symbols: self.symbols,
             refs: self.refs,
             imports: self.imports,
             chunks: Vec::new(),
-        }
+        };
+        let level = FileLevel {
+            go_receivers: self.go_receivers,
+            exported_names: self.exported_names,
+        };
+        (facts, level)
     }
 }
 
@@ -2664,32 +2922,33 @@ pub fn extract_with_body_hashes(
     lang: Lang,
     text: &str,
     invalid_utf8: bool,
-    max_parse_bytes: usize,
+    bounds: ParseBounds,
 ) -> (FileFacts, Option<Vec<u64>>) {
     let extras = Extras {
         body_hashes: true,
         index_facts: true,
     };
-    extract_impl(lang, text, invalid_utf8, max_parse_bytes, extras)
+    extract_impl(lang, text, invalid_utf8, bounds, extras)
 }
 
-/// The symbols and imports of [`extract`], and with `body_hashes` the symbols' body
-/// hashes, without the references, the complexity metrics (`SymbolFact::metrics` stays
-/// 0) or the chunk plan: for a reader of symbols and signatures alone (change
-/// tracking), which then skips the metrics' walk of the tree and the references' upkeep.
-/// The symbols are those [`extract`] gives. Never stored in the index.
+/// The symbols and imports of [`extract_with_bounds`], and with `body_hashes` the
+/// symbols' body hashes, without the references, the complexity metrics
+/// (`SymbolFact::metrics` stays 0) or the chunk plan: for a reader of symbols and
+/// signatures alone (change tracking), which then skips the metrics' walk of the tree
+/// and the references' upkeep. The symbols are those [`extract_with_bounds`] gives under
+/// the same bounds. Never stored in the index.
 pub fn extract_symbols(
     lang: Lang,
     text: &str,
     invalid_utf8: bool,
-    max_parse_bytes: usize,
+    bounds: ParseBounds,
     body_hashes: bool,
 ) -> (FileFacts, Option<Vec<u64>>) {
     let extras = Extras {
         body_hashes,
         index_facts: false,
     };
-    extract_impl(lang, text, invalid_utf8, max_parse_bytes, extras)
+    extract_impl(lang, text, invalid_utf8, bounds, extras)
 }
 
 /// One FNV-1a-64 body hash per symbol of `symbols`, from a fresh parse whose tree is

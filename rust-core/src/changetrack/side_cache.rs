@@ -4,7 +4,7 @@
 //! sides are the same bytes: an old side is a commit's blob, which changes only with a
 //! commit, and most working-tree files are not edited between two `ground` calls. This
 //! cache keeps each parsed side's facts by the side's content (Git's blob id), language
-//! and parse limit, so a pass parses only the sides it has not seen.
+//! and parse bounds, so a pass parses only the sides it has not seen.
 //!
 //! It is one file per workspace, [`FILE_NAME`] beside the baseline, holding the sides
 //! the latest pass read first and then those of earlier passes, at most [`MAX_ENTRIES`]
@@ -48,8 +48,8 @@ pub const MAX_ENTRIES: usize = 4 * super::ChangeBounds::DEFAULT.symbol_files;
 /// Bytes the file holds at most, and the largest entry kept.
 pub const MAX_BYTES: usize = 4 << 20;
 const MAX_ENTRY_BYTES: usize = 256 << 10;
-/// The longest key or version string a file may hold (a key is a language name, a parse
-/// limit and a blob id: well under this).
+/// The longest key or version string a file may hold (a key is a language name, two parse
+/// bounds and a blob id: well under this).
 const MAX_KEY_BYTES: usize = 1 << 10;
 
 thread_local! {
@@ -189,12 +189,7 @@ impl SideCache {
         cfg: &IndexConfig,
     ) -> Option<SideFacts> {
         let bytes = bytes?;
-        let key = format!(
-            "{}\u{1f}{}\u{1f}{}",
-            lang.name(),
-            cfg.max_parse_bytes,
-            crate::index::scan::blob_id(&bytes)
-        );
+        let key = side_key(lang, &bytes, cfg);
         let mut payload = Vec::new();
         if let Some(&i) = self.used_at.get(&key)
             && self.read(self.used[i].1, &mut payload)
@@ -361,6 +356,18 @@ fn read_field(r: &mut impl Read, max: usize) -> Option<Vec<u8>> {
     let mut b = vec![0u8; n];
     r.read_exact(&mut b).ok()?;
     Some(b)
+}
+
+/// The cache key of one side: its language, the parse bounds its facts depend on (the
+/// whole-file bound and the segmented one, G-SEGPARSE) and its blob id.
+fn side_key(lang: Lang, bytes: &[u8], cfg: &IndexConfig) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        lang.name(),
+        cfg.max_parse_bytes,
+        cfg.max_segmented_bytes,
+        crate::index::scan::blob_id(bytes)
+    )
 }
 
 /// What a cache file must have been written by: this core's version and analyzer.
@@ -689,12 +696,7 @@ mod tests {
         let path = workspace(data.path());
         let cfg = IndexConfig::default();
         let src = go_side(7, 3);
-        let key = format!(
-            "{}\u{1f}{}\u{1f}{}",
-            Lang::Go.name(),
-            cfg.max_parse_bytes,
-            crate::index::scan::blob_id(&src)
-        );
+        let key = side_key(Lang::Go, &src, &cfg);
         cache_file(&path, &[(key.clone(), vec![0xee; 64])]);
         let mut cache = SideCache::open(data.path(), "ws");
         assert_eq!(cache.stored.len(), 1);

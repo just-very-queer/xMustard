@@ -274,9 +274,10 @@ fn side_facts(
         Ok(t) => (t, false),
         Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
     };
+    let bounds = cfg.parse_bounds();
     let (facts, body) = match metrics {
-        true => extract::extract_with_body_hashes(lang, &text, invalid, cfg.max_parse_bytes),
-        false => extract::extract_symbols(lang, &text, invalid, cfg.max_parse_bytes, true),
+        true => extract::extract_with_body_hashes(lang, &text, invalid, bounds),
+        false => extract::extract_symbols(lang, &text, invalid, bounds, true),
     };
     let starts = chunks::line_starts(text.as_bytes());
     let line_bytes = |s: &SymbolFact| {

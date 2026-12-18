@@ -122,6 +122,10 @@ struct Blanker<'a> {
     prev: Prev,
     /// Whitespace since the last significant token (Ruby's `foo %w()` / `foo /re/`).
     spaced: bool,
+    /// When kept (segmented parsing, G-SEGPARSE): every blanked span that crosses a line
+    /// break, in the order applied, so a caller can tell a line start inside a literal or
+    /// comment from a blank line.
+    multiline: Option<Vec<(usize, usize)>>,
     heredocs: Vec<Heredoc>,
     depth: u32,
     /// JSX attempts that failed consumed this many bytes; past a bound JSX is off, so a
@@ -184,6 +188,7 @@ impl<'a> Blanker<'a> {
             journal: 0,
             prev: Prev::Op,
             spaced: true,
+            multiline: None,
             heredocs: Vec::new(),
             depth: 0,
             jsx_failed: 0,
@@ -209,15 +214,21 @@ impl<'a> Blanker<'a> {
         if self.journal > 0 {
             self.spans.push((a, e));
         } else {
-            Self::apply(&mut self.out, a, e);
+            self.apply(a, e);
         }
     }
 
-    fn apply(out: &mut [u8], a: usize, e: usize) {
-        for x in &mut out[a..e] {
+    fn apply(&mut self, a: usize, e: usize) {
+        let mut crossed = false;
+        for x in &mut self.out[a..e] {
             if *x != b'\n' {
                 *x = b' ';
+            } else {
+                crossed = true;
             }
+        }
+        if crossed && let Some(m) = self.multiline.as_mut() {
+            m.push((a, e));
         }
     }
 
@@ -692,7 +703,7 @@ impl<'a> Blanker<'a> {
             Ok(e) => {
                 if self.journal == 0 {
                     for (a, e) in std::mem::take(&mut self.spans) {
-                        Self::apply(&mut self.out, a, e);
+                        self.apply(a, e);
                     }
                 }
                 Some(e)
@@ -1097,6 +1108,19 @@ pub fn blank_comments_and_strings(text: &str, lang: Lang) -> String {
     let mut bl = Blanker::new(text.as_bytes(), lang);
     bl.code(0, false);
     bl.finish()
+}
+
+/// [`blank_comments_and_strings`] as bytes, with the blanked spans that cross a line
+/// break, sorted by start: a line start strictly inside one is inside a literal or a
+/// comment (segmented parsing never cuts there, G-SEGPARSE).
+pub(crate) fn blank_with_multiline_spans(text: &str, lang: Lang) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut bl = Blanker::new(text.as_bytes(), lang);
+    bl.multiline = Some(Vec::new());
+    bl.code(0, false);
+    debug_assert!(bl.journal == 0 && bl.spans.is_empty());
+    let mut spans = bl.multiline.take().unwrap_or_default();
+    spans.sort_unstable();
+    (bl.out, spans)
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1575,6 +1599,36 @@ pub fn extract(lang: Lang, text: &str) -> FileFacts {
     facts.refs = refs;
     facts.imports = imports;
     facts
+}
+
+/// Extract the lines `start..end` of `text` (both line starts) lexically, with every
+/// position file-global: one window of a segmented parse that its grammar could not take
+/// (G-SEGPARSE). `first_line` is the 1-based line `start` begins. A fallback symbol spans
+/// at most to the window's end.
+pub(crate) fn extract_range(
+    lang: Lang,
+    text: &str,
+    start: usize,
+    end: usize,
+    first_line: u32,
+) -> FileFacts {
+    let mut f = extract(lang, &text[start..end]);
+    let (bytes, lines) = (start as u32, first_line.saturating_sub(1));
+    for s in &mut f.symbols {
+        s.start_byte += bytes;
+        s.end_byte += bytes;
+        s.start_line += lines;
+        s.end_line += lines;
+        s.name_line += lines;
+    }
+    for r in &mut f.refs {
+        r.1 += lines;
+        r.3 += bytes;
+    }
+    for i in &mut f.imports {
+        i.line += lines;
+    }
+    f
 }
 
 #[cfg(test)]

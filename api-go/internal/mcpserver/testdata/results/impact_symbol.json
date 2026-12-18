@@ -77,7 +77,10 @@
       "indexed_files": 2,
       "languages": {
         "go": {
+          "bound_exceeded": 0,
           "failed": 0,
+          "partial_lexical": 0,
+          "segmented_parse": 0,
           "supported": 2,
           "unsupported": 0
         }

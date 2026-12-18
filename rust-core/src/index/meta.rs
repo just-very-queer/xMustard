@@ -90,6 +90,7 @@ pub struct Loss {
     /// `oversized` | `unreadable` | `symlink` | `not_regular` | `missing` |
     /// `envelope_files` | `envelope_bytes` | `symbol_budget` | `symbols_truncated` |
     /// `nesting_truncated` | `parse_errors` | `invalid_utf8` | `lexical_fallback` |
+    /// `partial_lexical` (some window of a segmented parse was extracted lexically) |
     /// `ignore_budget` (the ignore rules could not decide the file within the scan's
     /// matching budget)
     pub reason: String,
@@ -136,8 +137,10 @@ pub struct Coverage {
     pub indexed_bytes: u64,
     /// Indexed files per language.
     pub languages: BTreeMap<String, usize>,
-    /// Indexed files per language by support: `supported` (grammar), `unsupported` (no
-    /// grammar in this build) and `failed` (lexical fallback or parse errors).
+    /// Indexed files per language by support: `supported` (grammar, one parse),
+    /// `unsupported` (no grammar in this build), `failed` (parse errors),
+    /// `bound_exceeded` (extracted lexically past the parse bounds), `segmented_parse`
+    /// (parsed in windows) and `partial_lexical` (parsed in windows, some lexically).
     pub language_support: BTreeMap<String, LanguageCoverage>,
     /// Indexed files per extraction engine (`tree_sitter`, `regex`, `none`).
     pub extraction: BTreeMap<String, usize>,
@@ -161,6 +164,26 @@ pub struct Coverage {
 fn count(conn: &Connection, sql: &str) -> rusqlite::Result<usize> {
     conn.query_row(sql, [], |r| r.get::<_, i64>(0))
         .map(|n| n as usize)
+}
+
+/// How a file's language was served, from its stored flags and parse status. Parse
+/// errors are a failure whatever else holds; a lexical extraction of a grammar file is
+/// past the bounds (the parser giving no tree, which never happens in practice, is folded
+/// in there too).
+fn support_of(flags: i64, status: &str) -> Support {
+    use super::facts::file_flag;
+    if flags & file_flag::PARSE_ERRORS != 0 {
+        return Support::Failed;
+    }
+    if flags & file_flag::LEXICAL_FALLBACK != 0 {
+        return Support::BoundExceeded;
+    }
+    match (status, flags & file_flag::SEGMENTED != 0) {
+        ("tree_sitter", true) if flags & file_flag::PARTIAL_LEXICAL != 0 => Support::PartialLexical,
+        ("tree_sitter", true) => Support::SegmentedParse,
+        ("tree_sitter", false) => Support::Supported,
+        _ => Support::Unsupported,
+    }
 }
 
 pub fn coverage(conn: &Connection, cfg: &IndexConfig) -> rusqlite::Result<Coverage> {
@@ -192,13 +215,7 @@ pub fn coverage(conn: &Connection, cfg: &IndexConfig) -> rusqlite::Result<Covera
             if indexed {
                 c.indexed_files += 1;
                 c.indexed_bytes += size.max(0) as u64;
-                let fell_back =
-                    flags & (file_flag::LEXICAL_FALLBACK | file_flag::PARSE_ERRORS) != 0;
-                let support = match (fell_back, status.as_str()) {
-                    (true, _) => Support::Failed,
-                    (false, "tree_sitter") => Support::Supported,
-                    (false, _) => Support::Unsupported,
-                };
+                let support = support_of(flags, &status);
                 c.language_support
                     .entry(lang.clone())
                     .or_default()
@@ -223,6 +240,7 @@ pub fn coverage(conn: &Connection, cfg: &IndexConfig) -> rusqlite::Result<Covera
                 (file_flag::PARSE_ERRORS, "parse_errors"),
                 (file_flag::SYMBOL_BUDGET, "symbol_budget"),
                 (file_flag::LEXICAL_FALLBACK, "lexical_fallback"),
+                (file_flag::PARTIAL_LEXICAL, "partial_lexical"),
             ] {
                 if flags & bit != 0 {
                     note(

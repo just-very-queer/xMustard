@@ -1292,6 +1292,7 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             | "occurrences"
             | "plan"
             | "edit-location"
+            | "complexity-breakdown"
     );
     if !takes_flags && !flags.is_empty() {
         return Err(bad_flag(format!(
@@ -1539,7 +1540,20 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             // the resident explain symbol='s child (H-COMPLEX): one callable's complexity
             // breakdown, the file's text on stdin, parsed here so the service never loads
             // the grammar
-            let u = "xmustard-core symbolgraph complexity-breakdown <lang> <start_byte> <end_byte> (file text on stdin)";
+            // (the index's parse bounds as flags, so the windows are the index's)
+            use xmustard_core::index::extract::{
+                DEFAULT_MAX_PARSE_BYTES, DEFAULT_MAX_SEGMENTED_BYTES, ParseBounds,
+            };
+            let u = "xmustard-core symbolgraph complexity-breakdown [--max-parse-bytes=N] [--max-segmented-bytes=N] <lang> <start_byte> <end_byte> (file text on stdin)";
+            let flags = NavFlags::parse(&flags, &["max-parse-bytes", "max-segmented-bytes"], u)?;
+            let bound = |name: &str, default: usize| match flags.get(name) {
+                "" => Ok(default),
+                v => v.parse::<usize>().map_err(|_| CmdError::usage(u)),
+            };
+            let bounds = ParseBounds::new(
+                bound("max-parse-bytes", DEFAULT_MAX_PARSE_BYTES)?,
+                bound("max-segmented-bytes", DEFAULT_MAX_SEGMENTED_BYTES)?,
+            );
             let lang = need(&mut args, u)?;
             let byte = |s: String| s.parse::<u32>().map_err(|_| CmdError::usage(u));
             let start = byte(need(&mut args, u)?)?;
@@ -1548,7 +1562,7 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
                 .map_err(|e| failed(format!("stdin: {e}")))?;
             json(&xmustard_core::index::context::breakdown_wire(
-                &lang, start, end, &text,
+                &lang, start, end, &text, bounds,
             ))
         }
         "context" => {

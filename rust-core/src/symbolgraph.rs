@@ -149,7 +149,10 @@ pub struct IndexCoverage {
     #[serde(default)]
     pub extraction: BTreeMap<String, usize>,
     /// Analyzed files per language pack by support (`supported`, `unsupported`: no
-    /// grammar in this build, `failed`: the grammar found no symbols the regex did).
+    /// grammar in this build, `bound_exceeded`: extracted by the regexes, past the parse
+    /// bounds or because the grammar found no symbols they did). The legacy graph tracks
+    /// no parse errors and never parses in windows, so its `failed`, `segmented_parse`
+    /// and `partial_lexical` stay 0.
     #[serde(default)]
     pub languages: BTreeMap<String, LanguageCoverage>,
     #[serde(default)]
@@ -1748,7 +1751,8 @@ fn build_graph(
                 ("excluded_path", _) => None,
                 (_, false) => Some(Support::Unsupported),
                 ("tree_sitter" | "none", true) => Some(Support::Supported),
-                (_, true) => Some(Support::Failed),
+                // the regexes ran: a lexical fallback, as the index counts one
+                (_, true) => Some(Support::BoundExceeded),
             };
             if let Some(support) = support {
                 languages

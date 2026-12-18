@@ -138,6 +138,10 @@ pub struct StoreMeta {
     pub last_run: Option<envelope::RefreshCounters>,
     /// Coverage as of the generation; taken by the snapshot at load.
     pub coverage: Option<meta::Coverage>,
+    /// The parse bounds the store was built under (meta `config`), so a query that
+    /// re-parses a file reads it as the index did; None for a store that does not record
+    /// them.
+    pub parse_bounds: Option<super::extract::ParseBounds>,
 }
 
 fn read_meta(conn: &Connection) -> Result<StoreMeta, String> {
@@ -159,6 +163,7 @@ fn read_meta(conn: &Connection) -> Result<StoreMeta, String> {
             meta::IDENTITY_LIMITATIONS => m.identity_limitations = v.parse().ok(),
             "last_run" => m.last_run = serde_json::from_str(&v).ok(),
             "coverage" => m.coverage = serde_json::from_str(&v).ok(),
+            "config" => m.parse_bounds = super::config::parse_bounds_of_fingerprint(&v),
             _ => {}
         }
     }
@@ -1378,7 +1383,8 @@ fn legacy_coverage(m: &StoreMeta, symbols: usize) -> IndexCoverage {
         losses_truncated: c.losses_truncated,
         extraction: c.extraction.clone(),
         // per-language support (WS-16): the index's own counts, where `failed` is a
-        // lexical fallback past the parse bounds or a parse with errors
+        // parse with errors, `bound_exceeded` a lexical fallback past the parse bounds,
+        // and `segmented_parse` / `partial_lexical` a file parsed in windows (G-SEGPARSE)
         languages: c.language_support.clone(),
         work: IndexWork {
             graph_cache: "hit".into(),
@@ -1888,6 +1894,25 @@ mod tests {
         let mut python = LanguageCoverage::default();
         python.add(Support::Supported);
         python.add(Support::Failed);
+        python.add(Support::BoundExceeded);
+        python.add(Support::SegmentedParse);
+        python.add(Support::SegmentedParse);
+        python.add(Support::PartialLexical);
+        // the six keys are always serialized (G-SEGPARSE): the shape clients read
+        assert_eq!(
+            serde_json::to_value(&python).unwrap(),
+            serde_json::json!({
+                "supported": 1, "unsupported": 0, "failed": 1,
+                "bound_exceeded": 1, "segmented_parse": 2, "partial_lexical": 1
+            })
+        );
+        // a stored row without the new keys reads them as 0
+        let old: LanguageCoverage =
+            serde_json::from_str(r#"{"supported":2,"unsupported":1,"failed":3}"#).unwrap();
+        assert_eq!(
+            (old.failed, old.bound_exceeded, old.segmented_parse),
+            (3, 0, 0)
+        );
         let mut c = meta::Coverage::default();
         c.language_support.insert("python".into(), python.clone());
         let m = StoreMeta {

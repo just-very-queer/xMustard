@@ -54,8 +54,11 @@ type groundingIndex struct {
 	LikelyMissed *LikelyMissed `json:"likely_missed,omitempty"`
 	// Coverage is the symbol graph's coverage block, the one search, explain and
 	// impact report: whether it is complete and, per language pack, how many files
-	// were extracted with a grammar (supported), had no grammar in this build
-	// (unsupported) or fell back past the parse bounds or with parse errors (failed).
+	// were extracted with a grammar in one parse (supported), had no grammar in this
+	// build (unsupported), parsed with errors (failed), were extracted lexically past
+	// the parse bounds (bound_exceeded), or were parsed in windows of top-level units,
+	// all of them (segmented_parse) or with some extracted lexically (partial_lexical).
+	// A file not fully parsed counts in failed, bound_exceeded or partial_lexical.
 	// It comes from the same source they read: the code index's snapshot when the
 	// root has one (as of its last generation; ground does not refresh the index, as
 	// its subsystems section does not), else the legacy graph. Its freshness block

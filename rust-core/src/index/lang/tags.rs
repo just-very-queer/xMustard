@@ -333,13 +333,36 @@ struct Tagged<'t> {
     import_nodes: HashSet<usize>,
 }
 
-fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
+/// A Python module's `TYPE_CHECKING` names carried across the windows of a segmented
+/// parse, and the byte range the next window's reading of them skips.
+pub(crate) type Carry<'c> = (&'c mut TypeChecking, Option<(usize, usize)>);
+
+/// Whether `node` lies inside the byte range `skip` (a window's repeated prelude).
+fn skipped(node: Node<'_>, skip: Option<(usize, usize)>) -> bool {
+    skip.is_some_and(|(a, b)| node.start_byte() >= a && node.end_byte() <= b)
+}
+
+fn run_query<'t>(
+    lang: Lang,
+    root: Node<'t>,
+    src: &[u8],
+    skip: Option<(usize, usize)>,
+    type_checking: Option<Carry<'_>>,
+) -> Option<Tagged<'t>> {
     let query = tag_query(lang)?;
     let names = query.capture_names();
     let mut out = Tagged::default();
     let mut seen_imports = HashSet::new();
-    // the module's `TYPE_CHECKING` names, found on its first import (Python)
-    let mut guard: Option<TypeChecking> = None;
+    // the module's `TYPE_CHECKING` names (Python): a whole file finds them on its first
+    // import; a window of a segmented file starts from the names the windows before it
+    // left in force, since its typing import can lie in an earlier window
+    let mut guard: Option<TypeChecking> = match type_checking {
+        Some((carry, carry_skip)) if lang == Lang::Python => {
+            *carry = TypeChecking::of_window(root, src, carry, carry_skip);
+            Some(carry.clone())
+        }
+        _ => None,
+    };
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, root, src);
     while let Some(m) = matches.next() {
@@ -371,6 +394,7 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
         }
         if let (Some((node, label)), Some(name)) = (def, name)
             && let Some(kind) = fact_kind(label)
+            && !skipped(node, skip)
         {
             if params.is_empty() {
                 let mut c = node.walk();
@@ -386,7 +410,9 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
                 kind,
             });
         }
-        if let (Some((node, kind)), Some(module)) = (import, module) {
+        if let (Some((node, kind)), Some(module)) = (import, module)
+            && !skipped(node, skip)
+        {
             let kind = match lang {
                 Lang::Python => {
                     let guard = guard.get_or_insert_with(|| TypeChecking::of(root, src));
@@ -430,9 +456,30 @@ pub fn extract_with(
     // Retained-heap hooks (WS-N17), as in the walker path: the probe owns the tree.
     let tree = super::super::retained::TrackedTree::new(parser.parse(text_src, None)?);
     drop(parser);
-    let src = text_src.as_bytes();
-    let root = tree.root_node();
-    let tagged = run_query(lang, root, src)?;
+    let (src, root) = (text_src.as_bytes(), tree.root_node());
+    let (facts, breakdown) = tree_facts(lang, src, root, None, None, want, index_facts)?;
+    // the changeset's body hashes, from this tree rather than a second parse
+    let hashes =
+        body.then(|| crate::index::extract::body_hashes_of(lang, src, root, &facts.symbols));
+    Some((facts, breakdown, hashes))
+}
+
+/// The tag-query facts of one parsed tree, and the breakdown asked for. `skip`, a byte
+/// range, leaves out the root's children inside it: the prelude a window of a segmented
+/// parse repeats (G-SEGPARSE). `type_checking` carries a Python module's
+/// `TYPE_CHECKING` names from window to window (None for a whole file), with the range
+/// the carry skips: the repeated prelude once a window has read it, else none. Without
+/// `index_facts` no complexity is measured and no reference is kept.
+pub(crate) fn tree_facts(
+    lang: Lang,
+    src: &[u8],
+    root: Node<'_>,
+    skip: Option<(usize, usize)>,
+    type_checking: Option<Carry<'_>>,
+    want: Option<(u32, u32)>,
+    index_facts: bool,
+) -> Option<(FileFacts, Option<Breakdown>)> {
+    let tagged = run_query(lang, root, src, skip, type_checking)?;
     let mut facts = FileFacts {
         engine: "tree_sitter".into(),
         parse_errors: root.has_error(),
@@ -444,6 +491,7 @@ pub fn extract_with(
             lang,
             root,
             src,
+            skip,
             &tagged.ref_tags,
             &tagged.import_nodes,
             &def_names,
@@ -455,10 +503,7 @@ pub fn extract_with(
     let breakdown = index_facts
         .then(|| crate::index::metrics::annotate(lang, root, src, &mut facts, want))
         .flatten();
-    // the changeset's body hashes, from this tree rather than a second parse
-    let hashes =
-        body.then(|| crate::index::extract::body_hashes_of(lang, src, root, &facts.symbols));
-    Some((facts, breakdown, hashes))
+    Some((facts, breakdown))
 }
 
 /// Symbols from the definitions, in source order; returns the declaration name nodes.
@@ -546,10 +591,12 @@ fn symbols(
     def_names
 }
 
+#[allow(clippy::too_many_arguments)]
 fn references(
     lang: Lang,
     root: Node<'_>,
     src: &[u8],
+    skip: Option<(usize, usize)>,
     ref_tags: &HashMap<usize, u8>,
     import_nodes: &HashSet<usize>,
     def_names: &HashSet<usize>,
@@ -567,17 +614,23 @@ fn references(
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        let f = (
-            RETURN_KINDS.contains(&node.kind()),
-            cursor.field_name() == Some("condition"),
-            import_nodes.contains(&node.id()),
-        );
+        // a child of the root inside `skip` is neither read nor entered
+        let left_out = flags.len() == 1 && skipped(node, skip);
+        let f = match left_out {
+            true => (false, false, false),
+            false => (
+                RETURN_KINDS.contains(&node.kind()),
+                cursor.field_name() == Some("condition"),
+                import_nodes.contains(&node.id()),
+            ),
+        };
         n_ret += f.0 as u32;
         n_cond += f.1 as u32;
         n_import += f.2 as u32;
         flags.push(f);
         let tag = ref_tags.get(&node.id()).copied();
-        let candidate = node.is_named()
+        let candidate = !left_out
+            && node.is_named()
             && (tag.is_some() || idents.contains(&node.kind()))
             && !def_names.contains(&node.id());
         if candidate {
@@ -642,7 +695,7 @@ fn references(
                 ));
             }
         }
-        if cursor.goto_first_child() {
+        if !left_out && cursor.goto_first_child() {
             continue;
         }
         loop {

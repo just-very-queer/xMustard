@@ -53,6 +53,9 @@ pub struct Mem {
     /// The highest dirty memory the kernel recorded (macOS: the lifetime maximum
     /// footprint). Linux keeps none: `dirty`, so a peak is the maximum over samples.
     pub dirty_peak: u64,
+    /// Resident file-backed pages now (Linux `RssFile`: the binary's code and grammar
+    /// tables, clean and shared with the page cache); 0 where it is not read.
+    pub file: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -69,6 +72,7 @@ pub fn sample(pid: u32) -> Option<Mem> {
         rss_peak: field("VmHWM:")?,
         dirty,
         dirty_peak: dirty,
+        file: field("RssFile:").unwrap_or(0),
     })
 }
 
@@ -88,6 +92,7 @@ pub fn sample(pid: u32) -> Option<Mem> {
         rss_peak: info.ri_resident_size,
         dirty: info.ri_phys_footprint,
         dirty_peak: info.ri_lifetime_max_phys_footprint,
+        file: 0,
     })
 }
 
@@ -106,6 +111,8 @@ pub struct Peaks {
     /// The wait4(2) maximum, which also covers the child's own children (the `git
     /// ls-files` an index build streams from).
     pub tree_rss: u64,
+    /// The child's highest file-backed resident memory sampled ([`Mem::file`]; Linux).
+    pub file: u64,
     pub status: ExitStatus,
 }
 
@@ -146,7 +153,7 @@ impl Peaks {
 pub fn child_peaks(cmd: &mut Command) -> Peaks {
     let child = cmd.spawn().unwrap();
     let pid = child.id();
-    let (mut dirty, mut rss) = (0, 0);
+    let (mut dirty, mut rss, mut file) = (0, 0, 0);
     let mut status: libc::c_int = 0;
     // SAFETY: a zeroed rusage is a valid out-parameter; `pid` is our unreaped child until
     // wait4 returns it.
@@ -155,6 +162,7 @@ pub fn child_peaks(cmd: &mut Command) -> Peaks {
         if let Some(m) = sample(pid) {
             dirty = dirty.max(m.dirty_peak);
             rss = rss.max(m.rss_peak);
+            file = file.max(m.file);
         }
         let rc = unsafe { libc::wait4(pid as libc::pid_t, &mut status, libc::WNOHANG, &mut ru) };
         if rc == pid as libc::pid_t {
@@ -170,6 +178,7 @@ pub fn child_peaks(cmd: &mut Command) -> Peaks {
         dirty,
         rss,
         tree_rss: ru.ru_maxrss as u64 * unit,
+        file,
         status: ExitStatus::from_raw(status),
     }
 }

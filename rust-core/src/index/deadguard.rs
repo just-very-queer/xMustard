@@ -39,6 +39,8 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
+use super::facts::ImportFact;
+
 /// The names of one Python module that stand for `typing.TYPE_CHECKING`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TypeChecking {
@@ -315,12 +317,30 @@ impl TypeChecking {
     /// the names are narrowed until they no longer change: dropping one alias can expose
     /// a rebinding it guarded. Each round only drops names, so this ends.
     pub fn of(root: Node<'_>, src: &[u8]) -> TypeChecking {
-        let mut out = TypeChecking::default();
+        TypeChecking::of_window(root, src, &TypeChecking::default(), None)
+    }
+
+    /// The names in force in one window of a module parsed in windows (G-SEGPARSE):
+    /// `seed`, the names the windows before it left in force, with the typing imports of
+    /// the window's own statements, narrowed by its own statements. The root's children
+    /// inside `skip` (the repeated prelude, which the first window read) are left out, so
+    /// a name a window before this one rebound stays dropped. A typing import must run
+    /// before an `if TYPE_CHECKING:` that reads it, so it lies in that block's window or
+    /// an earlier one; a rebinding in a later window is not seen.
+    pub fn of_window(
+        root: Node<'_>,
+        src: &[u8],
+        seed: &TypeChecking,
+        skip: Option<(usize, usize)>,
+    ) -> TypeChecking {
+        let mut out = seed.clone();
         // names the typing imports themselves bind to something else
         let mut imported = HashSet::new();
         let mut rest = Vec::new();
         let mut c = root.walk();
-        for stmt in root.named_children(&mut c) {
+        let skipped =
+            |n: Node<'_>| skip.is_some_and(|(a, b)| n.start_byte() >= a && n.end_byte() <= b);
+        for stmt in root.named_children(&mut c).filter(|n| !skipped(*n)) {
             match stmt.kind() {
                 "import_statement" => {
                     for item in import_items(stmt) {
@@ -369,6 +389,32 @@ impl TypeChecking {
 
     pub fn is_empty(&self) -> bool {
         self.names.is_empty() && self.modules.is_empty()
+    }
+
+    /// Adds the module-level typing imports of a window extracted lexically (G-SEGPARSE:
+    /// past the parse guards or unfit), read from its import rows, each with the text of
+    /// its line: `from typing import TYPE_CHECKING [as X]` binds `X`, `import typing [as
+    /// t]` binds `t`. Only rows at column 0 (kind `import`) count; the window's
+    /// rebindings are not read, since it has no tree.
+    pub fn add_lexical_imports<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = (&'a ImportFact, &'a str)>,
+    ) {
+        for (i, line) in rows {
+            if i.kind != "import" || i.module != "typing" {
+                continue;
+            }
+            let bound = |default: &str| i.alias.clone().unwrap_or_else(|| default.to_string());
+            match i.name.as_deref() {
+                Some("TYPE_CHECKING") if line.starts_with("from ") => {
+                    self.names.insert(bound("TYPE_CHECKING"));
+                }
+                None if line.starts_with("import ") => {
+                    self.modules.insert(bound("typing"));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `cond` is one of the module's `TYPE_CHECKING` names, or `<typing alias>.TYPE_CHECKING`,

@@ -375,7 +375,7 @@ fn the_symbols_only_extraction_gives_the_same_symbols() {
             lang,
             &text,
             false,
-            DEFAULT_MAX_PARSE_BYTES,
+            xmustard_core::index::extract::ParseBounds::default(),
             true,
         );
         let unmetered = |f: &FileFacts| {
@@ -401,7 +401,7 @@ fn the_symbols_only_extraction_gives_the_same_symbols() {
         Lang::TypeScript,
         &text,
         false,
-        DEFAULT_MAX_PARSE_BYTES,
+        xmustard_core::index::extract::ParseBounds::default(),
         false,
     );
     let exported: Vec<&str> = lean
