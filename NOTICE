@@ -107,6 +107,10 @@ This product includes software translated from code-review-graph
   Also ideas only: flow membership as a risk input, which informed the execution
   flows impact counts toward its risk level in rust-core/src/index/impact.rs and
   rust-core/src/index/flows.rs (C-FLOWS); no code, text or fixtures are copied for it.
+  Also ideas only: mapping a diff's hunks onto the innermost symbols they overlap
+  (its map_changes_to_nodes), which informed the hunk-granular dirty symbols of
+  rust-core/src/changetrack.rs (C-HUNKGROUND); that upstream file was not opened and
+  no code, text or fixtures are copied from it.
 
 This product includes software translated from codebase-memory-mcp
 (https://github.com/DeusData/codebase-memory-mcp.git), licensed under the MIT License
@@ -131,6 +135,10 @@ This product includes software translated from codebase-memory-mcp
 
   These files carry SPDX-License-Identifier: MIT, keep upstream's copyright line and
   state the changes xMustard contributors made to them.
+  Ideas only, no code, from the same upstream: hunk-scoped change seeds with a
+  whole-file fallback for a changed file whose hunks touch no symbol, which informed
+  the dirty symbols of rust-core/src/changetrack.rs (C-HUNKGROUND); that upstream
+  file was not opened and no code, text or fixtures are copied from it.
   Also ideas only: one tokenization for the name and body lanes (src/store.c), which
   informed the single splitter the name and bm25 search lanes share in
   rust-core/src/index/chunks.rs and rust-core/src/search.rs (R-PLAN.1); that upstream

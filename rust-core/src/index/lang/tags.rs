@@ -412,16 +412,19 @@ fn run_query<'t>(lang: Lang, root: Node<'t>, src: &[u8]) -> Option<Tagged<'t>> {
 
 /// Extract the facts of one file with its pack's tag query; None without a grammar.
 pub fn extract(lang: Lang, text_src: &str) -> Option<FileFacts> {
-    extract_with(lang, text_src, None).map(|(facts, _)| facts)
+    extract_with(lang, text_src, None, false, true).map(|(facts, ..)| facts)
 }
 
 /// `extract`, and the complexity breakdown of the callable declared at `want` (a byte
-/// range) when one is asked for.
+/// range) when one is asked for; with `body` the symbols' body hashes, and without
+/// `index_facts` no complexity measured and no reference kept.
 pub fn extract_with(
     lang: Lang,
     text_src: &str,
     want: Option<(u32, u32)>,
-) -> Option<(FileFacts, Option<Breakdown>)> {
+    body: bool,
+    index_facts: bool,
+) -> Option<(FileFacts, Option<Breakdown>, Option<Vec<u64>>)> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()?).ok()?;
     // Retained-heap hooks (WS-N17), as in the walker path: the probe owns the tree.
@@ -436,19 +439,26 @@ pub fn extract_with(
         ..Default::default()
     };
     let def_names = symbols(lang, tagged.defs, src, &mut facts);
-    references(
-        lang,
-        root,
-        src,
-        &tagged.ref_tags,
-        &tagged.import_nodes,
-        &def_names,
-        &mut facts,
-    );
+    if index_facts {
+        references(
+            lang,
+            root,
+            src,
+            &tagged.ref_tags,
+            &tagged.import_nodes,
+            &def_names,
+            &mut facts,
+        );
+    }
     facts.imports = tagged.imports;
     // complexity, before the tree drops (H-COMPLEX)
-    let breakdown = crate::index::metrics::annotate(lang, root, src, &mut facts, want);
-    Some((facts, breakdown))
+    let breakdown = index_facts
+        .then(|| crate::index::metrics::annotate(lang, root, src, &mut facts, want))
+        .flatten();
+    // the changeset's body hashes, from this tree rather than a second parse
+    let hashes =
+        body.then(|| crate::index::extract::body_hashes_of(lang, src, root, &facts.symbols));
+    Some((facts, breakdown, hashes))
 }
 
 /// Symbols from the definitions, in source order; returns the declaration name nodes.

@@ -341,3 +341,79 @@ fn deep_indentation_nesting_stays_bounded() {
         assert!(f.symbols.iter().all(|s| s.qualified_name.len() <= 300));
     }
 }
+
+// The symbols-only extraction change tracking reads (C-HUNKGROUND) gives every symbol
+// `extract` gives, field for field but the complexity metrics, on every language
+// fixture: skipping the references, metrics and chunks changes no symbol (a JS/TS export
+// clause still marks its symbol exported).
+#[test]
+fn the_symbols_only_extraction_gives_the_same_symbols() {
+    let complexity = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/complexity");
+    let mut files: Vec<PathBuf> = FIXTURES.iter().map(|f| dir().join(f)).collect();
+    files.extend(
+        std::fs::read_dir(&complexity)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file()),
+    );
+    let exports = std::env::temp_dir().join(format!("xm-exports-{}.ts", std::process::id()));
+    std::fs::write(
+        &exports,
+        "function a() { return 1; }\nconst b = () => 2;\nclass C { m() {} }\nexport { a, b as bee, C };\n",
+    )
+    .unwrap();
+    files.push(exports.clone());
+    let mut compared = 0;
+    for path in &files {
+        let Some(lang) = Lang::for_path(&path.to_string_lossy()) else {
+            continue;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let full = extract(lang, &text, false, DEFAULT_MAX_PARSE_BYTES);
+        let (lean, body) = xmustard_core::index::extract::extract_symbols(
+            lang,
+            &text,
+            false,
+            DEFAULT_MAX_PARSE_BYTES,
+            true,
+        );
+        let unmetered = |f: &FileFacts| {
+            let mut s = f.symbols.clone();
+            s.iter_mut().for_each(|s| s.metrics = 0);
+            s
+        };
+        assert_eq!(unmetered(&lean), unmetered(&full), "{}", path.display());
+        assert!(
+            lean.refs.is_empty() && lean.chunks.is_empty(),
+            "{}",
+            path.display()
+        );
+        if full.engine == "tree_sitter" {
+            assert_eq!(body.map(|b| b.len()), Some(full.symbols.len()));
+        }
+        compared += 1;
+    }
+    let text = std::fs::read_to_string(&exports).unwrap();
+    let _ = std::fs::remove_file(&exports);
+    assert!(compared >= 20, "{compared} fixtures compared");
+    let (lean, _) = xmustard_core::index::extract::extract_symbols(
+        Lang::TypeScript,
+        &text,
+        false,
+        DEFAULT_MAX_PARSE_BYTES,
+        false,
+    );
+    let exported: Vec<&str> = lean
+        .symbols
+        .iter()
+        .filter(|s| s.exported)
+        .map(|s| s.name.as_str())
+        .collect();
+    for name in ["a", "b", "C"] {
+        assert!(
+            exported.contains(&name),
+            "the export clause still marks {name}: {exported:?}"
+        );
+    }
+}

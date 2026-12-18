@@ -22,18 +22,68 @@
 //! symbol count; `truncation` says what was cut. A count it could not determine (a
 //! failed Git listing, changed source files left unread, no baseline to compare
 //! signatures against) is null and named in `unknown`, never 0.
+//!
+//! One change model (C-HUNKGROUND). Dirty symbols come from the changeset of the code
+//! index (`index::changeset`): both sides of each changed source file parsed by the
+//! index's extractor (symbols and signatures only: no complexity metrics or chunks), a
+//! side already parsed by an earlier pass read from the workspace's side-facts cache
+//! (`side_cache`), and only the innermost symbols a `-U0` hunk touches, each with its
+//! change class (`added`, `removed`, `cosmetic`, `body`, `signature`, `moved`) and the
+//! index's kind labels (`Function`, `Method`, `Struct`, ...). The changed files are the
+//! ones this module already observes (Git's status entries, or the baseline's hash map);
+//! the old sides stream, one blob at a time, through a single `git cat-file --batch`
+//! and each new side is read from the working tree, and the hunks between them are
+//! computed in process ([`crate::linediff`]), so no Git child loads the index (WS-RT18).
+//! The working changes compare HEAD with the working tree, contract breaks included
+//! (but see [`DirtySymbol::contract_break`] on an explicit baseline's paths), so a
+//! signature committed since an older automatic baseline is not a working change.
+//! Changed-since an automatic baseline compares the
+//! baseline's commit with the working tree, since an automatic baseline is that commit's
+//! content.
+//! An explicit (admin) baseline, one without a commit, or one whose commit the
+//! repository no longer has (rebased away, garbage-collected) has no commit holding its
+//! content: changed-since then falls back to the file-granular pass, every symbol of
+//! each changed file compared with the baseline's stored signatures, and says so with
+//! `granularity: file` and `granularity_cause`. A changed file whose hunks touch no
+//! symbol (an import-only or top-level edit) lists every symbol, an untracked file is
+//! whole too, and a modified file past a diff bound (a side past 1 MiB, more than 2000
+//! hunks) lists every symbol whose text changed; `whole_files` names them with the
+//! cause. Removed and added symbols are matched into moves across the whole diff, among
+//! at most twice the listing cap of them; past that the rest are listed unmatched and,
+//! when a move could have paired them, the dirty-symbol total says it is partial.
+//!
+//! Contract breaks come only from the extractor's `signature_hash` (the normalized
+//! parameter and return text): a `signature` class, or a stored hash that differs.
+//! Baselines store that hash per (path, qualified name, kind, arity, ordinal)
+//! ([`SIGNATURE_FORMAT`]); a baseline written before stores declaration text instead,
+//! and a comparison that needs it reads unknown with the cause `signature format v1`.
+//! An explicit baseline that took in uncommitted paths is compared on those paths with
+//! its stored hashes, so the changes it accepted are not reported as breaks.
+//!
+//! Ideas, no code: mapping a diff's hunks onto the innermost symbols they overlap
+//! (code-review-graph) and the whole-file fallback for a file whose hunks touch no
+//! symbol (codebase-memory-mcp); see NOTICE.
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::repomap::{self, RustChangedSymbolRecord};
+use crate::gitdiff::{self, Change};
+use crate::index::changeset::{self, Class, Entry, SideFacts, Sides};
+use crate::index::config::IndexConfig;
+use crate::index::facts::SymbolFact;
+use crate::index::lang::Lang;
+use crate::repomap;
 use crate::symbolgraph::{MAX_REPO_FILE_BYTES, SourceReadFailure, read_source_beneath};
+
+mod side_cache;
+use side_cache::SideCache;
+pub use side_cache::sides_parsed_on_this_thread;
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -393,12 +443,18 @@ pub struct IndexBaseline {
     /// baseline written before that counted every uncommitted path, untracked included.
     pub fingerprint: RepoFingerprint,
     pub file_hashes: BTreeMap<String, String>,
-    /// Per-symbol declaration signatures captured at index time, keyed by
-    /// `path \x1f scope \x1f symbol`. Diffing a current signature against this is
-    /// how a contract break (changed params / return type) is detected on a
-    /// modified file. `serde(default)` so pre-R2 baselines still load.
+    /// Per-symbol signatures captured at index time. In format 2 ([`SIGNATURE_FORMAT`])
+    /// each symbol with a `signature_hash` is keyed by `path \x1f qualified name \x1f
+    /// kind \x1f arity \x1f ordinal` (see [`signature_key`]) and holds that hash; format
+    /// 1 keyed declaration text by `path \x1f scope \x1f symbol`. Comparing a current
+    /// hash with this detects a contract break where no commit holds the baseline's
+    /// content. `serde(default)` so pre-R2 baselines still load.
     #[serde(default)]
     pub signatures: BTreeMap<String, String>,
+    /// The format of `signatures`: 1 (declaration text) in baselines written before
+    /// C-HUNKGROUND, which carry no such field.
+    #[serde(default = "signature_format_v1")]
+    pub signature_format: u32,
     /// Why this baseline was built; baselines written before WS-22 read as `admin`.
     #[serde(default)]
     pub reason: BaselineReason,
@@ -459,104 +515,151 @@ impl From<&IndexBaseline> for BaselineSummary {
     }
 }
 
-/// Stable key for a symbol's signature across re-indexes: path + enclosing scope
-/// (so two methods named `new` in different impl blocks don't collide) + name.
-/// Line numbers are deliberately excluded — they shift when code above changes.
-fn signature_key(path: &str, scope: Option<&str>, symbol: &str) -> String {
-    format!("{path}\u{1f}{}\u{1f}{symbol}", scope.unwrap_or(""))
+/// The format of [`IndexBaseline::signatures`] this build writes: each symbol's
+/// `signature_hash`, keyed by [`signature_key`].
+pub const SIGNATURE_FORMAT: u32 = 2;
+
+fn signature_format_v1() -> u32 {
+    1
 }
 
-/// Best-effort declaration signature for a symbol: the text from its start line up
-/// to the body opener (`{`) or a terminating `;`/`:`, with whitespace normalized.
-/// This captures the parameter list and return type so a change to either is
-/// detectable, while a change to the body (after `{`) leaves the signature
-/// unchanged — exactly the contract-vs-implementation distinction we want.
-/// `lines` is the file's text, read once for all of its symbols.
-fn symbol_signature(lines: &[&str], line_start: Option<usize>) -> Option<String> {
-    let start = line_start.filter(|&ls| ls > 0 && ls <= lines.len())? - 1; // 1-based
-    let mut sig = String::new();
-    for line in lines.iter().skip(start).take(6) {
-        if let Some(idx) = line.find('{') {
-            sig.push_str(&line[..idx]);
-            break; // brace languages: the body starts here, stop before it
-        }
-        sig.push_str(line);
-        sig.push(' ');
-        let t = line.trim_end();
-        if t.ends_with(';') || t.ends_with(':') {
-            break; // bodyless decl (trait method) or python `def ...:`
-        }
-    }
-    let normalized = sig.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
+/// Why a stored format 1 signature map cannot be compared with signature hashes.
+const SIGNATURE_V1: &str = "signature format v1: the baseline stores declaration text, \
+     not signature hashes, so its contracts cannot be compared; a rebaseline stores them";
+
+/// Stable key for a symbol's signature across re-indexes: path, qualified name, kind,
+/// arity and the ordinal among the file's symbols with those four (overloads). Line
+/// numbers are excluded: they shift when code above changes.
+fn signature_key(path: &str, s: &SymbolFact, ordinal: usize) -> String {
+    let arity = s.arity.map(|a| a.to_string()).unwrap_or_default();
+    format!(
+        "{path}\u{1f}{}\u{1f}{}\u{1f}{arity}\u{1f}{ordinal}",
+        s.qualified_name, s.kind
+    )
+}
+
+/// The signature-map entries of one file's symbols: each with a signature hash (the
+/// extractor gives one to callables and impl headers).
+fn signature_entries(path: &str, symbols: &[SymbolFact]) -> Vec<(String, String)> {
+    let mut seen: HashMap<(&str, &str, Option<u32>), usize> = HashMap::new();
+    symbols
+        .iter()
+        .filter(|s| !s.signature_hash.is_empty())
+        .map(|s| {
+            let n = seen
+                .entry((s.qualified_name.as_str(), s.kind.as_str(), s.arity))
+                .or_insert(0);
+            let key = signature_key(path, s, *n);
+            *n += 1;
+            (key, s.signature_hash.clone())
+        })
+        .collect()
+}
+
+/// The stored symbols of `path` in a format 2 signature map, as symbol facts that carry
+/// only what pairing reads (qualified name, kind, arity, signature hash), in key and
+/// ordinal order.
+fn stored_symbols(sigs: &BTreeMap<String, String>, path: &str) -> Vec<SymbolFact> {
+    let prefix = format!("{path}\u{1f}");
+    let mut rows: Vec<(String, String, Option<u32>, usize, String)> = sigs
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .filter_map(|(k, hash)| {
+            let mut parts = k[prefix.len()..].split('\u{1f}');
+            let (q, kind, arity, ord) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
+                return None; // a longer path that shares this one's prefix
+            }
+            let arity = match arity {
+                "" => None,
+                a => Some(a.parse().ok()?),
+            };
+            Some((
+                q.into(),
+                kind.into(),
+                arity,
+                ord.parse().ok()?,
+                hash.clone(),
+            ))
+        })
+        .collect();
+    rows.sort();
+    rows.into_iter()
+        .map(
+            |(qualified_name, kind, arity, _, signature_hash)| SymbolFact {
+                name: qualified_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                qualified_name,
+                kind,
+                container: None,
+                arity,
+                start_byte: 0,
+                end_byte: 0,
+                start_line: 0,
+                end_line: 0,
+                name_line: 0,
+                name_col: 0,
+                signature_hash,
+                exported: false,
+                depth: 0,
+                local: false,
+                uid_suffix: String::new(),
+                metrics: 0,
+                test: 0,
+            },
+        )
+        .collect()
+}
+
+/// A concise description of a signature change: the parameter count when it moved,
+/// else that the parameter or return types changed (the hash covers both).
+fn signature_change(old_arity: Option<u32>, new_arity: Option<u32>) -> String {
+    match (old_arity, new_arity) {
+        (Some(o), Some(n)) if o != n => format!("params {o}→{n}"),
+        _ => "parameter or return types changed".to_string(),
     }
 }
 
-/// Only function-like symbols carry a "contract" worth diffing.
-fn is_contract_kind(kind: &str) -> bool {
-    matches!(kind, "function" | "method")
-}
-
-/// Classify how two signatures differ, for a concise human reason.
-fn classify_signature_change(old: &str, new: &str) -> String {
-    let param_count = |s: &str| -> Option<usize> {
-        let lp = s.find('(')?;
-        let rp = s.rfind(')')?;
-        if rp <= lp {
-            return None;
+/// Against a format 2 signature map: for each of `symbols` (one file's current
+/// symbols), the signature change when its stored partner's hash differs. Partners are
+/// paired as the changeset pairs a file's two sides (`changeset::pair`).
+fn stored_breaks(
+    sigs: &BTreeMap<String, String>,
+    path: &str,
+    symbols: &[SymbolFact],
+) -> Vec<Option<String>> {
+    let old = stored_symbols(sigs, path);
+    let mut out = vec![None; symbols.len()];
+    for (o, n) in changeset::pair(&old, symbols) {
+        if let (Some(o), Some(n)) = (o, n) {
+            let (so, sn) = (&old[o], &symbols[n]);
+            if !sn.signature_hash.is_empty() && so.signature_hash != sn.signature_hash {
+                out[n] = Some(signature_change(so.arity, sn.arity));
+            }
         }
-        let inner = s[lp + 1..rp].trim();
-        if inner.is_empty() {
-            Some(0)
-        } else {
-            Some(inner.split(',').count())
-        }
-    };
-    let return_part = |s: &str| -> String {
-        match s.rfind(')') {
-            Some(rp) => s[rp + 1..]
-                .trim()
-                .trim_start_matches("->")
-                .trim()
-                .to_string(),
-            None => String::new(),
-        }
-    };
-    let mut parts = Vec::new();
-    if let (Some(po), Some(pn)) = (param_count(old), param_count(new))
-        && po != pn
-    {
-        parts.push(format!("params {po}→{pn}"));
     }
-    let (ro, rn) = (return_part(old), return_part(new));
-    if ro != rn {
-        parts.push(format!("return `{ro}`→`{rn}`"));
-    }
-    if parts.is_empty() {
-        "signature changed".to_string()
-    } else {
-        parts.join(", ")
-    }
+    out
 }
 
 thread_local! {
     static SOURCE_READS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// How many source files this thread has read for symbols and signatures, from the
-/// worktree or (an automatic baseline's uncommitted paths) from HEAD. A pass reads each
-/// file at most once, whatever its symbol count (PAR-RT-11); tests hold it to that.
+/// How many changed or baselined source files this thread has read for symbols and
+/// signatures: from the worktree, from HEAD (an automatic baseline's uncommitted
+/// paths), or both sides of a diff at once (a hunk pass reads a file's sides together
+/// and counts it once). A pass reads each file at most once, whatever its symbol count
+/// (PAR-RT-11); tests hold it to that.
 pub fn source_reads_on_this_thread() -> u64 {
     SOURCE_READS.with(Cell::get)
 }
 
-/// A symbol of a source file, with its declaration signature when it is a contract kind.
-struct FileSymbol {
-    record: RustChangedSymbolRecord,
-    signature: Option<String>,
+fn note_source_reads(n: usize) {
+    SOURCE_READS.with(|c| c.set(c.get() + n as u64));
 }
 
 /// Why a source file contributed no symbols.
@@ -568,60 +671,53 @@ enum SourceSkip {
     Error(String),
 }
 
-/// Read `rel` once and extract its symbols, each contract symbol with its signature
-/// taken from the same text.
-fn read_file_symbols(root: &Path, rel: &str) -> Result<Vec<FileSymbol>, SourceSkip> {
+/// The extraction settings of change tracking: the repository's index configuration,
+/// with the file cap change tracking has always read to.
+fn change_config(root: &Path) -> IndexConfig {
+    let mut cfg = IndexConfig::load(root).unwrap_or_default();
+    cfg.max_file_size = MAX_REPO_FILE_BYTES;
+    cfg
+}
+
+/// Read `rel` once and extract its non-local symbols with the index's extractor.
+fn read_file_symbols(
+    root: &Path,
+    rel: &str,
+    cfg: &IndexConfig,
+) -> Result<Vec<SymbolFact>, SourceSkip> {
     if !repomap::should_scan_file(rel) {
         return Err(SourceSkip::Policy);
     }
-    SOURCE_READS.with(|n| n.set(n.get() + 1));
+    note_source_reads(1);
     let bytes =
         read_source_beneath(root, Path::new(rel), MAX_REPO_FILE_BYTES).map_err(|f| match f {
             SourceReadFailure::Unreadable(e) => SourceSkip::Error(e),
             _ => SourceSkip::Policy,
         })?;
-    symbols_in(rel, bytes)
+    symbols_in(rel, bytes, cfg)
 }
 
-/// The symbols of `rel` from its content `bytes`, each contract symbol with its
-/// signature taken from the same text. Content that is not UTF-8 has none.
-fn symbols_in(rel: &str, bytes: Vec<u8>) -> Result<Vec<FileSymbol>, SourceSkip> {
+/// The non-local symbols of `rel` from its content `bytes`, by the index's extractor
+/// without the complexity metrics or chunks, which change tracking never reads.
+/// Content that is not UTF-8, or of no language pack, has none.
+fn symbols_in(rel: &str, bytes: Vec<u8>, cfg: &IndexConfig) -> Result<Vec<SymbolFact>, SourceSkip> {
+    let lang = Lang::for_path(rel).ok_or(SourceSkip::Policy)?;
     let text = String::from_utf8(bytes).map_err(|_| SourceSkip::Policy)?;
-    let lines: Vec<&str> = text.lines().collect();
-    let extracted =
-        repomap::extract_source_symbols(rel, &text, crate::treesitter::MAX_SYMBOLS_PER_FILE);
-    Ok(extracted
-        .symbols
-        .into_iter()
-        .map(|record| FileSymbol {
-            signature: is_contract_kind(&record.kind)
-                .then(|| symbol_signature(&lines, record.line_start))
-                .flatten(),
-            record,
-        })
-        .collect())
+    let (facts, _) =
+        crate::index::extract::extract_symbols(lang, &text, false, cfg.max_parse_bytes, false);
+    Ok(facts.symbols.into_iter().filter(|s| !s.local).collect())
 }
 
-/// The signature-map entries of `path`'s contract symbols.
-fn signature_entries(
-    path: &str,
-    symbols: Vec<FileSymbol>,
-) -> impl Iterator<Item = (String, String)> + '_ {
-    symbols.into_iter().filter_map(move |s| {
-        let key = signature_key(path, s.record.enclosing_scope.as_deref(), &s.record.symbol);
-        s.signature.map(|sig| (key, sig))
-    })
-}
-
-/// The signature map of the contract symbols in `paths`' source files, each read once.
+/// The signature map of the symbols in `paths`' source files, each read once.
 fn collect_signatures<'a>(
     root: &Path,
     paths: impl Iterator<Item = &'a String>,
+    cfg: &IndexConfig,
 ) -> BTreeMap<String, String> {
     paths
         .filter(|p| is_symbol_source(p))
-        .filter_map(|p| read_file_symbols(root, p).ok().map(|symbols| (p, symbols)))
-        .flat_map(|(p, symbols)| signature_entries(p, symbols))
+        .filter_map(|p| read_file_symbols(root, p, cfg).ok().map(|s| (p, s)))
+        .flat_map(|(p, symbols)| signature_entries(p, &symbols))
         .collect()
 }
 
@@ -679,11 +775,13 @@ fn build_baseline(
     } else {
         BTreeSet::new()
     };
+    let cfg = change_config(root);
     let mut signatures = collect_signatures(
         root,
         file_hashes
             .keys()
             .filter(|p| !from_head.contains(p.as_str())),
+        &cfg,
     );
     if committed {
         for entry in &uncommitted {
@@ -695,9 +793,9 @@ fn build_baseline(
             let digest = Sha256::digest(&bytes);
             file_hashes.insert(entry.path.clone(), crate::symbolgraph::hex_lower(&digest));
             if is_symbol_source(&entry.path) {
-                SOURCE_READS.with(|n| n.set(n.get() + 1));
-                if let Ok(symbols) = symbols_in(&entry.path, bytes) {
-                    signatures.extend(signature_entries(&entry.path, symbols));
+                note_source_reads(1);
+                if let Ok(symbols) = symbols_in(&entry.path, bytes, &cfg) {
+                    signatures.extend(signature_entries(&entry.path, &symbols));
                 }
             }
         })?;
@@ -711,6 +809,7 @@ fn build_baseline(
         fingerprint: fingerprint_of(root, head, &file_hashes, taken_in.len()),
         file_hashes,
         signatures,
+        signature_format: SIGNATURE_FORMAT,
         reason,
         from_head: from_head.len(),
         taken_in: Some(taken_in),
@@ -1100,18 +1199,41 @@ pub struct ChangedFile {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DirtySymbol {
     pub path: String,
+    /// The symbol's name, and its dotted container path plus name (the UID's).
     pub symbol: String,
+    pub qualified_name: String,
+    /// The code index's kind label: Function, Method, Constructor, Class, Struct,
+    /// Interface, Trait, Enum, TypeAlias, Impl, Const, Variable, ...
     pub kind: String,
+    /// How it changed. At hunk granularity its change class: `added`, `removed`,
+    /// `cosmetic` (a comment, docstring or layout edit), `body`, `signature` or `moved`.
+    /// A symbol listed with its whole file: the file's change (`added`, `modified`).
     pub change: String,
-    /// True when this symbol's declaration signature differs from the indexed
-    /// baseline (params or return type changed) — a downstream-caller-breaking
-    /// change, distinct from a body-only edit.
+    /// True when this symbol's signature hash (its normalized parameter and return
+    /// text) changed: a downstream-caller-breaking change, distinct from a body-only
+    /// edit. In the working changes it is compared with HEAD's, except on the paths an
+    /// explicit baseline took in, where it is compared with the baseline's stored hash;
+    /// a signature committed since an older automatic baseline is not a working change.
+    /// In changed-since it is compared with the baseline's commit, or with the stored
+    /// hashes of a baseline no commit holds.
     #[serde(default)]
     pub contract_break: bool,
     /// A concise description of the signature delta, when `contract_break`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_change: Option<String>,
 }
+
+/// A changed file whose every symbol is listed, and why.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WholeFile {
+    pub path: String,
+    pub cause: String,
+}
+
+/// Dirty symbols placed by the hunks of a diff.
+pub const GRANULARITY_HUNK: &str = "hunk";
+/// Dirty symbols listed for whole changed files.
+pub const GRANULARITY_FILE: &str = "file";
 
 /// Caps on one changed-since or working-changes pass (PAR-RT-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1166,9 +1288,24 @@ pub struct ChangeSet {
     /// Every dirty symbol, listed or not; null when the pass was partial.
     pub dirty_symbols_total: Option<usize>,
     /// Count of dirty symbols whose signature broke vs the baseline (surfaced
-    /// prominently by `impact`/`ground`); null when the symbol pass was partial or
-    /// there is no baseline to compare against.
+    /// prominently by `impact`/`ground`); null when the symbol pass left unread a file
+    /// that could hold one (a deleted file cannot) or there is no baseline to compare
+    /// against.
     pub contract_breaks: Option<usize>,
+    /// `hunk`: the dirty symbols are those a diff's hunks touch, innermost first, with
+    /// their change class. `file`: every symbol of each changed file is listed, and
+    /// `granularity_cause` says why (no commit holds the baseline's content, no
+    /// baseline, the changes could not be listed).
+    pub granularity: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub granularity_cause: Option<String>,
+    /// Files of a hunk-granular pass listed whole, each with its cause: untracked ones,
+    /// changed ones whose hunks touch no symbol (an import-only or top-level edit, or a
+    /// symbol past the file's symbol bound), and modified ones past a diff bound (a side
+    /// past 1 MiB, more than 2000 hunks), whose symbols with changed text are listed,
+    /// containers included.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub whole_files: Vec<WholeFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation: Option<Truncation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1191,6 +1328,9 @@ impl ChangeSet {
             dirty_symbols: None,
             dirty_symbols_total: None,
             contract_breaks: None,
+            granularity: GRANULARITY_HUNK,
+            granularity_cause: None,
+            whole_files: Vec::new(),
             truncation: None,
             unknown: Vec::new(),
             drift_checked: None,
@@ -1204,6 +1344,8 @@ impl ChangeSet {
             .into_iter()
             .map(|field| Unknown::new(field, reason))
             .collect();
+        self.granularity = GRANULARITY_FILE;
+        self.granularity_cause = Some(reason.to_string());
         self
     }
 }
@@ -1252,34 +1394,83 @@ fn diff_hash_maps(
     out
 }
 
-/// A dirty symbol of changed file `cf`. With the baseline's signatures, a modified
-/// file's contract symbol whose signature changed is a contract break (an added file
-/// has no prior contract to break).
-fn dirty_symbol(
-    cf: &ChangedFile,
-    s: FileSymbol,
-    sigs: Option<&BTreeMap<String, String>>,
-) -> DirtySymbol {
-    let key = signature_key(
-        &cf.path,
-        s.record.enclosing_scope.as_deref(),
-        &s.record.symbol,
-    );
-    let old = match sigs {
-        Some(sigs) if cf.change == "modified" => sigs.get(&key),
-        _ => None,
-    };
-    let signature_change = match (old, &s.signature) {
-        (Some(old), Some(new)) if old != new => Some(classify_signature_change(old, new)),
-        _ => None,
-    };
-    DirtySymbol {
-        path: cf.path.clone(),
-        symbol: s.record.symbol,
-        kind: s.record.kind,
-        change: cf.change.clone(),
-        contract_break: signature_change.is_some(),
-        signature_change,
+/// Where a dirty symbol stands in a pass's discovery order: the phase (a hunk pass
+/// lists the classified symbols first, then the files listed whole), the changed file's
+/// place in the pass's reading order, and the symbol's place within the file.
+type Order = (u8, usize, usize);
+
+/// A dirty symbol kept by a [`Lister`], compared by its order alone.
+struct Kept(Order, DirtySymbol);
+
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Kept {}
+impl PartialOrd for Kept {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Kept {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+/// The dirty symbols kept within the listing cap: the first ones in discovery order,
+/// whatever order they are pushed in. Contract breaks and the rest are capped apart, so
+/// a listed contract break is never displaced by a plain symbol, and the counts stay
+/// exact past the cap.
+struct Lister {
+    cap: usize,
+    /// max-heaps by order, so the latest kept one is the one displaced
+    breaks: std::collections::BinaryHeap<Kept>,
+    rest: std::collections::BinaryHeap<Kept>,
+    symbols: usize,
+    nbreaks: usize,
+}
+
+impl Lister {
+    fn new(cap: usize) -> Self {
+        Lister {
+            cap,
+            breaks: Default::default(),
+            rest: Default::default(),
+            symbols: 0,
+            nbreaks: 0,
+        }
+    }
+
+    /// Push the next symbol in discovery order.
+    fn push(&mut self, d: DirtySymbol) {
+        self.push_at((0, self.symbols, 0), d);
+    }
+
+    fn push_at(&mut self, order: Order, d: DirtySymbol) {
+        self.symbols += 1;
+        self.nbreaks += usize::from(d.contract_break);
+        let kept = if d.contract_break {
+            &mut self.breaks
+        } else {
+            &mut self.rest
+        };
+        if kept.len() < self.cap {
+            kept.push(Kept(order, d));
+        } else if kept.peek().is_some_and(|last| order < last.0) {
+            kept.pop();
+            kept.push(Kept(order, d));
+        }
+    }
+
+    /// The listed symbols in changed-file order, at most the cap, breaks first.
+    fn listed(self) -> Vec<DirtySymbol> {
+        let room = self.cap - self.breaks.len();
+        let mut listed: Vec<Kept> = self.breaks.into_vec();
+        listed.extend(self.rest.into_sorted_vec().into_iter().take(room));
+        listed.sort_by(|a, b| a.1.path.cmp(&b.1.path).then(a.0.cmp(&b.0)));
+        listed.into_iter().map(|k| k.1).collect()
     }
 }
 
@@ -1295,38 +1486,94 @@ struct SymbolPass {
     files_total: usize,
     /// Why the pass did not read every changed source file, if it did not.
     partial: Option<String>,
+    /// Every cause of `partial` is a deleted file left unread or unreadable. Such a file
+    /// lists only removed symbols, which are never contract breaks, so the contract-break
+    /// count stays exact while the dirty-symbol total does not.
+    partial_spares_breaks: bool,
+    /// Why contract breaks cannot be determined even from a complete pass (no baseline,
+    /// a format 1 baseline).
+    breaks_unknown: Option<String>,
+    granularity: &'static str,
+    granularity_cause: Option<String>,
+    whole_files: Vec<WholeFile>,
 }
 
-/// The dirty-symbol pass over `changed` within `bounds`. Modified files are read first
-/// and a listed contract break is never displaced by a plain symbol, so the caps keep
-/// contract-break detection. Counts stay exact past the listing cap; only a file left
-/// unread makes the pass partial.
-fn symbol_pass(
+impl SymbolPass {
+    /// A pass over no changed source file.
+    fn empty(granularity: &'static str, breaks_unknown: Option<String>) -> Self {
+        SymbolPass {
+            listed: Vec::new(),
+            symbols: 0,
+            breaks: 0,
+            files_read: 0,
+            files_total: 0,
+            partial: None,
+            partial_spares_breaks: false,
+            breaks_unknown,
+            granularity,
+            granularity_cause: None,
+            whole_files: Vec::new(),
+        }
+    }
+
+    fn finish(&mut self, lister: Lister) {
+        (self.symbols, self.breaks) = (lister.symbols, lister.nbreaks);
+        self.listed = lister.listed();
+    }
+}
+
+/// Why a pass read fewer changed source files than there were.
+fn read_cap_reason(read: usize, total: usize, cap: usize) -> Option<String> {
+    (read < total).then(|| {
+        format!("symbols were read from {read} of {total} changed source files (cap {cap})")
+    })
+}
+
+/// Why some changed source files gave no symbols.
+fn read_errors_reason(errors: &[String], what: &str) -> Option<String> {
+    (!errors.is_empty()).then(|| {
+        format!(
+            "{} changed source file(s) {what} ({})",
+            errors.len(),
+            errors[0]
+        )
+    })
+}
+
+/// The file-granular pass over `changed`: every symbol of each changed source file,
+/// modified files first, compared on a modified file with the baseline's stored
+/// signature hashes. Counts stay exact past the listing cap; only a file left unread
+/// makes the pass partial. `baseline` is the baseline compared against, or why there is
+/// none.
+fn file_pass(
     root: &Path,
     changed: &[ChangedFile],
-    sigs: Option<&BTreeMap<String, String>>,
+    baseline: Result<&IndexBaseline, String>,
     bounds: ChangeBounds,
+    cause: String,
 ) -> SymbolPass {
+    let cfg = change_config(root);
     // only files the extractor reads count toward the cap and the total
     let mut candidates: Vec<&ChangedFile> = changed
         .iter()
         .filter(|cf| cf.change != "deleted" && is_symbol_source(&cf.path))
         .collect();
     candidates.sort_by_key(|cf| cf.change != "modified"); // stable: modified first
-    let mut pass = SymbolPass {
-        listed: Vec::new(),
-        symbols: 0,
-        breaks: 0,
-        files_read: 0,
-        files_total: candidates.len(),
-        partial: None,
+    let (sigs, breaks_unknown) = match baseline {
+        Ok(b) if b.signature_format >= SIGNATURE_FORMAT => (Some(&b.signatures), None),
+        Ok(_) => (None, Some(SIGNATURE_V1.to_string())),
+        Err(e) => (None, Some(e)),
     };
-    // (discovery order, symbol); breaks and the rest are capped apart
-    let (mut breaks, mut rest) = (Vec::new(), Vec::new());
+    let mut pass = SymbolPass {
+        files_total: candidates.len(),
+        granularity_cause: Some(cause),
+        ..SymbolPass::empty(GRANULARITY_FILE, breaks_unknown)
+    };
+    let mut lister = Lister::new(bounds.symbols);
     let mut errors = Vec::new();
     for cf in candidates.iter().take(bounds.symbol_files) {
         pass.files_read += 1;
-        let found = match read_file_symbols(root, &cf.path) {
+        let found = match read_file_symbols(root, &cf.path, &cfg) {
             Ok(found) => found,
             Err(SourceSkip::Error(e)) => {
                 errors.push(format!("{}: {e}", cf.path));
@@ -1334,65 +1581,658 @@ fn symbol_pass(
             }
             Err(SourceSkip::Policy) => continue,
         };
-        for s in found {
-            let d = dirty_symbol(cf, s, sigs);
-            pass.symbols += 1;
-            pass.breaks += usize::from(d.contract_break);
-            let kept = if d.contract_break {
-                &mut breaks
-            } else {
-                &mut rest
-            };
-            if kept.len() < bounds.symbols {
-                kept.push((pass.symbols, d));
-            }
+        let broke = match sigs {
+            Some(sigs) if cf.change == "modified" => stored_breaks(sigs, &cf.path, &found),
+            _ => vec![None; found.len()],
+        };
+        for (s, broke) in found.into_iter().zip(broke) {
+            lister.push(DirtySymbol {
+                path: cf.path.clone(),
+                symbol: s.name,
+                qualified_name: s.qualified_name,
+                kind: s.kind,
+                change: cf.change.clone(),
+                contract_break: broke.is_some(),
+                signature_change: broke,
+            });
         }
     }
-    let room = bounds.symbols - breaks.len();
-    let mut listed: Vec<(usize, DirtySymbol)> = breaks
-        .into_iter()
-        .chain(rest.into_iter().take(room))
-        .collect();
-    listed.sort_by(|(ai, a), (bi, b)| a.path.cmp(&b.path).then(ai.cmp(bi)));
-    pass.listed = listed.into_iter().map(|(_, d)| d).collect();
+    pass.finish(lister);
     pass.partial = join_reasons([
-        (pass.files_read < candidates.len()).then(|| {
-            format!(
-                "symbols were read from {} of {} changed source files (cap {})",
-                pass.files_read,
-                candidates.len(),
-                bounds.symbol_files
-            )
-        }),
-        (!errors.is_empty()).then(|| {
-            format!(
-                "{} changed source file(s) could not be read ({})",
-                errors.len(),
-                errors[0]
-            )
-        }),
+        read_cap_reason(pass.files_read, candidates.len(), bounds.symbol_files),
+        read_errors_reason(&errors, "could not be read"),
     ]);
     pass
 }
 
-/// A change set over `listed` changed files: at most `bounds.listed_files` listed, the
-/// rest counted, and dirty symbols from the symbol pass. `baseline` is the compared
-/// baseline's signatures, or why there is none. `unlisted` changed paths have no entry
-/// (untracked ones past the identity's bound): they are counted, never listed or read,
-/// so the dirty-symbol total is unknown while any exist.
-fn change_set(
+/// How a hunk pass decides contract breaks.
+enum Breaks<'a> {
+    /// A `signature` class is a break.
+    Class,
+    /// Not determined (no baseline, or one whose format cannot be compared): symbols
+    /// are listed unflagged and the count is unknown for this reason.
+    Unknown(String),
+    /// An explicit baseline that took in uncommitted changes: on the paths it took in
+    /// (every path when it does not say which) a symbol breaks when its signature hash
+    /// differs from the stored one, since the baseline accepted what HEAD lacks;
+    /// elsewhere a `signature` class is a break.
+    TakenIn {
+        paths: Option<BTreeSet<&'a str>>,
+        sigs: &'a BTreeMap<String, String>,
+    },
+}
+
+impl<'a> Breaks<'a> {
+    /// The rule of the working changes, which diff HEAD with the working tree.
+    fn of_working(baseline: Option<&'a IndexBaseline>, missing: &str) -> Self {
+        let Some(b) = baseline else {
+            return Breaks::Unknown(format!("{missing}: no signatures to compare against"));
+        };
+        let paths = match &b.taken_in {
+            Some(paths) if paths.is_empty() => return Breaks::Class,
+            Some(paths) => Some(paths.iter().map(String::as_str).collect()),
+            None if !b.fingerprint.dirty => return Breaks::Class,
+            None => None,
+        };
+        if b.signature_format < SIGNATURE_FORMAT {
+            return Breaks::Unknown(SIGNATURE_V1.to_string());
+        }
+        Breaks::TakenIn {
+            paths,
+            sigs: &b.signatures,
+        }
+    }
+
+    fn unknown(&self) -> Option<String> {
+        match self {
+            Breaks::Unknown(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// The baseline's stored signatures when `path` is compared with them.
+    fn stored_for(&self, path: &str) -> Option<&'a BTreeMap<String, String>> {
+        match self {
+            Breaks::TakenIn { paths, sigs } if paths.as_ref().is_none_or(|p| p.contains(path)) => {
+                Some(*sigs)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The order a pass reads changed files in: modified first, then added, then deleted.
+fn change_rank(c: Change) -> u8 {
+    match c {
+        Change::Modified => 0,
+        Change::Added => 1,
+        Change::Deleted => 2,
+    }
+}
+
+/// The side of a parsed file a symbol change is placed on, with the symbol.
+fn side_symbol(sides: &[Sides], at: changeset::At, new: bool) -> Option<(&SideFacts, &SymbolFact)> {
+    let s = &sides[at.file];
+    let f = if new { s.1.as_ref() } else { s.0.as_ref() }?;
+    Some((f, f.symbols.get(at.symbol)?))
+}
+
+/// A side larger than this is not diffed: the whole file is mapped, and the changeset's
+/// byte comparison leaves its unchanged symbols out.
+const DIFF_MAX_BYTES: usize = 1 << 20;
+/// More hunks than this map the whole file, as `gitdiff`'s `hunks_per_file` does.
+const HUNKS_PER_FILE: usize = 2000;
+
+/// Why a file was listed whole although its hunks were read.
+const NO_SYMBOL_TOUCHED: &str = "its hunks touch no symbol (an import-only or top-level edit, or one past the file's symbol bound), so every symbol is listed";
+/// Why an untracked file is listed whole.
+const UNTRACKED_WHOLE: &str = "untracked: Git has no hunks for it, so every symbol is listed";
+/// Why a modified file past [`DIFF_MAX_BYTES`] is mapped whole.
+const PAST_DIFF_BOUND: &str = "a side is past the 1 MiB diff bound, so its hunks are not computed and every symbol whose text changed is listed, its containers included";
+/// Why a modified file with more than [`HUNKS_PER_FILE`] hunks is mapped whole.
+const PAST_HUNK_BOUND: &str =
+    "more than 2000 hunks, so every symbol whose text changed is listed, its containers included";
+
+/// One changed source file a hunk pass reads.
+struct WorkFile {
+    /// Its hunks are filled in once both sides are read.
+    entry: Entry,
+    lang: Lang,
+    /// The old side's object (`rev:path`); None for an untracked file.
+    old: Option<String>,
+    /// A deleted file the old side's commit does not have (see [`Changed::head_lacks`]):
+    /// its missing old object is no read error.
+    head_lacks: bool,
+}
+
+/// One changed source file as a hunk pass read it: its entry with the hunks, both
+/// parsed sides, and why a side it needs could not be read.
+struct ReadFile {
+    entry: Entry,
+    lang: Lang,
+    sides: Sides,
+    unreadable: Option<&'static str>,
+    /// Why a modified file was mapped whole although it is tracked (a diff bound).
+    whole_cause: Option<&'static str>,
+}
+
+/// Git's binary test: a NUL byte in the first 8000 bytes.
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
+}
+
+/// Why an old side `cat-file` did not hand over cannot be read (a missing one of a
+/// deleted file the old side's commit does not have is no side at all; any other
+/// missing one is a read error).
+fn old_side_gap(gap: gitdiff::ObjectGap) -> &'static str {
+    match gap {
+        gitdiff::ObjectGap::TooLarge => "its old side is past the size cap",
+        gitdiff::ObjectGap::NotBlob => "its old side is not a file",
+        gitdiff::ObjectGap::BadName => "its old side's name cannot be asked of Git",
+        gitdiff::ObjectGap::Missing => "its old side is missing",
+    }
+}
+
+/// Read and parse both sides of each of `files` on the calling thread, handing each one
+/// to `each` with its place in `files` and then dropping it: the old blobs stream
+/// through one `git cat-file --batch` (which reads objects only), each working-tree file
+/// is read through the confined reader as its old side arrives, the hunks between them
+/// are computed in process ([`crate::linediff`]) and both sides are taken from `cache`
+/// or parsed, so one file's texts and facts are held at a time (the rows they give are
+/// bounded by [`Rows`]). A file whose old side is missing (but a deleted one the old
+/// side's commit does not have), past the size cap or not a blob is unreadable. A
+/// binary file keeps no sides.
+fn read_files(
+    dir: &Path,
+    files: Vec<WorkFile>,
+    cfg: &IndexConfig,
+    cache: &mut SideCache,
+    mut each: impl FnMut(usize, ReadFile),
+) -> Result<(), String> {
+    let cap = cfg.max_file_size;
+    let mut files: Vec<Option<WorkFile>> = files.into_iter().map(Some).collect();
+    // `old`: None when no old side was asked, else what cat-file handed over
+    let mut finish = |k: usize,
+                      old: Option<Result<Vec<u8>, gitdiff::ObjectGap>>,
+                      files: &mut Vec<Option<WorkFile>>| {
+        let Some(WorkFile {
+            mut entry,
+            lang,
+            head_lacks,
+            ..
+        }) = files[k].take()
+        else {
+            return;
+        };
+        let mut unreadable = None;
+        let mut whole_cause = None;
+        let old = match old {
+            Some(Ok(bytes)) => Some(bytes),
+            Some(Err(gitdiff::ObjectGap::Missing))
+                if entry.change == Change::Deleted && head_lacks =>
+            {
+                // a deleted file the old side's commit does not have (porcelain `AD`,
+                // `git add x; rm x`; or a merge's `DD` or `DU`): no old side exists, so
+                // the file has nothing to list; it gives no rows and is no read error
+                let sides = (None, None);
+                let unreadable = None;
+                each(
+                    k,
+                    ReadFile {
+                        entry,
+                        lang,
+                        sides,
+                        unreadable,
+                        whole_cause,
+                    },
+                );
+                return;
+            }
+            // any other missing old object: the old side's commit has the path (a modified
+            // file's status, or the baseline's hashes, say so) but the store lacks its
+            // object (a shallow or partial clone, a damaged object), so the file's removed
+            // symbols, or its changed signatures, cannot be read (minimax-m4 round 6: a
+            // modified one was read as added, its breaks missed and the count exact)
+            Some(Err(gap)) => {
+                unreadable = Some(old_side_gap(gap));
+                None
+            }
+            None => None,
+        };
+        let new = (entry.change != Change::Deleted)
+            .then(|| crate::symbolgraph::read_repo_bytes_beneath_capped(dir, &entry.rel, cap).ok())
+            .flatten();
+        if old.as_deref().is_some_and(looks_binary) || new.as_deref().is_some_and(looks_binary) {
+            entry.binary = true;
+            let sides = (None, None);
+            let unreadable = None;
+            each(
+                k,
+                ReadFile {
+                    entry,
+                    lang,
+                    sides,
+                    unreadable,
+                    whole_cause,
+                },
+            );
+            return;
+        }
+        let sized = |b: &Option<Vec<u8>>| b.as_ref().map_or(0, Vec::len) <= DIFF_MAX_BYTES;
+        let wanted = (
+            entry.change != Change::Added,
+            entry.change != Change::Deleted,
+        );
+        if wanted.1 && new.is_none() {
+            unreadable = Some("its working-tree side could not be read or is past the size cap");
+        }
+        if wanted.0 && old.is_none() && unreadable.is_none() {
+            unreadable = Some("its old side could not be read");
+        }
+        let readable = unreadable.is_none();
+        let lines = |b: &Option<Vec<u8>>| {
+            b.as_deref().map_or(0, |b| {
+                (b.iter().filter(|&&c| c == b'\n').count() + usize::from(!b.ends_with(b"\n")))
+                    as u32
+            })
+        };
+        if !entry.whole && readable && entry.change != Change::Modified {
+            // an added or deleted file is one hunk of all its lines
+            let n = lines(if entry.change == Change::Added {
+                &new
+            } else {
+                &old
+            });
+            if n > 0 {
+                entry.hunks = vec![match entry.change {
+                    Change::Added => gitdiff::Hunk {
+                        old_start: 0,
+                        old_len: 0,
+                        new_start: 1,
+                        new_len: n,
+                    },
+                    _ => gitdiff::Hunk {
+                        old_start: 1,
+                        old_len: n,
+                        new_start: 0,
+                        new_len: 0,
+                    },
+                }];
+            }
+        } else if !entry.whole && readable {
+            if sized(&old) && sized(&new) {
+                let empty = Vec::new();
+                let hunks = crate::linediff::hunks(
+                    old.as_ref().unwrap_or(&empty),
+                    new.as_ref().unwrap_or(&empty),
+                );
+                match hunks.len() <= HUNKS_PER_FILE {
+                    true => entry.hunks = hunks,
+                    false => (entry.whole, whole_cause) = (true, Some(PAST_HUNK_BOUND)),
+                }
+            } else {
+                (entry.whole, whole_cause) = (true, Some(PAST_DIFF_BOUND));
+            }
+        }
+        let sides = match readable {
+            true => (cache.facts(lang, old, cfg), cache.facts(lang, new, cfg)),
+            false => (None, None),
+        };
+        each(
+            k,
+            ReadFile {
+                entry,
+                lang,
+                sides,
+                unreadable,
+                whole_cause,
+            },
+        );
+    };
+    let mut specs = Vec::new();
+    let mut owner = Vec::new();
+    for (k, f) in files.iter().enumerate() {
+        if let Some(spec) = f.as_ref().and_then(|f| f.old.clone()) {
+            specs.push(spec);
+            owner.push(k);
+        }
+    }
+    gitdiff::for_each_object_or_gap(dir, &specs, cap as usize, |i, blob| {
+        finish(owner[i], Some(blob), &mut files)
+    })?;
+    for k in 0..files.len() {
+        finish(k, None, &mut files);
+    }
+    Ok(())
+}
+
+/// A changed file a hunk pass may read: its root-relative path, its change, the
+/// root-relative path of its old side (a rename's source), whether it is untracked, and
+/// whether the old side's commit lacks a file whose change is deleted.
+struct Changed {
+    rel: String,
+    change: Change,
+    from: Option<String>,
+    untracked: bool,
+    /// The porcelain status says HEAD does not have the path although the change reads
+    /// as deleted: `AD` (staged as added, deleted from the working tree since), and in a
+    /// merge `DD` (deleted by both) and `DU` (deleted by us).
+    head_lacks: bool,
+}
+
+/// The hunk-granular pass over `changed`: each changed source file (modified first, at
+/// most `bounds.symbol_files`) read on its old side from commit `rev` and on its new
+/// side from the working tree, its hunks computed in process, its touched innermost
+/// symbols listed with their class. A changed file whose hunks touch no symbol lists
+/// every symbol of its new side; an untracked one is listed whole. Sides `cache` holds
+/// are not parsed again. It starts no Git child that loads the index (WS-RT18):
+/// `rev-parse` and one `cat-file --batch` read objects only. An error is a failed Git
+/// call.
+fn hunk_pass(
     root: &Path,
+    rev: &str,
+    changed: Vec<Changed>,
+    undecodable: usize,
+    rule: &Breaks<'_>,
+    bounds: ChangeBounds,
+    cache: &mut SideCache,
+) -> Result<SymbolPass, String> {
+    let dir: PathBuf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let prefix = gitdiff::prefix(&dir)?;
+    let mut candidates: Vec<WorkFile> = changed
+        .into_iter()
+        .filter(|c| is_symbol_source(&c.rel))
+        .filter_map(|c| {
+            let lang = Lang::for_path(&c.rel)?;
+            let old = (!c.untracked && c.change != Change::Added).then(|| {
+                let from = c.from.as_deref().unwrap_or(&c.rel);
+                format!("{rev}:{prefix}{from}")
+            });
+            let entry = Entry {
+                full: format!("{prefix}{}", c.rel),
+                rel: c.rel,
+                change: c.change,
+                hunks: Vec::new(),
+                whole: c.untracked,
+                binary: false,
+            };
+            let head_lacks = c.head_lacks;
+            Some(WorkFile {
+                entry,
+                lang,
+                old,
+                head_lacks,
+            })
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        (change_rank(a.entry.change), &a.entry.rel)
+            .cmp(&(change_rank(b.entry.change), &b.entry.rel))
+    });
+    let total = candidates.len();
+    // the files not deleted, which come first in the reading order: only they can hold
+    // a contract break (a deleted file lists removed symbols)
+    let live = candidates
+        .iter()
+        .filter(|c| c.entry.change != Change::Deleted)
+        .count();
+    candidates.truncate(bounds.symbol_files);
+    let cfg = change_config(&dir);
+    let mut rows = Rows::new(rule, bounds);
+    read_files(&dir, candidates, &cfg, cache, |k, f| rows.file(k, f))?;
+    let read = rows.files;
+    note_source_reads(read);
+    let (mut pass, errors, unmatched) = rows.finish();
+    pass.partial_spares_breaks =
+        undecodable == 0 && read >= live && errors.iter().all(|(k, _)| *k >= live);
+    let errors: Vec<String> = errors.into_iter().map(|(_, e)| e).collect();
+    pass.files_total = total;
+    pass.partial = join_reasons([
+        (undecodable > 0).then(|| {
+            format!("{undecodable} changed file(s) have a name that could not be decoded")
+        }),
+        read_cap_reason(read, total, bounds.symbol_files),
+        read_errors_reason(&errors, "could not be read or are past the size cap"),
+        // spares the contract breaks: a moved row keeps its added row's break and a
+        // removed row has none, so matching a move never changes the break count
+        unmatched,
+    ]);
+    Ok(pass)
+}
+
+/// The removed or added rows a hunk pass holds for move matching, per symbol it lists.
+const MOVE_ROWS_PER_LISTED: usize = 2;
+
+/// The rows of a hunk pass, built one changed file at a time as its sides are read (and
+/// then dropped). A removed or added symbol is held until every file is read, since it
+/// may pair with one in another file as a move ([`changeset::move_pairs`]), but at most
+/// [`MOVE_ROWS_PER_LISTED`] times the listing cap of them (opus and minimax-m4 round 6:
+/// every one was held, about 500 bytes a symbol, so 200 new or deleted files of 300
+/// functions held some 30 MiB in the resident worker). Past that a removed or added row
+/// is listed as it is, unmatched; when the pass saw both removed and added symbols a
+/// move may then have gone unmatched, so the pass says so and its total is not exact
+/// (a moved row keeps its added row's break, so the break count stays exact).
+struct Rows<'r> {
+    rule: &'r Breaks<'r>,
+    lister: Lister,
+    files: usize,
+    /// The files read whose wanted side could not be, each with why, and the files
+    /// listed whole, by their place in the reading order.
+    errors: Vec<(usize, String)>,
+    whole_files: Vec<(usize, WholeFile)>,
+    /// The removed and added rows held for move matching, and their move candidates,
+    /// in step: at most `move_cap`.
+    pending: Vec<(Order, DirtySymbol)>,
+    candidates: Vec<changeset::MoveCandidate>,
+    move_cap: usize,
+    /// The removed or added rows listed unmatched past `move_cap`, and whether the pass
+    /// saw a removed and an added symbol (only then can a move pair them).
+    unmatched: usize,
+    seen: (bool, bool),
+}
+
+impl<'r> Rows<'r> {
+    fn new(rule: &'r Breaks<'r>, bounds: ChangeBounds) -> Self {
+        Rows {
+            rule,
+            lister: Lister::new(bounds.symbols),
+            files: 0,
+            errors: Vec::new(),
+            whole_files: Vec::new(),
+            pending: Vec::new(),
+            candidates: Vec::new(),
+            move_cap: MOVE_ROWS_PER_LISTED * bounds.symbols,
+            unmatched: 0,
+            seen: (false, false),
+        }
+    }
+
+    /// The rows of the `k`th changed file of the reading order.
+    fn file(&mut self, k: usize, f: ReadFile) {
+        self.files += 1;
+        let ReadFile {
+            entry: e,
+            lang,
+            sides,
+            unreadable,
+            whole_cause,
+        } = f;
+        if e.binary {
+            return;
+        }
+        if let Some(why) = unreadable {
+            self.errors.push((k, format!("{}: {why}", e.rel)));
+            return;
+        }
+        let sides = [sides];
+        // the new side's stored-hash breaks, for an explicit baseline's paths
+        let stored = self
+            .rule
+            .stored_for(&e.rel)
+            .zip(sides[0].1.as_ref())
+            .map(|(sigs, new)| stored_breaks(sigs, &e.rel, &new.symbols));
+        let stored_break = |symbol: usize| -> Option<Option<String>> {
+            Some(stored.as_ref()?.get(symbol).cloned().flatten())
+        };
+        let row = |s: &SymbolFact, change: &str, broke: Option<String>| DirtySymbol {
+            path: e.rel.clone(),
+            symbol: s.name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: s.kind.clone(),
+            change: change.to_string(),
+            contract_break: broke.is_some(),
+            signature_change: broke,
+        };
+        let list = [(&e, lang)];
+        for (seq, c) in changeset::classify_unmoved(&list, &sides)
+            .into_iter()
+            .enumerate()
+        {
+            let Some((at, new)) = c.new.map(|a| (a, true)).or(c.old.map(|a| (a, false))) else {
+                continue;
+            };
+            let Some((side, s)) = side_symbol(&sides, at, new) else {
+                continue;
+            };
+            let broke = match (new.then(|| stored_break(at.symbol)).flatten(), self.rule) {
+                (Some(stored), _) => stored,
+                (None, Breaks::Unknown(_)) => None,
+                (None, _) if c.class == Class::Signature => {
+                    let old_arity = c
+                        .old
+                        .and_then(|o| side_symbol(&sides, o, false))
+                        .and_then(|(_, o)| o.arity);
+                    Some(signature_change(old_arity, s.arity))
+                }
+                (None, _) => None,
+            };
+            let d = row(s, c.class.as_str(), broke);
+            let order = (0, k, seq);
+            let candidate = matches!(c.class, Class::Added | Class::Removed)
+                .then(|| changeset::MoveCandidate::of(side, at.symbol, !new))
+                .flatten();
+            match candidate {
+                Some(m) => {
+                    match m.removed {
+                        true => self.seen.0 = true,
+                        false => self.seen.1 = true,
+                    }
+                    if self.pending.len() < self.move_cap {
+                        self.pending.push((order, d));
+                        self.candidates.push(m);
+                    } else {
+                        self.unmatched += 1;
+                        self.lister.push_at(order, d);
+                    }
+                }
+                None => self.lister.push_at(order, d),
+            }
+        }
+        let has_symbols = |s: &Option<SideFacts>| s.as_ref().is_some_and(|f| !f.symbols.is_empty());
+        if let Some(cause) = whole_cause
+            && (has_symbols(&sides[0].0) || has_symbols(&sides[0].1))
+        {
+            self.whole_files.push((
+                k,
+                WholeFile {
+                    path: e.rel.clone(),
+                    cause: cause.to_string(),
+                },
+            ));
+            return;
+        }
+        if e.whole && e.change == Change::Added && e.hunks.is_empty() {
+            let cause = UNTRACKED_WHOLE.to_string();
+            self.whole_files.push((
+                k,
+                WholeFile {
+                    path: e.rel.clone(),
+                    cause,
+                },
+            ));
+            return;
+        }
+        let Some(new) = sides[0].1.as_ref() else {
+            return;
+        };
+        if e.change != Change::Modified || e.whole || changeset::touches_any(&e, &sides[0]) {
+            return;
+        }
+        if new.symbols.is_empty() || e.hunks.is_empty() {
+            return;
+        }
+        for (i, s) in new.symbols.iter().enumerate() {
+            let broke = stored_break(i).flatten();
+            self.lister.push_at((1, k, i), row(s, "modified", broke));
+        }
+        let cause = NO_SYMBOL_TOUCHED.to_string();
+        self.whole_files.push((
+            k,
+            WholeFile {
+                path: e.rel.clone(),
+                cause,
+            },
+        ));
+    }
+
+    /// The pass, the moves of the whole diff matched, the unreadable files, each by its
+    /// place in the reading order, and why moves may have gone unmatched, if they may.
+    fn finish(mut self) -> (SymbolPass, Vec<(usize, String)>, Option<String>) {
+        let unmatched = (self.unmatched > 0 && self.seen == (true, true)).then(|| {
+            format!(
+                "moves were matched among the first {} removed or added symbols; {} more \
+                 are counted as removed or added",
+                self.move_cap, self.unmatched
+            )
+        });
+        let mut folded = BTreeSet::new(); // removed rows folded into a move
+        let mut moved = BTreeSet::new();
+        for (r, a) in changeset::move_pairs(&self.candidates) {
+            folded.insert(r);
+            moved.insert(a);
+        }
+        for (i, (order, mut d)) in self.pending.into_iter().enumerate() {
+            if folded.contains(&i) {
+                continue;
+            }
+            if moved.contains(&i) {
+                d.change = Class::Moved.as_str().to_string();
+            }
+            self.lister.push_at(order, d);
+        }
+        self.whole_files.sort_by_key(|(k, _)| *k);
+        self.errors.sort_by_key(|(k, _)| *k);
+        let mut pass = SymbolPass {
+            files_read: self.files,
+            files_total: self.files,
+            whole_files: self.whole_files.into_iter().map(|(_, w)| w).collect(),
+            ..SymbolPass::empty(GRANULARITY_HUNK, self.rule.unknown())
+        };
+        pass.finish(self.lister);
+        (pass, self.errors, unmatched)
+    }
+}
+
+/// A change set over `listed` changed files: at most `bounds.listed_files` listed, the
+/// rest counted, and dirty symbols from `pass`, which reads the changed files.
+/// `unlisted` changed paths have no entry (untracked ones past the identity's bound):
+/// they are counted, never listed or read, so the dirty-symbol total is unknown while
+/// any exist.
+fn change_set(
     mut set: ChangeSet,
     listed: Result<Vec<ChangedFile>, String>,
     unlisted: usize,
-    baseline: Result<&BTreeMap<String, String>, String>,
+    pass: impl FnOnce(&[ChangedFile]) -> SymbolPass,
     bounds: ChangeBounds,
 ) -> ChangeSet {
     let mut changed = match listed {
         Ok(changed) => changed,
         Err(e) => return set.unlisted(&e),
     };
-    let pass = symbol_pass(root, &changed, baseline.as_ref().ok().copied(), bounds);
+    let pass = pass(&changed);
+    set.granularity = pass.granularity;
+    set.granularity_cause = pass.granularity_cause.clone();
+    set.whole_files = pass.whole_files;
     let total = changed.len() + unlisted;
     changed.truncate(bounds.listed_files);
     let unread = (unlisted > 0).then(|| {
@@ -1432,8 +2272,11 @@ fn change_set(
             .push(Unknown::new("dirty_symbols", format!("partial: {why}"))),
         None => set.dirty_symbols_total = Some(pass.symbols),
     }
-    // a contract-break count is exact only from a complete pass against a baseline
-    match baseline.err().or(pass.partial) {
+    // a contract-break count is exact only from a pass against a baseline that read
+    // every file that could hold a break
+    let spares = pass.partial_spares_breaks;
+    let breaks_partial = pass.partial.filter(|_| !spares);
+    match pass.breaks_unknown.or(breaks_partial) {
         Some(why) => set.unknown.push(Unknown::new("contract_breaks", why)),
         None => set.contract_breaks = Some(pass.breaks),
     }
@@ -1448,9 +2291,56 @@ pub fn changed_since_baseline(data_dir: &Path, root: &Path, workspace_id: &str) 
     changed_since_baseline_bounded(data_dir, root, workspace_id, ChangeBounds::DEFAULT)
 }
 
+/// The commit whose content `baseline` is, for a hunk-granular changed-since; else why
+/// changed-since falls back to the file-granular pass.
+fn baseline_commit(root: &Path, baseline: &IndexBaseline) -> Result<String, String> {
+    if baseline.reason == BaselineReason::Admin {
+        return Err(
+            "an explicit (admin) baseline takes the worktree as it is, so no commit \
+                    holds its content"
+                .into(),
+        );
+    }
+    // A baseline written before `taken_in` was recorded, from a dirty worktree, may have
+    // hashed worktree content, so it is not its commit's content (the rule
+    // [`Breaks::of_working`] applies).
+    //
+    // The non-empty `taken_in` arm is defensive: only an admin baseline records taken-in
+    // paths (`build_baseline` writes an empty list for every automatic one), and admin
+    // baselines returned above. It keeps the rule should another reason take paths in.
+    match &baseline.taken_in {
+        Some(paths) if !paths.is_empty() => {
+            return Err(
+                "the baseline took in uncommitted paths, so no commit holds its content".into(),
+            );
+        }
+        None if baseline.fingerprint.dirty => {
+            return Err(
+                "the baseline was taken from a dirty worktree before baselines \
+                 recorded the uncommitted paths they took in, so no commit is known to \
+                 hold its content"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    let Some(sha) = baseline.fingerprint.head_sha.as_deref() else {
+        return Err("the baseline was taken before the first commit".into());
+    };
+    gitdiff::resolve_commit(root, sha).map_err(|_| {
+        format!(
+            "the baseline commit {sha} is not in the repository (rebased away or \
+             garbage-collected)"
+        )
+    })
+}
+
 /// `changed_since_baseline` within `bounds`. Without a baseline every tracked file
 /// counts as added: they are listed up to the cap and not read for symbols (there is
 /// nothing to diff them against), so dirty symbols and contract breaks are unknown.
+/// With an automatic baseline the dirty symbols are those the diff from its commit to
+/// the working tree touches (tracked files only, as the listing); otherwise, or when
+/// that diff cannot run, every symbol of each changed file (`granularity: file`).
 pub fn changed_since_baseline_bounded(
     data_dir: &Path,
     root: &Path,
@@ -1470,7 +2360,39 @@ pub fn changed_since_baseline_bounded(
             });
             diff_hash_maps(&baseline.file_hashes, &current)
         });
-        return change_set(root, set, listed, 0, Ok(&baseline.signatures), bounds);
+        let pass = |changed: &[ChangedFile]| {
+            let file = |cause: String| file_pass(root, changed, Ok(baseline), bounds, cause);
+            let sha = match baseline_commit(root, baseline) {
+                Ok(sha) => sha,
+                Err(cause) => return file(cause),
+            };
+            if changed.is_empty() {
+                return SymbolPass::empty(GRANULARITY_HUNK, None);
+            }
+            let files = changed
+                .iter()
+                .map(|c| Changed {
+                    rel: c.path.clone(),
+                    change: match c.change.as_str() {
+                        "deleted" => Change::Deleted,
+                        "added" => Change::Added,
+                        _ => Change::Modified,
+                    },
+                    from: None,
+                    untracked: false,
+                    head_lacks: false,
+                })
+                .collect();
+            let mut cache = SideCache::open(data_dir, workspace_id);
+            let pass = hunk_pass(root, &sha, files, 0, &Breaks::Class, bounds, &mut cache);
+            cache.store();
+            pass.unwrap_or_else(|e| {
+                file(format!(
+                    "the hunks from the baseline commit could not be read: {e}"
+                ))
+            })
+        };
+        return change_set(set, listed, 0, pass, bounds);
     }
     let missing = missing_baseline_reason(&read);
     let set = ChangeSet::new(workspace_id, "baseline", false);
@@ -1514,6 +2436,8 @@ fn unbaselined_changes(
         .into_iter()
         .map(|field| Unknown::new(field, format!("{missing}: nothing to diff against")))
         .collect();
+    set.granularity = GRANULARITY_FILE;
+    set.granularity_cause = Some(format!("{missing}: nothing to diff against"));
     set.changed_files_total = Some(total);
     set.changed_files = Some(listed);
     set
@@ -1536,8 +2460,12 @@ pub fn working_tree_changes(data_dir: &Path, root: &Path, workspace_id: &str) ->
     working_tree_changes_bounded(data_dir, root, workspace_id, ChangeBounds::DEFAULT)
 }
 
-/// `working_tree_changes` within `bounds`. Without a baseline the dirty symbols are
-/// listed but contract breaks are unknown: there are no signatures to compare.
+/// `working_tree_changes` within `bounds`. The changed files are the `git status`
+/// entries; the dirty symbols are those the diff from HEAD to the working tree touches
+/// (untracked files listed whole), a `signature` class being a contract break, except
+/// on the paths an explicit baseline took in (see [`Breaks::TakenIn`]). Without a
+/// baseline the dirty symbols are listed but contract breaks are unknown: there are no
+/// signatures to compare.
 pub fn working_tree_changes_bounded(
     data_dir: &Path,
     root: &Path,
@@ -1566,13 +2494,54 @@ pub fn working_tree_changes_bounded(
     let read = read_baseline(data_dir, workspace_id);
     let missing = missing_baseline_reason(&read);
     let baseline = read.ok().flatten();
-    let sigs = baseline
-        .as_ref()
-        .map(|b| &b.signatures)
-        .ok_or_else(|| format!("{missing}: no signatures to compare against"));
+    let rule = Breaks::of_working(baseline.as_ref(), &missing);
     let set = ChangeSet::new(workspace_id, "working-tree", baseline.is_some());
     let beyond = state.identity.untracked_beyond;
-    change_set(root, set, listed, beyond, sigs, bounds)
+    let pass = |changed: &[ChangedFile]| {
+        if changed.is_empty() {
+            // a clean tree (or only untracked files past the identity's bound): no Git child
+            return SymbolPass::empty(GRANULARITY_HUNK, rule.unknown());
+        }
+        let mut undecodable = 0;
+        let files: Vec<Changed> = state
+            .status
+            .iter()
+            .filter(|e| e.xy[0] != b'!')
+            .filter_map(|e| {
+                let Ok(rel) = std::str::from_utf8(&e.path) else {
+                    undecodable += 1;
+                    return None;
+                };
+                let code = String::from_utf8_lossy(&e.xy);
+                let change = match status_change(code.trim()) {
+                    "deleted" => Change::Deleted,
+                    "added" => Change::Added,
+                    _ => Change::Modified,
+                };
+                let from = e
+                    .orig_path
+                    .as_deref()
+                    .map(|p| String::from_utf8_lossy(p).into_owned());
+                Some(Changed {
+                    rel: rel.to_string(),
+                    change,
+                    from,
+                    untracked: e.is_untracked(),
+                    head_lacks: matches!(&e.xy, b"AD" | b"DD" | b"DU"),
+                })
+            })
+            .collect();
+        let mut cache = SideCache::open(data_dir, workspace_id);
+        let pass = hunk_pass(root, "HEAD", files, undecodable, &rule, bounds, &mut cache);
+        cache.store();
+        pass.unwrap_or_else(|e| SymbolPass {
+            partial: Some(format!(
+                "the hunks of the working changes could not be read: {e}"
+            )),
+            ..SymbolPass::empty(GRANULARITY_HUNK, rule.unknown())
+        })
+    };
+    change_set(set, listed, beyond, pass, bounds)
 }
 
 // ---------------------------------------------------------------------------
@@ -1994,9 +2963,13 @@ mod tests {
         .unwrap();
         git_commit(repo.path());
         let baseline = build_index_baseline(data.path(), repo.path(), "ws").unwrap();
+        assert_eq!(baseline.signature_format, SIGNATURE_FORMAT);
         assert!(
-            baseline.signatures.values().any(|s| s.contains("fn add")),
-            "baseline should capture the add signature: {:?}",
+            baseline
+                .signatures
+                .keys()
+                .any(|k| k == "m.rs\u{1f}add\u{1f}Function\u{1f}2\u{1f}0"),
+            "baseline should capture the add signature hash: {:?}",
             baseline.signatures
         );
 

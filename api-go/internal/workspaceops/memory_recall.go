@@ -675,6 +675,13 @@ func rankRecall(ctx context.Context, dataDir, workspaceID string, req RecallRequ
 	}
 	if seedName != "" {
 		hood, err = seedNeighbours(ctx, dataDir, workspaceID, seedName)
+		if err == nil && !hood.Found && req.Seed == "" && change.seedPlain != "" {
+			// an implicit member seed whose container impact could not check (no
+			// HAS_METHOD or HAS_PROPERTY edge reaches it): walk it by kind and name
+			if plain, perr := seedNeighbours(ctx, dataDir, workspaceID, change.seedPlain); perr == nil && plain.Found {
+				hood, seedName = plain, change.seedPlain
+			}
+		}
 		if err != nil {
 			if req.Seed != "" {
 				return recallRanking{}, fmt.Errorf("seed %q: %w", req.Seed, err)
@@ -1025,7 +1032,13 @@ type workingChange struct {
 	files []string
 	// seed is the changed symbol a queryless recall walks from: a UID when its kind has
 	// an index label (so impact resolves it unambiguously), else the plain name path.
+	// When the tree only removed symbols from a file that still exists, it is that
+	// file's path, which impact resolves to the file.
 	seed string
+	// seedPlain is the seed's container-free UID when seed qualifies a member by its
+	// container, else empty: recall walks it when impact does not find the qualified
+	// form (a container the resolver links to no HAS_METHOD or HAS_PROPERTY edge).
+	seedPlain string
 }
 
 // recallWorkingChanges reads the working tree's changes for a recall that names no
@@ -1045,19 +1058,30 @@ func currentWorkingChanges(ctx context.Context, dataDir, workspaceID string) wor
 }
 
 // decodeWorkingChange reads the changed paths and the seed symbol of a `changetrack
-// working-changes` result. The core serialises a dirty symbol as {path, symbol, kind,
-// change, contract_break} (rust-core/src/changetrack.rs, DirtySymbol); there is no
-// `name` key, so the symbol is read from `symbol`. A contract-break symbol is preferred,
-// because a signature change is the change most likely to have moved the memory near it.
+// working-changes` result. The core serialises a dirty symbol as {path, symbol,
+// qualified_name, kind, change, contract_break} (rust-core/src/changetrack.rs,
+// DirtySymbol); there is no `name` key, so the symbol is read from `symbol`. A
+// contract-break symbol is preferred, because a signature change is the change most
+// likely to have moved the memory near it. A cosmetic change (a comment, docstring or
+// layout edit) seeds nothing, as it seeds no impact walk. Nor does a removed symbol (a
+// function deleted from a file, or any symbol of a deleted file): impact first brings
+// the code index to the working tree, where the symbol no longer exists, so it would
+// seed a walk that finds nothing while a living changed symbol goes unused. When no
+// living symbol changed but symbols were removed from a file the tree still has (a
+// modified file), that file's path seeds the walk: main seeded such a file's first
+// remaining symbol, as its file-granular pass listed every symbol of a changed file.
 func decodeWorkingChange(raw json.RawMessage) workingChange {
 	var cs struct {
 		ChangedFiles []struct {
-			Path string `json:"path"`
+			Path   string `json:"path"`
+			Change string `json:"change"`
 		} `json:"changed_files"`
 		DirtySymbols []struct {
 			Path          string `json:"path"`
 			Symbol        string `json:"symbol"`
+			QualifiedName string `json:"qualified_name"`
 			Kind          string `json:"kind"`
+			Change        string `json:"change"`
 			ContractBreak bool   `json:"contract_break"`
 		} `json:"dirty_symbols"`
 	}
@@ -1065,18 +1089,27 @@ func decodeWorkingChange(raw json.RawMessage) workingChange {
 		return workingChange{}
 	}
 	change := workingChange{files: make([]string, 0, len(cs.ChangedFiles))}
+	modified := map[string]bool{}
 	for _, f := range cs.ChangedFiles {
 		if f.Path != "" {
 			change.files = append(change.files, f.Path)
+			modified[f.Path] = f.Change == "modified"
 		}
 	}
-	var first, broken string
+	var first, broken seedTarget
+	var removedFrom string
 	for _, s := range cs.DirtySymbols {
-		if s.Path == "" || strings.TrimSpace(s.Symbol) == "" {
+		if s.Path == "" || strings.TrimSpace(s.Symbol) == "" || s.Change == "cosmetic" {
 			continue
 		}
-		target := changedSeedTarget(s.Path, s.Symbol, s.Kind)
-		if first == "" {
+		if s.Change == "removed" {
+			if removedFrom == "" && modified[s.Path] {
+				removedFrom = s.Path
+			}
+			continue
+		}
+		target := changedSeed(s.Path, s.Symbol, s.QualifiedName, s.Kind)
+		if first.uid == "" {
 			first = target
 		}
 		if s.ContractBreak {
@@ -1084,31 +1117,95 @@ func decodeWorkingChange(raw json.RawMessage) workingChange {
 			break
 		}
 	}
-	change.seed = broken
+	pick := broken
+	if pick.uid == "" {
+		pick = first
+	}
+	change.seed, change.seedPlain = pick.uid, pick.plain
 	if change.seed == "" {
-		change.seed = first
+		change.seed = removedFrom
 	}
 	return change
 }
 
+// seedTarget is a changed symbol's seed: its UID, and, when the UID qualifies a member
+// by its container, the container-free form.
+type seedTarget struct{ uid, plain string }
+
 // changedSeedTarget qualifies a dirty symbol by its path so impact resolves the exact
-// declaration: the UID form `Label:path:qualifiedName` (impact's uid lookup), when the
-// changed-symbol kind has the index's own label. changetrack reports the legacy kind
-// (function, method, class, type); the first three are also the index labels, while
-// `type` covers several index kinds (Struct, Interface, TypeAlias, ...), so it falls back
-// to the plain name path, which impact resolves by name.
-func changedSeedTarget(path, symbol, kind string) string {
-	name := strings.TrimSpace(symbol)
-	label, ok := seedKindLabels[kind]
-	if !ok {
-		return name
-	}
-	return label + ":" + path + ":" + name
+// declaration: the UID form `Label:path:name` (impact's uid lookup) when the kind is a
+// code-index label. changetrack reports the index's own kind labels and the dotted
+// qualified name (C-HUNKGROUND). The lookup reads everything before the name's last dot
+// as the container and accepts it only through a HAS_METHOD or HAS_PROPERTY edge
+// (rust-core/src/index/reader.rs lookup_uid), which only methods, constructors and
+// properties have: so a member is qualified by its container, and every other symbol
+// (a function in a Rust `mod tests`, a nested class, an enum variant, a namespace
+// function) by its plain name, as is a name the extractor shortened (`~hash.name`). A
+// legacy lower-case kind (an older core: function, method, class) maps to its label,
+// and any other kind (the legacy `type`, which covers several index kinds) falls back
+// to the plain name, which impact resolves by name.
+//
+// The resolver writes those edges only for the languages it owns
+// (rust-core/src/index/resolve/scope.rs FAMILIES), so a member of any other language
+// (C++, C#, PHP, Ruby, Kotlin, Swift, C) goes by its plain name too, as on main: impact
+// then matches it by kind and name in its file. Within an owned language a container
+// that is not a type the resolver recognises (an object literal) has no edge either;
+// that case is not known from the path, so the decode also keeps the plain form, which
+// recall walks when impact does not find the qualified one.
+func changedSeedTarget(path, symbol, qualifiedName, kind string) string {
+	return changedSeed(path, symbol, qualifiedName, kind).uid
 }
 
-// seedKindLabels maps a changetrack legacy kind to the code index's symbol label, the
-// label impact's UID lookup compares. A kind not here is resolved by name.
-var seedKindLabels = map[string]string{
+func changedSeed(path, symbol, qualifiedName, kind string) seedTarget {
+	name := strings.TrimSpace(symbol)
+	label, ok := legacySeedKinds[kind]
+	if !ok && indexSymbolLabels[kind] {
+		label, ok = kind, true
+	}
+	if !ok {
+		return seedTarget{uid: name}
+	}
+	plain := label + ":" + path + ":" + name
+	q := strings.TrimSpace(qualifiedName)
+	if q == "" || q == name || !memberSeedLabels[label] || strings.Contains(q, "~") || !resolverOwnsPath(path) {
+		return seedTarget{uid: plain}
+	}
+	return seedTarget{uid: label + ":" + path + ":" + q, plain: plain}
+}
+
+// memberSeedLabels are the index labels whose container impact's uid lookup can check:
+// the members the resolver links to their type by HAS_METHOD or HAS_PROPERTY
+// (rust-core/src/index/resolve/emit.rs member_kind).
+var memberSeedLabels = map[string]bool{"Method": true, "Constructor": true, "Property": true}
+
+// resolverOwnedExtensions are the file extensions of the languages whose files the
+// resolver links (rust-core/src/index/resolve/scope.rs FAMILIES: go, typescript, tsx,
+// javascript, rust, python, java; their extensions from rust-core/src/index/lang).
+// TestResolverOwnedExtensionsMirrorTheResolversFamilies pins it to those sources.
+var resolverOwnedExtensions = map[string]bool{
+	"go": true, "ts": true, "mts": true, "cts": true, "tsx": true, "js": true, "jsx": true,
+	"mjs": true, "cjs": true, "rs": true, "py": true, "pyi": true, "java": true,
+}
+
+// resolverOwnsPath reports whether the resolver links the symbols of the file at path.
+// The extension is compared lower-cased, as the core's Lang::for_path compares it.
+func resolverOwnsPath(p string) bool {
+	base := p[strings.LastIndexByte(p, '/')+1:]
+	dot := strings.LastIndexByte(base, '.')
+	return dot > 0 && resolverOwnedExtensions[strings.ToLower(base[dot+1:])]
+}
+
+// indexSymbolLabels are the code index's symbol kind labels (SymbolFact.kind in
+// rust-core/src/index/facts.rs), the labels impact's UID lookup compares.
+var indexSymbolLabels = map[string]bool{
+	"Function": true, "Method": true, "Constructor": true, "Class": true, "Struct": true,
+	"Enum": true, "Interface": true, "Trait": true, "TypeAlias": true, "Union": true,
+	"Namespace": true, "Module": true, "Impl": true, "Property": true, "Const": true,
+	"Variable": true, "EnumMember": true, "Macro": true,
+}
+
+// legacySeedKinds maps the legacy kinds an older core reported to the index label.
+var legacySeedKinds = map[string]string{
 	"function": "Function",
 	"method":   "Method",
 	"class":    "Class",

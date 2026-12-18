@@ -910,6 +910,37 @@ func TestImpactChangesListsBreaksLast(t *testing.T) {
 	}
 }
 
+// TestImpactChangesKeepsWholeFilesPastTrimmedSymbols: the files a hunk pass listed
+// whole, with why, outlive the dirty symbols they explain (C-HUNKGROUND, minimax-m4 round
+// 6: their rung ran first, so a dirty tree of untracked files lost every cause while
+// their symbols stayed listed at granularity hunk).
+func TestImpactChangesKeepsWholeFilesPastTrimmedSymbols(t *testing.T) {
+	cause := "untracked: Git has no hunks for it, so every symbol is listed"
+	whole := make([]map[string]any, 20)
+	syms := make([]map[string]any, 0, 200)
+	for i := range whole {
+		path := fmt.Sprintf("pkg/new%02d.go", i)
+		whole[i] = map[string]any{"path": path, "cause": cause}
+		for j := range 10 {
+			syms = append(syms, map[string]any{"path": path, "symbol": fmt.Sprintf("F%02d", j), "kind": "Function",
+				"change": "added", "contract_break": false})
+		}
+	}
+	res := map[string]any{"since": "working-tree", "has_baseline": true, "granularity": "hunk",
+		"changed_files_total": 20, "whole_files": whole, "dirty_symbols": syms, "dirty_symbols_total": 200,
+		"contract_breaks": 0}
+	a := run(t, "impact", res, Request{MaxChars: 6000}, Page{}, nil)
+	if !slices.Contains(a.rep.Stages, "symbols_trimmed") {
+		t.Fatalf("the dirty symbols are trimmed: %v", a.rep.Stages)
+	}
+	if slices.Contains(a.rep.Stages, "whole_files_trimmed") {
+		t.Fatalf("the whole files go only past the trimmed symbols: %v", a.rep.Stages)
+	}
+	if got := a.out["whole_files"].([]any); len(got) != 20 {
+		t.Fatalf("whole_files = %d of 20", len(got))
+	}
+}
+
 // TestExplainFirstPageCursorIsFollowable regression-tests the real ExplainCursor and
 // DecodeExplainCursor (not the test's cursorAt stub) through Apply. When the first
 // page (offset 0) is reduced past the "symbols" list to counts/total, no item was

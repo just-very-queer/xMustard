@@ -229,6 +229,41 @@ fn the_reader_starts_no_index_loading_git_child() {
     }
 }
 
+// C-HUNKGROUND: the working changes of a 40-file dirty tree stream every old side
+// through one `cat-file --batch` (no per-thread children), and the call's pass counters
+// count every Git child it started.
+#[test]
+fn the_working_changes_read_old_sides_through_one_cat_file() {
+    let dir = TempDir::new().unwrap();
+    let r = dir.path();
+    init(r, &[]);
+    let src = |i: usize, v: usize| {
+        format!("package p\n\n// F{i} works.\nfunc F{i}(a int) int {{\n\treturn a + {v}\n}}\n")
+    };
+    for i in 0..40 {
+        write(r, &format!("f{i:02}.go"), src(i, 0).as_bytes());
+    }
+    commit(r, "c");
+    for i in 0..40 {
+        write(r, &format!("f{i:02}.go"), src(i, 1).as_bytes());
+    }
+    let shim = Shim::new();
+    let data = TempDir::new().unwrap();
+    let v = core_with(
+        &[("PATH", shim.path.as_str())],
+        &["changetrack", "working-changes", s(data.path()), s(r), "ws"],
+    );
+    assert_eq!(v["dirty_symbols_total"], 40, "{v}");
+    let calls = shim.calls();
+    let cat_files = calls.iter().filter(|(_, sub)| sub == "cat-file").count();
+    assert_eq!(cat_files, 1, "{calls:?}");
+    assert_eq!(
+        v["pass_counters"]["git_spawns"].as_u64(),
+        Some(calls.len() as u64),
+        "{calls:?}"
+    );
+}
+
 fn reasons(id: &Value) -> Vec<String> {
     id["limitations"]
         .as_array()

@@ -19,6 +19,7 @@ pub mod hashcache;
 pub mod index;
 pub mod indexcache;
 pub mod intent;
+pub mod linediff;
 pub mod lsp;
 pub mod lsp_session;
 pub mod ownership;

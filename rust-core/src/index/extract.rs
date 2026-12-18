@@ -225,10 +225,44 @@ fn parse_limit(bytes: &[u8]) -> Option<ParseLimit> {
 /// `invalid_utf8`). Grammar files within `max_parse_bytes`, `MAX_PARSE_TOKENS` and
 /// `MAX_PARSE_NESTING` are parsed with tree-sitter; the rest use the lexical extractor.
 pub fn extract(lang: Lang, text: &str, invalid_utf8: bool, max_parse_bytes: usize) -> FileFacts {
+    extract_impl(lang, text, invalid_utf8, max_parse_bytes, Extras::INDEX).0
+}
+
+/// What an extraction computes beyond the symbols, references and imports.
+#[derive(Debug, Clone, Copy)]
+struct Extras {
+    /// Each symbol's body hash ([`body_hashes`]), from the same parse tree.
+    body_hashes: bool,
+    /// The complexity metrics (`SymbolFact::metrics`), the chunk plan and the
+    /// references, which the index stores; a reader of symbols and signatures alone
+    /// leaves them out.
+    index_facts: bool,
+}
+
+impl Extras {
+    const INDEX: Extras = Extras {
+        body_hashes: false,
+        index_facts: true,
+    };
+}
+
+/// [`extract`], with the `extras` asked for: the body hashes of its symbols from the
+/// same parse tree (None when the file was extracted lexically), and without the
+/// metrics and chunks unless asked.
+fn extract_impl(
+    lang: Lang,
+    text: &str,
+    invalid_utf8: bool,
+    max_parse_bytes: usize,
+    extras: Extras,
+) -> (FileFacts, Option<Vec<u64>>) {
     let refusal = parse_refusal(lang, text.as_bytes(), max_parse_bytes);
-    let mut facts = match refusal {
-        None => extract_tree_sitter(lang, text).unwrap_or_else(|| lexical::extract(lang, text)),
-        Some(_) => lexical::extract(lang, text),
+    let (mut facts, hashes) = match refusal {
+        None => match extract_tree_sitter_with(lang, text, None, extras) {
+            Some((facts, _, hashes)) => (facts, hashes),
+            None => (lexical::extract(lang, text), None),
+        },
+        Some(_) => (lexical::extract(lang, text), None),
     };
     facts.lexical_fallback = lang.has_grammar() && facts.engine != "tree_sitter";
     facts.nesting_truncated |= refusal == Some(ParseLimit::Nesting);
@@ -236,8 +270,11 @@ pub fn extract(lang: Lang, text: &str, invalid_utf8: bool, max_parse_bytes: usiz
     uid::assign_suffixes(&mut facts.symbols);
     let starts = chunks::line_starts(text.as_bytes());
     facts.line_count = chunks::line_count(&starts);
-    facts.chunks = chunks::plan_chunks(&facts.symbols, text.as_bytes(), &starts);
-    facts
+    if extras.index_facts {
+        facts.chunks = chunks::plan_chunks(&facts.symbols, text.as_bytes(), &starts);
+    }
+    let hashes = hashes.filter(|_| facts.engine == "tree_sitter");
+    (facts, hashes)
 }
 
 /// Which extractor `extract` uses for this (decoded) text: part of the fact-cache key,
@@ -249,20 +286,21 @@ pub fn extraction_mode(lang: Lang, text: &[u8], max_parse_bytes: usize) -> &'sta
     }
 }
 
-fn extract_tree_sitter(lang: Lang, text: &str) -> Option<FileFacts> {
-    extract_tree_sitter_with(lang, text, None).map(|(facts, _)| facts)
-}
-
-/// The tree-sitter facts, and the complexity breakdown of the callable declared at
-/// `want` (a byte range) when one is asked for.
+/// The tree-sitter facts, the complexity breakdown of the callable declared at `want`
+/// (a byte range) when one is asked for, and with `extras.body_hashes` the symbols' body
+/// hashes ([`body_hashes`]) from the same tree, so the changeset parses each side once.
+/// Without `extras.index_facts` no complexity is measured (and none is broken down) and
+/// no reference is kept.
 fn extract_tree_sitter_with(
     lang: Lang,
     text: &str,
     want: Option<(u32, u32)>,
-) -> Option<(FileFacts, Option<Breakdown>)> {
+    extras: Extras,
+) -> Option<(FileFacts, Option<Breakdown>, Option<Vec<u64>>)> {
+    let (body, index_facts) = (extras.body_hashes, extras.index_facts);
     match lang.pack().extractor {
-        Extractor::Walker => walk_file(lang, text, want),
-        Extractor::Tags => tags::extract_with(lang, text, want),
+        Extractor::Walker => walk_file(lang, text, want, body, index_facts),
+        Extractor::Tags => tags::extract_with(lang, text, want, body, index_facts),
     }
 }
 
@@ -282,7 +320,7 @@ pub fn complexity_breakdown(
         Some(ParseLimit::NoGrammar) => return Err(no_grammar),
         Some(_) => return Err(past_bounds),
     }
-    extract_tree_sitter_with(lang, text, Some((start, end)))
+    extract_tree_sitter_with(lang, text, Some((start, end)), Extras::INDEX)
         .ok_or(no_parse)?
         .1
         .ok_or(no_callable)
@@ -300,7 +338,9 @@ fn walk_file(
     lang: Lang,
     text: &str,
     want: Option<(u32, u32)>,
-) -> Option<(FileFacts, Option<Breakdown>)> {
+    body: bool,
+    index_facts: bool,
+) -> Option<(FileFacts, Option<Breakdown>, Option<Vec<u64>>)> {
     // A fresh parser per file: its internal stack is freed with it, and only grammars
     // of files actually parsed are ever touched.
     let mut parser = Parser::new();
@@ -311,6 +351,7 @@ fn walk_file(
     drop(parser);
     let root = tree.root_node();
     let mut w = Walker::new(lang, text.as_bytes());
+    w.keep_refs = index_facts;
     w.parse_errors = root.has_error();
     if lang == Lang::Rust {
         w.file_test = testkind::rust_file_class(root, text.as_bytes());
@@ -318,9 +359,12 @@ fn walk_file(
     w.walk(root.walk());
     let mut facts = w.finish();
     // complexity, before the tree drops (H-COMPLEX)
-    let breakdown = super::metrics::annotate(lang, root, text.as_bytes(), &mut facts, want);
+    let breakdown = index_facts
+        .then(|| super::metrics::annotate(lang, root, text.as_bytes(), &mut facts, want))
+        .flatten();
+    let hashes = body.then(|| body_hashes_of(lang, text.as_bytes(), root, &facts.symbols));
     drop(tree);
-    Some((facts, breakdown))
+    Some((facts, breakdown, hashes))
 }
 
 /// What a scope frame contributes to the names and containers of nested nodes. Its
@@ -392,6 +436,9 @@ struct Walker<'a> {
     go_receivers: Vec<(u32, String)>,
     /// Names listed in local `export { ... }` clauses (JS/TS).
     exported_names: HashSet<String>,
+    /// Record references (off for a reader of symbols alone, `extract_symbols`; the
+    /// export clauses are still read, since they mark symbols exported).
+    keep_refs: bool,
     /// Identifier node id → qualifier name index for the reference it will become (see
     /// `RefFact`): set when the member expression or declaration above it is entered.
     quals: HashMap<usize, u32>,
@@ -533,6 +580,7 @@ impl<'a> Walker<'a> {
             object_scopes: HashMap::new(),
             go_receivers: Vec::new(),
             exported_names: HashSet::new(),
+            keep_refs: true,
             quals: HashMap::new(),
             owned_ix: HashMap::new(),
             n_ret: 0,
@@ -1010,6 +1058,14 @@ impl<'a> Walker<'a> {
         }
         let name = self.text(node).trim();
         if name.is_empty() || name == "_" {
+            return;
+        }
+        if !self.keep_refs {
+            if self.parent().is_some_and(|p| p.kind == "export_specifier")
+                && self.ref_kind(kind, field) == ref_kind::EXPORT
+            {
+                self.exported_names.insert(name.to_string());
+            }
             return;
         }
         if self.refs.len() >= MAX_REFS_PER_FILE {
@@ -2610,11 +2666,30 @@ pub fn extract_with_body_hashes(
     invalid_utf8: bool,
     max_parse_bytes: usize,
 ) -> (FileFacts, Option<Vec<u64>>) {
-    let facts = extract(lang, text, invalid_utf8, max_parse_bytes);
-    let hashes = (facts.engine == "tree_sitter")
-        .then(|| body_hashes(lang, text, &facts.symbols))
-        .flatten();
-    (facts, hashes)
+    let extras = Extras {
+        body_hashes: true,
+        index_facts: true,
+    };
+    extract_impl(lang, text, invalid_utf8, max_parse_bytes, extras)
+}
+
+/// The symbols and imports of [`extract`], and with `body_hashes` the symbols' body
+/// hashes, without the references, the complexity metrics (`SymbolFact::metrics` stays
+/// 0) or the chunk plan: for a reader of symbols and signatures alone (change
+/// tracking), which then skips the metrics' walk of the tree and the references' upkeep.
+/// The symbols are those [`extract`] gives. Never stored in the index.
+pub fn extract_symbols(
+    lang: Lang,
+    text: &str,
+    invalid_utf8: bool,
+    max_parse_bytes: usize,
+    body_hashes: bool,
+) -> (FileFacts, Option<Vec<u64>>) {
+    let extras = Extras {
+        body_hashes,
+        index_facts: false,
+    };
+    extract_impl(lang, text, invalid_utf8, max_parse_bytes, extras)
 }
 
 /// One FNV-1a-64 body hash per symbol of `symbols`, from a fresh parse whose tree is
@@ -2650,23 +2725,34 @@ pub fn body_hashes(lang: Lang, text: &str, symbols: &[SymbolFact]) -> Option<Vec
     parser.set_language(&lang.grammar()?).ok()?;
     let tree = parser.parse(text, None)?;
     drop(parser);
-    let root = tree.root_node();
-    let src = text.as_bytes();
+    Some(body_hashes_of(
+        lang,
+        text.as_bytes(),
+        tree.root_node(),
+        symbols,
+    ))
+}
+
+/// [`body_hashes`] over a tree already parsed from `src` (the extractor's own).
+pub(crate) fn body_hashes_of(
+    lang: Lang,
+    src: &[u8],
+    root: Node<'_>,
+    symbols: &[SymbolFact],
+) -> Vec<u64> {
     let starts = chunks::line_starts(src);
-    Some(
-        symbols
-            .iter()
-            .map(|s| {
-                // from the start of its first line, so the attributes, decorators and
-                // annotations above the declaration count (doc comments are skipped)
-                let line = starts
-                    .get(s.start_line.saturating_sub(1) as usize)
-                    .map_or(s.start_byte, |&b| b.min(s.start_byte));
-                let end = (s.end_byte as usize).min(src.len());
-                body_hash(lang, src, root, line as usize, end)
-            })
-            .collect(),
-    )
+    symbols
+        .iter()
+        .map(|s| {
+            // from the start of its first line, so the attributes, decorators and
+            // annotations above the declaration count (doc comments are skipped)
+            let line = starts
+                .get(s.start_line.saturating_sub(1) as usize)
+                .map_or(s.start_byte, |&b| b.min(s.start_byte));
+            let end = (s.end_byte as usize).min(src.len());
+            body_hash(lang, src, root, line as usize, end)
+        })
+        .collect()
 }
 
 /// FNV-1a-64 over the tokens of a body.
@@ -2951,7 +3037,8 @@ mod tests {
                    }\n\
                    mod a { mod b { use super::x; fn f() { super::x(); } } }\n\
                    impl Bar { fn g(&self) { self::helper(); } }\n";
-        let facts = extract_tree_sitter(Lang::Rust, src).expect("parsed");
+        let (facts, ..) =
+            extract_tree_sitter_with(Lang::Rust, src, None, Extras::INDEX).expect("parsed");
         let rows: Vec<(&str, Option<&str>)> = facts
             .imports
             .iter()

@@ -1,8 +1,8 @@
 //! The changeset of a diff (C-CLASSES): which symbols a scoped diff touches and how
 //! each one changed. `detect_changes` maps it onto the graph; any later reader of a
-//! diff's symbols (hunk grounding, unused-code and cycle checks, review findings) reads
-//! it from here, with the references and imports of both sides retained on request
-//! ([`Retain`]).
+//! diff's symbols (hunk grounding in `changetrack`, unused-code and cycle checks, review
+//! findings) reads it from here, with the references and imports of both sides retained
+//! on request ([`Retain`]).
 //!
 //! The diff is the shared hardened `-U0` diff (`gitdiff`, WS-64), renames off. Each
 //! changed file of a language pack is parsed on both sides (old and new blobs from the
@@ -49,7 +49,7 @@
 //! changes (Agentless, MIT), and the exactly-one-candidate guard (open-code-review,
 //! Apache-2.0); see NOTICE.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::chunks;
@@ -252,13 +252,32 @@ pub fn facts_of(
     cfg: &IndexConfig,
     retain: Retain,
 ) -> Option<SideFacts> {
+    side_facts(lang, bytes, cfg, retain, true)
+}
+
+/// [`facts_of`] for a reader of symbols and their classes alone (change tracking): no
+/// references, imports or complexity (each symbol's `metrics` is 0, so
+/// [`SymbolChange::complexity`] is None), which spares the extractor the metrics' walk.
+pub fn symbol_facts_of(lang: Lang, bytes: Option<Vec<u8>>, cfg: &IndexConfig) -> Option<SideFacts> {
+    side_facts(lang, bytes, cfg, Retain::default(), false)
+}
+
+fn side_facts(
+    lang: Lang,
+    bytes: Option<Vec<u8>>,
+    cfg: &IndexConfig,
+    retain: Retain,
+    metrics: bool,
+) -> Option<SideFacts> {
     let bytes = bytes?;
     let (text, invalid) = match String::from_utf8(bytes) {
         Ok(t) => (t, false),
         Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
     };
-    let (facts, body) =
-        extract::extract_with_body_hashes(lang, &text, invalid, cfg.max_parse_bytes);
+    let (facts, body) = match metrics {
+        true => extract::extract_with_body_hashes(lang, &text, invalid, cfg.max_parse_bytes),
+        false => extract::extract_symbols(lang, &text, invalid, cfg.max_parse_bytes, true),
+    };
     let starts = chunks::line_starts(text.as_bytes());
     let line_bytes = |s: &SymbolFact| {
         let at = |line: u32| {
@@ -393,6 +412,18 @@ fn touched(symbols: &[SymbolFact], e: &Entry, side: fn(&Hunk) -> Touch) -> BTree
         innermost(symbols, side(h), &mut out);
     }
     out
+}
+
+/// Whether the entry's hunks touch any symbol on either side. False for a change
+/// outside every symbol's lines (an import-only or top-level edit): a reader that must
+/// name the file's symbols (C-HUNKGROUND) then lists them all. A whole-file entry with a
+/// symbol touches it.
+pub fn touches_any(e: &Entry, sides: &Sides) -> bool {
+    let hit = |f: &Option<SideFacts>, side: fn(&Hunk) -> Touch| {
+        f.as_ref()
+            .is_some_and(|f| !touched(&f.symbols, e, side).is_empty())
+    };
+    hit(&sides.0, Hunk::old_lines) || hit(&sides.1, Hunk::new_lines)
 }
 
 /// The identity a pairing pass compares: qualified name and kind, then the arity
@@ -583,6 +614,15 @@ fn compare(old: &SideFacts, a: usize, new: &SideFacts, b: usize) -> Option<Class
 /// The changed symbols of the parsed entries (`list` and `sides` in step), moves
 /// matched across the whole diff.
 pub fn classify(list: &[(&Entry, Lang)], sides: &[Sides]) -> Vec<SymbolChange> {
+    let mut out = classify_unmoved(list, sides);
+    match_moves(&mut out, sides);
+    out
+}
+
+/// [`classify`] without matching moves: a removed or added symbol stays one. A reader
+/// that classifies one file at a time (and drops its sides) matches the moves of the
+/// whole diff afterwards with [`move_pairs`].
+pub fn classify_unmoved(list: &[(&Entry, Lang)], sides: &[Sides]) -> Vec<SymbolChange> {
     let empty = SideFacts::default();
     let mut out = Vec::new();
     for (k, ((e, _), (old, new))) in list.iter().zip(sides).enumerate() {
@@ -607,12 +647,88 @@ pub fn classify(list: &[(&Entry, Lang)], sides: &[Sides]) -> Vec<SymbolChange> {
             }
         }
     }
-    match_moves(&mut out, sides);
     out
 }
 
-/// A move bucket: kind and body hash, or kind, name and signature hash.
-type MoveKey = (String, String, String);
+/// A removed or added symbol, as move matching compares it: its two move keys, each
+/// hashed to 64 bits so a reader that holds candidates across a whole diff holds 24
+/// bytes a symbol (C-HUNKGROUND), not its kind, name and signature hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveCandidate {
+    /// Removed (else added).
+    pub removed: bool,
+    /// Its kind and body hash, when its side was parsed with its grammar.
+    pub by_body: Option<u64>,
+    /// Its kind, name and signature hash.
+    pub by_name: u64,
+}
+
+impl MoveCandidate {
+    /// The candidate of a removed (`at` on the old side) or added (new side) symbol.
+    pub fn of(side: &SideFacts, symbol: usize, removed: bool) -> Option<MoveCandidate> {
+        use std::hash::{Hash, Hasher};
+        let s = side.symbols.get(symbol)?;
+        // a fixed-key SipHash: the same in every process, and `str`'s Hash ends each
+        // field, so ("ab", "c") and ("a", "bc") never share a key
+        let key = |fields: &dyn Fn(&mut std::hash::DefaultHasher)| {
+            let mut h = std::hash::DefaultHasher::new();
+            fields(&mut h);
+            h.finish()
+        };
+        let by_body = side.body_hash(symbol).map(|body| {
+            key(&|h| {
+                0u8.hash(h);
+                s.kind.hash(h);
+                body.hash(h);
+            })
+        });
+        let by_name = key(&|h| {
+            1u8.hash(h);
+            s.kind.hash(h);
+            s.name.hash(h);
+            s.signature_hash.hash(h);
+        });
+        Some(MoveCandidate {
+            removed,
+            by_body,
+            by_name,
+        })
+    }
+}
+
+/// The moves among `candidates` (removed and added symbols, in row order): each
+/// (removed, added) pair matched uniquely, first by kind and body hash, then among the
+/// rest by kind, name and signature hash (see the module doc). It holds 16 bytes a
+/// candidate besides them.
+pub fn move_pairs(candidates: &[MoveCandidate]) -> Vec<(usize, usize)> {
+    let mut matched = vec![false; candidates.len()];
+    let mut pairs = Vec::new();
+    for pass in 0..2 {
+        // (key, removed, row), sorted so each key's rows sit together, added first
+        let mut keyed: Vec<(u64, bool, u32)> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matched[*i])
+            .filter_map(|(i, c)| {
+                let key = match pass {
+                    0 => c.by_body?,
+                    _ => c.by_name,
+                };
+                Some((key, c.removed, u32::try_from(i).ok()?))
+            })
+            .collect();
+        keyed.sort_unstable();
+        for bucket in keyed.chunk_by(|a, b| a.0 == b.0) {
+            if let [(_, false, a), (_, true, r)] = bucket {
+                let (r, a) = (*r as usize, *a as usize);
+                pairs.push((r, a));
+                (matched[r], matched[a]) = (true, true);
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
 
 /// Turn uniquely matched removed/added pairs into moves (see the module doc).
 fn match_moves(out: &mut Vec<SymbolChange>, sides: &[Sides]) {
@@ -620,38 +736,26 @@ fn match_moves(out: &mut Vec<SymbolChange>, sides: &[Sides]) {
         let s = &sides[at.file];
         if new { s.1.as_ref() } else { s.0.as_ref() }
     };
-    let sym = |at: At, new: bool| side(at, new).map(|f| &f.symbols[at.symbol]);
+    // the removed and added rows, and each one's candidate
+    let mut rows = Vec::new();
+    let mut candidates = Vec::new();
+    for (i, c) in out.iter().enumerate() {
+        let (at, removed) = match (c.class, c.old, c.new) {
+            (Class::Removed, Some(at), None) => (at, true),
+            (Class::Added, None, Some(at)) => (at, false),
+            _ => continue,
+        };
+        if let Some(m) = side(at, !removed).and_then(|f| MoveCandidate::of(f, at.symbol, removed)) {
+            rows.push(i);
+            candidates.push(m);
+        }
+    }
     let mut merged: BTreeSet<usize> = BTreeSet::new(); // removed rows folded into a move
-    for pass in 0..2 {
-        // per key: (removed rows, added rows)
-        let mut buckets: BTreeMap<MoveKey, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-        for (i, c) in out.iter().enumerate() {
-            let (at, new, rows_new) = match (c.class, c.old, c.new) {
-                (Class::Removed, Some(at), None) if !merged.contains(&i) => (at, false, false),
-                (Class::Added, None, Some(at)) => (at, true, true),
-                _ => continue,
-            };
-            let Some(s) = sym(at, new) else { continue };
-            let key = match pass {
-                0 => match side(at, new).and_then(|f| f.body_hash(at.symbol)) {
-                    Some(h) => (s.kind.clone(), format!("{h:016x}"), String::new()),
-                    None => continue,
-                },
-                _ => (s.kind.clone(), s.name.clone(), s.signature_hash.clone()),
-            };
-            let b = buckets.entry(key).or_default();
-            match rows_new {
-                true => b.1.push(i),
-                false => b.0.push(i),
-            }
-        }
-        for (removed, added) in buckets.into_values() {
-            if let ([r], [a]) = (removed.as_slice(), added.as_slice()) {
-                out[*a].class = Class::Moved;
-                out[*a].old = out[*r].old;
-                merged.insert(*r);
-            }
-        }
+    for (r, a) in move_pairs(&candidates) {
+        let (r, a) = (rows[r], rows[a]);
+        out[a].class = Class::Moved;
+        out[a].old = out[r].old;
+        merged.insert(r);
     }
     let mut i = 0;
     out.retain(|_| {
