@@ -404,7 +404,7 @@ var impactLadders = []*Ladder{
 	},
 	{
 		Shape: "changes (no arguments)", Match: "dirty_symbols",
-		Lists:   []List{{Member: "changed_files", GroupBy: "change"}, {Member: "dirty_symbols", GroupBy: "path"}},
+		Lists:   []List{{Member: "changed_files", GroupBy: "change"}, {Member: "dirty_symbols", GroupBy: "path"}, {Member: "whole_files"}},
 		Signals: []string{"truncation", "drift_checked"},
 		Rungs: []Rung{
 			signalCounts,
@@ -412,6 +412,9 @@ var impactLadders = []*Ladder{
 			{Name: "files_trimmed", Op: opFit, List: "changed_files", Doc: "fewer changed files (changed_files_total keeps the count)"},
 			{Name: "files_counts", Op: opCount, List: "changed_files", Doc: "changed files become changed_files_by_change"},
 			{Name: "symbols_trimmed", Op: opFit, List: "dirty_symbols", Doc: "fewer dirty symbols; contract breaks are listed first"},
+			// C-HUNKGROUND: the files listed whole, with why, outlive the symbols they
+			// explain: they go only once the dirty symbols are trimmed (minimax-m4 round 6)
+			{Name: "whole_files_trimmed", Op: opFit, List: "whole_files", Doc: "fewer files named as listed whole, once the dirty symbols are trimmed"},
 			{Name: "symbols_counts", Op: opCount, List: "dirty_symbols", Doc: "dirty symbols become dirty_symbols_by_path"},
 		},
 		More: "ground sections=index lists contract breaks; max_chars up to 65536",

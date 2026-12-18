@@ -235,7 +235,8 @@ pub fn run_small(dir: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, Strin
 
 /// Run a Git command and hand its stdout to `sink` as it arrives, within `timeout`
 /// (the child is killed past it, or when `sink` fails). `input` is written to stdin.
-/// Returns whether Git exited with success.
+/// Returns whether Git exited with success. At most [`STREAM_QUEUED_CHUNKS`] chunks wait
+/// for a slow `sink`; Git then blocks on its pipe.
 pub fn stream(
     dir: &Path,
     mode: Mode,
@@ -263,7 +264,7 @@ pub fn stream(
         });
     }
     let stdout = child.stdout.take().ok_or("git stdout was not piped")?;
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(STREAM_QUEUED_CHUNKS);
     let reader = std::thread::spawn(move || {
         let mut stdout = stdout;
         let mut chunk = vec![0u8; 64 << 10];
@@ -301,6 +302,13 @@ pub fn stream(
     };
     finish(child, reader, rx, outcome)
 }
+
+/// Chunks of at most 64 KiB [`stream`] queues for its sink. A sink slower than Git (a
+/// hunk pass parsing each old blob `cat-file --batch` hands over, in the resident worker)
+/// would otherwise hold Git's output ahead of it: with 64 queued, 200 changed files of
+/// 11 KB held 2 MiB more than 20 of them (C-HUNKGROUND round 5). Git's own pipe buffer
+/// keeps it writing while the sink drains the queue, so a short queue costs no time.
+const STREAM_QUEUED_CHUNKS: usize = 4;
 
 fn finish(
     mut child: Child,
@@ -1132,10 +1140,33 @@ pub fn for_each_object(
     cap: usize,
     mut f: impl FnMut(usize, Option<Vec<u8>>),
 ) -> Result<(), String> {
+    for_each_object_or_gap(dir, objects, cap, |i, blob| f(i, blob.ok()))
+}
+
+/// Why [`for_each_object_or_gap`] hands no content for an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectGap {
+    /// The repository has no such object (`<name> missing`).
+    Missing,
+    /// A blob larger than the cap.
+    TooLarge,
+    /// Not a blob (a submodule commit, a tree).
+    NotBlob,
+    /// A name with a newline, which `cat-file --batch` cannot be asked for.
+    BadName,
+}
+
+/// [`for_each_object`], each object without content handed with why.
+pub fn for_each_object_or_gap(
+    dir: &Path,
+    objects: &[String],
+    cap: usize,
+    mut f: impl FnMut(usize, Result<Vec<u8>, ObjectGap>),
+) -> Result<(), String> {
     let (asked, skipped): (Vec<usize>, Vec<usize>) =
         (0..objects.len()).partition(|i| !objects[*i].contains('\n'));
     for i in skipped {
-        f(i, None);
+        f(i, Err(ObjectGap::BadName));
     }
     if asked.is_empty() {
         return Ok(());
@@ -1168,7 +1199,7 @@ pub fn for_each_object(
         return Err("git cat-file failed".into());
     }
     for i in missing {
-        f(i, None);
+        f(i, Err(ObjectGap::Missing));
     }
     Ok(())
 }
@@ -1179,8 +1210,9 @@ struct BatchReader {
     head: Vec<u8>,
     /// Bytes of the current object still to come (plus its trailing newline).
     body_left: usize,
-    body: Option<Vec<u8>>,
-    done: Vec<Option<Vec<u8>>>,
+    /// The current object's content, or why it is not kept.
+    body: Result<Vec<u8>, ObjectGap>,
+    done: Vec<Result<Vec<u8>, ObjectGap>>,
 }
 
 impl BatchReader {
@@ -1189,7 +1221,7 @@ impl BatchReader {
             cap,
             head: Vec::new(),
             body_left: 0,
-            body: None,
+            body: Err(ObjectGap::Missing),
             done: Vec::new(),
         }
     }
@@ -1198,14 +1230,14 @@ impl BatchReader {
         while !chunk.is_empty() {
             if self.body_left > 0 {
                 let n = self.body_left.min(chunk.len());
-                if let Some(b) = self.body.as_mut() {
+                if let Ok(b) = self.body.as_mut() {
                     b.extend_from_slice(&chunk[..n]);
                 }
                 self.body_left -= n;
                 chunk = &chunk[n..];
                 if self.body_left == 0 {
-                    let mut b = self.body.take();
-                    if let Some(v) = b.as_mut() {
+                    let mut b = std::mem::replace(&mut self.body, Err(ObjectGap::Missing));
+                    if let Ok(v) = b.as_mut() {
                         v.pop(); // the newline after the content
                     }
                     self.done.push(b);
@@ -1229,14 +1261,17 @@ impl BatchReader {
             match (kind, size) {
                 (Some("blob"), Some(size)) => {
                     self.body_left = size + 1;
-                    self.body = (size <= self.cap).then(|| Vec::with_capacity(size + 1));
+                    self.body = match size <= self.cap {
+                        true => Ok(Vec::with_capacity(size + 1)),
+                        false => Err(ObjectGap::TooLarge),
+                    };
                 }
                 (Some(_), Some(size)) => {
                     // not a blob (a submodule commit, a tree): skip its content
                     self.body_left = size + 1;
-                    self.body = None;
+                    self.body = Err(ObjectGap::NotBlob);
                 }
-                _ => self.done.push(None), // `<name> missing`
+                _ => self.done.push(Err(ObjectGap::Missing)), // `<name> missing`
             }
         }
         Ok(())
@@ -1428,11 +1463,17 @@ mod tests {
     #[test]
     fn batch_reader_splits_blobs_and_skips_missing_and_oversized() {
         let mut r = BatchReader::new(5);
-        r.feed(b"aaaa blob 3\nxyz\nbbbb missing\ncccc blob 9\n012345678\ndddd blob 0\n\n")
+        r.feed(b"aaaa blob 3\nxyz\nbbbb missing\ncccc blob 9\n012345678\ndddd blob 0\n\neeee tree 2\nab\n")
             .unwrap();
         assert_eq!(
             r.done,
-            vec![Some(b"xyz".to_vec()), None, None, Some(Vec::new())]
+            vec![
+                Ok(b"xyz".to_vec()),
+                Err(ObjectGap::Missing),
+                Err(ObjectGap::TooLarge),
+                Ok(Vec::new()),
+                Err(ObjectGap::NotBlob),
+            ]
         );
     }
 }

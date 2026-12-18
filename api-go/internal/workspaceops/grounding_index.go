@@ -27,6 +27,18 @@ type groundingIndex struct {
 	DirtySymbols    *int            `json:"dirty_symbols"`
 	ContractBreaks  *int            `json:"contract_breaks"`
 	BrokenContracts []string        `json:"broken_contracts,omitempty"`
+	// Granularity says how the dirty symbols were placed (C-HUNKGROUND): `hunk`, the
+	// innermost symbols the working changes' hunks touch, each with its change class
+	// (but an untracked file, and one whose hunks touch no symbol, list every symbol,
+	// and one past a diff bound every symbol whose text changed; ground names none of
+	// them, and impact's whole_files names the tracked files its own changed-since pass
+	// lists whole, with their cause, which may differ from ground's: an untracked file
+	// is not in that listing at all, and a changed-since answer at granularity file
+	// names none);
+	// `file`, every symbol of each changed file, with GranularityCause saying why.
+	// Empty when the working changes could not be read or the core does not say.
+	Granularity      string `json:"granularity,omitempty"`
+	GranularityCause string `json:"granularity_cause,omitempty"`
 	// BrokenCallers (C-SEVERED.1) counts the callers outside the change that still name
 	// an export the change removed, re-signed or moved away from them (the diff since
 	// the baseline's HEAD, its severed_callers_total); BrokenCallerRows are the first
@@ -379,6 +391,8 @@ func (s *groundingIndex) buildChanges(raw json.RawMessage) []GroundingUnknown {
 		ChangedFilesTotal *int               `json:"changed_files_total"`
 		DirtySymbolsTotal *int               `json:"dirty_symbols_total"`
 		ContractBreaks    *int               `json:"contract_breaks"`
+		Granularity       string             `json:"granularity"`
+		GranularityCause  string             `json:"granularity_cause"`
 		DirtySymbols      *[]struct {
 			Path            string `json:"path"`
 			Symbol          string `json:"symbol"`
@@ -395,6 +409,7 @@ func (s *groundingIndex) buildChanges(raw json.RawMessage) []GroundingUnknown {
 		}
 		return unknown
 	}
+	s.Granularity, s.GranularityCause = changes.Granularity, changes.GranularityCause
 	if changes.DirtySymbols != nil {
 		broken := []string{}
 		for _, sym := range *changes.DirtySymbols {
