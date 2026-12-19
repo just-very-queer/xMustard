@@ -247,6 +247,10 @@ Design references (ideas only; no code, text or tests are copied from them):
   api-go/internal/workspaceops/task_frames.go).
   It also informed, as ideas only, comparing comment- and docstring-stripped forms so
   cosmetic edits do not count as changes.
+  It also informed, as ideas only, fusing the edit-location stage with the frame,
+  identifier, path and concept lanes of `search mode=task` and widening the located
+  symbols to their direct callers and callees (C-FRAMES.2,
+  api-go/internal/workspaceops/task_fusion.go and task_neighbours.go).
 
   pr-agent (https://github.com/qodo-ai/pr-agent), licensed under the MIT License.
   Its FallbackEligibleError — a model-specific fit or output failure that another
@@ -272,8 +276,9 @@ Design references (ideas only; no code, text or tests are copied from them):
   claude-context (https://github.com/zilliztech/claude-context), licensed under the
   MIT License (Copyright (c) 2025 Zilliz). Its evaluation scripts informed the
   localization protocol of scripts/bench/retrieval_nl.py (EVAL-NL): edited-file
-  recall plus context cost. No code, text or data are copied, and it is not an
-  xMustard runtime dependency.
+  recall plus context cost, also applied to `search mode=task` (its --task slice,
+  C-FRAMES.2). No code, text or data are copied, and it is not an xMustard runtime
+  dependency.
 
   letta-code (https://github.com/letta-ai/letta-code.git), licensed under the Apache
   License, Version 2.0 (Copyright 2025, Letta authors). Its shrink-only file-size

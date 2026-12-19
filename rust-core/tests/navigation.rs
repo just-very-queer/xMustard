@@ -386,6 +386,213 @@ fn context_groups_references_by_relation() {
     );
 }
 
+// C-FRAMES.2: `--edges-only` answers the same edges and envelope as the full read, and
+// nothing that reads a file or computes complexity: no signature, no snippets, no
+// complexity (inside the service that would start a one-shot child), so the task
+// search's neighbour lane costs index reads alone.
+#[test]
+fn an_edges_only_context_reads_no_file_and_no_complexity() {
+    let r = fixture();
+    let root = r.path();
+    write(root, "svc/route.go", ROUTE_GO);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "route"]);
+    run(&["index", "build", root.to_str().unwrap()]);
+    let full = nav("context", root, &[], "Store/Capture");
+    let edges = nav("context", root, &["--edges-only"], "Store/Capture");
+    assert_eq!(edges["found"], true, "{edges}");
+    assert_eq!(edges["edges_only"], true, "{edges}");
+    assert!(full.get("edges_only").is_none(), "{full}");
+    for k in [
+        "incoming",
+        "outgoing",
+        "incoming_by_relation",
+        "outgoing_by_relation",
+        "epistemic",
+    ] {
+        let strip = |v: &Value| -> Value {
+            let mut v = v[k].clone();
+            if let Some(a) = v.as_array_mut() {
+                for e in a {
+                    e.as_object_mut().unwrap().remove("snippet");
+                }
+            }
+            v
+        };
+        assert_eq!(strip(&edges), strip(&full), "{k} differs");
+    }
+    let serve = edges["incoming"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name_path"] == "Serve")
+        .unwrap_or_else(|| panic!("Serve calls Store.Capture: {edges}"));
+    assert_eq!(serve["line"], 5, "{serve}");
+    assert!(serve.get("snippet").is_none(), "{serve}");
+    assert!(full["symbol"].get("info").is_some(), "{full}");
+    assert!(edges["symbol"].get("info").is_none(), "{edges}");
+    // a measured callable: the full read computes its complexity, the edge read does not
+    assert!(
+        nav("context", root, &[], "/Route")
+            .get("complexity")
+            .is_some()
+    );
+    let route = nav("context", root, &["--edges-only"], "/Route");
+    assert_eq!(route["found"], true, "{route}");
+    assert!(route.get("complexity").is_none(), "{route}");
+    assert!(route.get("complexity_unavailable").is_none(), "{route}");
+}
+
+// C-FRAMES.2 review: a resolved incoming edge's line is the referrer's first reference
+// of the kind the edge was built from. Handle reads NewStore as a value (line 4, a USES
+// edge) before it calls it (line 6, the CALLS edge): the CALLS edge sits on the call, not
+// on the earlier read, so a caller is never said to call the symbol on a line that does
+// not.
+#[test]
+fn a_resolved_edge_sits_on_a_reference_of_its_own_kind() {
+    let r = fixture();
+    let root = r.path();
+    write(
+        root,
+        "svc/handle.go",
+        "package svc\n\nfunc Handle() int {\n\tvar f = NewStore\n\t_ = f\n\treturn len(NewStore().items)\n}\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "handle"]);
+    run(&["index", "build", root.to_str().unwrap()]);
+    let ctx = nav("context", root, &["--edges-only"], "/NewStore");
+    assert_eq!(ctx["found"], true, "{ctx}");
+    let line = |relation: &str| -> Value {
+        ctx["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name_path"] == "Handle" && e["relation"] == relation)
+            .unwrap_or_else(|| panic!("Handle has a {relation} edge to NewStore: {ctx}"))["line"]
+            .clone()
+    };
+    assert_eq!(line("CALLS"), 6, "the call, not the earlier read: {ctx}");
+    assert_eq!(line("USES"), 4, "the read: {ctx}");
+}
+
+// C-FRAMES.2 review: a caller that binds the symbol through an import alias (TS
+// `import { allowRequest as ar }`, Python `from m import allow as a`) holds no reference
+// to the symbol's own name; its CALLS edge still sits on the call through the alias, read
+// from the edge's `via`. A caller that calls a namesake method (`g.NewStore()`, line 9)
+// before the symbol (`NewStore()`, line 10) cannot be placed by its references, which do
+// not record what they bound: it keeps its declaration line (7), marked
+// `line_is_declaration`, and is never said to call the symbol on the namesake's line.
+#[test]
+fn a_caller_is_placed_through_its_alias_and_never_on_a_namesakes_call() {
+    let r = fixture();
+    let root = r.path();
+    write(
+        root,
+        "web/bucket.ts",
+        "export function allowRequest(): boolean {\n  return true;\n}\n",
+    );
+    write(
+        root,
+        "web/consumer.ts",
+        "import { allowRequest as ar } from './bucket';\n\nexport function consumeToken(): void {\n  const n = 1;\n  ar();\n}\n",
+    );
+    write(root, "pkg/__init__.py", "");
+    write(root, "pkg/bucket.py", "def allow():\n    return True\n");
+    write(
+        root,
+        "pkg/consumer.py",
+        "from pkg.bucket import allow as a\n\n\ndef consume():\n    x = 1\n    a()\n",
+    );
+    write(
+        root,
+        "svc/gate.go",
+        "package svc\n\ntype gate struct{}\n\nfunc (gate) NewStore() int { return 0 }\n\nfunc Admit() {\n\tvar g gate\n\tg.NewStore()\n\tNewStore()\n}\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "callers"]);
+    run(&["index", "build", root.to_str().unwrap()]);
+    let caller = |target: &str, name: &str| -> Value {
+        let ctx = nav("context", root, &["--edges-only"], target);
+        assert_eq!(ctx["found"], true, "{ctx}");
+        ctx["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name_path"] == name && e["relation"] == "CALLS")
+            .unwrap_or_else(|| panic!("{name} calls {target}: {ctx}"))
+            .clone()
+    };
+    let ts = caller("/allowRequest", "consumeToken");
+    assert_eq!(ts["provenance"], "scope", "{ts}");
+    assert_eq!(ts["line"], 5, "the call through the alias: {ts}");
+    assert!(ts.get("line_is_declaration").is_none(), "{ts}");
+    let py = caller("/allow", "consume");
+    assert_eq!(py["line"], 6, "the call through the alias: {py}");
+    assert!(py.get("line_is_declaration").is_none(), "{py}");
+    let go = caller("/NewStore", "Admit");
+    assert_eq!(
+        go["line"], 7,
+        "the declaration, not the namesake's call: {go}"
+    );
+    assert_eq!(go["line_is_declaration"], true, "{go}");
+}
+
+// C-FRAMES.2: the proof counts every name the referrer's file binds the symbol by. A
+// caller that imports it under two aliases, `a` (the edge's via) and `b`, and calls a
+// namesake `x.a()` first is not placed on that call: its `b()` is a candidate too, so
+// its three candidate lines do not prove the first bound one, and it keeps its
+// declaration line (5). A type's HAS_METHOD edge to its method is built by no
+// reference: it sits on the type's declaration (1), never on a line of the class body
+// that names the method.
+#[test]
+fn a_second_alias_and_a_member_edge_keep_the_declaration_line() {
+    let r = fixture();
+    let root = r.path();
+    write(
+        root,
+        "web/limit.ts",
+        "export function allow(): boolean {\n  return true;\n}\n",
+    );
+    write(
+        root,
+        "web/other.ts",
+        "export class Other {\n  a(): void {}\n}\n",
+    );
+    write(
+        root,
+        "web/caller.ts",
+        "import { allow as a } from './limit';\nimport { allow as b } from './limit';\nimport { Other } from './other';\n\nexport function caller(x: Other): void {\n  x.a();\n  a();\n  b();\n}\n",
+    );
+    write(root, "pkg/__init__.py", "");
+    write(
+        root,
+        "pkg/box.py",
+        "class Box:\n    def run(self):\n        return 1\n\n    print(run)\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "aliases"]);
+    run(&["index", "build", root.to_str().unwrap()]);
+    let incoming = |target: &str, name: &str, relation: &str| -> Value {
+        let ctx = nav("context", root, &["--edges-only"], target);
+        assert_eq!(ctx["found"], true, "{ctx}");
+        ctx["incoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name_path"] == name && e["relation"] == relation)
+            .unwrap_or_else(|| panic!("{name} {relation} {target}: {ctx}"))
+            .clone()
+    };
+    let ts = incoming("/allow", "caller", "CALLS");
+    assert_eq!(ts["provenance"], "scope", "{ts}");
+    assert_eq!(ts["weight"], 2, "a() and b() are bound, x.a() is not: {ts}");
+    assert_eq!(ts["line"], 5, "the declaration, not x.a(): {ts}");
+    assert_eq!(ts["line_is_declaration"], true, "{ts}");
+    let member = incoming("Box/run", "Box", "HAS_METHOD");
+    assert_eq!(member["line"], 1, "the type's declaration: {member}");
+    assert_eq!(member["line_is_declaration"], true, "{member}");
+}
+
 const ROUTE_GO: &str = "package svc\n\nfunc Route(kind string, n int) int {\n\tif kind == \"a\" {\n\t\tfor i := 0; i < n; i++ {\n\t\t\tif i%2 == 0 && i > 2 {\n\t\t\t\tn--\n\t\t\t}\n\t\t}\n\t} else {\n\t\tn++\n\t}\n\treturn n\n}\n";
 
 const BROKEN_PY: &str = "def broken(a):\n    if a:\n        return 1\n    x = 1 +\n    return x\n";

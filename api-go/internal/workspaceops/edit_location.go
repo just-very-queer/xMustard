@@ -38,6 +38,16 @@ type EditLocationCandidate struct {
 	Score       int      `json:"score"`
 	Reasons     []string `json:"reasons"`
 	Granularity string   `json:"granularity"`
+	// uid is the owning declaration's stable UID when the core names one. It is not
+	// part of the `edit_locations` block; the task search's edit-location lane fuses
+	// by it (C-FRAMES.2).
+	uid string
+}
+
+// editLocationWireCandidate is a candidate as the core sends it, with its UID.
+type editLocationWireCandidate struct {
+	EditLocationCandidate
+	UID string `json:"uid"`
 }
 
 // EditLocationResult is the additive prediction block. It is never null-counted: a
@@ -56,15 +66,15 @@ type EditLocationResult struct {
 
 // editLocationWire is the core's answer as the Go side decodes it.
 type editLocationWire struct {
-	Candidates          []EditLocationCandidate `json:"candidates"`
-	Total               int                     `json:"total"`
-	CandidatesTruncated bool                    `json:"candidates_truncated"`
-	Completeness        string                  `json:"completeness"`
-	Causes              []string                `json:"causes"`
-	QueryTerms          []string                `json:"query_terms"`
-	Degradations        []string                `json:"degradations"`
-	Freshness           json.RawMessage         `json:"freshness"`
-	Coverage            json.RawMessage         `json:"coverage"`
+	Candidates          []editLocationWireCandidate `json:"candidates"`
+	Total               int                         `json:"total"`
+	CandidatesTruncated bool                        `json:"candidates_truncated"`
+	Completeness        string                      `json:"completeness"`
+	Causes              []string                    `json:"causes"`
+	QueryTerms          []string                    `json:"query_terms"`
+	Degradations        []string                    `json:"degradations"`
+	Freshness           json.RawMessage             `json:"freshness"`
+	Coverage            json.RawMessage             `json:"coverage"`
 }
 
 // PredictEditLocations runs `symbolgraph edit-location` for one issue text. The req is
@@ -75,15 +85,22 @@ func PredictEditLocations(ctx context.Context, dataDir, workspaceID string, req 
 	if text == "" {
 		return nil, fmt.Errorf("issue text is empty: %w", ErrInvalidInput)
 	}
-	limit := req.Limit
-	if limit <= 0 || limit > EditLocationCandidates {
-		limit = EditLocationCandidates
-	}
 	root, _, err := resolveChangeRootCtx(ctx, dataDir, workspaceID)
 	if err != nil {
 		return nil, err
 	}
-	read := ensureCodeIndex(ctx, root)
+	res, _, err := predictEditLocationsAt(ctx, root, workspaceID, ensureCodeIndex(ctx, root), text, req.Limit)
+	return res, err
+}
+
+// predictEditLocationsAt runs `symbolgraph edit-location` for one non-empty text at the
+// identity read carries, and returns the normalised result with the core's own
+// degradations (the code index not answering this read, for one), which the context
+// packet's block does not carry and the task search's edit-location lane names.
+func predictEditLocationsAt(ctx context.Context, root, workspaceID string, read codeIndexRead, text string, limit int) (*EditLocationResult, []string, error) {
+	if limit <= 0 || limit > EditLocationCandidates {
+		limit = EditLocationCandidates
+	}
 	// the subcommand leads as a literal (the core-call scan reads it), then the flags,
 	// then the positionals: the core stops reading flags at the root, so an issue text
 	// that looks like a flag stays text.
@@ -91,19 +108,20 @@ func PredictEditLocations(ctx context.Context, dataDir, workspaceID string, req 
 	args = append(append(args, read.flags()...), "--limit="+strconv.Itoa(limit), root, workspaceID, text)
 	out, err := rustcore.RunSymbolgraph(ctx, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var wire editLocationWire
 	if err := json.Unmarshal(out, &wire); err != nil {
-		return nil, fmt.Errorf("decode edit-location: %w", err)
+		return nil, nil, fmt.Errorf("decode edit-location: %w", err)
 	}
 	// The core answers arrays, but a degraded or older core can omit a member or send
 	// null. Normalise to empty slices here so every `edit_locations` block carries
 	// array-typed members (`"candidates":[]`, not `"candidates":null`), matching what the
 	// failure branch in BuildIssueContextPacketWith already builds.
-	candidates := wire.Candidates
-	if candidates == nil {
-		candidates = []EditLocationCandidate{}
+	candidates := make([]EditLocationCandidate, len(wire.Candidates))
+	for i, c := range wire.Candidates {
+		candidates[i] = c.EditLocationCandidate
+		candidates[i].uid = c.UID
 	}
 	causes := wire.Causes
 	if causes == nil {
@@ -131,7 +149,7 @@ func PredictEditLocations(ctx context.Context, dataDir, workspaceID string, req 
 		QueryTerms:          terms,
 		Freshness:           wire.Freshness,
 		Coverage:            wire.Coverage,
-	}, nil
+	}, wire.Degradations, nil
 }
 
 // editLocationPrompt is the issue's own wording: what ranks what to edit. It is title,

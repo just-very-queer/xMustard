@@ -85,6 +85,10 @@ pub struct Candidate {
     pub reasons: Vec<String>,
     /// `symbol` when an indexed declaration covers the region, `chunk` otherwise.
     pub granularity: &'static str,
+    /// The owning declaration's stable UID, when there is one: the identity another
+    /// read of the same declaration carries (the task search fuses by it, C-FRAMES.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
 }
 
 /// The facts that decide [`classify`]. Every field is part of the answer, so the marker
@@ -117,8 +121,9 @@ pub struct Inputs {
     /// The BM25 pool itself was cut at [`LANE_POOL`], so chunks past it were never
     /// ranked: more candidates may exist than the pool looked at.
     pub pool_cut: bool,
-    /// More candidates existed than the page and the cap list.
-    pub truncated: bool,
+    /// More candidates existed than the page lists: the page size that cut the list
+    /// (the caller's limit, at most [`MAX_CANDIDATES`]), or None when nothing was cut.
+    pub truncated: Option<usize>,
 }
 
 impl Inputs {
@@ -134,7 +139,7 @@ impl Inputs {
             top_without_symbol: false,
             no_matches: false,
             pool_cut: false,
-            truncated: false,
+            truncated: None,
         }
     }
 }
@@ -194,10 +199,14 @@ pub fn classify(inputs: &Inputs) -> (&'static str, Vec<String>) {
              was never ranked"
         ));
     }
-    if inputs.truncated {
-        causes.push(format!(
+    match inputs.truncated {
+        Some(page) if page < MAX_CANDIDATES => causes.push(format!(
+            "more candidates exist than the page of {page} lists"
+        )),
+        Some(_) => causes.push(format!(
             "more candidates exist than the cap of {MAX_CANDIDATES} lists"
-        ));
+        )),
+        None => {}
     }
     (
         if causes.is_empty() {
@@ -373,6 +382,7 @@ fn rank(conn: &rusqlite::Connection, issue_text: &str) -> rusqlite::Result<Ranke
                 kind: row.decl.as_ref().map(|d| d.kind.clone()),
                 line_span: row.span,
                 score: row.score,
+                uid: row.decl.as_ref().map(|d| d.uid.clone()),
                 reasons: row.reasons,
                 granularity,
             }
@@ -440,7 +450,7 @@ pub fn answer(
             top_without_symbol: ranked.top_without_symbol,
             no_matches: ranked.total == 0,
             pool_cut: ranked.pool_cut,
-            truncated: ranked.total > limit,
+            truncated: (ranked.total > limit).then_some(limit),
         })
     };
     out["candidates"] = serde_json::to_value(shown).map_err(|e| e.to_string())?;
@@ -556,6 +566,11 @@ mod tests {
         assert_eq!(first["path"], "store/retry.go");
         assert_eq!(first["granularity"], "symbol");
         assert_eq!(first["line_span"], serde_json::json!([5, 17]));
+        // the owning declaration's UID rides along (the task search fuses by it)
+        assert!(
+            first["uid"].as_str().is_some_and(|u| !u.is_empty()),
+            "{first}"
+        );
     }
 
     #[test]
@@ -577,6 +592,11 @@ mod tests {
         assert_eq!(out["candidates"].as_array().unwrap().len(), 10);
         assert_eq!(out["candidates_truncated"], true, "{out}");
         assert_eq!(out["completeness"], "lower_bound");
+        assert_eq!(
+            out["causes"],
+            serde_json::json!(["more candidates exist than the page of 10 lists"]),
+            "{out}"
+        );
         let full = run(&dir, "reconcile", MAX_CANDIDATES);
         assert_eq!(full["candidates"].as_array().unwrap().len(), MAX_CANDIDATES);
         assert_eq!(full["total"], MAX_CANDIDATES + 5, "{full}");
@@ -737,7 +757,7 @@ mod tests {
             top_without_symbol: false,
             no_matches: false,
             pool_cut: false,
-            truncated: false,
+            truncated: None,
         };
         assert_eq!(classify(&complete).0, "exact");
         for (label, inputs) in [
@@ -794,7 +814,7 @@ mod tests {
             (
                 "truncated page",
                 Inputs {
-                    truncated: true,
+                    truncated: Some(MAX_CANDIDATES),
                     ..complete
                 },
             ),
@@ -816,7 +836,7 @@ mod tests {
             top_without_symbol: true,
             no_matches: true,
             pool_cut: true,
-            truncated: true,
+            truncated: Some(MAX_CANDIDATES),
         });
         assert_eq!(causes.len(), 8, "{causes:?}");
         let mut seen = BTreeSet::new();
@@ -836,5 +856,30 @@ mod tests {
             "the ranked pool is bounded at 60 chunks, so a matching region past it was never ranked"
         );
         assert!(causes[7].contains("cap of 20"));
+    }
+
+    // C-FRAMES.2: a page smaller than the cap names its own size, not the cap: the task
+    // search's edit-location lane reads ten and must not read that twenty were listed.
+    #[test]
+    fn a_page_below_the_cap_names_its_own_size() {
+        let page = |n| Inputs {
+            index_answered: true,
+            index_at_head: true,
+            dirty_result_paths: false,
+            coverage_complete: true,
+            terms_dropped: 0,
+            top_without_symbol: false,
+            no_matches: false,
+            pool_cut: false,
+            truncated: Some(n),
+        };
+        assert_eq!(
+            classify(&page(10)).1,
+            ["more candidates exist than the page of 10 lists"]
+        );
+        assert_eq!(
+            classify(&page(MAX_CANDIDATES)).1,
+            ["more candidates exist than the cap of 20 lists"]
+        );
     }
 }

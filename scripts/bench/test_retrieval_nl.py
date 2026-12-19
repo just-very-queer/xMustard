@@ -479,6 +479,37 @@ class MetricTests(unittest.TestCase):
                          (4, 3, 200.0, 200, 300))
         self.assertIsNone(retrieval_nl.cost_summary([None])["mean_chars"])
 
+    def test_task_ranges_read_as_hits_in_page_order(self):
+        answer = {"ranges": [
+            {"kind": "file", "path": "b.rs", "lanes": ["path"]},
+            {"kind": "symbol", "path": "a.go", "lines": [10, 20], "name": "A", "lanes": ["identifier", "editloc"]},
+            {"kind": "file", "path": "b.rs", "lines": [3, 3], "lanes": ["frame"]},
+        ]}
+        hits = retrieval_nl.task_hits(answer)
+        self.assertEqual([h["kind"] for h in hits], ["file", "symbol", "chunk"])
+        self.assertEqual([h["line"] for h in hits], [None, 10, 3])
+        # a bare file range names its path only; the symbol range is the first gold hit
+        self.assertEqual(retrieval_nl.first_gold_rank(hits, GOLD, 10), 1)
+        self.assertEqual(retrieval_nl.lanes_of_first_gold(hits, GOLD), ["identifier", "editloc"])
+        m = retrieval_nl.case_metrics(hits, GOLD)
+        self.assertEqual((m["file_recall@5"], m["mrr@10"]), (1.0, 0.5))
+        self.assertEqual(retrieval_nl.task_hits({}), [])
+        self.assertEqual(retrieval_nl.task_hits(None), [])
+
+    def test_task_seeded_reads_frame_or_identifier_symbols(self):
+        self.assertTrue(retrieval_nl.task_seeded({"ranges": [{"kind": "symbol", "lanes": ["concept", "identifier"]}]}))
+        self.assertFalse(retrieval_nl.task_seeded({"ranges": [{"kind": "file", "lanes": ["path"]},
+                                                               {"kind": "symbol", "lanes": ["concept"]}]}))
+        self.assertFalse(retrieval_nl.task_seeded(None))
+        self.assertEqual(retrieval_nl.latency_summary([0.1, 0.3]), {"n": 2, "mean": 200.0, "max": 300.0})
+        self.assertIsNone(retrieval_nl.latency_summary([]))
+        # a declaration's lines open on its doc comment, above the gold span's name line:
+        # the range still lies in the gold declaration, and one past it does not
+        doc = retrieval_nl.task_hits({"ranges": [{"kind": "symbol", "path": "a.go", "lines": [8, 12]},
+                                                 {"kind": "symbol", "path": "a.go", "lines": [21, 30]}]})
+        self.assertEqual(retrieval_nl.gold_index(doc[0], GOLD), 0)
+        self.assertIsNone(retrieval_nl.gold_index(doc[1], GOLD))
+
 
 class TallyTests(unittest.TestCase):
     def test_a_skipped_check_makes_the_run_incomplete_but_not_failed(self):

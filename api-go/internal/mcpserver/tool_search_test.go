@@ -79,3 +79,24 @@ func TestTaskSearchDocDocumentsTheFrameLane(t *testing.T) {
 		}
 	}
 }
+
+// C-FRAMES.2: the docs resource documents the edit-location and neighbour lanes and the
+// fusion, with the bounds the code enforces.
+func TestTaskSearchDocDocumentsTheFusedLanes(t *testing.T) {
+	order := make([]string, 0, len(workspaceops.TaskLaneOrder()))
+	for _, lane := range workspaceops.TaskLaneOrder() {
+		order = append(order, "`"+lane+"`")
+	}
+	for _, want := range []string{"`editloc`", "`lane=editloc:`", "`neighbour`", "`lane=neighbour: neighbour of",
+		"reciprocal rank fusion (RRF, K=60)", "rank offset of 3", "innermost repository frame leads the page",
+		fmt.Sprintf("top %d frame or identifier symbols whatever `limit` is", workspaceops.TaskMaxNeighbourSeeds),
+		fmt.Sprintf("each seed read at most %d times", workspaceops.TaskNeighbourMaxReads),
+		fmt.Sprintf("at most %d index-only reads per answer", workspaceops.TaskMaxNeighbourSeeds*workspaceops.TaskNeighbourMaxReads),
+		"the lane order " + strings.Join(order, ", ") + ".",
+		"then every range the identifier or path lane produced",
+		"`its callee, declared at`", "`its caller, calling it at`", "`its caller, declared at`"} {
+		if !strings.Contains(taskSearchDoc, want) {
+			t.Errorf("taskSearchDoc must state %q", want)
+		}
+	}
+}

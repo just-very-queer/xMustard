@@ -2354,10 +2354,24 @@ class FeatureState:
                     self.values["uncapped_index"] = cur
 
 
+# The agent loop's mode=task wording: an identifier (the probe's symbol) and concept
+# words, so the identifier, concept, edit-location and neighbour lanes all run.
+TASK_QUERY = "{symbol} fails when the request handler retries after a timeout"
+
+# Calls per agent round (search, search mode=task, explain, impact, recall).
+CALLS_PER_ROUND = 5
+
+
 def agent_loop(agent, name, targets, rounds, features, errors, calls):
     """One agent: ground every target once, remember once, then `rounds` rounds of
-    search / explain / impact / recall. targets: [(workspace_id, probes)]; round i uses
-    targets[i % len(targets)]. Every failure is recorded in `errors`."""
+    search / search mode=task / explain / impact / recall. targets: [(workspace_id,
+    probes)]; round i uses targets[i % len(targets)]. Every failure is recorded in
+    `errors`.
+
+    The mode=task call names the probe's symbol beside concept words, so the measured
+    tree includes what a task search starts: its edit-location read and the neighbour
+    lane's edge-only context reads (one-shot core processes when the resident worker is
+    off, the API's default)."""
 
     def call(tool, args, ws):
         calls.append(1)
@@ -2378,6 +2392,7 @@ def agent_loop(agent, name, targets, rounds, features, errors, calls):
             ws, probes = targets[i % len(targets)]
             p = probes[i % len(probes)]
             call("search", {"query": p["search"]}, ws)
+            call("search", {"q": TASK_QUERY.format(symbol=p["impact"]), "mode": "task"}, ws)
             call("explain", {"path": p["explain"]}, ws)
             call("impact", {"symbol": p["impact"]}, ws)
             call("recall", {"query": p["search"], "paths": p["explain"]}, ws)
@@ -2542,7 +2557,7 @@ def run_agents_scenario(ctx, name, sc):
                 targets_per_agent.append([(wsids[j], fixture_probes(fixtures, repos[j][1], i))])
             else:
                 targets_per_agent.append([(ws, fixture_probes(fixtures, fx, i)) for (_, fx, _), ws in zip(repos, wsids)])
-        planned = sum(len(t) + 1 + 4 * rounds for t in targets_per_agent)
+        planned = sum(len(t) + 1 + CALLS_PER_ROUND * rounds for t in targets_per_agent)
         threads = [threading.Thread(target=agent_loop, args=(a, f"agent{i + 1}", targets_per_agent[i], rounds, feats, errors, calls))
                    for i, a in enumerate(agents)]
         disturb = sc.get("disturb")

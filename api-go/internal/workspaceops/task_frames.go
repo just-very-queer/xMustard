@@ -6,9 +6,11 @@ package workspaceops
 // The frame lane of `search mode=task` (C-FRAMES.1). A task that carries a traceback,
 // a panic or a stack dump names the code it ran through; evidence.ParseFrames lifts the
 // frames out, and this lane resolves each one to an indexed file and the innermost
-// symbol whose lines hold the frame's line, then answers those symbols ahead of the
-// identifier lane: each trace's innermost repository frame first, then the rest of the
-// resolved frames in trace and depth order, de-duplicated by symbol.
+// symbol whose lines hold the frame's line, then answers those symbols in the lane's
+// order: each trace's innermost repository frame first, then the rest of the resolved
+// frames in trace and depth order, de-duplicated by symbol. The task answer keeps each
+// trace's innermost repository frame at the top of its page and fuses the rest with the
+// other lanes' ranges (task_fusion.go), where the frame lane breaks every tie.
 //
 // Resolution reads only what the index already answers, through the core's file
 // overview (index membership, and the outline that places a line in a symbol), plus one
@@ -672,6 +674,8 @@ func taskFrameRanges(frames []TaskFrame, files map[string]*taskFrameFile, limit 
 			why += " (lower_bound)"
 		}
 		r.Why = why
+		// a trace's innermost repository frame keeps the top of the fused page
+		r.pinned = n < len(first)
 		out = append(out, r)
 	}
 	return out
