@@ -2,8 +2,10 @@ package workspaceops
 
 // Task-shaped retrieval (WS-52, PAR-RET-07): `search mode=task` decomposes a
 // multi-sentence task into stack frames (C-FRAMES.1, task_frames.go), identifiers, path
-// hints, concepts and the memories that name paths, then returns at most `limit`
-// ranges, each with a `why`. The decomposition is
+// hints, concepts and the memories that name paths, adds the core's edit-location
+// ranking of the task's wording and the named symbols' concept-matching neighbours
+// (C-FRAMES.2, task_editloc.go and task_neighbours.go), fuses the lanes by reciprocal
+// rank (task_fusion.go), then returns at most `limit` ranges, each with a `why`. The decomposition is
 // deterministic (no model): an identifier is a declaration-shaped token the code index
 // answers by name, a path hint is a token shaped like a path that a file answers, a
 // concept is the words that land in the ranked lanes, and a memory is a served entry
@@ -113,10 +115,18 @@ type TaskRange struct {
 	Name string `json:"name,omitempty"`
 	// Why says why this range is relevant: the lane, and the task's words that matched.
 	Why string `json:"why"`
-	// Lanes names the lanes that produced it (`frame`, `identifier`, `path`, `concept`).
+	// Lanes names the lanes that produced it (`frame`, `identifier`, `path`, `concept`,
+	// `editloc`, `neighbour`), in the fusion's lane order: the first is the one whose why it carries.
 	Lanes []string `json:"lanes"`
 	// Memories are the served memories that name the range's path, bounded.
 	Memories []TaskMemory `json:"memories,omitempty"`
+	// uid is the declaration's stable UID when the lane read one (identifier, concept,
+	// neighbour): the fusion's surest identity of a symbol. note is how a merged range's
+	// why names this lane when another lane's range comes first (default `lane=<lane>`).
+	// pinned marks a trace's innermost repository frame, which keeps the top of the
+	// fused page. None of them is part of the answer.
+	uid, note string
+	pinned    bool
 }
 
 // TaskMemory is a memory a task range attaches. A stale memory also carries the
@@ -214,8 +224,11 @@ func DecomposeTask(task string) TaskDecomposition {
 
 // TaskSearch runs the deterministic task decomposition and returns at most `limit`
 // ranges. A range is the symbol a stack frame of the task resolves to (frame lane), a
-// symbol the task names (identifier lane), a file a path hint names (path lane), or a
-// ranked search hit for the concepts (concept lane). `pathGlob`
+// symbol the task names (identifier lane), a file a path hint names (path lane), a
+// ranked search hit for the concepts (concept lane), a candidate the core's
+// edit-location stage ranks for the task's wording (editloc lane), or a direct caller or
+// callee of a frame or identifier symbol whose name matches a concept (neighbour lane).
+// The lanes are fused by reciprocal rank (task_fusion.go). `pathGlob`
 // scopes every lane (PAR-RET-07's directory scoping). Every served memory that names a
 // range's path is attached, and each range's `why` states its lane and the matched
 // words.
@@ -257,16 +270,24 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	// The path and identifier lanes apply path_glob exactly as the concept lane's search
 	// does, so a directory-scoped task never answers a range outside it.
 	admit := taskPathAdmitter(pathGlob)
+	// Every lane answers up to TaskMaxRanges ranges in its own order, whatever the limit,
+	// and the page is the first `limit` of their reciprocal rank fusion (C-FRAMES.2,
+	// task_fusion.go): each trace's innermost repository frame first, then every range
+	// the identifier or path lane produced, then the rest; within each, a range two lanes
+	// agree on rises, and a tie goes to the lane order frame, identifier, path, concept,
+	// editloc, neighbour. A smaller limit is a prefix of a larger.
+	lanes := map[string][]TaskRange{}
+	laneLimit := TaskMaxRanges
 	// The frame lane (C-FRAMES.1): a pasted traceback's frames resolved to indexed
-	// symbols, each trace's innermost repository frame first. It runs ahead of the
-	// identifier lane, and the first-lane-wins de-duplication below keeps its why.
-	frameRanges, frames, external, frameDegr := taskFrameLane(ctx, root, workspaceID, task, limit, admit)
+	// symbols, each trace's innermost repository frame first.
+	frameRanges, frames, external, frameDegr := taskFrameLane(ctx, root, workspaceID, task, laneLimit, admit)
 	ans.Decomposition.Frames, ans.Decomposition.ExternalFrames = frames, external
 	ans.Degradations = append(ans.Degradations, frameDegr...)
-	ans.Ranges = append(ans.Ranges, frameRanges...)
+	lanes[laneFrame] = frameRanges
 	// The identifier lane: each identifier's own name-path lookup, one symbol per
 	// identifier, so a task naming three functions yields three ranges even when the
-	// concept lane ranks a common word above them. find-symbol answers only from the code
+	// concept and edit-location lanes agree on a common word's hit (the fusion keeps every
+	// named range ahead of the ranked lanes' ranges). find-symbol answers only from the code
 	// index, so the lane brings it to the repository identity first, as SymbolSearchCtx
 	// does (the concept lane's search waits for the same refresh). The lookup takes
 	// path_glob itself, so the top match is ranked inside the scope rather than dropped
@@ -281,7 +302,7 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	var unansweredWhy []string
 	unanswered := map[string][]string{}
 	for _, id := range d.Identifiers {
-		if len(ans.Ranges) >= limit {
+		if len(lanes[laneIdentifier]) >= laneLimit {
 			break
 		}
 		found, res, ferr := taskSymbolRange(ctx, root, workspaceID, read, id, pathGlob)
@@ -305,7 +326,7 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 		if !admit(found.Path) {
 			continue
 		}
-		ans.Ranges = append(ans.Ranges, *found)
+		lanes[laneIdentifier] = append(lanes[laneIdentifier], *found)
 	}
 	for _, why := range unansweredWhy {
 		ans.Degradations = append(ans.Degradations, fmt.Sprintf(
@@ -313,7 +334,7 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 	}
 	// The path lane: each path hint a file answers, one range per path.
 	for _, p := range d.Paths {
-		if len(ans.Ranges) >= limit {
+		if len(lanes[lanePath]) >= laneLimit {
 			break
 		}
 		if !admit(p) {
@@ -323,20 +344,41 @@ func TaskSearch(ctx context.Context, dataDir, workspaceID string, task string, l
 		if found == nil {
 			continue
 		}
-		ans.Ranges = append(ans.Ranges, *found)
+		lanes[lanePath] = append(lanes[lanePath], *found)
 	}
 	// The concept lane: one ranked search of the concept words, its top hits as ranges,
 	// so a task naming no identifier or path still answers.
-	if len(ans.Ranges) < limit && len(d.Concepts) > 0 {
-		conceptRanges, derr := taskConceptRanges(ctx, dataDir, workspaceID, d.Concepts, pathGlob, limit-len(ans.Ranges))
+	if len(d.Concepts) > 0 {
+		conceptRanges, derr := taskConceptLane(ctx, dataDir, workspaceID, d.Concepts, pathGlob, laneLimit)
 		if derr != nil {
 			ans.Degradations = append(ans.Degradations, "concept lane unavailable: "+derr.Error())
 		}
-		ans.Ranges = append(ans.Ranges, conceptRanges...)
+		lanes[laneConcept] = conceptRanges
 	}
-	// De-duplicate ranges by kind+path+line, then attach the memories that name each
-	// range's path.
-	ans.Ranges = dedupeTaskRanges(ans.Ranges)
+	// The edit-location lane (C-FRAMES.2): the core's issue-to-edit-location stage over
+	// the task's wording, next to the concept lane.
+	editRanges, editDegr := taskEditLocLane(ctx, root, workspaceID, task, laneLimit, pathGlob, admit)
+	ans.Degradations = append(ans.Degradations, editDegr...)
+	lanes[laneEditLoc] = editRanges
+	// Fuse the lanes. Then the neighbour lane (task_neighbours.go): the direct callers and
+	// callees of the fused answer's top frame or identifier symbols that match a concept
+	// word, fused in at an offset rank. The seeds come from the whole fused answer, before
+	// the limit cuts it, as every lane reads laneLimit ranges whatever the limit: the
+	// neighbours, and so the page, do not depend on the limit, and a smaller page stays a
+	// prefix of a larger one. The cost is bounded too: up to TaskMaxNeighbourSeeds seeds,
+	// each read at most TaskNeighbourMaxReads times (a stale UID or an ambiguous name path
+	// costs a further read), so at most 9 edge-only context reads per answer, each a
+	// one-shot core process when the resident worker is off, even for a one-range page.
+	// Then attach the memories that name each range's path.
+	ans.Ranges = fuseTaskLanes(lanes)
+	if seeds := taskNeighbourSeeds(ans.Ranges); len(seeds) > 0 && len(d.Concepts) > 0 {
+		neighbours, nDegr := taskNeighbourLane(ctx, root, workspaceID, seeds, d.Concepts, admit)
+		ans.Degradations = append(ans.Degradations, nDegr...)
+		if len(neighbours) > 0 {
+			lanes[laneNeighbour] = neighbours
+			ans.Ranges = fuseTaskLanes(lanes)
+		}
+	}
 	if len(ans.Ranges) > limit {
 		ans.Omitted = len(ans.Ranges) - limit
 		ans.Ranges = ans.Ranges[:limit]
@@ -452,6 +494,7 @@ func taskPathAdmitter(glob string) func(string) bool {
 // taskSymbolAnswer is the top match a symbol lookup returns for one identifier. Tests
 // replace taskSymbolLookup so the identifier lane answers without a core.
 type taskSymbolAnswer struct {
+	UID      string
 	Path     string
 	NamePath string
 	Name     string
@@ -504,6 +547,7 @@ func lookupTaskSymbol(ctx context.Context, root, workspaceID string, read codeIn
 			Path     string `json:"path"`
 			Line     int    `json:"line"`
 			Lines    []int  `json:"lines"`
+			UID      string `json:"uid"`
 		} `json:"symbols"`
 	}
 	if err := json.Unmarshal(out, &res); err != nil {
@@ -512,7 +556,7 @@ func lookupTaskSymbol(ctx context.Context, root, workspaceID string, read codeIn
 	got := taskSymbolLookupResult{Total: res.Total, Ambiguous: res.Ambiguous, Degradations: res.Degradations}
 	if len(res.Symbols) > 0 {
 		s := res.Symbols[0]
-		got.Top = &taskSymbolAnswer{Path: s.Path, NamePath: s.NamePath, Name: s.Name, Kind: s.Kind, Line: s.Line, Lines: s.Lines}
+		got.Top = &taskSymbolAnswer{UID: s.UID, Path: s.Path, NamePath: s.NamePath, Name: s.Name, Kind: s.Kind, Line: s.Line, Lines: s.Lines}
 	}
 	return got, nil
 }
@@ -538,6 +582,7 @@ func taskSymbolRange(ctx context.Context, root, workspaceID string, read codeInd
 		Name:  s.NamePath,
 		Why:   why,
 		Lanes: []string{"identifier"},
+		uid:   s.UID,
 	}, res, nil
 }
 
@@ -558,6 +603,9 @@ func taskFileRange(root, rel string) *TaskRange {
 		Lanes: []string{"path"},
 	}
 }
+
+// taskConceptLane is the concept lane's search; tests replace it.
+var taskConceptLane = taskConceptRanges
 
 // taskConceptRanges runs one ranked search of the concept words and returns its top
 // hits as file or symbol ranges, each with the concept lane's why. `pathGlob` scopes the
@@ -585,6 +633,7 @@ func taskConceptRanges(ctx context.Context, dataDir, workspaceID string, concept
 			Path:  h.Path,
 			Name:  h.Name,
 			Lanes: []string{"concept"},
+			uid:   h.UID,
 		}
 		if h.Lines != nil {
 			var lines [2]int
@@ -606,27 +655,6 @@ func taskKind(kind string) string {
 		return "symbol"
 	}
 	return "file"
-}
-
-// dedupeTaskRanges drops a range whose kind, path, name and first line repeat an
-// earlier one, keeping the first (the identifier and path lanes run before the concept
-// lane, so their `why` and memories survive a concept hit on the same range).
-func dedupeTaskRanges(ranges []TaskRange) []TaskRange {
-	seen := map[string]bool{}
-	out := ranges[:0]
-	for _, r := range ranges {
-		line := 0
-		if len(r.Lines) > 0 {
-			line = r.Lines[0]
-		}
-		key := fmt.Sprintf("%s\x00%s\x00%s\x00%d", r.Kind, r.Path, r.Name, line)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, r)
-	}
-	return out
 }
 
 // stalePathsCommits is the bounded commits list a stale memory attaches: the commits

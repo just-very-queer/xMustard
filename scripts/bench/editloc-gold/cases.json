@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "A vendor-neutral, checked-in gold set for the edit-location stage (WS-N18). Each case is an issue's wording and the gold change a fix would make: the changed file, its changed lines (1-based inclusive) and every file the case's change touches. The fixture is scripts/bench/gold/repo, the retrieval gate's own repo, so a regression is reproducible with no network fetch. The issue wording names the function a fix would edit, so coverage@1 mostly measures that the stage locates a symbol named in its input: it is a regression floor for this stage, not a calibration of when `exact` is warranted, and not a competitor metric. Each case pins the `exact|lower_bound` marker it was measured to carry (`expect_exact`/`expect_lower_bound`), so a drift in the marker fails the run. coverage@1 is the fraction of cases whose top candidate intersects the gold span; precision@k is the fraction of the top-k candidates that come from a touched file (null when nothing is listed). This is not ContextBench's verified subset; see the plan record's open question on gold provenance. coverage_min is the measured coverage@1 minus noise. Cases with \"stage\": \"task\" (C-FRAMES.1) are pasted tracebacks, panics and compiler locations, measured through `search mode=task` (its `frame` lane) on the real API rather than through the edit-location stage: a range's `lines` is the candidate span. They have their own ladder and floor, `task_coverage_min` (provisional, set from the first measurement), carry no exact/lower_bound marker, and never enter the edit-location ladder or its coverage_min. A task case's \"input\" is \"traceback\" (the default: a stack trace, panic or backtrace) or \"compiler\" (a compiler diagnostic's bare location, which the frame lane reads as a generic frame); the report gives the traceback-only coverage separately and holds it to its own floor, `traceback_coverage_min` (the Wave 1 target), so a compiler location never inflates it.",
+  "about": "A vendor-neutral, checked-in gold set for the edit-location stage (WS-N18). Each case is an issue's wording and the gold change a fix would make: the changed file, its changed lines (1-based inclusive) and every file the case's change touches. The fixture is scripts/bench/gold/repo, the retrieval gate's own repo, so a regression is reproducible with no network fetch. The issue wording names the function a fix would edit, so coverage@1 mostly measures that the stage locates a symbol named in its input: it is a regression floor for this stage, not a calibration of when `exact` is warranted, and not a competitor metric. Each case pins the `exact|lower_bound` marker it was measured to carry (`expect_exact`/`expect_lower_bound`), so a drift in the marker fails the run. coverage@1 is the fraction of cases whose top candidate intersects the gold span; precision@k is the fraction of the top-k candidates that come from a touched file (null when nothing is listed). This is not ContextBench's verified subset; see the plan record's open question on gold provenance. coverage_min is the measured coverage@1 minus noise. Cases with \"stage\": \"task\" (C-FRAMES.1) are pasted tracebacks, panics and compiler locations, measured through `search mode=task` (its `frame` lane) on the real API rather than through the edit-location stage: a range's `lines` is the candidate span. They have their own ladder and floor, `task_coverage_min` (provisional, set from the first measurement), carry no exact/lower_bound marker, and never enter the edit-location ladder or its coverage_min. A task case's \"input\" is \"traceback\" (the default: a stack trace, panic or backtrace) or \"compiler\" (a compiler diagnostic's bare location, which the frame lane reads as a generic frame); the report gives the traceback-only coverage separately and holds it to its own floor, `traceback_coverage_min` (the Wave 1 target), so a compiler location never inflates it. Cases with \"input\": \"issue\" (C-FRAMES.2) are the edit-location cases' own wording sent through `search mode=task`, so the task answer's fused lanes are measured on prose too, plus cases graded through one lane only (\"via_lane\": \"identifier\" or \"concept\", counting only the ranges that lane produced), so the ladder measures the fusion and not only the edit-location stage it contains. They have their own ladder and floor, `issue_coverage_min`, and never enter the task or traceback ladders. The floor is the first measurement of the twelve cases (12/12) less one case of noise, as the other ladders sit below their measurements.",
   "oracle": "scripts/bench/gold/repo at its committed tree; gold lines are the definition spans a fix would edit, read from the fixture sources, not from a model.",
   "coverage_min": 0.75,
   "cases": [
@@ -244,8 +244,203 @@
       "touched_files": [
         "web/src/api.ts"
       ]
+    },
+    {
+      "id": "issue-go-session",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "ValidateSession rejects a valid bearer session token and returns the wrong session",
+      "gold": {
+        "path": "auth/session.go",
+        "lines": [
+          14,
+          20
+        ]
+      },
+      "touched_files": [
+        "auth/session.go"
+      ]
+    },
+    {
+      "id": "issue-go-bucket",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "TokenBucket rate limiter Allow consumes a token even when the bucket is empty",
+      "gold": {
+        "path": "ratelimit/bucket.go",
+        "lines": [
+          12,
+          19
+        ]
+      },
+      "touched_files": [
+        "ratelimit/bucket.go"
+      ]
+    },
+    {
+      "id": "issue-go-retry",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "RetryWithBackoff stops retrying too early and does not double the delay",
+      "gold": {
+        "path": "store/retry.go",
+        "lines": [
+          5,
+          17
+        ]
+      },
+      "touched_files": [
+        "store/retry.go"
+      ]
+    },
+    {
+      "id": "issue-go-health",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "HandleHealthCheck liveness probe returns the wrong status code",
+      "gold": {
+        "path": "httpapi/handlers.go",
+        "lines": [
+          5,
+          9
+        ]
+      },
+      "touched_files": [
+        "httpapi/handlers.go"
+      ]
+    },
+    {
+      "id": "issue-rs-config",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "load_config ignores a missing configuration file instead of reporting it",
+      "gold": {
+        "path": "src/config.rs",
+        "lines": [
+          8,
+          12
+        ]
+      },
+      "touched_files": [
+        "src/config.rs"
+      ]
+    },
+    {
+      "id": "issue-rs-lru",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "LruCache evict_oldest evicts the wrong key and panics on an empty cache",
+      "gold": {
+        "path": "src/cache.rs",
+        "lines": [
+          9,
+          17
+        ]
+      },
+      "touched_files": [
+        "src/cache.rs"
+      ]
+    },
+    {
+      "id": "issue-rs-query",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "parse_query_string drops a pair whose value contains an equals sign",
+      "gold": {
+        "path": "src/parser.rs",
+        "lines": [
+          3,
+          10
+        ]
+      },
+      "touched_files": [
+        "src/parser.rs"
+      ]
+    },
+    {
+      "id": "issue-ts-route",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "matchRoute returns undefined for a nested child route path",
+      "gold": {
+        "path": "web/src/router.ts",
+        "lines": [
+          6,
+          9
+        ]
+      },
+      "touched_files": [
+        "web/src/router.ts"
+      ]
+    },
+    {
+      "id": "issue-ts-currency",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "formatCurrency rounds half cents the wrong way and mislabels the currency",
+      "gold": {
+        "path": "web/src/format.ts",
+        "lines": [
+          1,
+          4
+        ]
+      },
+      "touched_files": [
+        "web/src/format.ts"
+      ]
+    },
+    {
+      "id": "issue-ts-debounce",
+      "stage": "task",
+      "input": "issue",
+      "issue_text": "debounce never clears its timer so every call fires at once",
+      "gold": {
+        "path": "web/src/debounce.ts",
+        "lines": [
+          1,
+          8
+        ]
+      },
+      "touched_files": [
+        "web/src/debounce.ts"
+      ]
+    },
+    {
+      "id": "issue-ts-cart",
+      "stage": "task",
+      "input": "issue",
+      "via_lane": "identifier",
+      "issue_text": "cartTotal ignores the discount and returns the raw subtotal",
+      "gold": {
+        "path": "web/src/checkout.ts",
+        "lines": [
+          12,
+          14
+        ]
+      },
+      "touched_files": [
+        "web/src/checkout.ts"
+      ]
+    },
+    {
+      "id": "issue-go-requestlog",
+      "stage": "task",
+      "input": "issue",
+      "via_lane": "concept",
+      "issue_text": "the request log middleware never records the request path",
+      "gold": {
+        "path": "httpapi/middleware.go",
+        "lines": [
+          6,
+          10
+        ]
+      },
+      "touched_files": [
+        "httpapi/middleware.go"
+      ]
     }
   ],
   "task_coverage_min": 0.8,
-  "traceback_coverage_min": 0.8
+  "traceback_coverage_min": 0.8,
+  "issue_coverage_min": 0.9
 }

@@ -77,11 +77,13 @@ func TestDecomposeTaskBoundsEachBucket(t *testing.T) {
 // A task search answers at most `limit` ranges, each with a non-empty why and a lane.
 func TestTaskSearchReturnsAtMostLimitRangesWithAWhy(t *testing.T) {
 	dataDir, ws, root, git := historyRepo(t)
-	// register a resolver stub so the identifier lane can answer without a core
+	// register a resolver stub so the identifier lane can answer without a core, and
+	// answer the ranked lanes so every lane's ranges compete for the page
 	useTaskSymbolStub(t, map[string]taskSymbolAnswer{
 		"One":   {Path: "src/lib.go", Line: 3, Lines: []int{3, 3}, NamePath: "One"},
 		"Extra": {Path: "src/extra.go", Line: 3, Lines: []int{3, 3}, NamePath: "Extra"},
 	})
+	useTaskRetryLoopLanes(t)
 	_ = git
 	_ = root
 	for _, limit := range []int{1, 2, 5} {
@@ -103,25 +105,49 @@ func TestTaskSearchReturnsAtMostLimitRangesWithAWhy(t *testing.T) {
 	}
 }
 
+// useTaskRetryLoopLanes answers the concept and edit-location lanes for one test, both
+// ranking the common-word hit RetryLoop first, and the neighbour lane with nothing.
+func useTaskRetryLoopLanes(t *testing.T) {
+	t.Helper()
+	useTaskConceptStub(t, []TaskRange{sym(laneConcept, "src/retry.go", "RetryLoop", 1, 9)})
+	useTaskEditLocStub(t, func(string, int) (*EditLocationResult, []string, error) {
+		res := editLocAnswer(EditLocationCandidate{Path: "src/retry.go", Symbol: strPtr("RetryLoop"), LineSpan: [2]int{1, 9},
+			Score: 90, Reasons: []string{"r"}, Granularity: "symbol"})
+		res.Completeness, res.Causes = "exact", []string{}
+		return res, nil, nil
+	})
+	useTaskNeighbourStub(t, nil)
+}
+
 // An identifier's own symbol outranks a concept hit, so a task naming two functions
-// yields both even when the concept lane would rank a common word above them.
+// yields both on a page of two even when the concept and edit-location lanes agree on a
+// common word's hit (RetryLoop, which then follows them).
 func TestTaskSearchIdentifierLaneRunsFirst(t *testing.T) {
 	dataDir, ws, _, _ := historyRepo(t)
 	useTaskSymbolStub(t, map[string]taskSymbolAnswer{
 		"One":   {Path: "src/lib.go", Line: 3, Lines: []int{3, 3}, NamePath: "One"},
 		"Extra": {Path: "src/extra.go", Line: 3, Lines: []int{3, 3}, NamePath: "Extra"},
 	})
-	ans, err := TaskSearch(context.Background(), dataDir, ws, "One and Extra", 2, "", "")
+	useTaskRetryLoopLanes(t)
+	ans, err := TaskSearch(context.Background(), dataDir, ws, "One and Extra read retries", 2, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ans.Ranges) != 2 {
-		t.Fatalf("two identifiers must yield two ranges: %+v", ans.Ranges)
+	if got := fusedNames(ans.Ranges); !slices.Equal(got, []string{"One", "Extra"}) || ans.Omitted != 1 {
+		t.Fatalf("two identifiers must fill a page of two, RetryLoop omitted: %v (omitted %d)", got, ans.Omitted)
 	}
 	for _, r := range ans.Ranges {
 		if !slices.Contains(r.Lanes, "identifier") {
 			t.Errorf("the identifier lane must come first: %+v", r)
 		}
+	}
+	ans, err = TaskSearch(context.Background(), dataDir, ws, "One and Extra read retries", 3, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fusedNames(ans.Ranges); !slices.Equal(got, []string{"One", "Extra", "RetryLoop"}) ||
+		!slices.Equal(ans.Ranges[2].Lanes, []string{laneConcept, laneEditLoc}) {
+		t.Fatalf("the agreed range follows the named ones: %+v", ans.Ranges)
 	}
 }
 
@@ -167,6 +193,7 @@ func TestTaskSearchRefusesBadInput(t *testing.T) {
 func TestTaskSearchPathLaneOnlyAnswersExistingFiles(t *testing.T) {
 	dataDir, ws, root, _ := historyRepo(t)
 	useTaskSymbolStub(t, nil)
+	useTaskRankedLanesOff(t)
 	writeRepoFile(t, root, "present.go", "package present\n")
 	// the path lane runs after the identifier lane, which the stub leaves empty
 	ans, err := TaskSearch(context.Background(), dataDir, ws, "see present.go and absent.go", 5, "", "")
@@ -205,6 +232,18 @@ func TestTaskSearchPathGlobScopesEveryLane(t *testing.T) {
 	})
 	writeRepoFile(t, root, "docs/guide.md", "# guide\n")
 	writeRepoFile(t, root, "src/inner.go", "package src\n")
+	// the ranked lanes answer nothing but an edit-location candidate outside the glob,
+	// which the lane drops
+	useTaskConceptStub(t, nil)
+	useTaskNeighbourStub(t, nil)
+	var editAsked []int
+	useTaskEditLocStub(t, func(_ string, limit int) (*EditLocationResult, []string, error) {
+		editAsked = append(editAsked, limit)
+		res := editLocAnswer(EditLocationCandidate{Path: "docs/guide.md", LineSpan: [2]int{1, 1}, Score: 70,
+			Reasons: []string{"r"}, Granularity: "chunk"})
+		res.Completeness, res.Causes = "exact", []string{}
+		return res, nil, nil
+	})
 	ans, err := TaskSearch(context.Background(), dataDir, ws, "Outside and src/inner.go and docs/guide.md", 5, "", "src/**")
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +263,9 @@ func TestTaskSearchPathGlobScopesEveryLane(t *testing.T) {
 	if !sawInner || len(ans.Ranges) != 1 {
 		t.Fatalf("only src/inner.go answers under src/**: %+v", ans.Ranges)
 	}
+	if !slices.Equal(editAsked, []int{EditLocationCandidates}) {
+		t.Fatalf("under a glob the edit-location lane reads the stage's whole page once: %v", editAsked)
+	}
 	// the lookup itself is scoped, so the core ranks inside the glob rather than
 	// answering an out-of-scope top match the lane then drops
 	if len(globs) == 0 || slices.ContainsFunc(globs, func(g string) bool { return g != "src/**" }) {
@@ -238,6 +280,7 @@ func TestTaskSearchAttachesInvalidatingCommitsForAStaleMemory(t *testing.T) {
 	useTaskSymbolStub(t, map[string]taskSymbolAnswer{
 		"Target": {Path: "src/lib.go", Line: 3, Lines: []int{3, 3}, NamePath: "Target"},
 	})
+	useTaskRankedLanesOff(t)
 	// a peer-verified memory anchored to src/lib.go, then marked stale
 	require := false
 	writeTestSettings(t, dataDir, appSettings{RequireMultiAgentVerification: &require, ContextVerificationThreshold: 1})
@@ -362,6 +405,7 @@ func TestTaskSearchNamesAnIdentifierTheCoreCouldNotAnswer(t *testing.T) {
 		}
 		return taskSymbolLookupResult{Degradations: []string{needsIndex}}
 	})
+	useTaskRankedLanesOff(t)
 	ans, err := TaskSearch(context.Background(), dataDir, ws, "One, Extra and RetryLoop", 5, "", "")
 	if err != nil {
 		t.Fatal(err)

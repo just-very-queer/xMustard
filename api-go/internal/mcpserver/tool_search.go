@@ -143,10 +143,25 @@ const historySearchDoc = "### mode=commits|diff\n\nOne bounded `git log` over th
 const taskSearchDoc = "### mode=task\n\nA multi-sentence task (at most 16 KiB) decomposes deterministically (no model) into `identifiers` " +
 	"(declaration-shaped names), `paths` (path-shaped tokens a file answers) and `concepts` (the rest, stop words dropped), " +
 	"under `decomposition`. At most `limit` (default 5, at most 10; more is a 400, not a clamp) `ranges` answer, each with `kind` (symbol or file), " +
-	"`path`, `lines`, and a `why` naming its lane (`frame`, `identifier`, `path`, `concept`) and the matched words, plus the served " +
+	"`path`, `lines`, and a `why` naming its lane (`frame`, `identifier`, `path`, `concept`, `editloc`, `neighbour`) and the matched words, plus the served " +
 	"`memories` that name its path. `kind` is `symbol` or `file`; a memory rides beside the range it is anchored to, not as a range of its own. " +
-	"`path_glob` scopes every lane (PAR-RET-07's directory scoping). An identifier's own symbol " +
-	"outranks a concept's rank, so a task naming three functions yields three ranges even when a common word ranks higher. " +
+	"`path_glob` scopes every lane (PAR-RET-07's directory scoping). The page is the lanes' reciprocal rank fusion (RRF, K=60): " +
+	"a range scores the sum of 1/(60+rank) over the lanes that found it, so one that two lanes agree on rises; a tie goes to " +
+	"the lane order `frame`, `identifier`, `path`, `concept`, `editloc`, `neighbour`. Two floors come before the score: each trace's " +
+	"innermost repository frame (below), then every range the identifier or path lane produced (each ranks 1 in its lane), so " +
+	"an identifier's own symbol outranks a concept's rank and a task naming three functions yields three ranges even when " +
+	"a common word ranks higher. A range several lanes found lists them all in `lanes` (its `why` is the first's and names " +
+	"the rest). The `editloc` lane is the core's edit-location ranking of the task's wording (one index read, a 60-chunk BM25 pool): its " +
+	"`why` starts `lane=editloc:` and keeps the stage's score and reasons, and when that answer is `lower_bound` its causes " +
+	"are named once in `degradations`. The `neighbour` lane reads the direct callers and callees of the fused answer's top 3 frame or " +
+	"identifier symbols whatever `limit` is, so a smaller page stays a prefix of a larger one (each seed read at most 3 times, " +
+	"by UID, then by name path when the UID is stale, then by a candidate's UID when the name is ambiguous: at most 9 index-only reads per answer, " +
+	"each a one-shot core process when the resident worker is off) and adds one only when its name path matches a concept word; it fuses at a rank offset of 3. Its " +
+	"`why` is `lane=neighbour: neighbour of <symbol> (<edge> <path:line>) matching <words>`, where `<edge>` is `its callee, declared at`, " +
+	"`its caller, calling it at` (the caller's first call of the symbol, through the name it was bound by, an import alias included; or for a language without the scope resolver its first reference to the name), or `its caller, declared at` for a caller the resolver " +
+	"bound by a unique name only or one whose references do not prove which line is its call (a namesake it calls first, say); a binding that is no scope proof, " +
+	"or a line that is no proven call, is named after the words. A range another lane also found keeps this whole why after its own (`; also lane=neighbour: ...`), " +
+	"and a read that is `lower_bound` names its causes in `degradations`. " +
 	"mode=task takes no `rev=`: the index describes the working tree.\n\n" +
 	"A pasted traceback, panic or stack dump (Python, Go, Rust, JS/TS, Java/Kotlin, or a bare `path.ext:line`) is read as " +
 	"`decomposition.frames` (at most 64): each frame resolves to an indexed file by its exact path, its absolute path " +
@@ -154,8 +169,8 @@ const taskSearchDoc = "### mode=task\n\nA multi-sentence task (at most 16 KiB) d
 	"frame whose package path matches no tracked path resolves by its file name only when exactly one tracked file has it " +
 	"(`via` is `class`; its `why` names the rule; it is `lower_bound` and never ranks as a trace's innermost repository frame). Then it is placed in the narrowest symbol of the file's outline holding its line; " +
 	"a line past the end of an unchanged indexed file leaves the frame unresolved, and a frame path without a file extension, " +
-	"or outside `path_glob`, is not read (a degradation names it). The `frame` lane runs first (its `why` starts `lane=frame:`): each trace's innermost repository frame, then the " +
-	"rest, one range per symbol. Frames in installed packages or toolchain sources are counted in " +
+	"or outside `path_glob`, is not read (a degradation names it). The `frame` lane's order (its `why` starts `lane=frame:`) is each trace's innermost repository frame, then the " +
+	"rest, one range per symbol; each trace's innermost repository frame leads the page ahead of the fusion, and the rest fuse with the other lanes. Frames in installed packages or toolchain sources are counted in " +
 	"`decomposition.external_frames` and dropped. A frame is `lower_bound` when its file changed since indexing, when no listed " +
 	"symbol holds its line (it answers its file line), when the index holds its file without having read it (oversized or past the byte envelope), or when the class rule resolved it.\n"
 

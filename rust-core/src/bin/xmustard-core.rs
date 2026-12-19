@@ -1567,8 +1567,14 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
         }
         "context" => {
             // explain symbol= (WS-36): a symbol's references in both directions
-            let u = usage(" <name_path|uid> (flags: chain-depth, include-content)");
-            let flags = NavFlags::parse(&flags, &["chain-depth", "include-content"], &u)?;
+            // (--edges-only: the edges and their envelope, no file read and no complexity;
+            // the task search's neighbour lane, C-FRAMES.2)
+            let u = usage(" <name_path|uid> (flags: chain-depth, include-content, edges-only)");
+            let flags = NavFlags::parse(
+                &flags,
+                &["chain-depth", "include-content", "edges-only"],
+                &u,
+            )?;
             let root = need(&mut args, &u)?;
             let ws = need(&mut args, &u)?;
             let target = need(&mut args, &u)?;
@@ -1581,6 +1587,7 @@ fn run_symbolgraph_command(mut args: Args) -> CmdResult {
                     &target,
                     chain_depth,
                     flags.on("include-content"),
+                    flags.on("edges-only"),
                 )
                 .map_err(|e| CmdError::new(2, e))?,
             )

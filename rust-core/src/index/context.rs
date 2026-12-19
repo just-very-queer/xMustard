@@ -68,14 +68,26 @@ pub struct Edge {
     pub name_path: String,
     pub kind: String,
     pub path: String,
-    /// Incoming: the first line referencing the symbol; outgoing: the target's line.
+    /// Incoming: the referrer's first line referencing the symbol with a reference of
+    /// the edge's kind (a CALLS edge's first call), or its declaration's name line when
+    /// `line_is_declaration` is set; outgoing: the target's line.
     pub line: u32,
+    /// Incoming only: `line` is the referrer's declaration, not a reference, because the
+    /// core cannot prove which of the referrer's lines references the symbol (an edge of
+    /// a further layer, one the resolver bound by a unique name only, a structural edge
+    /// such as HAS_METHOD that no reference builds, or a referrer whose references of the
+    /// bound names do not single out the first one bound here).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub line_is_declaration: bool,
     pub uid: String,
     pub confidence: f64,
     pub provenance: String,
     pub weight: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// The name the edge was bound through (the edge row's `via`), for placing its line.
+    #[serde(skip)]
+    via: Option<String>,
 }
 
 /// How complete the context is.
@@ -164,6 +176,8 @@ struct Link {
     confidence: f64,
     provenance: String,
     weight: i64,
+    /// The name (or module specifier) the edge was bound through.
+    via: Option<String>,
 }
 
 fn links(conn: &Connection, sql: &str, id: i64) -> rusqlite::Result<Vec<Link>> {
@@ -176,14 +190,19 @@ fn links(conn: &Connection, sql: &str, id: i64) -> rusqlite::Result<Vec<Link>> {
             confidence: r.get(3)?,
             provenance: r.get(4)?,
             weight: r.get(5)?,
+            via: r
+                .get::<_, String>(6)
+                .ok()
+                .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+                .and_then(|v| v.into_iter().next()),
         })
     })?
     .collect()
 }
 
-const INCOMING: &str = "SELECT src_symbol, kind, access, confidence, provenance, weight FROM edges \
+const INCOMING: &str = "SELECT src_symbol, kind, access, confidence, provenance, weight, via FROM edges \
      WHERE layer = 'symbol' AND dst_symbol = ?1 AND src_symbol IS NOT NULL ORDER BY src_symbol, kind";
-const OUTGOING: &str = "SELECT dst_symbol, kind, access, confidence, provenance, weight FROM edges \
+const OUTGOING: &str = "SELECT dst_symbol, kind, access, confidence, provenance, weight, via FROM edges \
      WHERE layer = 'symbol' AND src_symbol = ?1 AND dst_symbol IS NOT NULL ORDER BY dst_symbol, kind";
 
 /// How many measured callables of each language (`files.lang`) read each cognitive
@@ -262,6 +281,11 @@ impl CognitiveCounts {
 /// `cognitive` is the snapshot's percentile cache and generation, None when the store
 /// lacks this schema's complexity column (`symbols.metrics`): a store of an older schema
 /// is still read until its next update rebuilds it, and answers without `complexity`.
+/// `edges_only` reads the edges and their epistemic envelope and nothing else: no file
+/// is read for the symbol's signature, body or the referrers' snippets, and no
+/// complexity is computed (inside the resident service that would start a one-shot
+/// child per callable), which is what a caller that lists neighbours needs (the task
+/// search's neighbour lane, C-FRAMES.2).
 /// `bounds` are the parse bounds the index was built under: the complexity breakdown
 /// re-parses the file in the same windows.
 pub fn context(
@@ -270,15 +294,23 @@ pub fn context(
     mut target: Symbol,
     chain_depth: u32,
     include_content: bool,
+    edges_only: bool,
     cognitive: Option<(&CognitiveCache, i64)>,
     bounds: extract::ParseBounds,
 ) -> rusqlite::Result<Context> {
     let chain_depth = chain_depth.min(MAX_CHAIN_DEPTH);
     let mut texts = Texts::default();
-    namepath::slice(&mut texts, root, &mut target, true, include_content);
+    if !edges_only {
+        namepath::slice(&mut texts, root, &mut target, true, include_content);
+    }
     let resolved_language = super::resolve::resolves(&target.row.lang);
     let mut truncated = false;
     let mut incoming = layered(conn, target.row.id, INCOMING, chain_depth, &mut truncated)?;
+    // a resolved edge row has no line: each sits on its referrer's declaration until
+    // reference_lines proves a reference line
+    for e in &mut incoming {
+        e.line_is_declaration = true;
+    }
     let lexical = if resolved_language {
         Vec::new()
     } else {
@@ -291,6 +323,7 @@ pub fn context(
     incoming.extend(lexical);
     let outgoing = layered(conn, target.row.id, OUTGOING, chain_depth, &mut truncated)?;
     let (complexity, complexity_unavailable) = match cognitive {
+        Some(_) if edges_only => (None, None),
         Some((cache, generation)) => {
             match complexity(conn, root, &mut texts, &target, cache, generation, bounds)? {
                 Ok(c) => (Some(c), None),
@@ -303,7 +336,7 @@ pub fn context(
     for e in incoming
         .iter_mut()
         .filter(|e| e.layer == 1)
-        .take(MAX_SNIPPETS)
+        .take(if edges_only { 0 } else { MAX_SNIPPETS })
     {
         if let Some((id, blob)) = file_of(conn, &e.path)?
             && let Ok(text) = texts.file(root, id, &e.path, &blob)
@@ -742,6 +775,8 @@ fn edge(s: Symbol, l: Link, layer: u32) -> Edge {
         provenance: l.provenance,
         weight: l.weight,
         snippet: None,
+        line_is_declaration: false,
+        via: l.via,
     }
 }
 
@@ -796,6 +831,7 @@ fn lexical_incoming(
                 confidence: LEXICAL_CONFIDENCE,
                 provenance: "lexical".to_string(),
                 weight: count,
+                via: None,
             },
             1,
         );
@@ -805,24 +841,92 @@ fn lexical_incoming(
     Ok(out)
 }
 
-/// For each direct resolved incoming edge, the first line in the referrer that names
-/// the target (the edge row has no line).
+/// The reference kinds a resolved edge of `relation` (and `access`) is built from: the
+/// inverse of `resolve::emit::edge_kind`. None for a relation no reference kind makes
+/// (a structural one: it is never placed on a reference).
+fn relation_ref_kinds(relation: &str, access: Option<&str>) -> Option<&'static [u8]> {
+    Some(match (relation, access) {
+        ("CALLS", _) => &[ref_kind::CALL, ref_kind::MEMBER_CALL],
+        ("EXTENDS", _) => &[ref_kind::EXTENDS],
+        ("IMPLEMENTS", _) => &[ref_kind::IMPLEMENTS],
+        ("ACCESSES", Some("write")) => &[ref_kind::WRITE],
+        ("ACCESSES", _) => &[ref_kind::READ, ref_kind::MEMBER, ref_kind::TYPE],
+        ("USES", _) => &[
+            ref_kind::READ,
+            ref_kind::MEMBER,
+            ref_kind::TYPE,
+            ref_kind::WRITE,
+        ],
+        _ => return None,
+    })
+}
+
+/// For each direct resolved incoming edge a reference builds, the first line in the
+/// referrer that references the target with a reference of a kind that edge's relation
+/// is built from (the edge row has no line): a CALLS edge's line is a call, not an
+/// earlier read or type use of the same name.
+///
+/// A reference row does not record what it was bound to, so the line is taken only when
+/// the referrer's references prove it. The candidates are the references of the edge's
+/// kinds in the referrer's span (its own, and those of the local symbols the resolver
+/// counts as it) to a name the target can be bound through in the referrer's file: the
+/// target's name, the edge's `via` (`ar` for `import { allowRequest as ar }`), and every
+/// alias that file imports the target's name or the via under (`b` too when it also
+/// has `import { allowRequest as b }`). For a reference-built edge, its `weight` counts
+/// the references bound to the target; when each of them is a candidate, the rest bound
+/// to a namesake or nothing, then with `c` candidates and `w` bound the first bound one
+/// lies between the 1st and the (c-w+1)th line, so the first line is the first bound
+/// reference only when those two lines are one. Any other edge keeps the referrer's
+/// declaration line and `line_is_declaration` (a namesake called first, or too few
+/// candidates).
+///
+/// The proof's premise, every bound reference a candidate, fails in two narrow cases,
+/// where a line can be taken that is not the first bound one:
+/// - the referrer binds the target through a second name that is neither the target's
+///   own nor an alias of it in the referrer's file: two re-exported names
+///   (`import { a2, a3 } from './index'`, both re-exporting it), only `a2` the via;
+/// - a reference bound to the target from outside the span (a Rust impl header the
+///   resolver remaps to its type) counts in the weight but is no candidate.
+///
+/// Both need, as well, an unbound or namesake reference of a bound name ahead of the
+/// first bound one in the span. A structural edge (HAS_METHOD, HAS_PROPERTY: no
+/// reference builds it, its weight counts no reference) keeps the owner's declaration
+/// line, the line that declares the member.
 fn reference_lines(
     conn: &Connection,
     target: &Symbol,
     incoming: &mut [Edge],
 ) -> rusqlite::Result<()> {
-    let mut st = conn.prepare_cached(
-        "SELECT MIN(r.line) FROM refs r JOIN names n ON n.id = r.name_id JOIN symbols s ON s.id = r.symbol_id \
-         WHERE s.uid = ?1 AND n.name = ?2",
-    )?;
+    const SQL: &str = "SELECT r.line FROM symbols c \
+         JOIN refs r ON r.file_id = c.file_id AND r.start_byte BETWEEN c.start_byte AND c.end_byte \
+         JOIN names n ON n.id = r.name_id LEFT JOIN symbols o ON o.id = r.symbol_id \
+         WHERE c.uid = ?1 AND (r.symbol_id = c.id OR o.local = 1) \
+         AND (n.name IN (?2, ?3) OR n.name IN (SELECT i.alias FROM imports i \
+         WHERE i.file_id = c.file_id AND i.alias IS NOT NULL AND i.name IN (?2, ?3)))";
     for e in incoming
         .iter_mut()
         .filter(|e| e.layer == 1 && e.provenance != "lexical")
     {
-        let line: Option<u32> = st.query_row(params![e.uid, target.name], |r| r.get(0))?;
-        if let Some(line) = line {
-            e.line = line;
+        let Some(kinds) = relation_ref_kinds(&e.relation, e.access.as_deref()) else {
+            continue;
+        };
+        let kinds: Vec<String> = kinds.iter().map(u8::to_string).collect();
+        let via = e.via.as_deref().unwrap_or(&target.name);
+        let lines: Vec<u32> = conn
+            .prepare_cached(&format!(
+                "{SQL} AND r.kind IN ({}) ORDER BY r.line",
+                kinds.join(",")
+            ))?
+            .query_map(params![e.uid, target.name, via], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let bound = usize::try_from(e.weight).unwrap_or(0);
+        if let Some(&first) = lines.first()
+            && bound >= 1
+            && lines.len() >= bound
+            && lines[lines.len() - bound] == first
+        {
+            e.line = first;
+            e.line_is_declaration = false;
         }
     }
     Ok(())
@@ -857,13 +961,15 @@ fn resolve_target(conn: &Connection, target: &str) -> rusqlite::Result<Result<Ta
 }
 
 /// `explain symbol=` (a name path or a UID): the symbol's context, or the ranked
-/// candidates to pick a UID from when the name path is ambiguous.
+/// candidates to pick a UID from when the name path is ambiguous. `edges_only` answers
+/// the edges and the envelope alone (see [`context`]) and says so (`edges_only: true`).
 pub fn answer(
     src: &QuerySource,
     workspace_id: &str,
     target: &str,
     chain_depth: u32,
     include_content: bool,
+    edges_only: bool,
 ) -> Result<serde_json::Value, String> {
     let Some(opened) = src.index() else {
         let mut out = serde_json::json!({ "query": target, "found": false, "degradations": [namepath::NEEDS_INDEX] });
@@ -893,6 +999,7 @@ pub fn answer(
                     *s,
                     chain_depth,
                     include_content,
+                    edges_only,
                     measured.then(|| (snap.cognitive_cache(), snap.generation)),
                     opened.meta.parse_bounds.unwrap_or_default(),
                 )
@@ -900,7 +1007,9 @@ pub fn answer(
             let mut v = serde_json::to_value(&ctx).map_err(|e| e.to_string())?;
             v["query"] = target.into();
             v["found"] = true.into();
-            if !measured {
+            if edges_only {
+                v["edges_only"] = true.into();
+            } else if !measured {
                 v["degradations"] = serde_json::json!([format!(
                     "complexity needs index schema {schema}; the store is schema {} until its \
                      next update rebuilds it",

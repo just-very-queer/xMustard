@@ -35,6 +35,13 @@ The default configuration runs alone first, so its latency is a single worker's;
 ablation configurations then run side by side and their latency, taken under
 contention, is reported apart and is not a baseline.
 
+`--task` also measures `search mode=task` (C-FRAMES.2) on the same cases: the real API is
+built and started over the same fixtures, each case's query is sent as a task with the
+task page's widest limit (10 ranges), and each range is read as a hit (a symbol range at
+its first line, a range with lines as a chunk, a bare file range as a file hit), so the
+same metrics apply. It is reported apart (`task`), never mixed into the hybrid configs,
+and its latency is the whole task answer's (every lane, through the API).
+
 Design references, ideas only (NOTICE): claude-context's evaluation scripts (the
 localization protocol, edited-file recall plus context cost), ai-memory's retrieval
 tuning (gating a ranking change on a measured golden set), and code-review-graph's
@@ -73,6 +80,7 @@ WORKSPACE = "ws"
 # the lanes the default search runs; intent is opt-in and never runs by default
 ABLATED_LANES = ("bm25", "name", "fuzzy", "structural", "proximity", "docs")
 LANES_ENV = "XMUSTARD_SEARCH_LANES"
+TASK_LIMIT = 10  # mode=task's widest page (workspaceops.TaskMaxRanges)
 
 
 # ---------------------------------------------------------------------------
@@ -85,9 +93,15 @@ def gold_index(hit, gold):
     doc hits name no line of code."""
     if hit.get("kind") in ("file", "doc") or not hit.get("line"):
         return None
+    span = hit.get("span")
     for i, g in enumerate(gold):
         lo, hi = g["lines"]
-        if hit.get("path") == g["path"] and lo <= hit["line"] <= hi:
+        if hit.get("path") != g["path"]:
+            continue
+        # a task range (task_hits) is a span: a declaration's own lines open on its doc
+        # comment, above the name line a gold span starts at, so it lies in the gold
+        # declaration when the two intersect
+        if (span[0] <= hi and lo <= span[1]) if span else lo <= hit["line"] <= hi:
             return i
     return None
 
@@ -205,6 +219,21 @@ def context_cost(text, gold):
             if isinstance(hit, dict) and gold_index(hit, gold) is not None:
                 return end
     return None
+
+
+def task_hits(answer):
+    """A `search mode=task` answer as hits the rank metrics read, in page order: a symbol
+    range is a symbol hit over its lines, a range carrying lines (a chunk the concept lane
+    ranked, a frame's file line) is a chunk hit over them, and a bare file range names a
+    path and no line, so it counts toward file recall only. A range lies in a gold
+    declaration when its lines intersect the gold span (gold_index)."""
+    hits = []
+    for r in (answer or {}).get("ranges") or []:
+        lines = r.get("lines") or []
+        kind = "symbol" if r.get("kind") == "symbol" else ("chunk" if lines else "file")
+        hits.append({"kind": kind, "path": r.get("path"), "line": lines[0] if lines else None,
+                     "span": [lines[0], lines[-1]] if lines else None, "lanes": r.get("lanes") or []})
+    return hits
 
 
 def cost_summary(costs):
@@ -350,6 +379,74 @@ def run_config(core, lanes, fixtures):
     return rows, latencies, degraded, answers
 
 
+def start_api(tmp, core, worker=False):
+    """Build and start the real API (only `--task` needs it); the core path (and, with
+    ``worker``, XMUSTARD_CORE_WORKER=1, the resident worker the API keeps opt-in) goes to
+    the API child's environment only."""
+    sys.path.insert(0, os.path.join(REPO_ROOT, "scripts", "e2e"))
+    from harness import Api  # noqa: E402 - only the task measurement needs it
+
+    api_bin = os.environ.get("XMUSTARD_API_BIN")
+    if not api_bin:
+        api_bin = os.path.join(tmp, "xmustard-api")
+        run(["go", "build", "-o", api_bin, "./cmd/xmustard-api"], cwd=os.path.join(REPO_ROOT, "api-go"))
+    data = os.path.join(tmp, "api-data")
+    os.makedirs(data, exist_ok=True)
+    env = {"XMUSTARD_CORE_BIN": core}
+    if worker:
+        env["XMUSTARD_CORE_WORKER"] = "1"
+    return Api(api_bin, data, env).start()
+
+
+def task_seeded(answer):
+    """Whether a task answer has neighbour seeds: a symbol range the frame or identifier
+    lane produced, whose callers and callees the neighbour lane reads (C-FRAMES.2)."""
+    return any(r.get("kind") == "symbol" and ({"frame", "identifier"} & set(r.get("lanes") or []))
+               for r in (answer or {}).get("ranges") or [])
+
+
+def latency_summary(seconds):
+    """Mean and max of latencies in seconds, in milliseconds (None when there are none)."""
+    if not seconds:
+        return None
+    return {"n": len(seconds), "mean": round(1000 * sum(seconds) / len(seconds), 2),
+            "max": round(1000 * max(seconds), 2)}
+
+
+def run_task(api, fixtures):
+    """Every case of every fixture through `search mode=task` on the API: (metric rows by
+    subset, latencies, answers)."""
+    import urllib.parse
+
+    rows, latencies, answers = {}, [], []
+    for kind, root, cases in fixtures:
+        status, snap, _ = api.request("POST", "/api/workspaces/load", {"root_path": root, "auto_scan": True},
+                                      timeout=600)
+        if status != 200:
+            raise RuntimeError(f"the {kind} fixture did not load: {status} {snap}")
+        ws = snap["workspace"]["workspace_id"]
+        for case in cases:
+            q = urllib.parse.urlencode({"mode": "task", "q": case["query"], "limit": TASK_LIMIT})
+            t0 = time.perf_counter()
+            status, body, _ = api.request("GET", f"/api/workspaces/{ws}/search?{q}", timeout=300)
+            took = time.perf_counter() - t0
+            latencies.append(took)
+            if status != 200:
+                raise RuntimeError(f"{case['id']}: search mode=task answered {status}: {body}")
+            hits = task_hits(body)
+            m = case_metrics(hits, gold_of(case))
+            for subset in subsets_of(case):
+                rows.setdefault(subset, []).append(m)
+            answers.append((case, hits, body, m | {"latency_ms": round(1000 * took, 2)}))
+    return rows, latencies, answers
+
+
+def lanes_of_first_gold(hits, gold):
+    """The lanes of the first top-k task range inside a gold declaration, or None."""
+    r = first_gold_rank(hits, gold, TASK_LIMIT)
+    return None if r is None else hits[r].get("lanes")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--report")
@@ -360,6 +457,10 @@ def main():
     ap.add_argument("--workers", type=int, default=4, help="ablation workers run side by side")
     ap.add_argument("--require-commit-set", action="store_true",
                     help="fail, rather than skip, when the pinned commit is not in --repo")
+    ap.add_argument("--task", action="store_true",
+                    help="also measure search mode=task through the API (C-FRAMES.2)")
+    ap.add_argument("--task-worker", action="store_true",
+                    help="run the --task API with the resident worker (XMUSTARD_CORE_WORKER=1)")
     args = ap.parse_args()
     checks, notes = [], []
     results = {"report_only": True, "floors": None, "limit": LIMIT, "configs": {}, "context_cost": {}}
@@ -453,6 +554,36 @@ def main():
                    for s, v in cfg["subsets"].items()}
             for name, cfg in results["configs"].items() if name != "default"
         }
+        if args.task:
+            api = start_api(tmp, core, worker=args.task_worker)
+            try:
+                rows, latencies, answers = run_task(api, fixtures)
+            finally:
+                api.stop()
+            seeded = [b for (_, _, b, _), lat in zip(answers, latencies) if task_seeded(b)]
+            results["task"] = {
+                "limit": TASK_LIMIT,
+                "resident_worker": args.task_worker,
+                "subsets": {s: mean_metrics(r) for s, r in sorted(rows.items())},
+                "latency_ms": {"mean": round(1000 * sum(latencies) / len(latencies), 2),
+                               "max": round(1000 * max(latencies), 2)},
+                # the neighbour lane reads only when the page has a frame or identifier seed
+                "latency_ms_seeded": latency_summary(
+                    [lat for (_, _, b, _), lat in zip(answers, latencies) if task_seeded(b)]),
+                "latency_ms_unseeded": latency_summary(
+                    [lat for (_, _, b, _), lat in zip(answers, latencies) if not task_seeded(b)]),
+                "neighbour_cases": sum(1 for b in seeded
+                                       if any("neighbour" in (r.get("lanes") or []) for r in b.get("ranges") or [])),
+            }
+            results["task_cases"] = [
+                {"id": case["id"], "subset": subsets_of(case)[1], "query": case["query"],
+                 "first_gold_rank": first_gold_rank(hits, gold_of(case), TASK_LIMIT),
+                 "first_gold_lanes": lanes_of_first_gold(hits, gold_of(case)),
+                 "degradations": body.get("degradations") or []} | m
+                for case, hits, body, m in answers
+            ]
+            check("search mode=task answered every case", len(answers) == sum(len(c) for _, _, c in fixtures),
+                  f"{len(answers)} answers")
     except Exception as e:  # noqa: BLE001 - the report records the harness failure
         check("harness completed without exception", False, repr(e))
     finally:
@@ -490,6 +621,13 @@ def print_table(summary):
         print(f"\nablation {name} (delta vs default)")
         for s, v in delta.items():
             print(f"  {s:<14} " + " ".join(f"{m}={v[m]:+.4f}" for m in METRICS if v[m] is not None))
+    task = summary.get("task")
+    if task:
+        print(f"\nsearch mode=task (limit {task['limit']}, latency mean {task['latency_ms']['mean']} ms, "
+              f"resident worker {task.get('resident_worker')}; seeded {task.get('latency_ms_seeded')}, "
+              f"unseeded {task.get('latency_ms_unseeded')}, cases with a neighbour {task.get('neighbour_cases')})")
+        for s, v in task["subsets"].items():
+            print(f"{s:<16} {v['n']:>4} " + " ".join(f"{v[m]:>14}" for m in METRICS))
 
 
 if __name__ == "__main__":

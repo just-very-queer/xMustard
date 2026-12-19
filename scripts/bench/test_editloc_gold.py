@@ -104,6 +104,23 @@ class EditLocGoldCaseTests(unittest.TestCase):
         inputs = [editloc_gold.input_of(c) for c in spec["cases"] if editloc_gold.stage_of(c) == editloc_gold.STAGE_TASK]
         self.assertGreaterEqual(inputs.count(editloc_gold.INPUT_TRACEBACK), 5)
         self.assertIn(editloc_gold.INPUT_COMPILER, inputs)
+        # C-FRAMES.2: every edit-location case's own wording is also a task-stage issue
+        # case with the same gold, so mode=task's fused lanes are measured on prose
+        issues = {c["issue_text"]: c for c in spec["cases"] if editloc_gold.stage_of(c) == editloc_gold.STAGE_TASK
+                  and editloc_gold.input_of(c) == editloc_gold.INPUT_ISSUE}
+        for c in spec["cases"]:
+            if editloc_gold.stage_of(c) == editloc_gold.STAGE_EDITLOC:
+                self.assertIn(c["issue_text"], issues, f"{c['id']} has no issue-input task case")
+                self.assertEqual(issues[c["issue_text"]]["gold"], c["gold"], c["id"])
+        self.assertTrue(0 <= spec["issue_coverage_min"] <= 1)
+        # at least one issue case is graded through a lane other than editloc, so the
+        # issue ladder measures the fusion and not only the stage it contains
+        vias = {editloc_gold.via_lane_of(c) for c in spec["cases"] if editloc_gold.stage_of(c) == editloc_gold.STAGE_TASK}
+        self.assertTrue(vias & {"identifier", "concept"}, vias)
+        with self.assertRaises(ValueError):
+            editloc_gold.via_lane_of({"id": "x", "stage": "task", "input": "issue", "via_lane": "nope"})
+        with self.assertRaises(ValueError):
+            editloc_gold.via_lane_of({"id": "x", "stage": "task", "via_lane": "concept"})
         with self.assertRaises(ValueError):
             editloc_gold.input_of({"id": "x", "input": "nope"})
         self.assertTrue(0 < spec["task_coverage_min"] <= 1)
@@ -139,7 +156,8 @@ class EditLocGoldCaseTests(unittest.TestCase):
         import re
 
         for case in load_cases()["cases"]:
-            if editloc_gold.stage_of(case) != editloc_gold.STAGE_TASK:
+            if editloc_gold.stage_of(case) != editloc_gold.STAGE_TASK or editloc_gold.input_of(case) == editloc_gold.INPUT_ISSUE:
+                # an issue case is the edit-location case's prose, graded on its gold
                 continue
             gold = case["gold"]
             lo, hi = gold["lines"]
@@ -172,6 +190,16 @@ class EditLocGoldCaseTests(unittest.TestCase):
     def test_top_k_ladder_is_ascending(self):
         self.assertEqual(list(editloc_gold.TOP_K), sorted(editloc_gold.TOP_K))
         self.assertEqual(editloc_gold.TOP_K[0], 1)
+
+    def test_lane_body_keeps_positions_and_covers_only_through_the_lane(self):
+        body = {"candidates": [
+            {"path": "a.go", "line_span": [1, 5], "lanes": ["editloc"]},
+            {"path": "a.go", "line_span": [1, 5], "lanes": ["identifier", "editloc"]},
+        ]}
+        graded = editloc_gold.lane_body(body, "identifier")
+        case = {"gold": {"path": "a.go", "lines": [1, 5]}}
+        self.assertEqual(editloc_gold.score(case, graded, 1)[0], 0)
+        self.assertEqual(editloc_gold.score(case, graded, 2)[0], 1)
 
 
 if __name__ == "__main__":

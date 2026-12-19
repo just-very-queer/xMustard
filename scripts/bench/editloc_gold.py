@@ -44,6 +44,16 @@ traceback cases scored with only the ranges the ``frame`` lane produced counting
 covering, at their own positions in the answer, so another lane (a concept hit on the
 gold file, say) cannot meet the frame lane's target while the frame lane is broken.
 
+Issue cases (C-FRAMES.2) are task-stage cases whose ``"input"`` is ``"issue"``: the
+edit-location cases' own wording sent through ``search mode=task``, so the task answer's
+fused lanes (identifier, concept and, since C-FRAMES.2, edit-location and neighbour) are
+measured on prose as well as on pasted traces. A case with ``"via_lane"`` counts only the
+ranges that lane produced (as the frame ladder does for the frame lane), so cases graded
+through the identifier and concept lanes measure the fusion rather than only the
+edit-location stage it contains. They have their own ladder (``issue_ladder``) and floor
+(``issue_coverage_min``) and never enter ``task_ladder``, so the traceback and compiler
+numbers are measured exactly as before.
+
 Internal measurement only: not competitor parity and not proof of task success. No model
 or provider calls.
 """
@@ -105,12 +115,14 @@ def stage_of(case):
 
 INPUT_TRACEBACK = "traceback"
 INPUT_COMPILER = "compiler"
+INPUT_ISSUE = "issue"
 
 
 def input_of(case):
-    """What a task case pastes: a stack trace (default) or a compiler location."""
+    """What a task case pastes: a stack trace (default), a compiler location, or an
+    issue's own wording."""
     kind = case.get("input", INPUT_TRACEBACK)
-    if kind not in (INPUT_TRACEBACK, INPUT_COMPILER):
+    if kind not in (INPUT_TRACEBACK, INPUT_COMPILER, INPUT_ISSUE):
         raise ValueError(f"{case['id']}: unknown input {kind!r}")
     return kind
 
@@ -126,17 +138,38 @@ def task_body(answer):
     return {"candidates": candidates, "total": len(candidates)}
 
 
-def frame_lane_body(body):
-    """A task body in which only the frame lane's candidates can cover: every other
-    candidate keeps its position (so @k still counts the whole answer's top k) but
-    names no path and spans nothing."""
+def lane_body(body, lane):
+    """A task body in which only ``lane``'s candidates can cover: every other candidate
+    keeps its position (so @k still counts the whole answer's top k) but names no path
+    and spans nothing."""
     candidates = []
     for c in body.get("candidates") or []:
-        if "frame" in (c.get("lanes") or []):
+        if lane in (c.get("lanes") or []):
             candidates.append(c)
         else:
             candidates.append({"path": None, "line_span": [0, 0], "symbol": None, "lanes": c.get("lanes")})
     return {"candidates": candidates, "total": len(candidates)}
+
+
+def frame_lane_body(body):
+    """A task body in which only the frame lane's candidates can cover."""
+    return lane_body(body, "frame")
+
+
+TASK_LANES = ("frame", "identifier", "path", "concept", "editloc", "neighbour")
+
+
+def via_lane_of(case):
+    """The lane an issue case is graded through (``"via_lane"``), or None for the whole
+    page. A case graded through the identifier or concept lane counts only a range that
+    lane produced, so the issue ladder measures the fusion and not only the
+    edit-location stage it contains."""
+    lane = case.get("via_lane")
+    if lane is not None and lane not in TASK_LANES:
+        raise ValueError(f"{case['id']}: unknown via_lane {lane!r}")
+    if lane is not None and input_of(case) != INPUT_ISSUE:
+        raise ValueError(f"{case['id']}: via_lane grades issue cases only")
+    return lane
 
 
 def task_prediction(answer):
@@ -236,9 +269,10 @@ def main():
     # the Wave 1 target is on the traceback cases alone: a compiler location must not
     # carry a failing traceback lane past the combined floor
     traceback_coverage_min = spec.get("traceback_coverage_min", 0.0)
+    issue_coverage_min = spec.get("issue_coverage_min", 0.0)
     checks = []
     results = {"ladder": {}, "cases": [], "task_ladder": {}, "traceback_ladder": {}, "frame_ladder": {},
-               "task_cases": []}
+               "issue_ladder": {}, "task_cases": []}
     api = None
 
     def check(label, ok, detail=""):
@@ -330,13 +364,20 @@ def main():
                        "external_frames": (answer.get("decomposition") or {}).get("external_frames", 0),
                        "degradations": answer.get("degradations") or []}
                 frame_body = frame_lane_body(body)
+                via = via_lane_of(case)
+                graded = lane_body(body, via) if via else body
+                if via:
+                    row["via_lane"] = via
                 for k in TOP_K:
-                    hits, precise, listed = score(case, body, k)
+                    hits, precise, listed = score(case, graded, k)
                     frame_hits, frame_precise, _ = score(case, frame_body, k)
                     row[f"coverage@{k}"] = hits > 0
                     row[f"frame_coverage@{k}"] = frame_hits > 0
                     row[f"precision@{k}"] = precision_of(precise, listed)
-                    ladders = [(results["task_ladder"], hits, precise)]
+                    if input_of(case) == INPUT_ISSUE:
+                        ladders = [(results["issue_ladder"], hits, precise)]
+                    else:
+                        ladders = [(results["task_ladder"], hits, precise)]
                     if input_of(case) == INPUT_TRACEBACK:
                         ladders.append((results["traceback_ladder"], hits, precise))
                         ladders.append((results["frame_ladder"], frame_hits, frame_precise))
@@ -352,7 +393,8 @@ def main():
                 row["first_lanes"] = first.get("lanes")
                 row["first_candidate_hit"] = covered(first, case["gold"])
                 results["task_cases"].append(row)
-            for ladder_set in (results["task_ladder"], results["traceback_ladder"], results["frame_ladder"]):
+            for ladder_set in (results["task_ladder"], results["traceback_ladder"], results["frame_ladder"],
+                               results["issue_ladder"]):
                 for ladder in ladder_set.values():
                     ladder["coverage"] = round(ladder["covered"] / max(ladder["cases"], 1), 4)
                     ladder["precision"] = precision_of(ladder["precise"], ladder["listed"])
@@ -371,6 +413,15 @@ def main():
             check(f"traceback cases through the frame lane: coverage@1 >= {traceback_coverage_min}",
                   fl1["cases"] > 0 and fl1["coverage"] >= traceback_coverage_min,
                   f"{fl1['covered']}/{fl1['cases']} = {fl1['coverage']:.3f}; coverage@5 = {fl5['coverage']:.3f}")
+            il = results["issue_ladder"]
+            if il:
+                check(f"issue cases through mode=task: coverage@1 >= {issue_coverage_min}",
+                      il["1"]["coverage"] >= issue_coverage_min,
+                      f"{il['1']['covered']}/{il['1']['cases']} = {il['1']['coverage']:.3f}; coverage@5 = "
+                      f"{il['5']['coverage']:.3f}")
+                results["summary"]["issue_coverage_min"] = issue_coverage_min
+                results["summary"]["issue_coverage@1"] = il["1"]["coverage"]
+                results["summary"]["issue_coverage@5"] = il["5"]["coverage"]
             once = task_search(api, ws, task_cases[0]["issue_text"])
             twice = task_search(api, ws, task_cases[0]["issue_text"])
             same = task_prediction(once) == task_prediction(twice)

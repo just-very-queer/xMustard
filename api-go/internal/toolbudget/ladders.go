@@ -231,7 +231,7 @@ func taskLadder() *Ladder {
 			{Name: "brief", List: "ranges", Drop: []string{"lanes"},
 				Doc: "ranges lose their lane list; the why still names it"},
 			{Name: "trimmed", Op: opFit, List: "ranges",
-				Doc: "fewer ranges, in lane order (frame, identifier, path, concept); a smaller limit asks for fewer"},
+				Doc: "fewer ranges, in fused rank order; a smaller limit asks for fewer"},
 			{Name: "counts", Op: opCount, List: "ranges", Doc: "ranges become ranges_by_kind"},
 			{Name: "total", Op: opTotal, List: "ranges", Doc: "only total and omitted remain"},
 		},

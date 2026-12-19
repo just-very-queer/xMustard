@@ -21,7 +21,8 @@ import (
 
 // C-FRAMES.1: the frame lane of search mode=task.
 
-// useTaskFrameStubs replaces the frame lane's core reads for one test: outlines maps a
+// useTaskFrameStubs replaces the frame lane's core reads for one test, and turns the
+// ranked lanes off (useTaskRankedLanesOff): outlines maps a
 // repository path to its outline (a path it does not name is not indexed; an outline
 // without a line count holds every line, and one with a negative line count is a file
 // the index holds without having read it, answered with line count 0 as the core
@@ -32,6 +33,9 @@ func useTaskFrameStubs(t *testing.T, outlines map[string]*taskFrameFile, tracked
 	t.Cleanup(func() {
 		taskFrameOutline, taskFrameListPaths, taskFrameIndexFlags = origOutline, origList, origFlags
 	})
+	// the ranked lanes stay out of a frame test's page, so its order is the frame lane's
+	// fused with the stubbed identifiers only
+	useTaskRankedLanesOff(t)
 	var reads []string
 	taskFrameIndexFlags = func(context.Context, string) []string { return nil }
 	taskFrameOutline = func(_ context.Context, _, _ string, _ []string, rel string) (*taskFrameFile, error) {
@@ -69,7 +73,11 @@ func frameFn(name string, lo, hi int, children ...taskFrameSymbol) taskFrameSymb
 }
 
 // A traceback task ranks the innermost repository frame's symbol first: the method
-// holding the line, not its class, and ahead of the identifier lane.
+// holding the line, not its class, ahead of the identifier lane. Since C-FRAMES.2 the page
+// is the lanes' fusion, sorted in floors ahead of the score: the innermost repository
+// frame is pinned in the first floor, the identifier ConfigError follows in the named
+// floor, and the deeper frames (run, then main.py:9) fuse in the last floor in the frame
+// lane's order.
 func TestTaskSearchRanksTheInnermostRepoFrameFirst(t *testing.T) {
 	dataDir, ws, _, _ := historyRepo(t)
 	useTaskSymbolStub(t, map[string]taskSymbolAnswer{
@@ -96,7 +104,7 @@ pkg.errors.ConfigError: /etc/app.toml`
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ans.Ranges) < 3 {
+	if len(ans.Ranges) < 4 {
 		t.Fatalf("three repository frames and an identifier: %+v", ans.Ranges)
 	}
 	first := ans.Ranges[0]
@@ -107,24 +115,15 @@ pkg.errors.ConfigError: /etc/app.toml`
 	if !strings.HasPrefix(first.Why, "lane=frame: `pkg/store.py:44`") || !strings.Contains(first.Why, "innermost repository frame") {
 		t.Fatalf("the why names the frame and its position: %q", first.Why)
 	}
-	if ans.Ranges[1].Name != "run" {
-		t.Fatalf("the next frame outward is next: %+v", ans.Ranges[1])
+	if r := ans.Ranges[1]; r.Name != "ConfigError" || !slices.Equal(r.Lanes, []string{"identifier"}) {
+		t.Fatalf("the identifier ties the innermost frame and follows it: %+v", r)
+	}
+	if ans.Ranges[2].Name != "run" {
+		t.Fatalf("the next frame outward is next: %+v", ans.Ranges[2])
 	}
 	// main.py:9 is module-level code: a file range on its line
-	if r := ans.Ranges[2]; r.Kind != "file" || r.Path != "main.py" || !slices.Equal(r.Lines, []int{9, 9}) {
+	if r := ans.Ranges[3]; r.Kind != "file" || r.Path != "main.py" || !slices.Equal(r.Lines, []int{9, 9}) {
 		t.Fatalf("a frame outside any symbol answers its file line: %+v", r)
-	}
-	var sawIdentifier bool
-	for i, r := range ans.Ranges {
-		if slices.Contains(r.Lanes, "identifier") {
-			sawIdentifier = true
-			if i < 3 {
-				t.Fatalf("the frame lane runs ahead of the identifier lane: %+v", ans.Ranges)
-			}
-		}
-	}
-	if !sawIdentifier {
-		t.Fatalf("the identifier lane still answers after the frames: %+v", ans.Ranges)
 	}
 	d := ans.Decomposition
 	if len(d.Frames) != 3 || d.ExternalFrames != 1 {
@@ -576,7 +575,8 @@ func TestTaskFrameLaneWithTheRealCore(t *testing.T) {
 			t.Fatalf("%s: no range; frames %+v, degradations %v", tc.name, ans.Decomposition.Frames, ans.Degradations)
 		}
 		r := ans.Ranges[0]
-		if r.Path != tc.path || !strings.HasSuffix(r.Name, tc.symbol) || !slices.Equal(r.Lanes, []string{"frame"}) {
+		// since C-FRAMES.2 other lanes may also find it: the frame lane leads its lanes
+		if r.Path != tc.path || !strings.HasSuffix(r.Name, tc.symbol) || len(r.Lanes) == 0 || r.Lanes[0] != "frame" {
 			t.Fatalf("%s: the innermost repo frame's symbol %s in %s must rank first: %+v; frames %+v; degradations %v",
 				tc.name, tc.symbol, tc.path, r, ans.Decomposition.Frames, ans.Degradations)
 		}
