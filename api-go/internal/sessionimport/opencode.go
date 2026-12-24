@@ -6,15 +6,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // plainID is what an OpenCode session or message id must look like before it is joined
 // into a path: the ids are untrusted JSON, and one such as ../../x or with glob
 // metacharacters would read files outside the store root.
-var plainID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+var plainID = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 // opencode reads OpenCode's JSON storage: <root>/session/<project>/<id>.json (with the
 // directory and title), <root>/message/<session>/<id>.json and <root>/part/<message>/

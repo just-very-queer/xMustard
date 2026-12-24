@@ -19,9 +19,10 @@ package dedupe
 import (
 	"hash/fnv"
 	"math"
-	"regexp"
 	"slices"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Thresholds, as upstream.
@@ -35,8 +36,8 @@ const (
 )
 
 var (
-	spaces   = regexp.MustCompile(`\s+`)
-	nonFuzzy = regexp.MustCompile(`[^a-z0-9' ]`)
+	spaces   = lazyre.New(`\s+`)
+	nonFuzzy = lazyre.New(`[^a-z0-9' ]`)
 )
 
 // NormalizeExact lower-cases text and collapses whitespace, so equal texts map to one

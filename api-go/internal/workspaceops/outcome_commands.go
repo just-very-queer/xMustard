@@ -8,12 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -447,7 +447,7 @@ func confineCommandDir(root, cwd string) (dir, rel string, err error) {
 // -I), or after a character a value may be split at (= : , ; @ space quote). A program
 // can take any argument as a path, so no argument may start outside the working
 // directory or climb above it; cwd addresses another part of the tree.
-var outsidePath = regexp.MustCompile(`(?:^(?:-[A-Za-z])?|[=:,;@\s'"])[/\\~]|(?:^(?:-[A-Za-z])?|[=:,;@\s'"/\\])\.\.(?:$|[=:,;@\s'"/\\])`)
+var outsidePath = lazyre.New(`(?:^(?:-[A-Za-z])?|[=:,;@\s'"])[/\\~]|(?:^(?:-[A-Za-z])?|[=:,;@\s'"/\\])\.\.(?:$|[=:,;@\s'"/\\])`)
 
 // checkArgumentPaths refuses arguments that name a path outside the working directory,
 // lexically or, for an argument or a flag's value, through a symlink in the repository.

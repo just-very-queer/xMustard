@@ -8,18 +8,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/rustcore"
 )
 
 var (
-	bugHeaderRE = regexp.MustCompile(`^###\s+(P\d_\d{2}M\d{2}_\d{3})\.\s+(.*)$`)
-	statusRE    = regexp.MustCompile(`^- Status \(([^)]+)\):\s*(.*)$`)
-	evidenceRE  = regexp.MustCompile("`([^`:]+)(?::(\\d+))?`")
+	bugHeaderRE = lazyre.New(`^###\s+(P\d_\d{2}M\d{2}_\d{3})\.\s+(.*)$`)
+	statusRE    = lazyre.New(`^- Status \(([^)]+)\):\s*(.*)$`)
+	evidenceRE  = lazyre.New("`([^`:]+)(?::(\\d+))?`")
 )
 
 func ScanWorkspace(dataDir string, workspaceID string) (*workspaceSnapshot, error) {

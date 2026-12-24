@@ -5,9 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Grep (xm-grep/1) and lint (xm-lint/1) share a grouped engine: pass 1 counts
@@ -241,10 +242,9 @@ func grepUnnumberedContext(st *groupState, t []byte) (groupedItem, bool) {
 // reached. Use limit=200 for more]", "[50KB limit reached]", OpenCode's "(Results are
 // truncated: showing first 100 results. …)"); other lines starting with '[' or '(' are
 // output like any other.
-var noticeRe = func() *regexp.Regexp {
-	const words = `\b(limit reached|more (lines|entries|results|matches|files)|truncated|omitted|not shown|no (matches|results|files))\b`
-	return regexp.MustCompile(`(?i)^(\[[^\[\]]*` + words + `[^\[\]]*\]|\([^()]*` + words + `[^()]*\))$`)
-}()
+var noticeRe = lazyre.New(`(?i)^(\[[^\[\]]*` + noticeWords + `[^\[\]]*\]|\([^()]*` + noticeWords + `[^()]*\))$`)
+
+const noticeWords = `\b(limit reached|more (lines|entries|results|matches|files)|truncated|omitted|not shown|no (matches|results|files))\b`
 
 func isNotice(t []byte) bool {
 	return len(t) > 2 && len(t) <= 512 && (t[0] == '[' || t[0] == '(') && noticeRe.Match(t)
@@ -265,10 +265,10 @@ func splitUnnumbered(t []byte) (path, rest []byte, ok bool) {
 }
 
 var (
-	sevErrorRe   = regexp.MustCompile(`(?i)(^|[\s\[(:])(error|fatal|critical)\b|^\s*[EF]\d{2,4}\b|^\s*error\[`)
-	sevWarnRe    = regexp.MustCompile(`(?i)(^|[\s\[(:])(warning|warn)\b|^\s*[WC]\d{2,4}\b`)
-	lintSummary  = regexp.MustCompile(`(?i)(\d+ problems?|found \d+ (errors?|issues?)|\d+ errors?(,| and) \d+ warnings?|all checks passed|no issues found|success: no issues|\d+ issues?\.?$|\d+ files? checked)`)
-	lintGoHeader = regexp.MustCompile(`^# \S+$`)
+	sevErrorRe   = lazyre.New(`(?i)(^|[\s\[(:])(error|fatal|critical)\b|^\s*[EF]\d{2,4}\b|^\s*error\[`)
+	sevWarnRe    = lazyre.New(`(?i)(^|[\s\[(:])(warning|warn)\b|^\s*[WC]\d{2,4}\b`)
+	lintSummary  = lazyre.New(`(?i)(\d+ problems?|found \d+ (errors?|issues?)|\d+ errors?(,| and) \d+ warnings?|all checks passed|no issues found|success: no issues|\d+ issues?\.?$|\d+ files? checked)`)
+	lintGoHeader = lazyre.New(`^# \S+$`)
 )
 
 var lintRules = &groupedRules{family: FamilyLint, id: "xm-lint", parse: parseLintLine, sevName: true}

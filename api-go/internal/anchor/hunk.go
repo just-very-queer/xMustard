@@ -10,9 +10,10 @@
 package anchor
 
 import (
-	"regexp"
 	"strconv"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // LineKind is the kind of one line inside a hunk.
@@ -37,7 +38,7 @@ type Hunk struct {
 	Lines              []HunkLine
 }
 
-var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+var hunkHeader = lazyre.New(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 // ParseHunks parses the unified diff text of one file. Lines before the first @@ header
 // (diff --git, index, ---, +++) are skipped, and parsing stops at the next file's

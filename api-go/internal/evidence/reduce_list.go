@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // List (xm-list/1: ls, tree, list_dir) and glob (xm-glob/1: find, fd, Glob) keep at
@@ -22,7 +23,7 @@ const (
 	maxListSummaries = 8 // tree summaries and tool notices kept
 )
 
-var treeSumRe = regexp.MustCompile(`^\d+ director(y|ies)(, \d+ files?)?$`)
+var treeSumRe = lazyre.New(`^\d+ director(y|ies)(, \d+ files?)?$`)
 
 // ListProjection is the structured list/glob projection.
 type ListProjection struct {

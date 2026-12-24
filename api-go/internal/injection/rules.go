@@ -22,11 +22,13 @@ package injection
 
 import (
 	"fmt"
-	"regexp"
 	"regexp/syntax"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Rule is one instruction pattern. The scan folds the text once (lowercase, every run
@@ -129,7 +131,7 @@ const maxRules = 64
 // it is matched over, and the byte those must hold (0: none).
 type compiledRule struct {
 	id     string
-	re     *regexp.Regexp
+	re     *lazyre.Regexp
 	window int
 	needs  byte
 }
@@ -140,14 +142,25 @@ type trigger struct {
 	rule int
 }
 
-// compiled is Rules compiled once, at package initialization; byFirst indexes their
-// triggers by first byte.
-var compiled, byFirst = compileRules(Rules)
+// ruleTable is Rules ready to scan with; byFirst indexes their triggers by first byte.
+type ruleTable struct {
+	compiled []compiledRule
+	byFirst  *[256][]trigger
+	all      uint64 // a bit set for every compiled rule
+}
+
+// rulesTable is built on the first scan, not at package initialization, and each
+// pattern is compiled when its trigger first occurs: a process that links this package
+// and never scans does not carry them. TestRulesCompile builds the whole table.
+var rulesTable = sync.OnceValue(func() *ruleTable {
+	compiled, byFirst := compileRules(Rules)
+	return &ruleTable{compiled: compiled, byFirst: byFirst, all: uint64(1)<<len(compiled) - 1}
+})
 
 // compileRules compiles the table. A malformed or duplicate rule, a rule without
 // triggers, a trigger that is not lowercase, a pattern whose matches are unbounded or
 // can reach matchWindow, or more rules than the match set holds is a programming error
-// and panics at startup.
+// and panics.
 func compileRules(rules []Rule) ([]compiledRule, *[256][]trigger) {
 	if len(rules) > maxRules {
 		panic(fmt.Sprintf("injection: %d rules exceed the %d the scan tracks", len(rules), maxRules))
@@ -164,7 +177,7 @@ func compileRules(rules []Rule) ([]compiledRule, *[256][]trigger) {
 		if n < 0 || n >= matchWindow {
 			panic(fmt.Sprintf("injection: rule %s matches up to %d bytes, not under the %d-byte window", r.ID, n, matchWindow))
 		}
-		out[i] = compiledRule{id: r.ID, re: regexp.MustCompile(`^(?:` + r.Pattern + `)`), window: n + 1, needs: r.Needs}
+		out[i] = compiledRule{id: r.ID, re: lazyre.New(`^(?:` + r.Pattern + `)`), window: n + 1, needs: r.Needs}
 		for _, lit := range r.Triggers {
 			if lit == "" || strings.IndexFunc(lit, unicode.IsUpper) >= 0 {
 				panic(fmt.Sprintf("injection: rule %s trigger %q is empty or not lowercase", r.ID, lit))

@@ -61,7 +61,8 @@ func Scan(parts ...string) Report {
 	for _, p := range parts {
 		total += len(p)
 	}
-	sc := scanner{tries: matchTriesBase + min(total, MaxScanBytes)/matchBytesPerTry}
+	rules := rulesTable()
+	sc := scanner{rules: rules, tries: matchTriesBase + min(total, MaxScanBytes)/matchBytesPerTry}
 	room, truncated := MaxScanBytes, false
 	bp := foldBuffers.Get().(*[]byte)
 	defer foldBuffers.Put(bp)
@@ -76,7 +77,7 @@ func Scan(parts ...string) Report {
 			sc.scan(*bp)
 		}
 	}
-	for i, c := range compiled {
+	for i, c := range rules.compiled {
 		if sc.hit&(1<<i) != 0 {
 			rep.Flags = append(rep.Flags, c.id)
 		}
@@ -90,12 +91,10 @@ func Scan(parts ...string) Report {
 	return rep
 }
 
-// allRules has a bit set for every compiled rule.
-var allRules = uint64(1)<<len(compiled) - 1
-
 // scanner is one scan's state across the parts it folds.
 type scanner struct {
-	hit       uint64 // bit i: compiled[i] matched
+	rules     *ruleTable
+	hit       uint64 // bit i: rules.compiled[i] matched
 	tries     int    // patterns the scan may still try
 	saturated bool   // the budget ran out; the scan stopped
 }
@@ -108,18 +107,18 @@ type scanner struct {
 // try would overspend it.
 func (sc *scanner) scan(f []byte) {
 	prevWord := false
-	for i := 0; i < len(f) && sc.hit != allRules && !sc.saturated; i++ {
+	for i := 0; i < len(f) && sc.hit != sc.rules.all && !sc.saturated; i++ {
 		b := f[i]
 		word := isWordByte(b)
 		if word && prevWord {
 			continue
 		}
 		prevWord = word
-		for _, t := range byFirst[b] {
+		for _, t := range sc.rules.byFirst[b] {
 			if sc.hit&(1<<t.rule) != 0 || !hasPrefix(f[i:], t.lit) {
 				continue
 			}
-			c := &compiled[t.rule]
+			c := &sc.rules.compiled[t.rule]
 			w := f[i:min(len(f), i+c.window)]
 			if c.needs != 0 && bytes.IndexByte(w, c.needs) < 0 {
 				continue

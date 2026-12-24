@@ -43,7 +43,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +52,8 @@ import (
 	"modernc.org/libc"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // OpenModeIdentity is the identity every unauthenticated caller collapses to in open
@@ -1055,7 +1056,7 @@ const (
 // and WS-29c/d's writer is where an exact-keyed grant lookup belongs.
 const MaxListLimit = maxListLimit
 
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9_.:@-]+$`)
+var idPattern = lazyre.New(`^[A-Za-z0-9_.:@-]+$`)
 
 // validID rejects ids that could escape a namespace or smuggle delimiters (SEC-05).
 func validID(kind, id string) error {

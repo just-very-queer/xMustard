@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -53,13 +54,13 @@ const (
 // identifierShape matches a declaration-shaped token: a dotted or underscored name of
 // two or more segments, an exported CamelCase name, or a backticked name. It is
 // deliberately conservative: a lowercase English word is a concept, not an identifier.
-var identifierShape = regexp.MustCompile(`^` + "`?" + `(?:[A-Z][A-Za-z0-9]*|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*)` + "`?" + `$`)
+var identifierShape = lazyre.New(`^` + "`?" + `(?:[A-Z][A-Za-z0-9]*|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*)` + "`?" + `$`)
 
 // pathShape matches a token shaped like a repository path: a slash-namespaced path, or
 // a dotted name whose suffix is a known file extension. The extension set is what tells
 // `src/lib.rs` (a path) from `server.port` (a member identifier), which the pattern alone
 // cannot: both are `word.word`.
-var pathShape = regexp.MustCompile(`^(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+$`)
+var pathShape = lazyre.New(`^(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+$`)
 
 // fileExtensions is the set of suffixes a dotted token needs to be a path hint rather
 // than a member identifier. It is deliberately a table, not a heuristic: `go`, `rs`,

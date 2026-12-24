@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"xmustard/api-go/internal/anchor"
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/govstore"
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -72,7 +72,7 @@ type MemoryAnchor struct {
 // as an identifier.
 type anchorExtractor struct {
 	kind    string
-	find    *regexp.Regexp
+	find    *lazyre.Regexp
 	keep    func(x *anchorExtraction, match string) (string, bool)
 	consume bool
 }
@@ -95,24 +95,24 @@ func setOf(vals ...string) map[string]bool {
 }
 
 var (
-	fencedCode = regexp.MustCompile("(?s)```[^\\n]*\\n(.*?)```")
-	backticked = regexp.MustCompile("`([^`\\n]{1,256})`")
+	fencedCode = lazyre.New("(?s)```[^\\n]*\\n(.*?)```")
+	backticked = lazyre.New("`([^`\\n]{1,256})`")
 	// qualifiedName is PAR-RCL-02's identifier pattern.
-	qualifiedName = regexp.MustCompile(`[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+`)
-	sourceFile    = regexp.MustCompile(`^[\w.@-]+\.(?:go|rs|ts|tsx|js|jsx|mjs|cjs|py|md|json|ya?ml|toml|sql|sh|mod|sum|lock|txt|proto|java|kt|rb|c|h|cc|cpp|hpp|cs|swift|php|vue|svelte|css|scss|html|ini|cfg|conf|env)$`)
-	plainName     = regexp.MustCompile(`^[A-Za-z_][\w:#.-]*$`)
+	qualifiedName = lazyre.New(`[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+`)
+	sourceFile    = lazyre.New(`^[\w.@-]+\.(?:go|rs|ts|tsx|js|jsx|mjs|cjs|py|md|json|ya?ml|toml|sql|sh|mod|sum|lock|txt|proto|java|kt|rb|c|h|cc|cpp|hpp|cs|swift|php|vue|svelte|css|scss|html|ini|cfg|conf|env)$`)
+	plainName     = lazyre.New(`^[A-Za-z_][\w:#.-]*$`)
 )
 
 var anchorExtractors = []anchorExtractor{
-	{kind: govstore.AnchorURL, find: regexp.MustCompile(`https?://[^\s<>()` + "`" + `"']+`), keep: keepTrimmed},
+	{kind: govstore.AnchorURL, find: lazyre.New(`https?://[^\s<>()` + "`" + `"']+`), keep: keepTrimmed},
 	{kind: govstore.AnchorCommand, find: backticked, keep: keepCommand},
-	{kind: govstore.AnchorCommand, find: regexp.MustCompile(`(?m)^\s*\$ ([^\n]{1,256})`), keep: keepCommand},
-	{kind: govstore.AnchorErrorCode, find: regexp.MustCompile(`\b(?:[A-Z]{1,2}\d{4}|ERR_[A-Z0-9_]+)\b`), keep: keepTrimmed},
-	{kind: govstore.AnchorErrorCode, find: regexp.MustCompile(`\bE[A-Z]{3,11}\b`), keep: keepErrno},
-	{kind: govstore.AnchorEnv, find: regexp.MustCompile(`\$\{?[A-Z][A-Z0-9_]{2,}\}?|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b`), keep: keepEnv},
-	{kind: govstore.AnchorPath, find: regexp.MustCompile(`[\w.@-]*(?:/[\w.@-]+)+`), keep: keepPath, consume: true},
-	{kind: govstore.AnchorPath, find: regexp.MustCompile(`[\w.@-]+\.[A-Za-z]{1,5}\b`), keep: keepPath},
-	{kind: govstore.AnchorConfig, find: regexp.MustCompile(`\b[A-Za-z][\w-]*(?:\.[\w-]+)+\s*[:=]`), keep: keepConfig},
+	{kind: govstore.AnchorCommand, find: lazyre.New(`(?m)^\s*\$ ([^\n]{1,256})`), keep: keepCommand},
+	{kind: govstore.AnchorErrorCode, find: lazyre.New(`\b(?:[A-Z]{1,2}\d{4}|ERR_[A-Z0-9_]+)\b`), keep: keepTrimmed},
+	{kind: govstore.AnchorErrorCode, find: lazyre.New(`\bE[A-Z]{3,11}\b`), keep: keepErrno},
+	{kind: govstore.AnchorEnv, find: lazyre.New(`\$\{?[A-Z][A-Z0-9_]{2,}\}?|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b`), keep: keepEnv},
+	{kind: govstore.AnchorPath, find: lazyre.New(`[\w.@-]*(?:/[\w.@-]+)+`), keep: keepPath, consume: true},
+	{kind: govstore.AnchorPath, find: lazyre.New(`[\w.@-]+\.[A-Za-z]{1,5}\b`), keep: keepPath},
+	{kind: govstore.AnchorConfig, find: lazyre.New(`\b[A-Za-z][\w-]*(?:\.[\w-]+)+\s*[:=]`), keep: keepConfig},
 	{kind: govstore.AnchorIdentifier, find: backticked, keep: keepIdentifier},
 	{kind: govstore.AnchorIdentifier, find: qualifiedName, keep: keepIdentifier},
 }

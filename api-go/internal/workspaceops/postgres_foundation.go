@@ -7,20 +7,21 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 var (
 	errInvalidPostgresRequest = errors.New("invalid postgres request")
-	postgresSchemaNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	postgresTableNamePattern  = regexp.MustCompile(`(?i)create table if not exists\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)`)
-	postgresSearchDocPattern  = regexp.MustCompile(`(?i)alter table\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+add column if not exists\s+search_document\b`)
+	postgresSchemaNamePattern = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	postgresTableNamePattern  = lazyre.New(`(?i)create table if not exists\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)`)
+	postgresSearchDocPattern  = lazyre.New(`(?i)alter table\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+add column if not exists\s+search_document\b`)
 )
 
 var semanticTableNames = map[string]struct{}{
@@ -277,7 +278,7 @@ func extractPostgresSearchDocumentTables(sqlText string) []string {
 	return uniqueSortedMatches(postgresSearchDocPattern, sqlText)
 }
 
-func uniqueSortedMatches(pattern *regexp.Regexp, sqlText string) []string {
+func uniqueSortedMatches(pattern *lazyre.Regexp, sqlText string) []string {
 	seen := map[string]struct{}{}
 	for _, match := range pattern.FindAllStringSubmatch(sqlText, -1) {
 		if len(match) < 2 {
