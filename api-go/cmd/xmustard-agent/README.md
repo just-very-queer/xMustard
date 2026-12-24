@@ -66,7 +66,11 @@ Exit 0 says that the model finished, not that its work is correct.
 
 - No line editing or prompt history beyond what the terminal itself gives.
 - Leaving with a second Ctrl-C does not wait for a command that ignores SIGTERM.
-- One attempt per model call, no retries. No compaction: a conversation over 1.5 MiB fails.
+- A rate limit, an overloaded or failing endpoint, a timeout and a lost connection are
+  retried up to 10 times, with waits of up to 8 s or what `Retry-After` asks (at most
+  5 minutes), unless part of the answer was already shown. Every attempt counts toward the
+  caps. Other failures end the turn at once.
+- No compaction: a conversation over 1.5 MiB fails.
 - A tool result is cut at 32 KiB, with a note.
 - The file tools cannot leave the workspace. `bash` can: it runs with your user's rights and
   is not a sandbox. Variables named like credentials are removed from its environment, but

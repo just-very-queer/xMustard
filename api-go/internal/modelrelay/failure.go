@@ -32,8 +32,8 @@ func Classes() []Class {
 		ContentFilter, Provider, Timeout, Network, Protocol}
 }
 
-// Hint is what an operator can do about a class. This path never retries, so the hint
-// is all the recovery a failure carries.
+// Hint is what an operator can do about a class. This package makes one attempt per call;
+// whether to send it again is the caller's decision.
 func (c Class) Hint() string {
 	switch c {
 	case RateLimit:

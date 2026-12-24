@@ -80,6 +80,8 @@ func (r *renderer) print(e agentloop.Event) error {
 			args = "done"
 		}
 		return r.line(fmt.Sprintf("%s%s %s (%s, %d bytes, %d ms)", indent, printable(e.Tool, false), args, state, e.Bytes, e.MS))
+	case agentloop.EventRetry:
+		return r.line(retryLine(e))
 	case agentloop.EventOutcome:
 		s := "outcome: " + string(e.Outcome)
 		if e.Detail != "" {
@@ -122,6 +124,8 @@ func (r *renderer) printInteractive(e agentloop.Event) error {
 			return r.text(r.dim(" "+state) + "\n")
 		}
 		return r.line(r.dim(indent + oneLine(e.Tool, 64) + " done " + state))
+	case agentloop.EventRetry:
+		return r.line(r.dim(retryLine(e)))
 	case agentloop.EventOutcome:
 		if e.Outcome == agentloop.Completed {
 			return nil
@@ -136,6 +140,10 @@ func (r *renderer) printInteractive(e agentloop.Event) error {
 		return r.line(s)
 	}
 	return nil
+}
+
+func retryLine(e agentloop.Event) string {
+	return fmt.Sprintf("model call failed (%s); %s in %s", e.Failure, e.Detail, duration(time.Duration(e.MS)*time.Millisecond))
 }
 
 // turnDone prints the one-line account of a turn; JSON readers have the usage events.
