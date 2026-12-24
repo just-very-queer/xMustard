@@ -18,8 +18,9 @@ package runverdict
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Verdict is the canonical classification of one pipeline run.
@@ -149,17 +150,17 @@ func Classify(s Signal) V2 {
 // about whether a run is evaluated.
 var infraSignatures = []struct {
 	reason, tier string
-	re           *regexp.Regexp
+	re           *lazyre.Regexp
 }{
-	{"out_of_memory", TierEnvironment, regexp.MustCompile(`(?m)Cannot allocate memory|OutOfMemoryError|out of memory|^Killed$`)},
-	{"disk_full", TierEnvironment, regexp.MustCompile(`No space left on device`)},
-	{"port_in_use", TierEnvironment, regexp.MustCompile(`address already in use`)},
-	{"container_unavailable", TierEnvironment, regexp.MustCompile(`Cannot connect to the Docker daemon|Error response from daemon`)},
-	{"sandbox_unavailable", TierEnvironment, regexp.MustCompile(`sandbox_apply: Operation not permitted|bwrap: |sandbox-exec: `)},
-	{"network_unreachable", TierEnvironment, regexp.MustCompile(`Could not resolve host|Temporary failure in name resolution`)},
-	{"missing_module", TierAmbiguous, regexp.MustCompile(`Cannot find module|MODULE_NOT_FOUND|ModuleNotFoundError`)},
-	{"no_tests_collected", TierAmbiguous, regexp.MustCompile(`no tests ran|collected 0 items`)},
-	{"timeout", TierAmbiguous, regexp.MustCompile(`(?i)timed out|timeout error`)},
+	{"out_of_memory", TierEnvironment, lazyre.New(`(?m)Cannot allocate memory|OutOfMemoryError|out of memory|^Killed$`)},
+	{"disk_full", TierEnvironment, lazyre.New(`No space left on device`)},
+	{"port_in_use", TierEnvironment, lazyre.New(`address already in use`)},
+	{"container_unavailable", TierEnvironment, lazyre.New(`Cannot connect to the Docker daemon|Error response from daemon`)},
+	{"sandbox_unavailable", TierEnvironment, lazyre.New(`sandbox_apply: Operation not permitted|bwrap: |sandbox-exec: `)},
+	{"network_unreachable", TierEnvironment, lazyre.New(`Could not resolve host|Temporary failure in name resolution`)},
+	{"missing_module", TierAmbiguous, lazyre.New(`Cannot find module|MODULE_NOT_FOUND|ModuleNotFoundError`)},
+	{"no_tests_collected", TierAmbiguous, lazyre.New(`no tests ran|collected 0 items`)},
+	{"timeout", TierAmbiguous, lazyre.New(`(?i)timed out|timeout error`)},
 }
 
 // ClassifyText returns the first infrastructure signature in text, or nil when the

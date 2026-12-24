@@ -3,11 +3,11 @@ package workspaceops
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 
 	"xmustard/api-go/internal/govstore"
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Tiered conflict candidates (WS-27, PAR-GOV-11). Deterministic and advisory: remember
@@ -240,8 +240,8 @@ type textFacts struct {
 }
 
 var (
-	factToken = regexp.MustCompile(`v?\d+(?:\.\d+)+|\d{4}-\d{2}(?:-\d{2})?|\d+|[a-z_][a-z0-9_]*(?:'[a-z]+)?|[;,()!?\n]|\.(?:\s|$)`)
-	isoDate   = regexp.MustCompile(`^\d{4}-\d{2}`)
+	factToken = lazyre.New(`v?\d+(?:\.\d+)+|\d{4}-\d{2}(?:-\d{2})?|\d+|[a-z_][a-z0-9_]*(?:'[a-z]+)?|[;,()!?\n]|\.(?:\s|$)`)
+	isoDate   = lazyre.New(`^\d{4}-\d{2}`)
 	stopWords = setOf("a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of", "on", "in", "at", "for",
 		"by", "with", "and", "or", "as", "it", "its", "this", "that", "these", "from", "should", "must", "will", "shall",
 		"can", "may", "set", "sets", "use", "uses", "using", "via", "than", "then", "because", "so", "into", "over",

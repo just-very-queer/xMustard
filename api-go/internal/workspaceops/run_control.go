@@ -10,13 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -64,7 +64,7 @@ var defaultCodexModels = []string{
 	"gpt-5.2-codex",
 }
 
-var opencodeModelTokenPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*(/[A-Za-z0-9][A-Za-z0-9._:-]*)+$`)
+var opencodeModelTokenPattern = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]*(/[A-Za-z0-9][A-Za-z0-9._:-]*)+$`)
 
 var runManagedCommand = rustcore.RunManagedCommand
 var planningCommandTimeout = 60 * time.Second

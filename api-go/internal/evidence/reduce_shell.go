@@ -6,12 +6,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // The line engine behind the shell, build, log, git and test families. It is
@@ -87,9 +88,9 @@ const (
 
 // frame patterns: stack frames in the common runtimes' traces.
 var (
-	strongFrame = regexp.MustCompile(`^(\s+at \S|\s*File ".*", line \d+|\s+\S+\.(go|rs|ts|tsx|js|jsx|mjs|cjs|py|rb|java|kt|cs|cpp|cc|c|h|php|swift|scala|ex|exs|dart)(:\d+)+|\s+\d+: \S|#\d+\s+0x[0-9a-fA-F]+ |\s*from \S+:\d+:in |\S+\.rb:\d+:in |\s+\.\.\. \d+ more|goroutine \d+ \[)`)
-	goFuncFrame = regexp.MustCompile(`^(created by )?[A-Za-z_][\w./*()\[\]{}-]*\(.*\)( in goroutine \d+)?$`)
-	exitText    = regexp.MustCompile(`(?i)(?:\bexit(?:ed with)?(?: code| status)[: ]\s*(-?\d+)|process (?:finished|exited|completed) with (?:exit )?code (-?\d+)|returned non-zero exit status (\d+)|\*\*\* \[[^\]]*\] error (\d+)|command failed with exit code (\d+))`)
+	strongFrame = lazyre.New(`^(\s+at \S|\s*File ".*", line \d+|\s+\S+\.(go|rs|ts|tsx|js|jsx|mjs|cjs|py|rb|java|kt|cs|cpp|cc|c|h|php|swift|scala|ex|exs|dart)(:\d+)+|\s+\d+: \S|#\d+\s+0x[0-9a-fA-F]+ |\s*from \S+:\d+:in |\S+\.rb:\d+:in |\s+\.\.\. \d+ more|goroutine \d+ \[)`)
+	goFuncFrame = lazyre.New(`^(created by )?[A-Za-z_][\w./*()\[\]{}-]*\(.*\)( in goroutine \d+)?$`)
+	exitText    = lazyre.New(`(?i)(?:\bexit(?:ed with)?(?: code| status)[: ]\s*(-?\d+)|process (?:finished|exited|completed) with (?:exit )?code (-?\d+)|returned non-zero exit status (\d+)|\*\*\* \[[^\]]*\] error (\d+)|command failed with exit code (\d+))`)
 )
 
 func isFrame(line []byte, inRun bool) bool {
@@ -923,7 +924,7 @@ func familyHeader(rules *lineRules, f *Facts) string {
 
 // --- shell, build, log and git rules ---
 
-var progressLine = regexp.MustCompile(`(?i)^\s*(\[?\s*\d{1,3}(\.\d+)?%\]?|[#=>\-.\s]{0,4}\[[#=>\-\s.]+\]|downloading|downloaded|fetching|fetched|resolving|resolved|compiling|compiled|checking|building|installing|installed|unpacking|extracting|collecting|uploading|progress|receiving objects|resolving deltas|counting objects|compressing objects|writing objects|remote: (counting|compressing|enumerating|total))\b`)
+var progressLine = lazyre.New(`(?i)^\s*(\[?\s*\d{1,3}(\.\d+)?%\]?|[#=>\-.\s]{0,4}\[[#=>\-\s.]+\]|downloading|downloaded|fetching|fetched|resolving|resolved|compiling|compiled|checking|building|installing|installed|unpacking|extracting|collecting|uploading|progress|receiving objects|resolving deltas|counting objects|compressing objects|writing objects|remote: (counting|compressing|enumerating|total))\b`)
 
 // progress reports a progress/noise line that carries no failure evidence: only
 // those collapse (a "Checking ... error" line is never hidden as progress).
@@ -946,9 +947,9 @@ var shellRules = &lineRules{
 }
 
 var (
-	buildErrorLine = regexp.MustCompile(`(?i)(\berror(\[[a-z]?\d+\])?:|: error |\bfatal\b|undefined (reference|symbol)|cannot find|no such file|failed to compile|build failed|compilation failed|\*\*\* \[)`)
-	buildWarnLine  = regexp.MustCompile(`(?i)\bwarning(\[[a-z]?\d+\])?:`)
-	buildSummary   = regexp.MustCompile(`(?i)^(\s*(finished|built|compiled successfully|build succeeded|build failed)|.*\b\d+ (errors?|warnings?) generated|error: could not compile|found \d+ errors?|\d+ error\(s\), \d+ warning\(s\)|BUILD (SUCCESSFUL|FAILED))`)
+	buildErrorLine = lazyre.New(`(?i)(\berror(\[[a-z]?\d+\])?:|: error |\bfatal\b|undefined (reference|symbol)|cannot find|no such file|failed to compile|build failed|compilation failed|\*\*\* \[)`)
+	buildWarnLine  = lazyre.New(`(?i)\bwarning(\[[a-z]?\d+\])?:`)
+	buildSummary   = lazyre.New(`(?i)^(\s*(finished|built|compiled successfully|build succeeded|build failed)|.*\b\d+ (errors?|warnings?) generated|error: could not compile|found \d+ errors?|\d+ error\(s\), \d+ warning\(s\)|BUILD (SUCCESSFUL|FAILED))`)
 )
 
 var buildRules = &lineRules{
@@ -974,8 +975,8 @@ var buildRules = &lineRules{
 }
 
 var (
-	logLevelError = regexp.MustCompile(`(?i)\b(error|err|fatal|crit(ical)?|panic|emerg|alert|severe)\b`)
-	logLevelWarn  = regexp.MustCompile(`(?i)\b(warn|warning)\b`)
+	logLevelError = lazyre.New(`(?i)\b(error|err|fatal|crit(ical)?|panic|emerg|alert|severe)\b`)
+	logLevelWarn  = lazyre.New(`(?i)\b(warn|warning)\b`)
 )
 
 var logRules = &lineRules{

@@ -26,7 +26,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +33,7 @@ import (
 
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/injection"
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Default limits. Configuration may LOWER them (XMUSTARD_EVIDENCE_*); an increase needs
@@ -312,7 +312,7 @@ func (s *Store) Limits() Limits { return s.limits }
 // SetClock replaces the store clock (tests).
 func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
-var safeWorkspace = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+var safeWorkspace = lazyre.New(`^[A-Za-z0-9_.-]+$`)
 
 func (s *Store) wsDir(ws string) (string, error) {
 	if ws == "" || strings.Contains(ws, "..") || !safeWorkspace.MatchString(ws) {

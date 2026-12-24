@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"xmustard/api-go/internal/budget"
 	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/govstore"
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/redact"
 	"xmustard/api-go/internal/rustcore"
 )
@@ -334,7 +334,7 @@ func commandOutput(ctx context.Context, cmd *preparedCommand, res *rustcore.Mana
 
 // droppedMarker is the bounded runner's note in an excerpt whose middle it dropped
 // (rust-core verification.rs BoundedCapture): it names the stream's true size.
-var droppedMarker = regexp.MustCompile(`\.\.\.\[dropped \d+ bytes of (\d+) total\]`)
+var droppedMarker = lazyre.New(`\.\.\.\[dropped \d+ bytes of (\d+) total\]`)
 
 // streamBytes is the size of the stream an excerpt came from.
 func streamBytes(excerpt string) int64 {

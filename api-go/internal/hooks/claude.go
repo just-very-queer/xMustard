@@ -19,9 +19,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Claude is Claude Code's hook protocol.
@@ -376,7 +377,7 @@ func digest(b []byte) string {
 var ownToolKinds = map[string]string{"remember": "memory_proposed", "verify": "memory_verified"}
 
 // memoryIDPattern finds the memory id an xMustard result names.
-var memoryIDPattern = regexp.MustCompile(`"(?:id|entry_id)"\s*:\s*"(ctx_[0-9a-f]{6,64})"`)
+var memoryIDPattern = lazyre.New(`"(?:id|entry_id)"\s*:\s*"(ctx_[0-9a-f]{6,64})"`)
 
 // OwnMemoryCall reports, for a call of xMustard's own remember or verify tool, the
 // ledger kind of the memory action and the memory it names (from the tool input's

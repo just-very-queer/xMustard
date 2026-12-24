@@ -7,11 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // ReducerVersion identifies the deterministic reduction rules below.
@@ -140,7 +141,7 @@ func reduceGeneric(ctx context.Context, r io.ReaderAt, n int64, contentType stri
 // salient marks failure evidence that must survive reduction.
 // Whitespace between a status key and its value is unbounded, as in JSON; the
 // confirmation window extends over adjacent separator runs (salience.go).
-var salient = regexp.MustCompile(`(?i)(error|fail|panic|exception|traceback|fatal|assert|conflict|contradict|stale"\s*:\s*true|"is_?error"\s*:\s*true|"(ok|passed|success)"\s*:\s*false|exit[_ ]?(code|status)"?\s*[:=]\s*[1-9])`)
+var salient = lazyre.New(`(?i)(error|fail|panic|exception|traceback|fatal|assert|conflict|contradict|stale"\s*:\s*true|"is_?error"\s*:\s*true|"(ok|passed|success)"\s*:\s*false|exit[_ ]?(code|status)"?\s*[:=]\s*[1-9])`)
 
 // classify decides how an original may be reduced: "json" (valid JSON document),
 // "text" (valid UTF-8 text that is not declared JSON), or "unsupported" (declared JSON
@@ -926,7 +927,7 @@ func jsonPointerToken(raw []byte) string {
 // --- text reduction ---
 
 // stackLine marks continuation lines of a stack trace (kept with a salient line).
-var stackLine = regexp.MustCompile(`^(\s+at |\s+File "|\s+\S+\.(go|rs|ts|js|py):\d+|goroutine \d+|\s+\d+: |Caused by:|\s+\.\.\. \d+ more)`)
+var stackLine = lazyre.New(`^(\s+at |\s+File "|\s+\S+\.(go|rs|ts|js|py):\d+|goroutine \d+|\s+\d+: |Caused by:|\s+\.\.\. \d+ more)`)
 
 const (
 	textHead         = 40

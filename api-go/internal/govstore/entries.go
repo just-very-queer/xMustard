@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Lifecycle states. Only an active entry is served; the others stay retrievable by id.
@@ -51,7 +52,7 @@ var (
 	validPermissions = set("readonly", "readwrite")
 	validStatuses    = set(StatusPending, StatusVerified, StatusRejected)
 	validModes       = set(ModePeerVerified, ModeSelfAssertedOpenMode, ModeSingleAgent)
-	tagPattern       = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	tagPattern       = lazyre.New(`^[A-Za-z0-9_.-]{1,64}$`)
 )
 
 func set(vals ...string) map[string]bool {

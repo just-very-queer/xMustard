@@ -3,7 +3,6 @@ package compaction
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/injection"
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Summaries by kind. A replaced tool result is described in one line from its call's
@@ -173,7 +173,7 @@ func readSummary(x *exchange) string {
 }
 
 // grepHit is a path:line: prefix of a search result line.
-var grepHit = regexp.MustCompile(`^([^\s:]+):\d+[:-]`)
+var grepHit = lazyre.New(`^([^\s:]+):\d+[:-]`)
 
 func grepSummary(x *exchange) string {
 	files := map[string]bool{}
@@ -215,15 +215,15 @@ func diffSummary(x *exchange) string {
 
 // exitPatterns find a command's exit status in its output, in the forms the clients
 // print it.
-var exitPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?m)^Exit code:? (-?\d+)`),
-	regexp.MustCompile(`Process exited with code (-?\d+)`),
-	regexp.MustCompile(`"(?:exit_code|exitCode|exit)"\s*:\s*(-?\d+)`),
-	regexp.MustCompile(`exit status (-?\d+)`),
+var exitPatterns = []*lazyre.Regexp{
+	lazyre.New(`(?m)^Exit code:? (-?\d+)`),
+	lazyre.New(`Process exited with code (-?\d+)`),
+	lazyre.New(`"(?:exit_code|exitCode|exit)"\s*:\s*(-?\d+)`),
+	lazyre.New(`exit status (-?\d+)`),
 }
 
 // failureLine finds the first line that reports a failure.
-var failureLine = regexp.MustCompile(`(?i)\b(errors?|fail|failed|failures?|failing|panic|fatal|exception)\b`)
+var failureLine = lazyre.New(`(?i)\b(errors?|fail|failed|failures?|failing|panic|fatal|exception)\b`)
 
 func commandSummary(x *exchange) string {
 	head := fmt.Sprintf("%s %s", toolName(x), quoteArg(x, "command"))
@@ -313,7 +313,7 @@ func safeSnippet(x *exchange, s string) string {
 
 // idPattern is an identifier: a task id, a status, a server or tool name, a URI. It
 // holds no space, so it can name a thing but not carry a sentence.
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9_.:/@?=&%#+-]{1,96}$`)
+var idPattern = lazyre.New(`^[A-Za-z0-9_.:/@?=&%#+-]{1,96}$`)
 
 // idText is s when it is an identifier, else "" (withheld). Identifiers are quoted from
 // any tool's result, trusted or not.

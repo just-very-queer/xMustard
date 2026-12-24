@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"xmustard/api-go/internal/dedupe"
 	"xmustard/api-go/internal/govstore"
 	"xmustard/api-go/internal/injection"
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/redact"
 )
 
@@ -321,7 +321,7 @@ type ContextActor struct {
 
 // safeIDPattern rejects anything that could escape the data dir or be a path
 // traversal: only alphanumerics, dash, underscore, dot (with ".." rejected).
-var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+var safeIDPattern = lazyre.New(`^[A-Za-z0-9_.-]+$`)
 
 func validateSafeID(kind, id string) error {
 	if id == "" || strings.Contains(id, "..") || strings.ContainsRune(id, 0) || !safeIDPattern.MatchString(id) {
