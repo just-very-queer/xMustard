@@ -304,10 +304,12 @@ fn trigram_sketch(text: &str) -> Vec<f32> {
     for t in tokens(text) {
         add(&t, 1.0);
         let padded = format!("^{t}$");
-        let chars: Vec<char> = padded.chars().collect();
-        for w in chars.windows(3) {
-            let tri: String = w.iter().collect();
-            add(&tri, 0.5);
+        // three characters at a time, as slices of the padded token: a query sketches
+        // every distinct name of the repository, so a trigram allocates nothing
+        let mut bounds: Vec<usize> = padded.char_indices().map(|(i, _)| i).collect();
+        bounds.push(padded.len());
+        for w in bounds.windows(4) {
+            add(&padded[w[0]..w[3]], 0.5);
         }
     }
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -4466,6 +4468,39 @@ mod tests {
             "an unrelated symbol must not get a proximity credit: {}",
             orphan.reason
         );
+    }
+
+    /// The sketch hashes slices of a padded token; the features are the token and every
+    /// three-character window, whatever the characters' widths.
+    #[test]
+    fn trigram_sketch_hashes_every_character_window() {
+        for text in [
+            "a",
+            "ab",
+            "dashboard",
+            "parseHTTPServer2",
+            "naïve_日本語",
+            "中",
+            "",
+        ] {
+            let mut want = vec![0f32; SKETCH_DIM];
+            for t in tokens(text) {
+                let chars: Vec<char> = format!("^{t}$").chars().collect();
+                let grams = chars
+                    .windows(3)
+                    .map(|w| (w.iter().collect::<String>(), 0.5));
+                for (feat, w) in std::iter::once((t.clone(), 1.0f32)).chain(grams) {
+                    let h = fnv1a(&feat);
+                    let sign = if (h >> 33) & 1 == 0 { 1.0 } else { -1.0 };
+                    want[(h % SKETCH_DIM as u64) as usize] += w * sign;
+                }
+            }
+            let norm = want.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                want.iter_mut().for_each(|x| *x /= norm);
+            }
+            assert_eq!(trigram_sketch(text), want, "{text:?}");
+        }
     }
 
     #[test]

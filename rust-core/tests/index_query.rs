@@ -1584,6 +1584,9 @@ fn client_rounds(s: &mut Serve, root: &str, load: Load, i: usize) -> Vec<Value> 
 struct Above {
     rss: f64,
     dirty: f64,
+    /// The file-backed part of `rss` (the binary's and the libraries' pages), reported
+    /// and not bounded.
+    file: f64,
 }
 
 struct Measured {
@@ -1719,6 +1722,7 @@ fn measure(storage: &str, load: Load) -> Measured {
                 if let Some(m) = memprobe::sample(pid) {
                     peak.rss = peak.rss.max(m.rss);
                     peak.dirty = peak.dirty.max(m.dirty);
+                    peak.file = peak.file.max(m.file);
                 }
                 tree.sample(pid, building.load(Ordering::Relaxed));
                 std::thread::sleep(Duration::from_millis(5));
@@ -1803,6 +1807,7 @@ fn measure(storage: &str, load: Load) -> Measured {
     let above = |m: memprobe::Mem| Above {
         rss: memprobe::mib(m.rss.saturating_sub(base.rss)),
         dirty: memprobe::mib(m.dirty.saturating_sub(base.dirty)),
+        file: memprobe::mib(m.file.saturating_sub(base.file)),
     };
     let m = Measured {
         steady: above(steady),
@@ -1810,7 +1815,7 @@ fn measure(storage: &str, load: Load) -> Measured {
         after_swap: above(swapped),
         generations: gens,
     };
-    let row = |a: Above| format!("+{:.1} (dirty +{:.1})", a.rss, a.dirty);
+    let row = |a: Above| format!("+{:.1} (dirty +{:.1}, file +{:.1})", a.rss, a.dirty, a.file);
     eprintln!(
         "{storage}, {load:?}: base {:.1} MiB (dirty {:.1}), steady {}, swap peak {}, after swap {}; index {}",
         memprobe::mib(base.rss),
