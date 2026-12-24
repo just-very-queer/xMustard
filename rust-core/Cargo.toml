@@ -114,6 +114,31 @@ lang-bash = ["dep:tree-sitter-bash"]
 # the lean no-Docker / 50-100 MB profile. See search.rs onnx_embed (XM-PRO-012).
 semantic-onnx = ["dep:fastembed"]
 
+# The release core is built for size: the resident worker's RSS counts the code pages its
+# queries touch, and the kernel maps code in 64 KiB runs, so most of `.text` became
+# resident (8.4 of 10.5 MiB) whatever a query ran. At `s` with one codegen unit `.text` is
+# about a quarter smaller. The dependencies that do bulk work (SQLite, the parser runtime,
+# byte scanning and hashing) keep a speed level. Unwinding stays: `serve` answers a
+# panicking request through catch_unwind.
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 2
+[profile.release.package.tree-sitter]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.sha1]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+
 # Debug/test builds hash up to the 64 MiB identity budget; an unoptimized SHA-256 made
 # that regression take ~12 s. Optimizing only this dependency keeps tests about behavior.
 # Release builds are unaffected.

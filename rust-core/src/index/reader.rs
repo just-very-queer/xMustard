@@ -726,19 +726,23 @@ impl Communities {
     fn compute(seg: &Segment) -> Result<Communities, String> {
         let n = seg.counts().files;
         let mut community: Vec<u32> = (0..n).collect();
+        // (community, weight) of one file's neighbours, reused across files
+        let mut near: Vec<(u32, u64)> = Vec::new();
         for _ in 0..20 {
             let mut changed = false;
             for f in 0..n as usize {
-                let mut by_comm: BTreeMap<u32, u64> = BTreeMap::new();
+                near.clear();
                 for dir in [FILE_OUT, FILE_IN] {
                     for e in seg.neighbours::<FileEdge>(dir, f as u32)? {
-                        *by_comm.entry(community[e.file as usize]).or_default() += e.weight as u64;
+                        near.push((community[e.file as usize], u64::from(e.weight)));
                     }
                 }
+                near.sort_unstable();
                 // heaviest community; ties go to the smallest id (earliest path)
-                if let Some((&best, _)) = by_comm
-                    .iter()
-                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                if let Some((best, _)) = near
+                    .chunk_by(|a, b| a.0 == b.0)
+                    .map(|c| (c[0].0, c.iter().map(|(_, w)| w).sum::<u64>()))
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                     && community[f] != best
                 {
                     community[f] = best;

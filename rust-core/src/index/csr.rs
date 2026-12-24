@@ -140,6 +140,11 @@ pub trait Row: Sized {
     fn encode(&self, out: &mut Vec<u8>);
 }
 
+/// The widest [`Row::SIZE`].
+const MAX_ROW: usize = 32;
+/// Longest run of rows read through a stack buffer, in bytes.
+const SHORT_RUN: usize = 256;
+
 fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or_default())
 }
@@ -668,36 +673,64 @@ impl Segment {
         self.footer.sections[sec as usize]
     }
 
+    /// Fill `buf` from `at` within `sec`.
+    fn read_into(&self, sec: Sec, at: u64, buf: &mut [u8]) -> Result<(), String> {
+        let [off, len] = self.range(sec);
+        if at + buf.len() as u64 > len {
+            return Err(corrupt(&self.path, "read past a section"));
+        }
+        self.bytes
+            .read(off + at, buf)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
     /// `n` bytes at `at` within `sec`.
     pub(super) fn bytes(&self, sec: Sec, at: u64, n: usize) -> Result<Vec<u8>, String> {
-        let [off, len] = self.range(sec);
-        if at + n as u64 > len {
+        // checked before the buffer is allocated: `n` may come from a corrupt offset
+        if at + n as u64 > self.range(sec)[1] {
             return Err(corrupt(&self.path, "read past a section"));
         }
         let mut buf = vec![0u8; n];
-        self.bytes
-            .read(off + at, &mut buf)
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.read_into(sec, at, &mut buf)?;
         Ok(buf)
     }
 
-    /// Rows `first..first + n` of a section.
+    /// Rows `first..first + n` of a section. A short run (one node's edges) is read
+    /// through a stack buffer, so it allocates only its result.
     pub(super) fn rows<T: Row>(&self, sec: Sec, first: u64, n: usize) -> Result<Vec<T>, String> {
-        let raw = self.bytes(sec, first * T::SIZE as u64, n * T::SIZE)?;
+        let at = first * T::SIZE as u64;
+        let mut short = [0u8; SHORT_RUN];
+        let long;
+        let raw = match short.get_mut(..n * T::SIZE) {
+            Some(raw) => {
+                self.read_into(sec, at, raw)?;
+                &*raw
+            }
+            None => {
+                long = self.bytes(sec, at, n * T::SIZE)?;
+                &long
+            }
+        };
         Ok(raw.chunks_exact(T::SIZE).map(T::decode).collect())
     }
 
     pub(super) fn row<T: Row>(&self, sec: Sec, i: u64) -> Result<T, String> {
-        Ok(self.rows::<T>(sec, i, 1)?.remove(0))
+        const { assert!(T::SIZE <= MAX_ROW) };
+        let mut buf = [0u8; MAX_ROW];
+        let raw = &mut buf[..T::SIZE];
+        self.read_into(sec, i * T::SIZE as u64, raw)?;
+        Ok(T::decode(raw))
     }
 
     /// The `[start, end)` record range of entry `i` of an offsets section.
     pub(super) fn span(&self, off: Sec, i: u32) -> Result<(u64, usize), String> {
-        let o = self.rows::<u32>(off, i as u64, 2)?;
-        let n = o[1]
-            .checked_sub(o[0])
+        let mut o = [0u8; 8];
+        self.read_into(off, u64::from(i) * 4, &mut o)?;
+        let (start, end) = (le32(&o, 0), le32(&o, 4));
+        let n = end
+            .checked_sub(start)
             .ok_or_else(|| corrupt(&self.path, "offsets not monotonic"))?;
-        Ok((o[0] as u64, n as usize))
+        Ok((u64::from(start), n as usize))
     }
 
     /// The records of node `i` in one CSR direction.

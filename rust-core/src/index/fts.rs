@@ -19,8 +19,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::chunks;
 
-/// Page cache of the text connection, in KiB. Part of the BM25 cache budget.
-pub const TEXT_CACHE_KIB: i64 = 2048;
+/// Page cache of the text connection, in KiB. Part of the BM25 cache budget. The resident
+/// worker fills it and keeps it, so it is resident memory: 1 MiB answers the 100k-symbol
+/// query mix as fast as 2 MiB did, and 512 KiB makes explain symbol= about 30% slower.
+pub const TEXT_CACHE_KIB: i64 = 1024;
 /// Query terms kept (longer queries lose their tail).
 pub const MAX_TERMS: usize = 12;
 /// Longest chunk read for the rerank and snippets; larger chunks get neither.
