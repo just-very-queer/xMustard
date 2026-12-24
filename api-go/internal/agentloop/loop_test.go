@@ -275,7 +275,7 @@ func TestTerminalOutcomes(t *testing.T) {
 			func(c *Config) { c.MaxTokens = 50_000 }, TokenCap, "", 1},
 		"cut stream":   {[]openaifake.Turn{{Events: []openaifake.Event{{Text: "Done."}}, Cut: true}}, nil, Failed, modelrelay.Network, 1},
 		"no finish":    {[]openaifake.Turn{{Events: []openaifake.Event{{Text: "Done."}}}}, nil, Failed, modelrelay.Protocol, 1},
-		"rate limit":   {[]openaifake.Turn{{Status: 429}, answer("a retry")}, nil, Failed, modelrelay.RateLimit, 1},
+		"rate limit":   {[]openaifake.Turn{{Status: 429, Headers: map[string]string{"Retry-After": "301"}}, answer("a retry")}, nil, Failed, modelrelay.RateLimit, 1},
 		"empty answer": {[]openaifake.Turn{{Events: []openaifake.Event{{Finish: "stop"}}}}, nil, Failed, modelrelay.Protocol, 1},
 		"output limit": {[]openaifake.Turn{{Events: []openaifake.Event{call("1", "bash", `{"command":"touch x"}`), {Finish: "length"}}}}, nil, OutputLimit, "", 1},
 	} {

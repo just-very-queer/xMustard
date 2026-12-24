@@ -193,7 +193,8 @@ func TestCancelledTurnLeavesASendableHistory(t *testing.T) {
 
 func TestFailedCallLeavesTheSessionUsable(t *testing.T) {
 	for name, bad := range map[string]openaifake.Turn{
-		"auth": {Status: 401}, "rate limit": {Status: 429}, "server": {Status: 503}, "bad request": {Status: 400},
+		"auth": {Status: 401}, "bad request": {Status: 400}, // the next two ask for a longer wait than a retry takes
+		"rate limit": {Status: 429, Headers: map[string]string{"Retry-After": "999"}}, "server": {Status: 503, Headers: map[string]string{"Retry-After": "999"}},
 		"cut": {Events: []openaifake.Event{{Text: "half"}, call("9", "list", `{}`)}, Cut: true}, "empty": {Events: []openaifake.Event{{Finish: "stop"}}},
 	} {
 		t.Run(name, func(t *testing.T) {

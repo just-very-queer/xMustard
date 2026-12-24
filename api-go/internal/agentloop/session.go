@@ -38,6 +38,9 @@ func NewSession(cfg Config) (*Session, error) {
 	if cfg.MaxTokens <= 0 {
 		cfg.MaxTokens = DefaultMaxTokens
 	}
+	if cfg.wait == nil {
+		cfg.wait = wait
+	}
 	ws, err := openWorkspace(cfg.Root)
 	if err != nil {
 		return nil, fmt.Errorf("the workspace cannot be opened: %w", err)

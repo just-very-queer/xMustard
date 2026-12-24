@@ -52,6 +52,8 @@ type Config struct {
 	Secrets []redact.EnvSecret
 	// Emit receives the run's events in order; an error from it ends the run.
 	Emit func(Event) error
+
+	wait func(context.Context, time.Duration) // between retries; tests replace it
 }
 
 // Event types.
@@ -61,6 +63,7 @@ const (
 	EventToolCall     = "tool_call"
 	EventToolResult   = "tool_result"
 	EventUsage        = "usage"
+	EventRetry        = "retry" // a failed model call is sent again after MS
 	EventOutcome      = "outcome"
 	EventTurnStart    = "turn_start" // Session.Turn only
 	EventTurnEnd      = "turn_end"
@@ -250,6 +253,7 @@ func (a *agent) loop(ctx context.Context) Result {
 		return Result{Outcome: o, Detail: detail, Changed: a.changed}
 	}
 	text := ""
+	failures := 0 // model calls failed in a row
 	for step := 0; ; step++ {
 		if ctx.Err() != nil {
 			return end(Cancelled, "the run was cancelled")
@@ -269,7 +273,9 @@ func (a *agent) loop(ctx context.Context) Result {
 		if a.emit(Event{Type: EventModelRequest, Role: string(a.role), Step: n, Model: a.model}) != nil {
 			return end(Failed, "")
 		}
+		shown := false
 		resp, err := a.cfg.Model.Stream(ctx, req, func(s string) error {
+			shown = true
 			return a.emit(Event{Type: EventTextDelta, Role: string(a.role), Step: n, Text: s})
 		})
 		if resp == nil {
@@ -290,15 +296,31 @@ func (a *agent) loop(ctx context.Context) Result {
 			text = resp.Text
 		}
 		if err != nil {
+			// text already shown would be shown twice
+			if f != nil && ctx.Err() == nil && !shown {
+				if d, ok := retryDelay(f, failures, time.Now()); ok {
+					failures++
+					if a.emit(Event{Type: EventRetry, Role: string(a.role), Step: n, Model: a.model, Failure: f.Class,
+						MS: d.Milliseconds(), Detail: fmt.Sprintf("retry %d of %d", failures, maxRetries)}) != nil {
+						return end(Failed, "")
+					}
+					a.cfg.wait(ctx, d)
+					continue
+				}
+			}
 			res := end(Failed, err.Error())
 			if ctx.Err() != nil {
 				res = end(Cancelled, "the run was cancelled")
 			} else if f != nil {
 				res.Failure, res.Detail = f.Class, f.Error()+"; "+f.Class.Hint()
+				if failures > 0 {
+					res.Detail += fmt.Sprintf(" (retries: %d)", failures)
+				}
 			}
 			res.Text = text
 			return res
 		}
+		failures = 0
 		if resp.Finish == modelrelay.FinishLength {
 			// calls in a cut answer may be cut too, so none of them runs or is kept
 			a.addAnswer(resp.Text)
