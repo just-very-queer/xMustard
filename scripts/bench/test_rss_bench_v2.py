@@ -149,6 +149,36 @@ class ParseAndAttribution(unittest.TestCase):
         self.assertEqual(tot["owned_kib"], 20000 + 12000 + 9000 + 700 + 15000)
         self.assertEqual(tot["externals_kib"], {"runner_command": 50000 + 1000 + 4000})
 
+    def test_xmustard_agent_is_owned_and_the_scripted_model_is_external(self):
+        text = ps((HARNESS_PID, 1, 30000, "python3"), (100, HARNESS_PID, 20000, "/b/xmustard-api"), (400, HARNESS_PID, 14000, "/b/xmustard-agent"),
+                  (401, 400, 3000, "/bin/bash"), (402, 401, 25000, "python3"), (403, 401, 900, "git"), (404, 400, 800, "git"),
+                  (405, 400, 13000, "xmustard-agent"), (500, HARNESS_PID, 9000, "/b/openaifake"), (501, 500, 100, "strange-tool"))
+        procs, children = v2.parse_ps(text)
+        regs = roots(shims=()) + [v2.Root("openaifake", 500, "scripted_model", "external")]
+        missing, rows = v2.attribute(procs, children, regs, REGISTRY)
+        self.assertEqual(missing, [])
+        self.assertEqual(rows[400], ("xmustard-agent", "owned", "bench-harness>xmustard-agent"))
+        for pid in (401, 402, 403):  # what the agent's bash tool runs, Git included
+            self.assertEqual(rows[pid][:2], ("runner_command", "external"))
+        self.assertEqual(rows[404][:2], ("git_child", "owned"))  # a Git child of the agent itself is not the runner's
+        self.assertEqual(rows[405][:2], ("fork_pre_exec", "owned"))
+        self.assertEqual((rows[500][:2], rows[501][:2]), (("scripted_model", "external"),) * 2)
+        tot = v2.snapshot_totals(procs, rows)
+        self.assertEqual(tot["owned_kib"], 20000 + 14000 + 800 + 13000)
+        self.assertEqual(tot["externals_kib"], {"runner_command": 3000 + 25000 + 900, "scripted_model": 9100})
+        self.assertEqual(tot["tree_all_kib"], tot["owned_kib"] + 28900 + 9100)
+        # an external root that ends before the sampler does loses the snapshot, like any root
+        self.assertEqual(v2.attribute(*v2.parse_ps(ps((100, 1, 20000, "xmustard-api"))), regs[:1] + regs[2:], REGISTRY)[0], ["openaifake"])
+
+    def test_agent_samples_count_only_snapshots_that_held_the_agent(self):
+        s = v2.SamplerV2(roots(shims=()), REGISTRY, FakeProbe(stats={100: {"footprint_bytes": MIB}, 400: {"footprint_bytes": 5 * MIB}}))
+        idle = ((HARNESS_PID, 1, 30000, "python3"), (100, HARNESS_PID, 2048, "xmustard-api"))
+        self.assertEqual(v2.agent_samples(s), 0)
+        for t, extra in enumerate([(), ((400, HARNESS_PID, 8192, "xmustard-agent"),), ((400, HARNESS_PID, 8192, "xmustard-agent"),), ()]):
+            s.ingest(1.0 + t / 10, "agent session", ps(*idle, *extra))
+        self.assertEqual((v2.agent_samples(s), s.validity()), (2, []))  # the agent may come and go: it is not a root
+        self.assertEqual((s.report()["gate"]["peak_mib"], s.report()["components"]["xmustard-agent"]["footprint_peak_mib"]), (6.0, 5.0))
+
     def test_forked_child_before_exec_is_named_and_counted(self):
         procs, children = v2.parse_ps(ps((100, 1, 30000, "xmustard-api"), (101, 100, 29000, "xmustard-api")))
         _, rows = v2.attribute(procs, children, roots(shims=(), agent=None), REGISTRY)
@@ -898,6 +928,25 @@ class Ledger(unittest.TestCase):
         led["reference_measurement"]["included"] = ["WS-01", "WS-08"]
         self.assertEqual({r["process"]: r for r in v2.ledger_reconcile(led)["per_process"]}["go_daemon"]["projected_steady_mib"], 42.0)
 
+    def test_the_agent_loop_line_is_reported_beside_the_7_2_sums(self):
+        line = LEDGER["components"]["agent_loop"]
+        self.assertEqual(line["process"], v2.AGENT_COMPONENT)
+        self.assertEqual(v2.design_lines(LEDGER)[v2.AGENT_COMPONENT], {"steady": line["steady_mib"], "peak": line["peak_mib"]})
+        rec, without = v2.ledger_reconcile(LEDGER), copy.deepcopy(LEDGER)
+        del without["components"]["agent_loop"]
+        before = v2.ledger_reconcile(without)
+        for k in ("design_steady_mib", "design_peak_mib_7_2_method", "design_peak_mib_with_query_overlap", "over_design"):
+            self.assertEqual(rec[k], before[k], k)  # §7.2 does not list the agent, so its sums do not move
+        self.assertAlmostEqual(rec["design_peak_mib_with_agent_loop"], rec["design_peak_mib_7_2_method"] + line["peak_mib"], places=1)
+        self.assertEqual(rec["fits_with_agent_loop"], rec["design_peak_mib_with_agent_loop"] <= rec["gate_mib"])
+        # the design check bounds the agent on its own scenario and does not touch the others
+        def view(agent):
+            return {"agent-loop": {"gate_peak_mib": 50.0, "components_p50_mib": {v2.AGENT_COMPONENT: agent}}}
+        over = line["steady_mib"] + LEDGER["tolerance"]["component_p50_mib"] + 0.5
+        chk = v2.ledger_check(LEDGER, "unlisted", view(over), view(line["steady_mib"]))
+        self.assertEqual(chk["verdict"], "FAIL")
+        self.assertIn(f"{v2.AGENT_COMPONENT} RSS p50 {over} MiB", chk["note"])
+
     def test_real_ledger_is_consistent(self):
         procs = {c["process"] for c in LEDGER["components"].values() if c["process"]}
         roles = {r["component"] for r in LEDGER["process_roles"]["rules"]}
@@ -1558,6 +1607,13 @@ class FixturePins(unittest.TestCase):
         with self.assertRaises(v2.FixtureError):
             v2.ensure_workspace("v1-generated", bad, os.path.join(self.tmp, "gen-bad"))
 
+    def test_the_demo_fixture_matches_its_pins(self):
+        # the agent-loop scenario's fixture: copied from this checkout, so an unpinned edit to it fails here
+        info = v2.ensure_workspace("demo-shop", FIXTURES, self.cache)
+        self.assertEqual(info["verified"], FIXTURES["generated"]["demo-shop"]["workspace"])
+        self.assertEqual(info["generated_by"], "checkout")
+        self.assertTrue(os.path.isfile(os.path.join(info["path"], "shop", "pricing.py")))
+
     @unittest.skipUnless(os.environ.get("XMUSTARD_FIXTURE_TEST"), "clones the real pinned fixtures (set XMUSTARD_FIXTURE_TEST=1)")
     def test_real_fixtures_clone_and_verify(self):
         cache = os.environ.get("XMUSTARD_FIXTURE_CACHE") or os.path.join(self.tmp, "real")
@@ -1600,6 +1656,43 @@ class RepoWiring(unittest.TestCase):
         self.assertIn("/scripts/bench/", owned)  # the pull request runs its own copies of these
         self.assertIn("/.github/", owned)
         self.assertNotIn("grep -oiE 'ws-?[0-9]{2}'", text)  # the workstream comes from the anchored, tested parser
+
+
+class AgentLoopScenario(unittest.TestCase):
+    def test_every_scenario_kind_has_a_runner(self):
+        self.assertEqual({sc["kind"] for sc in v2.SCENARIOS.values()}, set(v2.RUNNERS))
+
+    def test_the_scenario_needs_a_revision_with_the_agent(self):
+        sc = v2.SCENARIOS["agent-loop"]
+        self.assertEqual(sc["requires"], ["agent_loop"])
+        self.assertIn("agent_loop", v2.BINARY_FEATURES)
+        self.assertNotIn("parity", sc["suites"])
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(v2, "run") as run:
+            self.assertEqual(v2.build_agent_loop(d, d), (None, None))  # a base from before the agent: skipped
+            run.assert_not_called()
+            os.makedirs(os.path.join(d, "api-go", "cmd", "xmustard-agent"))
+            run.side_effect = subprocess.CalledProcessError(1, "go")
+            with self.assertRaises(subprocess.CalledProcessError):  # an agent that does not build is never a skip
+                v2.build_agent_loop(d, d)
+
+    def test_the_session_script_asks_for_every_tool_the_scenario_requires(self):
+        script = v2.load_json(os.path.join(REPO, v2.demomod().SESSION_SCRIPT))
+        asked = {e["tool_call"]["name"] for turns in script.values() for t in turns for e in t["events"] if "tool_call" in e}
+        # the loop itself fetches ground and recall, on the first turn
+        self.assertEqual(asked | {"ground", "recall"}, set(v2.SCENARIOS["agent-loop"]["tools"]))
+
+    def test_a_run_that_did_not_complete_or_failed_a_check_is_invalid(self):
+        sampler = v2.SamplerV2(roots(shims=(), agent=None), REGISTRY, FakeProbe(stats={100: {"footprint_bytes": MIB}}))
+        sampler.ingest(1.0, "x", ps((100, 1, 2048, "xmustard-api")))
+        for ok, completed, want in ((True, True, "PASS"), (False, True, "INVALID"), (True, False, "INVALID")):
+            checks, result = v2.Checks("t"), {}
+            with unittest.mock.patch("sys.stdout"):
+                checks.check("xmustard-agent was attributed and sampled", ok)
+            v2.judge_scenario(result, checks, sampler, completed)
+            self.assertEqual(result["gate"]["verdict"], want)
+        result = {}
+        v2.judge_scenario(result, v2.Checks("t"), None, True)
+        self.assertEqual(result["gate"]["verdict"], "INVALID")
 
 
 class CoreWorker(unittest.TestCase):

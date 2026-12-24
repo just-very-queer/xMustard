@@ -77,6 +77,14 @@ Scenarios (`--scenarios a,b` or `--suite ci|parity`):
   build on a loaded M1).
 - `agents-2-relay` (CI): 2 stdio agents through the native `xmustard-relay`, launched
   exactly like the Go shim; skipped until the revision has a relay and `/mcp`.
+- `agent-loop` (by name, not in the CI suite yet): `xmustard-agent`, xMustard's
+  own agent loop, runs the harness demo's three-turn session (`scripts/demo/session-script.json`)
+  on the demo's fixture (`demo-shop`, copied from this checkout and pinned by hash). The agent
+  is a first-party binary, so it counts in the tree as `xmustard-agent`; the scripted model
+  endpoint and what the agent's `bash` tool runs are external lines. A run in which the agent
+  was not sampled, or a step of the session is missing, is INVALID. Skipped on a revision
+  without the agent. It stays out of the CI suite while the Go daemon's footprint p50 under this
+  workload (about 31 MiB) is over its ledger allowance; it joins once that holds.
 - Parity scale, over the pinned composite fixture (cline + pi-mono + OpenHands without
   `enterprise/`, 7,288 files): `agents-1/2/4`, `reindex-during-queries`,
   `snapshot-swap-under-load`, `captures-during-index`, `two-hot-repos`,

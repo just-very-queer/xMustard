@@ -64,6 +64,14 @@
     {"search": "f002_003 computes a value", "explain": "web/src/m00/file_002.ts", "impact": "f002_003"},
     {"search": "f000_001", "explain": "svc/m00/file_000.go", "impact": "f000_001"}
    ]
+  },
+  "demo-shop": {
+   "about": "The harness demo's fixture (a small Python shop with one planted bug), copied from this checkout and pinned here; used by the agent-loop scenario, whose scripted model (scripts/demo/session-script.json) edits it. A deliberate change to the fixture needs new pins (rss_v2.sh fixtures --compute-pins --names demo-shop).",
+   "license": "part of this repository",
+   "generator": "checkout",
+   "path": "scripts/demo/fixture",
+   "workspace": {"tree": "ef7bda398728607acd8cfd8babc11cd6e18f65e8", "files": 7, "content_sha256": "3e862d57b1364afe57d0bbee14fbb461472489b72891d10c37ab9ff268c852aa"},
+   "probes": []
   }
  },
  "feature_on_rule": "A marker is on when it is a scalar other than null, false, 0 or an off word (off, disabled, absent, none, false, no, 0, stopped, inactive, unavailable, error), or an object that has at least one of the fields enabled, state or status, each of them on by the same test. An object without any of those fields, and any list, is off. An off observation is kept over later on ones. Workstreams emitting a marker (WS-13, WS-14, WS-15, WS-37) follow this rule.",
