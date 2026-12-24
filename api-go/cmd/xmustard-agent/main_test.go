@@ -56,7 +56,7 @@ func agent(t *testing.T, turns []openaifake.Turn, extra ...string) (int, string,
 		"XMUSTARD_ORCHESTRATOR_MODEL": "big", "XMUSTARD_API_BASE": stubAPI(t), "XMUSTARD_WORKSPACE_ID": "ws"}
 	var out, errOut bytes.Buffer
 	code := run(context.Background(), append([]string{"-p", "do it", "-workspace", t.TempDir()}, extra...),
-		func(k string) string { return env[k] }, &out, &errOut)
+		func(k string) string { return env[k] }, console{}, &out, &errOut)
 	if s := out.String() + errOut.String(); strings.Contains(s, testKey) {
 		t.Fatalf("the key was printed:\n%s", s)
 	}
@@ -124,7 +124,8 @@ func TestConfigurationErrors(t *testing.T) {
 		args []string
 		drop string
 	}{
-		"no task":     {nil, ""},
+		"empty task":  {[]string{"-p", " "}, ""},
+		"no session":  {nil, ""}, // interactive, without an API
 		"no endpoint": {[]string{"-p", "x"}, "XMUSTARD_MODEL_BASE_URL"},
 		"no model":    {[]string{"-p", "x"}, "XMUSTARD_ORCHESTRATOR_MODEL"},
 		"stray word":  {[]string{"-p", "x", "y"}, ""},
@@ -140,7 +141,7 @@ func TestConfigurationErrors(t *testing.T) {
 				return ""
 			}
 			return base[k]
-		}, &bytes.Buffer{}, &errOut)
+		}, console{}, &bytes.Buffer{}, &errOut)
 		if code != exitUsage || errOut.Len() == 0 {
 			t.Errorf("%s: exit %d, %q", name, code, errOut.String())
 		}

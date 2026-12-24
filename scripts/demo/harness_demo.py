@@ -30,6 +30,8 @@ TEST_CMD = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"]
 INTERVAL_S = 0.05  # the gate samples every 100 ms; this run is only seconds long
 AGENT_TIMEOUT_S = {"offline": 120, "endpoint": 1800}
 SCRIPTS = ["scripts/demo/harness-demo.sh", "scripts/demo/harness_demo.py", "scripts/demo/offline-script.json"]
+SESSION_PROMPTS = ["Where is the pricing rule for discounts?", "Fix the failing test.", "Summarise what changed."]
+SESSION_SCRIPT = "scripts/demo/session-script.json"
 
 
 class Sampler(threading.Thread):
@@ -123,16 +125,22 @@ def tests_pass(repo):
     return subprocess.run(TEST_CMD, cwd=repo, capture_output=True).returncode == 0
 
 
-def run_agent(binary, args, env, sampler, out_dir, timeout):
-    """Run the agent; returns (exit status, events with arrival times, wall s, bad lines)."""
+def run_agent(binary, args, env, sampler, out_dir, timeout, prompts=None):
+    """Run the agent; returns (exit status, events with arrival times, wall s, bad lines).
+
+    prompts go to its standard input, one per line, which then ends."""
     events, bad = [], []
     with open(os.path.join(out_dir, "transcript.jsonl"), "w") as log, \
             open(os.path.join(out_dir, "agent.stderr.txt"), "w") as err:
         began = time.time()
-        proc = subprocess.Popen([binary, *args], env=env, stdout=subprocess.PIPE, stderr=err, text=True)
+        proc = subprocess.Popen([binary, *args], env=env, stdout=subprocess.PIPE, stderr=err, text=True,
+                                stdin=subprocess.PIPE if prompts else None)
         sampler.roots["xmustard-agent"] = proc.pid
         killer = threading.Timer(timeout, proc.send_signal, [signal.SIGTERM])
         killer.start()
+        if prompts:  # far below a pipe's buffer, so this cannot block
+            proc.stdin.write("".join(p + "\n" for p in prompts))
+            proc.stdin.close()
         for line in proc.stdout:
             at = time.time() - began
             log.write(line)
@@ -147,11 +155,22 @@ def run_agent(binary, args, env, sampler, out_dir, timeout):
     return proc.returncode, events, wall, bad
 
 
+def result(e, tool, role="orchestrator"):
+    return e["type"] == "tool_result" and e["tool"] == tool and e["role"] == role
+
+
+def check_steps(checks, events, steps):
+    """Each step must appear in the transcript, after the one before it."""
+    at = 0
+    for label, match in steps:
+        found = next((i for i in range(at, len(events)) if match(events[i][1])), None)
+        checks.check(label, found is not None)
+        at = found + 1 if found is not None else at
+
+
 def check_offline(checks, events, model_log):
     """The transcript must show each step of the scripted run, in order."""
-    def result(e, tool, role="orchestrator"):
-        return e["type"] == "tool_result" and e["tool"] == tool and e["role"] == role
-    steps = [
+    check_steps(checks, events, [
         ("ground is delivered on the first turn", lambda e: result(e, "ground") and e["ok"]),
         ("recall is delivered on the first turn", lambda e: result(e, "recall") and e["ok"]),
         ("the orchestrator model is asked", lambda e: e["type"] == "model_request" and e["role"] == "orchestrator"),
@@ -164,13 +183,61 @@ def check_offline(checks, events, model_log):
         ("the test is run again and passes", lambda e: result(e, "bash") and e["ok"] and "OK" in e["text"]),
         ("the answer is streamed", lambda e: e["type"] == "text_delta" and "all four tests" in e["text"]),
         ("the run completes", lambda e: e["type"] == "outcome" and e["outcome"] == "completed"),
-    ]
-    at = 0
-    for label, match in steps:
-        found = next((i for i in range(at, len(events)) if match(events[i][1])), None)
-        checks.check(label, found is not None)
-        at = found + 1 if found is not None else at
+    ])
+    check_served(checks, model_log)
+
+
+def check_served(checks, model_log):
     checks.check("every scripted turn was served", model_log and model_log[-1] == {"unserved_turns": 0}, json.dumps(model_log[-1:]))
+
+
+def split_request(body):
+    """A request body as (its messages as sent, everything after them), without re-encoding."""
+    key = '"messages":['
+    at = body.index(key) + len(key)
+    messages, decoder = [], json.JSONDecoder()
+    while body[at] != "]":
+        at += body[at] == ","
+        _, end = decoder.raw_decode(body, at)
+        messages.append(body[at:end])
+        at = end
+    return messages, body[at:]
+
+
+def check_session(checks, events, model_log, bodies):
+    """Three turns of one session, and a request prefix that never changes."""
+    start = lambda n: lambda e: e["type"] == "turn_start" and e["turn"] == n  # noqa: E731
+    end = lambda n: lambda e: e["type"] == "turn_end" and e["turn"] == n and e["outcome"] == "completed"  # noqa: E731
+    check_steps(checks, events, [
+        ("turn 1 starts", start(1)),
+        ("search finds the rule", lambda e: result(e, "search") and e["ok"] and "shop/pricing.py" in e["text"]),
+        ("turn 1 answers where the rule is", lambda e: e["type"] == "text_delta" and "shop/pricing.py" in e["text"]),
+        ("turn 1 completes", end(1)),
+        ("turn 2 starts", start(2)),
+        ("turn 2 searches", lambda e: result(e, "search") and e["ok"]),
+        ("the sister searches", lambda e: result(e, "search", "locate") and e["ok"]),
+        ("the delegation returns an envelope", lambda e: result(e, "task") and e["ok"] and json.loads(e["text"])["status"] == "completed"),
+        ("the file is edited", lambda e: result(e, "edit") and e["ok"]),
+        ("the test is run and passes", lambda e: result(e, "bash") and e["ok"] and "OK" in e["text"]),
+        ("turn 2 completes", end(2)),
+        ("turn 3 starts", start(3)),
+        ("turn 3 summarises", lambda e: e["type"] == "text_delta" and "One line changed" in e["text"]),
+        ("turn 3 completes", end(3)),
+    ])
+    checks.check("exactly three turns ran", sum(e["type"] == "turn_end" for _, e in events) == 3)
+    for tool in ("ground", "recall"):
+        n = sum(e["type"] == "tool_call" and e["tool"] == tool for _, e in events)
+        checks.check(f"{tool} is requested exactly once", n == 1, f"{n} times")
+    requests = [split_request(b) for b in bodies if json.loads(b)["model"] == "demo-orchestrator"]
+    first = requests[0][0] if requests else []
+    roles = [json.loads(m)["role"] for m in first]
+    checks.check("the first request is system prompt, context, prompt", roles == ["system", "user", "user"] and "<ground>" in first[1] and "<recall>" in first[1], json.dumps(roles))
+    checks.check("every later request starts with the same system prompt and context, byte for byte",
+                 len(requests) > 3 and all(m[:2] == first[:2] for m, _ in requests[1:]), f"{len(requests)} requests")
+    checks.check("every request repeats the one before it, byte for byte, and appends",
+                 all(b[0][:len(a[0])] == a[0] and len(b[0]) > len(a[0]) for a, b in zip(requests, requests[1:])))
+    checks.check("the tool table never changes", len({tail for _, tail in requests}) == 1)
+    check_served(checks, model_log)
 
 
 def write_markdown(path, r):
@@ -204,9 +271,14 @@ def write_markdown(path, r):
 def main():
     ap = argparse.ArgumentParser(description="Run xmustard-agent on a planted bug and measure it.")
     ap.add_argument("--out", help="directory for the transcript and the reports (default: a new temporary one)")
+    ap.add_argument("--scenario", choices=["task", "session"], default="task",
+                    help="task: one task with -p (default); session: three prompts through a pipe, always offline")
     args = ap.parse_args()
+    session = args.scenario == "session"
+    script = os.path.join(REPO_ROOT, SESSION_SCRIPT) if session else os.path.join(HERE, "offline-script.json")
+    scripts = SCRIPTS + [SESSION_SCRIPT] if session else SCRIPTS
     key, base = os.environ.get("XMUSTARD_MODEL_API_KEY"), os.environ.get("XMUSTARD_MODEL_BASE_URL")
-    mode = "endpoint" if key and base else "offline"
+    mode = "endpoint" if key and base and not session else "offline"
     if mode == "endpoint" and not os.environ.get("XMUSTARD_ORCHESTRATOR_MODEL"):
         sys.exit("harness-demo: set XMUSTARD_ORCHESTRATOR_MODEL to a model the endpoint serves")
     out = os.path.abspath(args.out) if args.out else tempfile.mkdtemp(prefix="xm-harness-demo-")
@@ -240,7 +312,8 @@ def main():
         model_log, env = [], {"XMUSTARD_API_BASE": api.base, "XMUSTARD_API_TOKEN": agent_token}
         if mode == "offline":
             fake_bin = go_build(os.path.join(bin_dir, "openaifake"), "./internal/openaifake/cmd/openaifake")
-            fake = subprocess.Popen([fake_bin, os.path.join(HERE, "offline-script.json")], stdout=subprocess.PIPE, text=True)
+            bodies_path = os.path.join(tmp, "requests.jsonl")
+            fake = subprocess.Popen([fake_bin, script] + ([bodies_path] if session else []), stdout=subprocess.PIPE, text=True)
             env.update(XMUSTARD_MODEL_BASE_URL=fake.stdout.readline().strip(), XMUSTARD_ORCHESTRATOR_MODEL="demo-orchestrator",
                        XMUSTARD_SISTER_MODEL="demo-sister", XMUSTARD_MODEL_API_KEY="offline-demo-placeholder")
         else:
@@ -248,10 +321,10 @@ def main():
                 if os.environ.get(name):
                     env[name] = os.environ[name]
 
-        print(f'== xmustard-agent -p "{TASK}"', flush=True)
+        print(f"== xmustard-agent with {len(SESSION_PROMPTS)} prompts on stdin" if session else f'== xmustard-agent -p "{TASK}"', flush=True)
         sampler.phase = "agent"
-        code, events, wall, bad = run_agent(agent_bin, ["-p", TASK, "--json", "--workspace", repo], clean_env(env),
-                                                     sampler, out, AGENT_TIMEOUT_S[mode])
+        code, events, wall, bad = run_agent(agent_bin, ([] if session else ["-p", TASK]) + ["--json", "--workspace", repo], clean_env(env),
+                                            sampler, out, AGENT_TIMEOUT_S[mode], SESSION_PROMPTS if session else None)
         sampler.stop()
         if fake:
             fake.terminate()
@@ -265,7 +338,11 @@ def main():
 
         checks.check("stdout holds only JSON events", not bad, "; ".join(bad))
         if mode == "offline":
-            check_offline(checks, events, model_log)
+            if session:
+                with open(bodies_path, encoding="utf-8", newline="\n") as f:
+                    check_session(checks, events, model_log, f.read().rstrip("\n").split("\n"))
+            else:
+                check_offline(checks, events, model_log)
             checks.check("the agent exits 0", code == 0, f"exit {code}")
             checks.check("the test passes afterwards", passed)
             changed = run(["git", "status", "--porcelain"], cwd=repo).stdout.split("\n")
@@ -279,10 +356,10 @@ def main():
                          f"{sampler.agent_samples} agent samples, {sampler.unreadable} unreadable, {len(sampler.errors)} errors")
         else:
             print("note: PSS is only measured on Linux; memory is not reported here")
-        with open(os.path.join(HERE, "offline-script.json")) as f:
+        with open(script) as f:
             delay = sum(ev.get("delay_ms", 0) for turns in json.load(f).values() for t in turns for ev in t["events"])
         extra = {
-            "mode": mode, "task": TASK, "verdict": "FAIL" if checks.failed() else "PASS" if mode == "offline" else "report only",
+            "mode": mode, "scenario": args.scenario, "task": SESSION_PROMPTS if session else TASK, "verdict": "FAIL" if checks.failed() else "PASS" if mode == "offline" else "report only",
             "model": ", ".join(sorted({u["model"] for u in usage})) or "none", "scripted_delay_ms": delay if mode == "offline" else None,
             "agent_exit": code, "test_passes": passed, "diff_stat": diff,
             "first_request_ms": first_ms,
@@ -297,7 +374,7 @@ def main():
                 "process_peak_rss_bytes": sampler.hwm, "external_peak_rss_bytes": sampler.external,
                 "samples": dict(sampler.samples), "agent_samples": sampler.agent_samples, "interval_ms": INTERVAL_S * 1000,
                 "exited_process_samples_counted_as_rss": sampler.fallbacks, "errors": sampler.errors[:5]},
-            "provenance": provenance(api_bin, mcp_bin, core, SCRIPTS)}
+            "provenance": provenance(api_bin, mcp_bin, core, scripts)}
         write_markdown(os.path.join(out, "report.md"), {**extra, "checks": checks.results})
         if mode == "endpoint":
             print(f"endpoint mode reports only: agent exit {code}, test {'passes' if passed else 'still fails'}")

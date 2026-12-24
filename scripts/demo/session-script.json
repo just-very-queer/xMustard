@@ -1,0 +1,88 @@
+{
+  "demo-orchestrator": [
+    {
+      "expect": ["<ground>", "<recall>", "Where is the pricing rule"],
+      "events": [
+        {"delay_ms": 300, "tool_call": {"index": 0, "id": "o1", "name": "search", "args": {"q": "discount threshold"}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["shop/pricing.py"],
+      "events": [
+        {"delay_ms": 300, "text": "The rule is discount_for in shop/pricing.py: "},
+        {"text": "orders above DISCOUNT_THRESHOLD get DISCOUNT_PERCENT off."},
+        {"finish": "stop"}
+      ]
+    },
+    {
+      "expect": ["The rule is discount_for in shop/pricing.py: orders above", "Fix the failing test."],
+      "events": [
+        {"delay_ms": 300, "text": "I will run the tests and look at the rule again.\n"},
+        {"tool_call": {"index": 0, "id": "o2", "name": "bash", "args": {"command": "python3 -B -m unittest discover -s tests 2>&1"}, "split_bytes": 9}},
+        {"tool_call": {"index": 1, "id": "o3", "name": "search", "args": {"q": "discount_for"}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["test_order_at_the_threshold_gets_the_discount", "FAILED (failures=1)"],
+      "events": [
+        {"delay_ms": 300, "tool_call": {"index": 0, "id": "o4", "name": "task", "args": {"role": "locate", "brief": "An order of exactly 100 should get the discount but does not. Find the comparison that decides whether an order gets the discount, in the shop package. Report its path and line, and the comparison as written."}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["\"status\":\"completed\"", "shop/pricing.py:9"],
+      "events": [
+        {"delay_ms": 300, "tool_call": {"index": 0, "id": "o5", "name": "edit", "args": {"path": "shop/pricing.py", "old_string": "if subtotal > DISCOUNT_THRESHOLD:", "new_string": "if subtotal >= DISCOUNT_THRESHOLD:"}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["edited shop/pricing.py"],
+      "events": [
+        {"delay_ms": 300, "tool_call": {"index": 0, "id": "o6", "name": "bash", "args": {"command": "python3 -B -m unittest discover -s tests 2>&1"}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["\nOK\n[exit 0]"],
+      "events": [
+        {"delay_ms": 300, "text": "An order of exactly 100 now gets the discount, "},
+        {"text": "and all four tests in tests/ pass."},
+        {"finish": "stop"}
+      ]
+    },
+    {
+      "expect": ["Where is the pricing rule", "and all four tests in tests/ pass.", "Summarise what changed."],
+      "events": [
+        {"delay_ms": 300, "tool_call": {"index": 0, "id": "o7", "name": "bash", "args": {"command": "git diff --stat"}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["1 file changed"],
+      "events": [
+        {"delay_ms": 300, "text": "One line changed: shop/pricing.py compares with >= instead of >."},
+        {"finish": "stop"}
+      ]
+    }
+  ],
+  "demo-sister": [
+    {
+      "expect": ["An order of exactly 100"],
+      "events": [
+        {"delay_ms": 300, "tool_call": {"index": 0, "id": "s1", "name": "search", "args": {"q": "discount_for"}, "split_bytes": 9}},
+        {"tool_call": {"index": 1, "id": "s2", "name": "read", "args": {"path": "shop/pricing.py"}, "split_bytes": 9}},
+        {"finish": "tool_calls"}
+      ]
+    },
+    {
+      "expect": ["def discount_for"],
+      "events": [
+        {"delay_ms": 300, "text": "shop/pricing.py:9 in discount_for: `if subtotal > DISCOUNT_THRESHOLD`."},
+        {"finish": "stop"}
+      ]
+    }
+  ]
+}

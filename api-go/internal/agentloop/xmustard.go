@@ -109,7 +109,17 @@ func (x *XMustard) findWorkspace(ctx context.Context) (string, error) {
 	return best, nil
 }
 
+// open leaves no session behind when it fails, also when a cancelled turn cuts it short;
+// Call then opens one again.
 func (x *XMustard) open(ctx context.Context) error {
+	err := x.handshake(ctx)
+	if err != nil {
+		x.session = ""
+	}
+	return err
+}
+
+func (x *XMustard) handshake(ctx context.Context) error {
 	x.session = ""
 	if _, err := x.rpc(ctx, "initialize", map[string]any{"protocolVersion": "2025-06-18",
 		"capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "xmustard-agent", "version": "0"}}); err != nil {
@@ -149,6 +159,11 @@ func (x *XMustard) Tools() []modelrelay.Tool { return x.tools }
 
 // Call runs one tool. isError covers the tool's own refusals; err means no answer came.
 func (x *XMustard) Call(ctx context.Context, name string, args json.RawMessage) (text string, isError bool, err error) {
+	if x.session == "" {
+		if err := x.open(ctx); err != nil {
+			return "", true, err
+		}
+	}
 	params := map[string]any{"name": name, "arguments": args}
 	raw, err := x.rpc(ctx, "tools/call", params)
 	if errors.Is(err, errSessionGone) {

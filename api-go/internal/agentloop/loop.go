@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// DefaultMaxSteps and DefaultMaxTokens bound a run, helpers included.
+	// DefaultMaxSteps bounds a turn and DefaultMaxTokens a session, helpers included.
 	DefaultMaxSteps  = 60
 	DefaultMaxTokens = 1_000_000
 
@@ -46,8 +46,8 @@ type Config struct {
 	Server       ToolServer
 	Root         string // workspace directory
 	ReadOnly     bool   // no edit and no bash
-	MaxSteps     int    // model requests, helpers included; 0 takes the default
-	MaxTokens    int    // input plus output tokens, helpers included; 0 takes the default
+	MaxSteps     int    // model requests per turn, helpers included; 0 takes the default
+	MaxTokens    int    // input plus output tokens per session, helpers included; 0 takes the default
 	// Secrets are literal values kept out of every message and event.
 	Secrets []redact.EnvSecret
 	// Emit receives the run's events in order; an error from it ends the run.
@@ -62,14 +62,17 @@ const (
 	EventToolResult   = "tool_result"
 	EventUsage        = "usage"
 	EventOutcome      = "outcome"
+	EventTurnStart    = "turn_start" // Session.Turn only
+	EventTurnEnd      = "turn_end"
 )
 
 // Event is one step of a run, one JSON line in --json mode.
 type Event struct {
 	Type  string `json:"type"`
-	TMS   int64  `json:"t_ms"` // since the run started
+	TMS   int64  `json:"t_ms"` // since the session started
 	Role  string `json:"role"`
-	Step  int    `json:"step,omitempty"` // model request number in the run
+	Turn  int    `json:"turn,omitempty"` // turn_start and turn_end: turn number in the session
+	Step  int    `json:"step,omitempty"` // model request number in the session
 	Model string `json:"model,omitempty"`
 
 	Text string `json:"text,omitempty"` // text_delta; a bounded preview in tool_result
@@ -111,7 +114,7 @@ const (
 	OutputLimit Outcome = "output_limit" // the endpoint's output limit cut the answer
 )
 
-// Result is a finished run.
+// Result is a finished turn.
 type Result struct {
 	Outcome Outcome
 	Failure modelrelay.Class // set when a model call failed
@@ -121,51 +124,32 @@ type Result struct {
 	Usage   []UsageRow
 }
 
-// run is the state one run shares with its helpers.
+// run is the state a session shares with its helpers.
 type run struct {
-	cfg     Config
-	ws      *workspace
-	red     *redact.Redactor
-	start   time.Time
-	steps   int
-	tokens  int
-	usage   []UsageRow
-	emitErr error
+	cfg   Config
+	ws    *workspace
+	red   *redact.Redactor
+	start time.Time
+	steps int
+	// turnBase is the value of steps when the turn began.
+	turnBase int
+	tokens   int
+	usage    []UsageRow
+	emitErr  error
 }
 
-// Run works on task until the model answers, a cap is reached, a call fails or ctx ends.
-// The error is for a run that could not start; every started run has an outcome.
+// Run works on one task: a session of one turn, without turn markers. The error is for a
+// run that could not start; every started run has an outcome.
 func Run(ctx context.Context, cfg Config, task string) (Result, error) {
-	if strings.TrimSpace(task) == "" {
-		return Result{}, errors.New("the task is empty")
+	if err := checkTask(task); err != nil {
+		return Result{}, err
 	}
-	if len(task) > maxTask {
-		return Result{}, fmt.Errorf("the task exceeds %d bytes", maxTask)
-	}
-	if cfg.MaxSteps <= 0 {
-		cfg.MaxSteps = DefaultMaxSteps
-	}
-	if cfg.MaxTokens <= 0 {
-		cfg.MaxTokens = DefaultMaxTokens
-	}
-	ws, err := openWorkspace(cfg.Root)
+	s, err := NewSession(cfg)
 	if err != nil {
-		return Result{}, fmt.Errorf("the workspace cannot be opened: %w", err)
+		return Result{}, err
 	}
-	defer ws.Close()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	r := &run{cfg: cfg, ws: ws, red: redact.New(redact.WithEnv(cfg.Secrets...)), start: time.Now()}
-	a := r.newAgent(roleOrchestrator, cfg.Orchestrator, orchestratorPrompt)
-	a.add(modelrelay.Message{Role: "user", Content: a.firstTurn(ctx, task)})
-	a.add(modelrelay.Message{Role: "user", Content: r.clean(task)})
-	res := a.loop(ctx)
-	if r.emitErr != nil {
-		res = Result{Outcome: Failed, Detail: "the event reader is gone: " + r.emitErr.Error(), Changed: res.Changed}
-	}
-	res.Usage = r.usage
-	_ = r.emit(Event{Type: EventOutcome, Role: string(roleOrchestrator), Outcome: res.Outcome, Failure: res.Failure, Detail: res.Detail})
-	return res, nil
+	defer s.Close()
+	return s.turn(ctx, task), nil
 }
 
 // clean removes credentials from text before it reaches a model or an event.
@@ -226,6 +210,13 @@ func (a *agent) add(m modelrelay.Message) {
 	a.size += m.Size()
 }
 
+// addAnswer keeps an answer without tool calls for the next turn.
+func (a *agent) addAnswer(text string) {
+	if strings.TrimSpace(text) != "" {
+		a.add(modelrelay.Message{Role: "assistant", Content: text})
+	}
+}
+
 // firstTurn calls ground and recall once and returns them as one message. A tool that
 // fails is named, so the model does not take silence for a clean repository.
 func (a *agent) firstTurn(ctx context.Context, task string) string {
@@ -247,6 +238,13 @@ func (a *agent) firstTurn(ctx context.Context, task string) string {
 	return b.String()
 }
 
+func (a *agent) overflow() Result {
+	return Result{Outcome: Failed, Failure: modelrelay.ContextOverflow, Changed: a.changed,
+		Detail: fmt.Sprintf("the conversation exceeds %d bytes and this loop does not compact", maxTranscript)}
+}
+
+// loop leaves a history the next request can send, however it ends: every tool call in
+// it has a result, and a model call that failed or was cancelled leaves nothing.
 func (a *agent) loop(ctx context.Context) Result {
 	end := func(o Outcome, detail string) Result {
 		return Result{Outcome: o, Detail: detail, Changed: a.changed}
@@ -256,13 +254,11 @@ func (a *agent) loop(ctx context.Context) Result {
 		if ctx.Err() != nil {
 			return end(Cancelled, "the run was cancelled")
 		}
-		if step >= a.maxStep || a.steps >= a.cfg.MaxSteps {
-			return end(StepCap, fmt.Sprintf("the step cap was reached after %d model requests", a.steps))
+		if step >= a.maxStep || a.steps-a.turnBase >= a.cfg.MaxSteps {
+			return end(StepCap, fmt.Sprintf("the step cap was reached after %d model requests", a.steps-a.turnBase))
 		}
 		if a.size > maxTranscript {
-			res := end(Failed, fmt.Sprintf("the conversation exceeds %d bytes and this loop does not compact", maxTranscript))
-			res.Failure = modelrelay.ContextOverflow
-			return res
+			return a.overflow()
 		}
 		req := modelrelay.Request{Model: a.model, Messages: a.history, Tools: a.tools}
 		if est := a.cfg.Model.EstimateInput(req); a.tokens+est > a.cfg.MaxTokens {
@@ -304,7 +300,8 @@ func (a *agent) loop(ctx context.Context) Result {
 			return res
 		}
 		if resp.Finish == modelrelay.FinishLength {
-			// calls in a cut answer may be cut too, so none of them runs
+			// calls in a cut answer may be cut too, so none of them runs or is kept
+			a.addAnswer(resp.Text)
 			res := end(OutputLimit, "the endpoint's output limit cut the answer")
 			res.Text = text
 			return res
@@ -315,6 +312,7 @@ func (a *agent) loop(ctx context.Context) Result {
 				res.Failure = modelrelay.Protocol
 				return res
 			}
+			a.addAnswer(resp.Text)
 			res := end(Completed, "")
 			res.Text = resp.Text
 			return res
@@ -328,9 +326,12 @@ func (a *agent) loop(ctx context.Context) Result {
 		}
 		a.add(msg)
 		for _, c := range resp.ToolCalls {
-			out, _ := a.dispatch(ctx, c)
-			if ctx.Err() != nil {
-				return end(Cancelled, "the run was cancelled")
+			out := callNotRun
+			if ctx.Err() == nil {
+				var ok bool
+				if out, ok = a.dispatch(ctx, c); !ok && ctx.Err() != nil {
+					out += callInterrupted
+				}
 			}
 			if a.emitErr != nil {
 				return end(Failed, "")
