@@ -5,7 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Read family (xm-read/1): a file read is projected as a line-numbered range. The
@@ -26,7 +27,7 @@ const (
 	readGapMarker    = 40
 )
 
-var declLine = regexp.MustCompile(`^((export\s+)?(default\s+)?(pub(\([^)]*\))?\s+)?(async\s+)?(func|fn|def|class|struct|enum|interface|trait|impl|type|module|package|namespace|function|abstract|public|private|protected|static|const|var|let|macro_rules!|#{1,4} )\b|\s{2,4}(async def|def|fn|func|pub fn|pub\(crate\) fn|public|private|protected|static|override)\b)`)
+var declLine = lazyre.New(`^((export\s+)?(default\s+)?(pub(\([^)]*\))?\s+)?(async\s+)?(func|fn|def|class|struct|enum|interface|trait|impl|type|module|package|namespace|function|abstract|public|private|protected|static|const|var|let|macro_rules!|#{1,4} )\b|\s{2,4}(async def|def|fn|func|pub fn|pub\(crate\) fn|public|private|protected|static|override)\b)`)
 
 // ReadProjection is the structured read projection {path, line_count, excerpt}.
 type ReadProjection struct {

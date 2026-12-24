@@ -13,11 +13,12 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Marker is written into every unit this package renders. Setup replaces and
@@ -36,8 +37,8 @@ var SecretEnv = []string{"XMUSTARD_APPROVER_TOKEN", "XMUSTARD_API_TOKEN", "XMUST
 var secretKeyParts = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY", "API_KEY", "PRIVATE_KEY", "DSN"}
 
 var (
-	labelPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
-	envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	labelPattern  = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+	envKeyPattern = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 // Spec is one installation of the daemon.

@@ -5,9 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strconv"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Diff family (xm-diff/1): git diff/show/log -p and unified diffs. Pass 1 counts
@@ -24,10 +25,10 @@ const (
 )
 
 var (
-	diffPlainRe = regexp.MustCompile(`^diff (-\S+ )*(\S+) (\S+)$`)
-	hunkRe      = regexp.MustCompile(`^@@+ -\d+(,\d+)? \+\d+(,\d+)? @@+`)
-	commitRe    = regexp.MustCompile(`^commit [0-9a-f]{7,64}\b`)
-	fileMetaRe  = regexp.MustCompile(`^(index |new file mode|deleted file mode|similarity index|dissimilarity index|rename from|rename to|copy from|copy to|old mode|new mode|Binary files .* differ|GIT binary patch)`)
+	diffPlainRe = lazyre.New(`^diff (-\S+ )*(\S+) (\S+)$`)
+	hunkRe      = lazyre.New(`^@@+ -\d+(,\d+)? \+\d+(,\d+)? @@+`)
+	commitRe    = lazyre.New(`^commit [0-9a-f]{7,64}\b`)
+	fileMetaRe  = lazyre.New(`^(index |new file mode|deleted file mode|similarity index|dissimilarity index|rename from|rename to|copy from|copy to|old mode|new mode|Binary files .* differ|GIT binary patch)`)
 )
 
 // diffCounts are additions, deletions and hunks: of one file, of the whole diff, or of

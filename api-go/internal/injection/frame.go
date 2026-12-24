@@ -1,8 +1,9 @@
 package injection
 
 import (
-	"regexp"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // FrameTag is the element that delimits data xMustard puts into an agent's context.
@@ -42,7 +43,7 @@ type Block struct {
 
 // frameTagInText finds anything that could open or close a frame inside framed text,
 // whatever its case or spacing.
-var frameTagInText = regexp.MustCompile(`(?i)<(\s*/?\s*` + FrameTag + `)`)
+var frameTagInText = lazyre.New(`(?i)<(\s*/?\s*` + FrameTag + `)`)
 
 // Frame renders b as one block. The text cannot end the block early: every "<" that
 // would start a frame tag inside it is written as "&lt;", so the block's closing tag is

@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/runverdict"
 )
 
@@ -60,10 +60,10 @@ type FailureExplanation struct {
 }
 
 // pathLikePattern matches repo-relative-ish paths (a/b/c.ext) that appear in logs.
-var pathLikePattern = regexp.MustCompile(`[\w./-]+\.[A-Za-z]{1,5}`)
+var pathLikePattern = lazyre.New(`[\w./-]+\.[A-Za-z]{1,5}`)
 
 // errorLinePattern flags lines worth surfacing from a failure log.
-var errorLinePattern = regexp.MustCompile(`(?i)\b(error|fail(ed|ure)?|panic|exception|undefined|cannot|expected|traceback|fatal)\b`)
+var errorLinePattern = lazyre.New(`(?i)\b(error|fail(ed|ure)?|panic|exception|undefined|cannot|expected|traceback|fatal)\b`)
 
 // errorLineWords are the words errorLinePattern needs: a line holding none of them
 // (in lower case) cannot match, so most lines of a MiB-long log skip the regexp, which

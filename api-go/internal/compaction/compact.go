@@ -27,11 +27,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"xmustard/api-go/internal/evidence"
 	"xmustard/api-go/internal/injection"
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Stub prefixes. A result or text block that starts with one was written by a pass and
@@ -250,7 +250,7 @@ type candidate struct {
 }
 
 // evidenceURI finds the evidence resource URIs a result names.
-var evidenceURI = regexp.MustCompile(`xmustard://evidence/xm1\.[A-Za-z0-9_-]{43}(?:\?[A-Za-z0-9_.%=&-]*)?`)
+var evidenceURI = lazyre.New(`xmustard://evidence/xm1\.[A-Za-z0-9_-]{43}(?:\?[A-Za-z0-9_.%=&-]*)?`)
 
 // maxNamedEvidence bounds the evidence URIs one stub repeats.
 const maxNamedEvidence = 4

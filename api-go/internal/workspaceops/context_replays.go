@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/rustcore"
 )
 
@@ -596,7 +597,7 @@ func summarizeGuidanceJSON(text string) (string, *string, []string) {
 	return summary, ptr(excerpt), []string{}
 }
 
-var regexpNumberPrefix = regexp.MustCompile(`^\d+\.\s*`)
+var regexpNumberPrefix = lazyre.New(`^\d+\.\s*`)
 
 func extractInlineKeywords(line string) []string {
 	start := strings.Index(line, "[")

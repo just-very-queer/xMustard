@@ -2,8 +2,9 @@ package injection
 
 import (
 	"cmp"
-	"regexp"
 	"strings"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Quarantine marks content whose origin xMustard cannot vouch for: web pages and search
@@ -83,7 +84,7 @@ func OwnTool(tool string) bool {
 // "quarantine" whose value is the reason (a quarantine name keeps attrValue's
 // characters). Inside a JSON string a quote is escaped, so tool-written text a result
 // quotes (a code snippet, a memory's content) never forms the member.
-var quarantineMember = regexp.MustCompile(`"quarantine"[ \t\r\n]{0,8}:[ \t\r\n]{0,8}"([A-Za-z0-9_.,:/-]{1,128})"`)
+var quarantineMember = lazyre.New(`"quarantine"[ \t\r\n]{0,8}:[ \t\r\n]{0,8}"([A-Za-z0-9_.,:/-]{1,128})"`)
 
 // MaxQuarantineMember bounds the bytes of one quarantine member, so a caller reading a
 // result in chunks finds a member that spans two of them by carrying this many bytes.

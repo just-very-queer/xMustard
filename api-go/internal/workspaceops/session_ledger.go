@@ -12,7 +12,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"xmustard/api-go/internal/govstore"
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/redact"
 )
 
@@ -175,10 +175,10 @@ func ExecutionKey(client, session, agent string) string {
 	return key
 }
 
-var keyPartPattern = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,64}$`)
+var keyPartPattern = lazyre.New(`^[A-Za-z0-9_.@-]{1,64}$`)
 
 // executionKeyPattern matches an execution key as ExecutionKey writes it.
-var executionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,64}:[A-Za-z0-9_.@-]{1,64}(:agent:[A-Za-z0-9_.@-]{1,64})?$`)
+var executionKeyPattern = lazyre.New(`^[A-Za-z0-9_.@-]{1,64}:[A-Za-z0-9_.@-]{1,64}(:agent:[A-Za-z0-9_.@-]{1,64})?$`)
 
 func keyPart(s string) string {
 	if keyPartPattern.MatchString(s) && !strings.Contains(s, "..") {

@@ -3,10 +3,11 @@ package govstore
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"xmustard/api-go/internal/lazyre"
 )
 
 // Full-text search over memories (title, body, anchors) and session transcripts. Both
@@ -23,7 +24,7 @@ const QueryTermLimit = 32
 
 const maxQueryTerms = QueryTermLimit
 
-var ftsTermPattern = regexp.MustCompile(`[\p{L}\p{N}]+`)
+var ftsTermPattern = lazyre.New(`[\p{L}\p{N}]+`)
 
 // ftsQuery turns free text into a safe FTS5 query: each word becomes a quoted term,
 // OR-ed together. User input can therefore never inject FTS5 syntax.

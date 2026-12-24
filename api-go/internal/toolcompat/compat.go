@@ -55,12 +55,12 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"xmustard/api-go/internal/lazyre"
 	"xmustard/api-go/internal/redact"
 )
 
@@ -356,7 +356,7 @@ func canonicalValue(field string, norms []Normalization, repaired map[string]any
 
 // userinfo is the "user:password@" of a URL or scp-style remote, with or
 // without a scheme.
-var userinfo = regexp.MustCompile(`[^\s/:@"]+:[^\s/@"]*@`)
+var userinfo = lazyre.New(`[^\s/:@"]+:[^\s/@"]*@`)
 
 // echoable reports whether a value may be quoted back in an error message,
 // which callers may log: it holds nothing the redact package takes for a

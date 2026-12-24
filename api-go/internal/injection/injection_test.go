@@ -118,6 +118,18 @@ func TestEval02InjectionFixtures(t *testing.T) {
 	}
 }
 
+// TestRulesCompile builds the table and compiles every pattern, which a running process
+// does only when it first scans and when a rule's trigger first occurs.
+func TestRulesCompile(t *testing.T) {
+	table := rulesTable()
+	if len(table.compiled) != len(Rules) {
+		t.Fatalf("%d compiled rules, want %d", len(table.compiled), len(Rules))
+	}
+	for _, r := range table.compiled {
+		r.re.Get()
+	}
+}
+
 // TestRuleTriggersStartEveryMatch checks the trigger index and the match windows on
 // every fixture: a rule matches from some position of the folded text (a word rule only
 // at the start of a word) exactly when the scan's trigger pass finds it, and every such
@@ -126,10 +138,10 @@ func TestRuleTriggersStartEveryMatch(t *testing.T) {
 	f := loadFixtures(t)
 	for _, c := range f.Scan {
 		folded := fold(nil, c.Text)
-		sc := scanner{tries: math.MaxInt}
+		sc := scanner{rules: rulesTable(), tries: math.MaxInt}
 		sc.scan(folded)
 		got := sc.hit
-		for ri, r := range compiled {
+		for ri, r := range rulesTable().compiled {
 			word := wordRule(ri)
 			want := false
 			for i := range folded {
@@ -281,7 +293,7 @@ func TestScanSaturatesOnDenseTriggers(t *testing.T) {
 
 // matchSpent is the match budget a scan of text spends.
 func matchSpent(text string) int {
-	sc := scanner{tries: math.MaxInt}
+	sc := scanner{rules: rulesTable(), tries: math.MaxInt}
 	sc.scan(fold(nil, text))
 	return math.MaxInt - sc.tries
 }
