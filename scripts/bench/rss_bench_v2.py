@@ -34,13 +34,16 @@ external lines and are never counted in the gate, except xMustard binaries: a sh
 client or core found below an external counts again, with its own descendants. Unknown
 descendants of owned processes count as owned (`unclassified:<exe>`), so nothing is
 excluded silently. Agent roots (here the bench harness) are external; only xMustard
-binaries launched below them are pulled in as owned.
+binaries launched below them are pulled in as owned. xMustard's own agent, `xmustard-agent`,
+is one of those binaries and counts under its own name; test scaffolding registered as an
+external root (the scripted model endpoint) goes on an external line.
 
 Scenarios. `v1-workload` runs the frozen v1 workload verbatim (v1's own main()) with the
 v2 sampler running beside v1's sampler, so one run yields both numbers. The CI suite adds
 2 agents through the native relay once one exists; `agents-2-small` (2 agents on the same
 generated fixture, over HTTP MCP when the API serves it, else stdio shims) runs in CI for
-the workstreams whose ledger line is measured on it. Parity-scale
+the workstreams whose ledger line is measured on it. `agent-loop` runs `xmustard-agent`
+through the harness demo's three-turn session against a scripted model. Parity-scale
 scenarios run over pinned Apache/MIT fixtures (parity_fixtures.json): 1, 2 and 4 agents,
 queries during a reindex, a snapshot swap under load, captures during indexing, two hot
 repos, four agents in four worktrees, and the watcher. A scenario whose product feature
@@ -82,7 +85,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "e2e"))
 sys.path.insert(0, HERE)
-from harness import REPO_ROOT, Api, Checks, Mcp, run, sha_file  # noqa: E402
+from harness import REPO_ROOT, Api, Checks, Mcp, clean_env, run, sha_file  # noqa: E402
 
 GATE_BYTES = 100_000_000
 GATE_MIB = round(GATE_BYTES / 2**20, 1)
@@ -120,7 +123,7 @@ def mib(n_bytes, nd=1):
 # --------------------------------------------------------------------------------------
 
 Proc = collections.namedtuple("Proc", "pid ppid rss_kib comm")
-Root = collections.namedtuple("Root", "label pid component klass")  # klass: owned | agent
+Root = collections.namedtuple("Root", "label pid component klass")  # klass: owned | external | agent
 
 
 def parse_ps(text):
@@ -189,6 +192,8 @@ def attribute(procs, children, roots, registry, argv1_of=lambda pid: None):
 
     Returns (missing_root_labels, rows) with rows = {pid: (component, klass, root_label)}
     and klass in owned | external | agent.
+      * An external root (test scaffolding, such as the scripted model endpoint) and its
+        descendants go on an external line, by the rule below for externals.
       * An owned root and its descendants are owned, except a descendant that matches an
         external rule: it and everything below it are external, except an xMustard binary
         (owned_binaries) found below an external. That binary and its descendants count
@@ -228,8 +233,8 @@ def attribute(procs, children, roots, registry, argv1_of=lambda pid: None):
                     stack.append((ch, cc, ck))
 
     for r in roots:
-        if r.klass == "owned" and r.pid in procs:
-            walk(r.pid, r.component, "owned", r.label)
+        if r.klass in ("owned", "external") and r.pid in procs:
+            walk(r.pid, r.component, r.klass, r.label)
     for r in roots:
         if r.klass != "agent" or r.pid not in procs:
             continue
@@ -1260,16 +1265,23 @@ def fixture_spec(fixtures, name):
     return None
 
 
+GENERATORS = {  # parity_fixtures.json generated.<name>.generator -> write its files into a directory
+    "rss_bench.generate_repo": lambda dest, spec: v1mod().generate_repo(dest),  # the frozen v1 fixture
+    "checkout": lambda dest, spec: shutil.copytree(os.path.join(REPO_ROOT, spec["path"]), dest, dirs_exist_ok=True,
+                                                   ignore=shutil.ignore_patterns("__pycache__")),
+}
+
+
 def generated_source(name, spec, cache):
     """A scratch repo holding a generated fixture, committed with the fixed identity so
-    its tree id is a pure function of the generator's bytes. Only rss_bench.generate_repo
-    (the frozen v1 fixture) is known."""
-    if spec.get("generator") != "rss_bench.generate_repo":
+    its tree id is a pure function of the generator's bytes. GENERATORS lists the known ones."""
+    generate = GENERATORS.get(spec.get("generator"))
+    if generate is None:
         raise FixtureError(f"{name}: unknown generator {spec.get('generator')!r}")
     src = os.path.join(cache, "gen", name)
     shutil.rmtree(src, ignore_errors=True)
     os.makedirs(src)
-    v1mod().generate_repo(src)
+    generate(src, spec)
     git(["init", "-q"], src)
     git(["add", "-A"], src)
     git(["commit", "-q", "-m", f"generated fixture {name}"], src)
@@ -1336,6 +1348,9 @@ def load_json(path):
 # Ledger: per-component budget lines, workstream lines, reconciliation, delta check
 # --------------------------------------------------------------------------------------
 
+AFTER_7_2 = frozenset({"agent_loop"})  # components added after the §7.2 table: outside its sums, reported beside them
+
+
 def design_lines(ledger):
     """{process: {"steady": MiB, "peak": MiB}}: the §7.2 component lines summed per process
     (ps-RSS basis)."""
@@ -1369,7 +1384,8 @@ def ledger_reconcile(ledger, measured=None, included=None):
     ledger` exits nonzero while it is non-empty. The decision that clears it (raise design
     lines, or cut and re-place workstream lines) belongs to the owner and is recorded in
     the ledger's `reconciliation` block."""
-    comps = ledger["components"]
+    later = [c for n, c in ledger["components"].items() if n in AFTER_7_2]
+    comps = {n: c for n, c in ledger["components"].items() if n not in AFTER_7_2}
     steady = sum(c["steady_mib"] for c in comps.values())
     heavy = comps["heavy_slot"]["peak_mib"] + comps["git_child"]["peak_mib"]
     overlap = sum(max(0, c["peak_mib"] - c["steady_mib"]) for n, c in comps.items()
@@ -1422,13 +1438,16 @@ def ledger_reconcile(ledger, measured=None, included=None):
                       "workstream_lines_mib": total, "workstreams": [w for w, v in lines if v],
                       "over": feature and total > (alloc or 0.0)})
     limit = ledger["gate"]["limit_bytes"] / MIB
+    with_later = steady + heavy + sum(c["peak_mib"] for c in later)
     return {
         "status": (ledger.get("reconciliation") or {}).get("status", "open"),
         "measured_from": source,
         "design_steady_mib": round(steady, 1),
         "design_peak_mib_7_2_method": round(steady + heavy, 1),
         "design_peak_mib_with_query_overlap": round(steady + heavy + overlap, 1),
+        "design_peak_mib_with_agent_loop": round(with_later, 1),
         "gate_mib": round(limit, 1),
+        "fits_with_agent_loop": with_later <= limit,
         "fits_7_2_method": steady + heavy <= limit,
         "fits_with_query_overlap": steady + heavy + overlap <= limit,
         "per_process": rows,
@@ -1438,7 +1457,8 @@ def ledger_reconcile(ledger, measured=None, included=None):
         "workstreams_without_a_line": unassigned,
         "workstreams_in_measurement": sorted(included),
         "note": ("7.2 method: steady subtotal + heavy slot + git child. With query overlap: resident components "
-                 "also at their peak while the heavy slot runs (critic §12.4). Projected = measured p50 + the sum "
+                 "also at their peak while the heavy slot runs (critic §12.4). With agent loop: the 7.2 method plus "
+                 "the peak line of xmustard-agent, which §7.2 does not list. Projected = measured p50 + the sum "
                  "of the lines placed on that process by workstreams not yet merged into the measured revision. "
                  "go_daemon_items: §7.3 targets against the lines placed on them; a base item's allocation is "
                  "today's daemon, so it is not compared."),
@@ -2043,6 +2063,19 @@ def resolve_relay(source_root, relay_bin=None):
     return out if p.returncode == 0 and os.path.isfile(out) else None
 
 
+def build_agent_loop(source_root, out_dir):
+    """(xmustard-agent built from source_root, the scripted model endpoint built from this
+    checkout), or (None, None) when the revision has no agent; the scenario is then
+    skipped. An agent that does not build raises: a broken agent is never a skip. The
+    endpoint is scaffolding and speaks this checkout's script format."""
+    if not os.path.isdir(os.path.join(source_root, "api-go", "cmd", "xmustard-agent")):
+        return None, None
+    agent, fake = os.path.join(out_dir, "xmustard-agent"), os.path.join(out_dir, "openaifake")
+    run(["go", "build", "-o", agent, "./cmd/xmustard-agent"], cwd=os.path.join(source_root, "api-go"))
+    run(["go", "build", "-o", fake, "./internal/openaifake/cmd/openaifake"], cwd=os.path.join(REPO_ROOT, "api-go"))
+    return agent, fake
+
+
 def private_copy(path, out_dir, role=None):
     """A copy of a binary that only this run maps. PSS splits a file page among every
     process that maps it, so a core that another process runs from the same file would
@@ -2079,7 +2112,8 @@ def provenance_for(source_root, api_bin, mcp_bin, core, scripts):
 
 
 SCRIPTS = ["scripts/bench/rss_bench_v2.py", "scripts/bench/rss_bench.py", "scripts/bench/budget_ledger.json",
-           "scripts/bench/parity_fixtures.json", "scripts/e2e/harness.py"]
+           "scripts/bench/parity_fixtures.json", "scripts/e2e/harness.py", "scripts/demo/harness_demo.py",
+           "scripts/demo/session-script.json"]
 
 
 # --------------------------------------------------------------------------------------
@@ -2224,6 +2258,9 @@ SCENARIOS = collections.OrderedDict([
     ("agents-2-relay", {"kind": "agents", "agents": 2, "fixture": "v1-generated", "transport": "relay",
                         "requires": ["relay", "http_mcp"], "suites": ["ci"],
                         "about": "2 stdio agents through the native xmustard-relay (launched like the Go shim) to /mcp"}),
+    ("agent-loop", {"kind": "agent-loop", "fixture": "demo-shop", "requires": ["agent_loop"], "suites": [],
+                    "tools": ["ground", "recall", "search", "task", "read", "edit", "bash"],
+                    "about": "xmustard-agent through the harness demo's three-turn session against a scripted model"}),
     ("agents-1", {"kind": "agents", "agents": 1, "fixture": "parity-composite", "suites": ["parity"],
                   "about": "1 agent querying the composite fixture"}),
     ("agents-2", {"kind": "agents", "agents": 2, "fixture": "parity-composite", "suites": ["parity"],
@@ -2248,7 +2285,8 @@ SCENARIOS = collections.OrderedDict([
 
 
 # Scenario requirements that are binaries of the revision, not markers in tool results.
-BINARY_FEATURES = {"relay": {"requirement": "PAR-RT-03, native stdio-to-HTTP relay xmustard-relay (WS-13)"}}
+BINARY_FEATURES = {"relay": {"requirement": "PAR-RT-03, native stdio-to-HTTP relay xmustard-relay (WS-13)"},
+                   "agent_loop": {"requirement": "xMustard's own agent loop, api-go/cmd/xmustard-agent"}}
 
 
 def find_key(obj, key, depth=0):
@@ -2471,6 +2509,25 @@ def api_env(ctx):
     return env
 
 
+def judge_scenario(result, checks, sampler, completed):
+    """Add the checks, the sampler report and the gate verdict to a scenario's result: a run
+    that did not complete, failed a check or was not sampled soundly is INVALID."""
+    result["checks"] = checks.results
+    result["checks_failed"] = [c["check"] for c in checks.failed()]
+    invalid = []
+    if sampler:
+        result["sampler"] = srep = sampler.report()
+        invalid += sampler.validity()
+    else:
+        srep = {"gate": {"peak_bytes": 0}}
+        invalid.append("sampler never started")
+    if not completed:
+        invalid.append("workload incomplete")
+    if result["checks_failed"]:
+        invalid.append(f"mandatory workload checks failed: {result['checks_failed']}")
+    result["gate"] = evaluate_gate(srep, invalid)
+
+
 def run_agents_scenario(ctx, name, sc):
     fixtures, rounds = ctx["fixtures"], ctx["rounds"]
     feats = FeatureState(fixtures["feature_probes"])
@@ -2652,23 +2709,126 @@ def run_agents_scenario(ctx, name, sc):
     result["features"] = dict(feats.values)
     result["usage"] = usage.summary()
     result["errors"] = errors[:20]
-    result["checks"] = checks.results
-    result["checks_failed"] = [c["check"] for c in checks.failed()]
-    invalid = []
-    if sampler:
-        result["sampler"] = srep = sampler.report()
-        invalid += sampler.validity()
-    else:
-        srep = {"gate": {"peak_bytes": 0}}
-        invalid.append("sampler never started")
-    if not completed:
-        invalid.append("workload incomplete")
-    if result["checks_failed"]:
-        invalid.append(f"mandatory workload checks failed: {result['checks_failed']}")
-    result["gate"] = evaluate_gate(srep, invalid)
+    judge_scenario(result, checks, sampler, completed)
     if not ctx["keep"]:
         shutil.rmtree(work, ignore_errors=True)
     return result
+
+
+AGENT_COMPONENT = "xmustard-agent"
+MIN_AGENT_SAMPLES = 10  # one second of the agent's life; its session lasts several
+
+
+def agent_samples(sampler):
+    """How many snapshots held a live xmustard-agent attributed to its own component."""
+    return sum(1 for kib in sampler.comp_values.get(AGENT_COMPONENT, []) if kib)
+
+
+def run_agent_loop_scenario(ctx, name, sc):
+    """xmustard-agent through the demo's three prompts (scripts/demo/session-script.json) on
+    the demo's fixture. The agent is not a registered root, because roots must be alive in
+    every snapshot and it starts after indexing and exits on its own: it counts as an
+    xMustard binary launched below the harness, and a run in which it was not sampled is
+    INVALID. The scripted model lives through the whole run as an external root."""
+    demo = demomod()
+    checks = Checks(f"scenario:{name}")
+    work = tempfile.mkdtemp(prefix=f"{name}-", dir=ctx["work"])
+    step, steps = ["setup"], []
+    api = sampler = fake = None
+    result = {"status": "ran", "about": sc["about"], "transport": "http"}
+    completed = False
+
+    def timed(label, fn):
+        step[0] = label
+        t0 = time.time()
+        try:
+            return fn()
+        finally:
+            steps.append({"step": label, "seconds": round(time.time() - t0, 3)})
+            step[0] = "between steps"
+
+    try:
+        info = ensure_workspace(sc["fixture"], ctx["fixtures"], ctx["cache"])
+        result["fixtures"] = {sc["fixture"]: {k: info.get(k) for k in ("verified", "source", "generated_by")}}
+        repo = clone_workspace(info["path"], os.path.join(work, sc["fixture"]))
+        got = verify_workspace(repo, info["pinned"], f"{sc['fixture']} (scenario copy)")
+        checks.check(f"fixture {sc['fixture']} matches its pinned tree and content hash", True,
+                     f"{got['files']} files, tree {got['tree'][:12]}, sha256 {got['content_sha256'][:12]}")
+        checks.check("the planted bug fails the test", not demo.tests_pass(repo))
+        data = os.path.join(work, "data")
+        os.makedirs(data)
+        bodies = os.path.join(work, "requests.jsonl")
+        fake = subprocess.Popen([ctx["fake_bin"], os.path.join(REPO_ROOT, demo.SESSION_SCRIPT), bodies],
+                                stdout=subprocess.PIPE, text=True)
+        model_url = fake.stdout.readline().strip()
+        api = Api(ctx["api_bin"], data, api_env(ctx)).start()
+        sampler = SamplerV2([Root("xmustard-api", api.proc.pid, "go_daemon", "owned"),
+                             Root("openaifake", fake.pid, "scripted_model", "external"),
+                             Root("bench-harness", os.getpid(), "agent:bench-harness", "agent")],
+                            ctx["registry"], ctx["probe"], step_ref=step, storage_dir=os.path.join(data, "evidence"))
+        sampler.start()
+        _, h0, _ = api.get("/api/health")
+        st, snap, _ = timed("load", lambda: api.request("POST", "/api/workspaces/load", {"root_path": repo, "auto_scan": True}, timeout=900))
+        checks.check("workspace loads", st == 200, str(st))
+        ws = snap["workspace"]["workspace_id"]
+        st, _, _ = timed("index baseline", lambda: api.request("POST", f"/api/workspaces/{ws}/index", timeout=1800))
+        checks.check("index baseline", st == 200, str(st))
+        env = clean_env({"XMUSTARD_API_BASE": api.base, "XMUSTARD_MODEL_BASE_URL": model_url,
+                         "XMUSTARD_ORCHESTRATOR_MODEL": "demo-orchestrator", "XMUSTARD_SISTER_MODEL": "demo-sister",
+                         "XMUSTARD_MODEL_API_KEY": "offline-demo-placeholder"})
+        # the demo's runner notes the agent's pid for the demo's own sampler, which does not run here
+        code, events, wall, bad = timed("agent session", lambda: demo.run_agent(
+            ctx["agent_bin"], ["--json", "--workspace", repo], env, types.SimpleNamespace(roots={}), work,
+            demo.AGENT_TIMEOUT_S["offline"], demo.SESSION_PROMPTS))
+        _, h1, _ = api.get("/api/health")
+        sampler.stop()  # before the scripted model, a root, ends
+        fake.terminate()
+        served = [json.loads(line) for line in fake.communicate(timeout=10)[0].splitlines()]
+        checks.check("the agent exits 0", code == 0, f"exit {code}")
+        checks.check("stdout holds only JSON events", not bad, "; ".join(bad))
+        with open(bodies, encoding="utf-8", newline="\n") as f:
+            demo.check_session(checks, events, served, f.read().rstrip("\n").split("\n"))
+        answered = collections.Counter(e["tool"] for _, e in events if e["type"] == "tool_result" and e["ok"])
+        missing = [t for t in sc["tools"] if not answered[t]]
+        checks.check("every tool of the scenario answered", not missing, f"missing {missing}" if missing else "")
+        checks.check("the test passes afterwards", demo.tests_pass(repo))
+        n = agent_samples(sampler)
+        checks.check(f"{AGENT_COMPONENT} was attributed and sampled", n >= MIN_AGENT_SAMPLES, f"{n} samples")
+        result["agent"] = {"wall_s": round(wall, 2), "samples": n, "tools_answered": dict(sorted(answered.items())),
+                           "model_requests": sum(e["type"] == "model_request" for _, e in events)}
+        result["health_counters"] = counter_delta(h0, h1)
+        completed = True
+    except Exception as e:  # noqa: BLE001 - recorded as an invalid run, never as a pass
+        checks.check("scenario completed without exception", False, repr(e))
+    finally:
+        if sampler:
+            sampler.stop()
+        if fake and fake.poll() is None:
+            fake.kill()
+            fake.wait()
+        if api:
+            api.stop()
+    result["steps"] = steps
+    judge_scenario(result, checks, sampler, completed)
+    if not ctx["keep"]:
+        shutil.rmtree(work, ignore_errors=True)
+    return result
+
+
+RUNNERS = {  # scenario kind -> run one repeat
+    "v1": lambda ctx, name, sc: run_v1_workload(ctx),
+    "agents": run_agents_scenario,
+    "agent-loop": run_agent_loop_scenario,
+}
+
+
+def demomod():
+    sys.path.insert(0, os.path.join(HERE, "..", "demo"))
+    try:
+        import harness_demo
+    finally:
+        sys.path.pop(0)
+    return harness_demo
 
 
 def v1mod():
@@ -3009,7 +3169,8 @@ def render_markdown(report):
         L.append("")
         L.append(f"Reconciliation ({rec.get('status', 'open')}): design steady {fmt(rec.get('design_steady_mib'))} MiB; peak "
                  f"{fmt(rec.get('design_peak_mib_7_2_method'))} MiB by the §7.2 method, "
-                 f"{fmt(rec.get('design_peak_mib_with_query_overlap'))} MiB with query peaks overlapping the heavy slot; "
+                 f"{fmt(rec.get('design_peak_mib_with_query_overlap'))} MiB with query peaks overlapping the heavy slot, "
+                 f"{fmt(rec.get('design_peak_mib_with_agent_loop'))} MiB by the §7.2 method with xmustard-agent running; "
                  f"gate {fmt(rec.get('gate_mib'))} MiB (the design lines are on the ps-RSS basis). "
                  f"Measured from {rec.get('measured_from', 'the ledger reference')}."
                  + (f" Already in the measurement (their lines are not projected again): "
@@ -3131,14 +3292,19 @@ def cmd_run(args):
     bin_dir = os.path.join(work, "bin")
     api_bin, mcp_bin, core_src = build_binaries_from(source_root, bin_dir, args.core_bin)
     relay_src = resolve_relay(source_root, args.relay_bin) if any(SCENARIOS[n].get("transport") == "relay" for n in names) else None
+    agent_bin, fake_bin = (build_agent_loop(source_root, bin_dir) if any(SCENARIOS[n]["kind"] == "agent-loop" for n in names)
+                           else (None, None))
     core = private_copy(core_src, bin_dir, "core")
     relay_bin = private_copy(relay_src, bin_dir, "relay") if relay_src else None
     ctx = {"ledger": ledger, "fixtures": fixtures, "registry": RoleRegistry(ledger["process_roles"]),
            "probe": mem_probe, "api_bin": api_bin, "mcp_bin": mcp_bin, "core": core, "relay_bin": relay_bin,
+           "agent_bin": agent_bin, "fake_bin": fake_bin,
            "work": work, "cache": cache, "keep": args.keep, "rounds": args.rounds, "core_worker": args.core_worker}
     ctx["provenance"] = provenance_for(source_root, api_bin, mcp_bin, core, SCRIPTS)
     if relay_bin:
         ctx["provenance"]["binaries_sha256"]["xmustard-relay"] = sha_file(relay_bin)
+    if agent_bin:
+        ctx["provenance"]["binaries_sha256"]["xmustard-agent"] = sha_file(agent_bin)
     report = {"schema": 2, "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "gate_limit_bytes": GATE_BYTES, "gate_limit_mib": GATE_MIB, "gate_metric": mem_probe.gate_metric,
               "provenance": ctx["provenance"], "core_worker": args.core_worker,
@@ -3151,7 +3317,7 @@ def cmd_run(args):
             probe = probe_features(ctx)
             report["grammars"], report["features_probed"] = probe["grammars"], probe["features"]
             present = dict(probe["features"])
-        present["relay"] = bool(relay_bin)
+        present.update(relay=bool(relay_bin), agent_loop=bool(agent_bin))
         for n in names:
             sc = SCENARIOS[n]
             absent = [f for f in sc.get("requires", []) if not feature_present(f, present.get(f))]
@@ -3163,7 +3329,7 @@ def cmd_run(args):
             print(f"== scenario {n}: {sc['about']}", flush=True)
             runs = []
             for i in range(max(1, args.repeat)):
-                r = run_v1_workload(ctx) if sc["kind"] == "v1" else run_agents_scenario(ctx, n, sc)
+                r = RUNNERS[sc["kind"]](ctx, n, sc)
                 runs.append(r)
                 g = r.get("gate") or {}
                 cross = (r.get("v1_crosscheck") or {}).get("difference_mib")

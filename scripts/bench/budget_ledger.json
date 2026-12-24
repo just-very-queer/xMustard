@@ -9,7 +9,7 @@
  },
  "process_roles": {
   "about": "Registered roots carry their own component. Descendants are matched by executable name (first matching rule wins; argv1 narrows a rule to a subcommand). Unknown descendants of owned processes count as owned (unclassified:<exe>). External rules and everything below them are never counted in the gate. owned_binaries are pulled in from agent trees: an xMustard binary an agent launched (hook client, shim, relay) counts toward the gate (§12.4 item on hook-client accounting).",
-  "owned_binaries": ["xmustard-api", "xmustard-mcp", "xmustard-core", "xmustard-ops", "xmustard-hook", "xmustard-cursor", "xmustard-relay", "xmustard-eval"],
+  "owned_binaries": ["xmustard-api", "xmustard-mcp", "xmustard-core", "xmustard-ops", "xmustard-hook", "xmustard-cursor", "xmustard-relay", "xmustard-eval", "xmustard-agent"],
   "rules": [
    {"exe": ["xmustard-api"], "component": "go_daemon", "class": "owned"},
    {"exe": ["xmustard-mcp"], "component": "mcp_access", "class": "owned", "note": "stdio Go shim; transitional until WS-13 serves MCP over HTTP"},
@@ -17,6 +17,7 @@
    {"exe": ["xmustard-hook"], "component": "hook_client", "class": "owned"},
    {"exe": ["xmustard-cursor"], "component": "hook_client", "class": "owned", "note": "the Cursor command hook client (WS-40c): Cursor spawns it per event, so it is the hook client the gate counts. Linked statically on Linux (Makefile CURSOR_RUSTC_FLAGS): small events peak at about 1.5 MiB on the build box against the 2 MiB D-08 line (about 2.4 MiB dynamic); the client buffers the whole event, so multi-MiB events still exceed the line until it streams"},
    {"exe": ["xmustard-ops", "xmustard-eval"], "component": "ops_cli", "class": "owned"},
+   {"exe": ["xmustard-agent"], "component": "xmustard-agent", "class": "owned", "note": "xMustard's own agent loop: a first-party binary, so it counts in the tree, unlike a third-party agent CLI. What its bash tool runs is external (runner_command)"},
    {"exe": ["xmustard-core"], "argv1": ["serve"], "component": "rust_index_service", "class": "owned"},
    {"exe": ["xmustard-core"], "component": "rust_core_per_call", "class": "owned", "note": "per-call core children today; the heavy-slot worker after WS-02/WS-14"},
    {"exe": ["git"], "component": "git_child", "class": "owned"},
@@ -39,6 +40,7 @@
   "mcp_access": {"steady_mib": 0, "peak_mib": 0, "process": "mcp_access", "basis": "§7.2: 0 over HTTP; <=3 MiB per stdio relay (each measured stdio Go shim is 8-12 MiB today)"},
   "heavy_slot": {"steady_mib": 0, "peak_mib": 25, "process": "rust_core_per_call", "basis": "§7.2 exclusive heavy slot (parse worker, bulk import, index writer, helper)"},
   "git_child": {"steady_mib": 0, "peak_mib": 5, "process": "git_child", "basis": "§7.2 rare git child"},
+  "agent_loop": {"steady_mib": 12.3, "peak_mib": 15.4, "process": "xmustard-agent", "basis": "Not a §7.2 line: harness design §10.2, measured first, then p50 plus 15%. xmustard-agent on the agent-loop scenario, 10 runs on the Linux build box, 2026-12-24 (load average 1.0-1.3): PSS p50 median 10.7 MiB (10.5-11.2), x 1.15 = 12.3 steady; ps-RSS peak median 13.4 MiB (12.9-13.8), x 1.15 = 15.4 peak. The agent was alive in all but one snapshot of a run, so its p50 is not diluted by snapshots without it"},
   "margin": {"steady_mib": 5, "peak_mib": 2, "process": null, "basis": "§7.2 margin"}
  },
  "go_daemon_suballocation": {
